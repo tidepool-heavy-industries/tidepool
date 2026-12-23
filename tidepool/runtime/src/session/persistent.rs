@@ -68,33 +68,88 @@ pub(super) struct PrivateHostBindingRollback {
     pub(super) epoch: u64,
 }
 
+/// Only a validated checked turn or private host mount may carry a compiler
+/// association over native source registration. Ordinary and deferred startup
+/// installations own the source delta alone.
+pub(crate) struct NativeTurnRegistration {
+    sources: tidepool_codegen::binding_table::SourceScopeAdmission,
+    world: Option<NativeWorldRollback>,
+}
+
+enum NativeWorldRollback {
+    /// The checked install must be visible to queries during evaluation.
+    Checked {
+        installed: Arc<super::inspection::InspectionWorldAssociation>,
+        before: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
+    },
+    /// A private carrier publishes its association only with the binding.
+    /// Until then the original association must still occupy the slot.
+    PrivateHost {
+        original: Arc<super::inspection::InspectionWorldAssociation>,
+        installed_key: CompileViewKey,
+    },
+}
+
+impl std::fmt::Debug for NativeTurnRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeTurnRegistration")
+            .field("sources", &self.sources)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeTurnRegistration {
+    pub(super) fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn selected_keys(&self) -> SourceLeaseKeys {
+        self.sources.selected_keys()
+    }
+
+    pub(super) fn stage_private_host(
+        &mut self,
+        session: &PersistentSession,
+        original: &Arc<super::inspection::InspectionWorldAssociation>,
+    ) {
+        if !self.is_empty() {
+            self.world = session
+                .compile_view_key_in(original.base.scope)
+                .map(|installed_key| NativeWorldRollback::PrivateHost {
+                    original: original.clone(),
+                    installed_key,
+                });
+        }
+    }
+}
+
 /// One successful native installation and its exact source contribution.
 pub(crate) struct InstalledCertifiedTurn {
     program: ProgramId,
-    source_keys: tidepool_codegen::binding_table::SourceScopeAdmission,
+    registration: NativeTurnRegistration,
     native_sources: NativeSourceCustody,
     binding_snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
 }
 
 impl InstalledCertifiedTurn {
-    pub(crate) fn source_keys(&self) -> &tidepool_codegen::binding_table::SourceScopeAdmission {
-        &self.source_keys
+    pub(super) fn associate_checked(
+        mut self,
+        session: &mut PersistentSession,
+        before: &Arc<super::inspection::InspectionWorldAssociation>,
+    ) -> Self {
+        let updated = session.update_native_world(before, self.binding_snapshot.clone());
+        if !self.registration.is_empty() {
+            self.registration.world = updated.map(|installed| NativeWorldRollback::Checked {
+                installed,
+                before: before.base.binding_snapshot.clone(),
+            });
+        }
+        self
     }
 
-    pub(crate) fn binding_snapshot(
-        &self,
-    ) -> &Arc<tidepool_codegen::binding_table::BindingScopeSnapshot> {
-        &self.binding_snapshot
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        ProgramId,
-        tidepool_codegen::binding_table::SourceScopeAdmission,
-        NativeSourceCustody,
-    ) {
-        (self.program, self.source_keys, self.native_sources)
+    pub(crate) fn into_parts(self) -> (ProgramId, NativeTurnRegistration, NativeSourceCustody) {
+        (self.program, self.registration, self.native_sources)
     }
 }
 
@@ -1271,23 +1326,95 @@ impl PersistentSession {
         }
         Ok(InstalledCertifiedTurn {
             program: target,
-            source_keys: keys,
+            registration: NativeTurnRegistration {
+                sources: keys,
+                world: None,
+            },
             native_sources,
             binding_snapshot,
         })
     }
 
-    /// Release only the source roots first introduced by a failed turn.
-    /// Captured tips retain independent shares until their final owner drains.
-    pub(crate) fn retire_failed_turn_source_instances(
+    /// Only native source registration or its exact reversal ran during this
+    /// checkout. Preserve every source and issuer observation. Exhausted
+    /// witnesses disable reuse without making a committed edit fallible.
+    fn update_native_world(
+        &mut self,
+        current: &Arc<super::inspection::InspectionWorldAssociation>,
+        snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
+    ) -> Option<Arc<super::inspection::InspectionWorldAssociation>> {
+        let scope = current.base.scope;
+        let key = self.compile_view_key_in(scope);
+        let world = &mut self
+            .lib_mut()
+            .tips
+            .get_mut(&scope)
+            .expect("native registration preserves its admitted scope")
+            .inspection_world;
+        let Some(key) = key else {
+            world.evict();
+            return None;
+        };
+        let updated = Arc::new(super::inspection::InspectionWorldAssociation {
+            base: super::inspection::InspectionWorldBase {
+                key,
+                binding_snapshot: snapshot,
+                ..current.base.clone()
+            },
+            world: current.world.clone(),
+        });
+        world.install(updated.clone());
+        Some(updated)
+    }
+
+    /// Reverse only the exact install delta. A replaced or independently
+    /// mutated scope still gets its native cleanup but cannot be re-certified.
+    pub(super) fn retire_failed_turn_source_instances(
         &mut self,
         scope: ScopeId,
-        keys: &tidepool_codegen::binding_table::SourceScopeAdmission,
+        registration: &NativeTurnRegistration,
     ) -> bool {
-        let Some(released) = self.bindings.rollback_source_admission(scope, keys) else {
+        let restore = registration.world.as_ref().and_then(|pin| {
+            let (anchor, installed_key, before) = match pin {
+                NativeWorldRollback::Checked { installed, before } => {
+                    (installed, &installed.base.key, before)
+                }
+                NativeWorldRollback::PrivateHost {
+                    original,
+                    installed_key,
+                } => (original, installed_key, &original.base.binding_snapshot),
+            };
+            let base = &anchor.base;
+            let current = self
+                .lib
+                .as_ref()?
+                .tips
+                .get(&scope)?
+                .inspection_world
+                .live()?;
+            (scope == base.scope
+                && Arc::ptr_eq(current, anchor)
+                && Arc::ptr_eq(&base.owner, self.admission_owner())
+                && base.epoch == self.admission_owner().epoch()
+                && self
+                    .source_lease_in(scope)
+                    .is_ok_and(|lease| base.target.matches(&lease))
+                && self.compile_view_key_in(scope).as_ref() == Some(installed_key))
+            .then_some((anchor, before))
+        });
+        let Some(released) = self
+            .bindings
+            .rollback_source_admission(scope, &registration.sources)
+        else {
             return false;
         };
         self.release_source_instance_roots(released);
+        if !registration.is_empty() {
+            self.advance_public_visibility(scope);
+        }
+        if let Some((anchor, before)) = restore {
+            self.update_native_world(anchor, before.clone());
+        }
         true
     }
 
@@ -7626,7 +7753,7 @@ pub(super) mod checkpoint_scope_tests {
                         .install_native_turn_in(scope, &targets.artifacts.table, resolved)
                         .unwrap();
                     assert_eq!(
-                        installed.binding_snapshot().as_ref(),
+                        installed.binding_snapshot.as_ref(),
                         &session
                             .bindings()
                             .scope_snapshot(session.scope_tree(), scope)

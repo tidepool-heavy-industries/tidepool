@@ -5957,7 +5957,7 @@ pub(super) mod tests {
         scope: tidepool_codegen::scope::ScopeId,
     ) -> (
         ProgramId,
-        tidepool_codegen::binding_table::SourceScopeAdmission,
+        super::super::persistent::NativeTurnRegistration,
         Option<Arc<super::super::RuntimeLexicalScopeLease>>,
     ) {
         let installed = install_runtime_fixture_in(
@@ -5980,7 +5980,7 @@ pub(super) mod tests {
         target: &str,
     ) -> (
         ProgramId,
-        tidepool_codegen::binding_table::SourceScopeAdmission,
+        super::super::persistent::NativeTurnRegistration,
         Option<Arc<super::super::RuntimeLexicalScopeLease>>,
     ) {
         let placement = (scope != tidepool_codegen::scope::ScopeId::ROOT)

@@ -10341,6 +10341,117 @@ mod admission_pair_tests {
     }
 
     #[test]
+    fn checked_source_rollback_preserves_only_its_exact_world() {
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            None,
+            Visibility,
+            Replacement,
+        }
+        let (mut resident, recipe, _root) = fixture();
+        for change in [Change::None, Change::Visibility, Change::Replacement] {
+            let execution = begin_fixture_execution(&mut resident);
+            let scope = execution.private_scope();
+            resident
+                .set_run_context(SessionRunContext {
+                    lexical_scope: scope,
+                    ..resident.public_context()
+                })
+                .unwrap();
+            let cell = check_fixture_cell(
+                &mut resident,
+                &recipe,
+                "answer <- if show (42 :: Int) == \"42\" then pure True else error \"missing\"",
+                execution.clone(),
+                0,
+            );
+            let (_, compiled, _reservation) = cell.compile_binding(&mut resident, 0);
+            source_action(&mut resident, |session, _| {
+                let live = |session: &RuntimeTestSession| {
+                    session.state.lib().tips[&scope]
+                        .inspection_world
+                        .live()
+                        .unwrap()
+                        .clone()
+                };
+                let original = execution.original_source().unwrap();
+                let before = live(session);
+                let initial = session.public_visibility_snapshot_in(scope).unwrap();
+                let admission = session
+                    .admit_turn_code_in(
+                        scope,
+                        compiled.code(),
+                        TurnInstallationAdmission::Compilation,
+                    )
+                    .unwrap();
+                let provenance = session.provenance_for(&admission).unwrap();
+                let native = cell.prefix.cell_program().items()[0]
+                    .native()
+                    .unwrap()
+                    .clone();
+                let ticket = cell.prefix.start(&session.state, scope, native).unwrap();
+                let installed = session
+                    .install_admitted_turn(
+                        admission,
+                        TurnImageAcquisition::Compile,
+                        provenance,
+                        Some(ticket.completion()),
+                    )
+                    .unwrap();
+                assert!(session
+                    .state
+                    .prepared_mut()
+                    .unwrap()
+                    .unpin(installed.program));
+                let registration = installed.source_keys.as_ref().unwrap();
+                assert!(
+                    !registration.is_empty(),
+                    "rollback must undo a real registration"
+                );
+                let issued = live(session);
+                assert!(session.state.inspection_world_base_is_current(
+                    &issued.base,
+                    &before.base.source,
+                    &original,
+                ));
+                match change {
+                    Change::None => {}
+                    Change::Visibility => session.advance_public_visibility(scope),
+                    Change::Replacement => session
+                        .state
+                        .lib_mut()
+                        .tips
+                        .get_mut(&scope)
+                        .unwrap()
+                        .inspection_world
+                        .install(Arc::new((*issued).clone())),
+                }
+                let held = live(session);
+                session.retire_failed_turn_source_instances(scope, Some(registration));
+                let restored = session.public_visibility_snapshot_in(scope).unwrap();
+                assert_eq!(initial.source_instances, restored.source_instances);
+                assert_eq!(initial.source_selection, restored.source_selection);
+                let after = live(session);
+                assert!(Arc::ptr_eq(&after.world, &before.world));
+                let current = session.state.inspection_world_base_is_current(
+                    &after.base,
+                    &before.base.source,
+                    &original,
+                );
+                assert_eq!(current, matches!(change, Change::None), "{change:?}");
+                if current {
+                    assert_eq!(after.base.binding_snapshot, initial.source_selection);
+                } else {
+                    assert!(
+                        Arc::ptr_eq(&held, &after),
+                        "a stale association was rewritten"
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
     fn captured_private_association_survives_unrelated_revisions_at_all_initial_gates() {
         let (mut resident, recipe, _root) = fixture();
         let execution = begin_fixture_execution(&mut resident);

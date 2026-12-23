@@ -4331,32 +4331,7 @@ impl CheckedTurnCompletion {
         // They permit finishing an admitted installation across a later fence;
         // an outer gate lock here would recursively lock the same admissions.
         let installed = install(session)?;
-        {
-            let refreshed = session.compile_view_key_in(scope).map(|key| {
-                let mut base = association.base.clone();
-                base.key = key;
-                base.binding_snapshot = installed.binding_snapshot().clone();
-                Arc::new(super::inspection::InspectionWorldAssociation {
-                    base,
-                    world: association.world.clone(),
-                })
-            });
-            // Only native registration ran under this exclusive checkout.
-            // Keep all original issuer observations; never refresh their epochs.
-            // Witness exhaustion disables reuse without losing installed-product
-            // ownership through a new fallible postcommit check.
-            let world = &mut session
-                .lib_mut()
-                .tips
-                .get_mut(&scope)
-                .expect("checked installation preserves its admitted scope")
-                .inspection_world;
-            match refreshed {
-                Some(association) => world.install(association),
-                None => world.evict(),
-            }
-        }
-        Ok(installed)
+        Ok(installed.associate_checked(session, &association))
     }
 
     pub(crate) fn validates_private_overlay(

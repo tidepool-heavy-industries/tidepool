@@ -1340,19 +1340,29 @@ struct HostBindingInstall<'a> {
 
 #[derive(Clone, Copy)]
 enum PrivateHostBinding<'a> {
-    Hidden(&'a Arc<super::PrivateExecutionAdmission>),
-    Visible(&'a Arc<super::PrivateExecutionAdmission>),
+    Carrier {
+        execution: &'a Arc<super::PrivateExecutionAdmission>,
+        before: &'a Arc<super::inspection::InspectionWorldAssociation>,
+        kind: super::admission::PendingHostKind,
+    },
+    Activation(&'a Arc<super::PrivateExecutionAdmission>),
 }
 
 impl<'a> PrivateHostBinding<'a> {
     fn admission(self) -> &'a Arc<super::PrivateExecutionAdmission> {
         match self {
-            Self::Hidden(admission) | Self::Visible(admission) => admission,
+            Self::Carrier { execution, .. } | Self::Activation(execution) => execution,
         }
     }
 
     fn is_hidden(self) -> bool {
-        matches!(self, Self::Hidden(_))
+        matches!(
+            self,
+            Self::Carrier {
+                kind: super::admission::PendingHostKind::Hidden,
+                ..
+            }
+        )
     }
 }
 
@@ -2784,7 +2794,7 @@ static_assertions::assert_not_impl_any!(PreparedStartupEntry: Clone, Copy);
 struct StartupInstallation {
     program: ProgramId,
     scope: ScopeId,
-    source_keys: Option<tidepool_codegen::binding_table::SourceScopeAdmission>,
+    source_keys: Option<super::persistent::NativeTurnRegistration>,
 }
 
 impl Drop for PreparedStartupEntry {
@@ -3794,7 +3804,7 @@ struct PreparedProgramProvenance {
 /// publication; moving the native image does not release that custody.
 struct InstalledAdmittedTurn<'a> {
     program: ProgramId,
-    source_keys: Option<tidepool_codegen::binding_table::SourceScopeAdmission>,
+    source_keys: Option<super::persistent::NativeTurnRegistration>,
     provenance: Arc<ProgramProvenance>,
     _inputs: (
         std::borrow::Cow<'a, DataConTable>,
@@ -5770,7 +5780,7 @@ where
     fn retire_failed_turn_source_instances(
         &mut self,
         scope: ScopeId,
-        keys: Option<&tidepool_codegen::binding_table::SourceScopeAdmission>,
+        keys: Option<&super::persistent::NativeTurnRegistration>,
     ) {
         self.rollback_turn_sources(scope, keys)
             .expect("failed turn retains its exact newly registered source roots");
@@ -5781,13 +5791,12 @@ where
     fn rollback_turn_sources(
         &mut self,
         scope: ScopeId,
-        keys: Option<&tidepool_codegen::binding_table::SourceScopeAdmission>,
+        keys: Option<&super::persistent::NativeTurnRegistration>,
     ) -> Option<()> {
         if let Some(keys) = keys.filter(|keys| !keys.is_empty()) {
             self.state
                 .retire_failed_turn_source_instances(scope, keys)
                 .then_some(())?;
-            self.advance_public_visibility(scope);
         }
         Some(())
     }
@@ -7785,7 +7794,13 @@ where
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<PrivateHostBindingLease, ResidentError> {
-        let write = self.mount_private_host_input(execution, carrier, payload, settlement, true)?;
+        let write = self.mount_private_host_input(
+            execution,
+            carrier,
+            payload,
+            settlement,
+            super::admission::PendingHostKind::Hidden,
+        )?;
         Ok(self.retain_private_host_binding(write))
     }
 
@@ -7799,8 +7814,13 @@ where
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<PrivateHostBindingLease, ResidentError> {
-        let write =
-            self.mount_private_host_input(execution, carrier, payload, settlement, false)?;
+        let write = self.mount_private_host_input(
+            execution,
+            carrier,
+            payload,
+            settlement,
+            super::admission::PendingHostKind::Visible,
+        )?;
         Ok(self.retain_private_host_binding(write))
     }
 
@@ -7810,8 +7830,9 @@ where
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-        hidden: bool,
+        kind: super::admission::PendingHostKind,
     ) -> Result<super::PendingHostValueWrite, ResidentError> {
+        let hidden = kind == super::admission::PendingHostKind::Hidden;
         self.settle_dropped_custody();
         execution.ensure_open()?;
         self.prune_binding_metadata();
@@ -7875,22 +7896,15 @@ where
             );
             return Err(SessionError::WorldCellPublicationBaseStale.into());
         }
-        execution.register_pending_host(
-            id,
-            if hidden {
-                super::admission::PendingHostKind::Hidden
-            } else {
-                super::admission::PendingHostKind::Visible
-            },
-        )?;
+        execution.register_pending_host(id, kind)?;
         let (write, binding_capture) = match self.mount_checked_host_input_settled(
             carrier,
             payload,
             settlement,
-            Some(if hidden {
-                PrivateHostBinding::Hidden(execution)
-            } else {
-                PrivateHostBinding::Visible(execution)
+            Some(PrivateHostBinding::Carrier {
+                execution,
+                before: &before,
+                kind,
             }),
         ) {
             Ok(write) => write,
@@ -7902,27 +7916,13 @@ where
                     %error,
                     "private host mount carrier refused"
                 );
-                execution.settle_pending_host(
-                    id,
-                    if hidden {
-                        super::admission::PendingHostKind::Hidden
-                    } else {
-                        super::admission::PendingHostKind::Visible
-                    },
-                )?;
+                execution.settle_pending_host(id, kind)?;
                 return Err(error);
             }
         };
         let HostBindingCapture::Private(binding_commit) = binding_capture else {
             self.retire_binding_owner_settled(id);
-            execution.settle_pending_host(
-                id,
-                if hidden {
-                    super::admission::PendingHostKind::Hidden
-                } else {
-                    super::admission::PendingHostKind::Visible
-                },
-            )?;
+            execution.settle_pending_host(id, kind)?;
             return Err(ResidentError::UnsupportedCheckedTurn);
         };
         let rollback = binding_commit.rollback;
@@ -8012,14 +8012,7 @@ where
         match result {
             Ok(write) => Ok(write),
             Err(error) => {
-                execution.settle_pending_host(
-                    id,
-                    if hidden {
-                        super::admission::PendingHostKind::Hidden
-                    } else {
-                        super::admission::PendingHostKind::Visible
-                    },
-                )?;
+                execution.settle_pending_host(id, kind)?;
                 self.retire_failed_private_host_binding(rollback)?;
                 Err(error.into())
             }
@@ -8579,7 +8572,13 @@ where
             None,
         )?;
         let program = installed.program;
-        let source_keys = installed.source_keys;
+        let mut source_keys = installed.source_keys;
+        if let (Some(PrivateHostBinding::Carrier { before, .. }), Some(registration)) = (
+            install.as_ref().and_then(|host| host.private_input),
+            source_keys.as_mut(),
+        ) {
+            registration.stage_private_host(&self.state, before);
+        }
         let realm = self.run_context.resource_scope;
         let mounted = (|| {
             let handle = {
@@ -8659,7 +8658,7 @@ where
                 interface: staged_interface,
                 private_input: reservation
                     .activation_snapshot()
-                    .map(|snapshot| PrivateHostBinding::Visible(snapshot.execution())),
+                    .map(|snapshot| PrivateHostBinding::Activation(snapshot.execution())),
             }),
             &provenance,
             settlement,

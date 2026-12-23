@@ -2258,6 +2258,19 @@ fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
             );
             assert_eq!(after.source_instances, before.source_instances);
             assert_eq!(after.source_selection, before.source_selection);
+            let world = resident.state.lib().tips[&scope]
+                .inspection_world
+                .live()
+                .unwrap();
+            assert!(
+                resident.state.inspection_world_base_is_current(
+                    &world.base,
+                    &world.base.source,
+                    &execution.original_source().unwrap()
+                ),
+                "remaining {remaining} lost the retained private compiler association"
+            );
+            assert_eq!(world.base.binding_snapshot, after.source_selection);
             assert_eq!(selected(&resident), selected_before);
             assert!(resident.state.bindings().get(binding).is_none());
             assert_eq!(execution.pending_host_count(), 0);
