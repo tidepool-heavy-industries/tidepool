@@ -36246,21 +36246,20 @@ pub(crate) mod tests {
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = request.materialize(&mut request_resources).unwrap();
         if exact_mode {
-            admitted.modules.push(crate::cache::ModuleEvidence {
+            // Only Fresh has a native original. The generated target provides
+            // source evidence in both the admitted and physical paths.
+            let target = crate::cache::ModuleEvidence {
                 unit: "main".into(),
                 module: "Target".into(),
                 boot: false,
                 source: crate::cache::GENERATED_SOURCE.into(),
                 imports: vec![],
-                product: crate::cache::ProductAvailability::Ready,
-            });
+                product: crate::cache::ProductAvailability::InterfaceOnly,
+            };
+            admitted.modules.push(target.clone());
             worker.modules.push(crate::cache::ModuleEvidence {
-                unit: "main".into(),
-                module: "Target".into(),
-                boot: false,
                 source: input.clone(),
-                imports: vec![],
-                product: crate::cache::ProductAvailability::Ready,
+                ..target
             });
             evidence_bytes = serde_json::to_vec(&worker).unwrap();
             let receipt_root = root.path().join(".exact-compilations/original");
