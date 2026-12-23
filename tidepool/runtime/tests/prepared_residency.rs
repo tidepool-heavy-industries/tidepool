@@ -187,20 +187,17 @@ impl CheckedExecution {
             HostCarrier,
         };
         let digest = [19; 32];
+        let prototype = session.host_binding_prototype(expected, digest);
         let preparation = source_action(session, &self.source, |session, _| {
-            session.prepare_private_host_carrier(self.execution.clone(), digest)
+            session.prepare_private_host_carrier(self.execution.clone(), digest, prototype.clone())
         })
         .unwrap();
-        if let Some(prototype) = session.host_binding_prototype(expected, digest) {
+        if let Some(prototype) = prototype {
             let before_requests = tidepool_extract_cmd::extract_spawn_count();
             let before_interfaces =
                 tidepool_toolchain::artifacts::host_binding_interface_request_count();
             let admission = source_action(session, &self.source, |session, _| {
-                session.admit_private_host_binding_interface(
-                    preparation,
-                    name.to_owned(),
-                    prototype.clone(),
-                )
+                session.admit_private_host_binding_interface(preparation, name.to_owned())
             })
             .unwrap();
             let interface = source_action(session, &self.source, |_, report| {
@@ -1134,7 +1131,7 @@ fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
         imports,
     );
     let before_refusal = source_action(&mut notebook.session, &checked.source, |session, _| {
-        session.prepare_private_host_carrier(checked.execution.clone(), [19; 32])
+        session.prepare_private_host_carrier(checked.execution.clone(), [19; 32], None)
     })
     .unwrap();
     let visibility_before_refusal = notebook
@@ -1151,7 +1148,7 @@ fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
     });
     assert!(refused.is_err(), "wrong payload refuses its private mount");
     let after_refusal = source_action(&mut notebook.session, &checked.source, |session, _| {
-        session.prepare_private_host_carrier(checked.execution.clone(), [19; 32])
+        session.prepare_private_host_carrier(checked.execution.clone(), [19; 32], None)
     })
     .unwrap();
     assert_eq!(

@@ -403,7 +403,7 @@ fn retired_source_refuses_pending_hosts_and_discards_accepted_hosts_without_reco
         }
         if reconcile {
             source_action(&mut resident, |resident, _| {
-                resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+                resident.prepare_private_host_carrier(execution.clone(), [19; 32], None)
             })
             .unwrap();
         }

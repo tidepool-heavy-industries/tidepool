@@ -207,9 +207,11 @@ migration because its ceiling cannot certify issued value identities.
 Host mounts consume their actual thin-interface or checked-carrier reservation
 and require a fresh visible term name before transfer. Installation never
 retracts or recompiles a declaration to make that name available. Checked World
-values use their own admitted private overlay instead. Host constructor preparation
-projects the actual retained prototypes with matching authority into a single
-request-local World. A later prototype requires another preparation. The exact
+values use their own admitted private overlay instead. Capture the actual host
+constructor when selecting the observed input type. Private interface preparation
+projects only that prototype into the request-local World and checks its issuing
+machine, epoch and authority. Replacing the cache entry cannot change an admitted
+input. A checked constructor has no reusable interface until retained. The exact
 recipient projection stays with the interface request through issuance and
 sealing. Retain the original prototype and the sender's separate display and
 execution evidence.

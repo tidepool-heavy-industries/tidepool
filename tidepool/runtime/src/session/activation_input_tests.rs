@@ -7725,7 +7725,7 @@ fn checked_text_host_carrier(
     name: &str,
 ) -> PreparedHostCarrier {
     let preparation = source_action(resident, |resident, _| {
-        resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+        resident.prepare_private_host_carrier(execution.clone(), [19; 32], None)
     })
     .unwrap();
     let imports = SourceImports::from_specs([
@@ -7791,29 +7791,34 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1745),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
-    let mut resident = TestSession::unbootstrapped(
-        frunk::HNil,
-        EmptyOutput,
-        crate::DEFAULT_NURSERY_SIZE,
-        Some(library),
-    );
-    resident.bootstrap_world(&recipe);
-    let execution = begin_fixture_execution(&mut resident);
+    let fresh_owner = || {
+        let root = tempfile::tempdir().unwrap();
+        let library = SessionLib::open(
+            SessionId(1745),
+            root.path(),
+            ModuleEnv::standalone_default(),
+        )
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
+        let mut resident = TestSession::unbootstrapped(
+            frunk::HNil,
+            EmptyOutput,
+            crate::DEFAULT_NURSERY_SIZE,
+            Some(library),
+        );
+        resident.bootstrap_world(&recipe);
+        let execution = begin_fixture_execution(&mut resident);
+        let private = execution.private_scope();
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: private,
+                ..resident.public_context()
+            })
+            .unwrap();
+        (root, resident, execution)
+    };
+    let (_root, mut resident, execution) = fresh_owner();
     let private = execution.private_scope();
-    resident
-        .set_run_context(SessionRunContext {
-            lexical_scope: private,
-            ..resident.public_context()
-        })
-        .unwrap();
     let world = |resident: &TestSession| {
         resident.state.lib().tips[&private]
             .inspection_world
@@ -7824,20 +7829,31 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     };
     let carrier = checked_text_host_carrier(&mut resident, &recipe, &execution, "acceptedHost");
     let before_retention = source_action(&mut resident, |resident, _| {
-        resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+        resident.prepare_private_host_carrier(execution.clone(), [19; 32], None)
     })
     .unwrap();
-    resident.retain_host_binding_prototype(&carrier).unwrap();
-    let prototype = resident
-        .host_binding_prototype(HostBindingType::TEXT, [19; 32])
-        .unwrap();
+    let prototype = resident.retain_host_binding_prototype(&carrier).unwrap();
+    {
+        let (_other_root, mut other, other_execution) = fresh_owner();
+        assert_eq!(execution.session(), other_execution.session());
+        assert_eq!(execution.private_scope(), other_execution.private_scope());
+        let generation = other.state.val_gen();
+        let rejected = source_action(&mut other, |resident, _| {
+            resident.prepare_private_host_carrier(
+                other_execution,
+                [19; 32],
+                Some(prototype.clone()),
+            )
+        });
+        assert!(
+            matches!(rejected, Err(SessionError::StaleStagedDeclaration)),
+            "equal IDs and authority do not permit a foreign machine's prototype"
+        );
+        assert_eq!(other.state.val_gen(), generation);
+    }
     let generation = resident.state.val_gen();
     let crossed = source_action(&mut resident, |resident, _| {
-        resident.admit_private_host_binding_interface(
-            before_retention,
-            "laterPrototype".into(),
-            prototype.clone(),
-        )
+        resident.admit_private_host_binding_interface(before_retention, "laterPrototype".into())
     });
     assert!(
         matches!(
@@ -7860,7 +7876,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     accepted.accept().unwrap();
     assert!(Arc::ptr_eq(&before_ready, &world(&resident)));
     source_action(&mut resident, |resident, _| {
-        resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+        resident.prepare_private_host_carrier(execution.clone(), [19; 32], Some(prototype.clone()))
     })
     .unwrap();
     assert!(
@@ -7876,11 +7892,11 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     );
     let active_world = world(&resident);
     let preparation = source_action(&mut resident, |resident, _| {
-        resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+        resident.prepare_private_host_carrier(execution.clone(), [19; 32], Some(prototype.clone()))
     })
     .unwrap();
     let repeated = source_action(&mut resident, |resident, _| {
-        resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+        resident.prepare_private_host_carrier(execution.clone(), [19; 32], Some(prototype.clone()))
     })
     .unwrap();
     assert!(
@@ -7898,24 +7914,14 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
             .unwrap()
     ));
 
-    let wrong_authority = source_action(&mut resident, |resident, _| {
-        resident.prepare_private_host_carrier(execution.clone(), [20; 32])
-    })
-    .unwrap();
     let generation = resident.state.val_gen();
-    let error = source_action(&mut resident, |resident, _| {
-        resident.admit_private_host_binding_interface(
-            wrong_authority,
-            "wrongAuthority".into(),
-            prototype.clone(),
-        )
-    })
-    .err()
-    .expect("a prototype cannot cross the preparation authority");
-    assert!(matches!(
-        error,
-        ResidentError::Session(SessionError::StaleStagedDeclaration)
-    ));
+    let wrong_authority = source_action(&mut resident, |resident, _| {
+        resident.prepare_private_host_carrier(execution.clone(), [20; 32], Some(prototype.clone()))
+    });
+    assert!(
+        matches!(wrong_authority, Err(SessionError::StaleStagedDeclaration)),
+        "a prototype cannot cross the preparation authority"
+    );
     assert_eq!(
         resident.state.val_gen(),
         generation,
@@ -7924,11 +7930,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     assert!(Arc::ptr_eq(&active_world, &world(&resident)));
 
     let admission = source_action(&mut resident, |resident, _| {
-        resident.admit_private_host_binding_interface(
-            preparation.clone(),
-            "hiddenHost".into(),
-            prototype.clone(),
-        )
+        resident.admit_private_host_binding_interface(preparation.clone(), "hiddenHost".into())
     })
     .unwrap();
     let interface = source_action(&mut resident, |_, settlement| {
@@ -8016,7 +8018,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     );
     assert!(Arc::ptr_eq(&active_world, &world(&resident)));
     source_action(&mut resident, |resident, _| {
-        resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+        resident.prepare_private_host_carrier(execution.clone(), [19; 32], Some(prototype.clone()))
     })
     .unwrap();
     resident
@@ -8038,11 +8040,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     let generation = resident.state.val_gen();
     assert!(
         source_action(&mut resident, |resident, _| {
-            resident.admit_private_host_binding_interface(
-                preparation,
-                "staleActive".into(),
-                prototype,
-            )
+            resident.admit_private_host_binding_interface(preparation, "staleActive".into())
         })
         .is_err(),
         "completion fences the earlier Active preparation"
@@ -8085,6 +8083,13 @@ fn abandoned_private_mount_after_epoch_change_settles_only_after_scope_retiremen
         })
         .unwrap();
     let carrier = checked_text_host_carrier(&mut resident, &recipe, &execution, "cleanupInput");
+    let prototype = resident.retain_host_binding_prototype(&carrier).unwrap();
+    assert!(Arc::ptr_eq(
+        &prototype,
+        &resident
+            .host_binding_prototype(HostBindingType::TEXT, [19; 32])
+            .unwrap()
+    ));
     let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
     let lease = source_action(&mut resident, |resident, settlement| {
         resident.mount_private_visible_host_input(
@@ -8105,6 +8110,13 @@ fn abandoned_private_mount_after_epoch_change_settles_only_after_scope_retiremen
     resident
         .state
         .invalidate_execution_admissions_after_owner_transfer(next);
+    assert!(
+        resident
+            .host_binding_prototype(HostBindingType::TEXT, [19; 32])
+            .is_none(),
+        "a previous owner’s cache entry cannot be selected after an epoch change"
+    );
+    assert!(!prototype.receipt.belongs_to(&resident.state));
     let stamp = lease.owner_stamp().clone();
     let mut entered = false;
     assert!(matches!(
@@ -10352,7 +10364,7 @@ mod admission_pair_tests {
             })
             .unwrap();
         let preparation = source_action(&mut resident, |resident, _| {
-            resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+            resident.prepare_private_host_carrier(execution.clone(), [19; 32], None)
         })
         .unwrap();
         let imports = SourceImports::from_specs([
@@ -10423,7 +10435,7 @@ mod admission_pair_tests {
             .unwrap();
         let carrier = checked_text_host_carrier(&mut resident, &recipe, &execution, "refreshHost");
         let preparation = source_action(&mut resident, |resident, _| {
-            resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+            resident.prepare_private_host_carrier(execution.clone(), [19; 32], None)
         })
         .unwrap();
         let imports = SourceImports::from_specs([

@@ -64,7 +64,7 @@ use tidepool_runtime::session::{
 };
 #[cfg(test)]
 use tidepool_runtime::session::{resident_workbench_templates, run_turn, TurnRequest};
-use tidepool_runtime::session::{HostCarrier, PreparedHostCarrier};
+use tidepool_runtime::session::{HostBindingPrototype, HostCarrier, PreparedHostCarrier};
 use tidepool_runtime::{classify_compile, spawn_blocking_in_span, CompileError, FailureClass};
 use tracing::Instrument;
 
@@ -6780,6 +6780,10 @@ impl ActorWorkbenchSource {
         Ok(CapturedObservationScaffold {
             scaffold: self.render_observation(context, ObservationTemplate::Workbench(input))?,
             inspection: PrivateInspectionContext::capture(self, context)?,
+            json_prototype: match input {
+                Some(HostInputType::CellJson(prototype)) => Some(prototype.clone()),
+                _ => None,
+            },
         })
     }
 
@@ -6826,9 +6830,9 @@ impl ActorWorkbenchSource {
         let input = input.map(|input| {
             fragment.push_str(&format!(
                 "\n{binding} :: TidepoolActivationInput\n{binding} = {inert}\n",
-                binding = input.binding.name()
+                binding = input.name()
             ));
-            input.prototype.clone()
+            input.compiler().clone()
         });
         let imports = source.template_imports(context);
         let selected = context
@@ -7132,6 +7136,7 @@ enum ObservationTemplate<'a> {
 pub(crate) struct CapturedObservationScaffold {
     scaffold: Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>,
     inspection: PrivateInspectionContext,
+    json_prototype: Option<Arc<HostBindingPrototype>>,
 }
 
 /// Fresh actor work always selects its own observation. Tests can also
@@ -7145,6 +7150,8 @@ enum ActorWorldCapture {
 
 pub(crate) struct ExecutionPrivateScope {
     inspection: PrivateInspectionContext,
+    // The machine cache may already contain a sibling's constructor at mount.
+    json_prototype: Option<Arc<HostBindingPrototype>>,
     pub owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
     pub public_scope: tidepool_codegen::scope::ScopeId,
     pub private_scope: tidepool_codegen::scope::ScopeId,
@@ -11345,18 +11352,15 @@ where
         context: &crate::ActorSessionContext,
         input: &tidepool_runtime::session::RuntimeActivationInput,
     ) -> Result<CapturedObservationScaffold, ResidentActorWorkbenchError> {
-        let input = HostInputType {
-            binding: HostInputBinding::Activation,
-            prototype: input.type_prototype().clone(),
-        };
+        let input = HostInputType::Activation(input.type_prototype().clone());
         self.access
             .source
             .config
             .observation_scaffold(context, Some(&input))
     }
 
-    /// Retain only the existing checked TYPE owner before private admission.
-    /// A cold prototype is prepared and settled without mounting its payload.
+    /// Pin the constructor that supplies the observed type before private
+    /// admission. A cold reservation is settled without mounting its payload.
     async fn capture_cell_input_type(
         &self,
         context: &crate::ActorSessionContext,
@@ -11373,30 +11377,18 @@ where
         let retained = self
             .access
             .with_machine(context.clone(), move |session, _, _| {
-                Ok(session
-                    .host_binding_prototype(HostBindingType::JSON_VALUE, digest)
-                    .map(|prototype| HostInputType {
-                        binding: HostInputBinding::CellJson,
-                        prototype: prototype.compiler().clone(),
-                    }))
+                Ok(session.host_binding_prototype(HostBindingType::JSON_VALUE, digest))
             })
             .await?;
-        if retained.is_some() {
-            return Ok(retained);
-        }
-        let (carrier, dependencies) = self.prepare_json_input(context.clone(), None).await?;
-        let evidence = HostInputType {
-            binding: HostInputBinding::CellJson,
-            prototype: carrier
-                .type_owner()
-                .map_err(ResidentActorWorkbenchError::Resident)?
-                .clone(),
+        let prototype = match retained {
+            Some(prototype) => prototype,
+            None => {
+                self.prepare_json_input(context.clone(), None)
+                    .await?
+                    .prototype
+            }
         };
-        // prepare_json_input has settled compiler END and retained its original
-        // reusable prototype. This reservation has never installed a binding.
-        drop(carrier);
-        drop(dependencies);
-        Ok(Some(evidence))
+        Ok(Some(HostInputType::CellJson(prototype)))
     }
 
     async fn lease_cell_input(
@@ -11406,7 +11398,11 @@ where
         let Some(input) = &self.json_input else {
             return Ok(None);
         };
-        let (carrier, dependencies) = self.prepare_json_input(context.clone(), None).await?;
+        let PreparedJsonInput {
+            carrier,
+            dependencies,
+            ..
+        } = self.prepare_json_input(context.clone(), None).await?;
         let input = self
             .mount_prepared_json_input(context.clone(), carrier, input.clone(), true)
             .await?;
@@ -11521,7 +11517,7 @@ where
         &self,
         context: crate::ActorSessionContext,
         binding: Option<String>,
-    ) -> Result<(HostCarrier, CellPreparationLease), ResidentActorWorkbenchError> {
+    ) -> Result<PreparedJsonInput, ResidentActorWorkbenchError> {
         let authority = self.compilation_authority.clone().ok_or_else(|| {
             ResidentActorWorkbenchError::ActorProtocol(
                 "host input requires its admitted source authority".into(),
@@ -11549,17 +11545,25 @@ where
         }
         let reuse_binding = binding.clone();
         let authority_digest = authority.authority_digest();
-        let private_execution = self
-            .private_execution
-            .as_ref()
-            .map(|execution| execution.admission.clone());
+        let private_execution = self.private_execution.clone();
         let (operation, reused) = self
             .access
             .with_compiler_machine(context.clone(), move |session, context, _, _| {
                 let residency = session.acquire_session_residency();
+                let prototype = private_execution
+                    .as_ref()
+                    .and_then(|execution| execution.json_prototype.clone())
+                    .or_else(|| {
+                        session
+                            .host_binding_prototype(HostBindingType::JSON_VALUE, authority_digest)
+                    });
                 let private_carrier = private_execution
                     .map(|execution| {
-                        session.prepare_private_host_carrier(execution, authority_digest)
+                        session.prepare_private_host_carrier(
+                            execution.admission.clone(),
+                            authority_digest,
+                            prototype.clone(),
+                        )
                     })
                     .transpose()
                     .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
@@ -11567,21 +11571,16 @@ where
                     private: private_carrier,
                     residency,
                 };
-                let Some(prototype) =
-                    session.host_binding_prototype(HostBindingType::JSON_VALUE, authority_digest)
-                else {
+                let Some(prototype) = prototype else {
                     return Ok((operation, None));
                 };
                 let admission = match operation.private.as_ref() {
-                    Some(preparation) => session.admit_private_host_binding_interface(
-                        preparation.clone(),
-                        reuse_binding,
-                        prototype,
-                    ),
+                    Some(preparation) => session
+                        .admit_private_host_binding_interface(preparation.clone(), reuse_binding),
                     None => session.admit_host_binding_interface(
                         context.placement.lexical_scope,
                         reuse_binding,
-                        prototype,
+                        prototype.clone(),
                     ),
                 }
                 .map_err(ResidentActorWorkbenchError::Resident)?;
@@ -11590,6 +11589,7 @@ where
                     operation,
                     Some((
                         admission,
+                        prototype,
                         CellPreparationLease {
                             _bindings: lease,
                             _input: None,
@@ -11599,7 +11599,7 @@ where
                 ))
             })
             .await?;
-        if let Some((admission, dependencies)) = reused {
+        if let Some((admission, prototype, dependencies)) = reused {
             let mut cancel_on_drop = CancelCompilerTransactionOnDrop(None);
             let compiler_work =
                 crate::capabilities::CompilerOwnerScope::current().and_then(|scope| {
@@ -11635,7 +11635,11 @@ where
             cancel_on_drop.0 = None;
             let carrier = HostCarrier::from_interface(admission, interface)
                 .map_err(ResidentActorWorkbenchError::Resident)?;
-            return Ok((carrier, dependencies));
+            return Ok(PreparedJsonInput {
+                carrier,
+                dependencies,
+                prototype,
+            });
         }
         let cell = format!(
             "{binding} <- pure (({}) :: {})",
@@ -11704,16 +11708,18 @@ where
             step,
         )
         .map_err(ResidentActorWorkbenchError::Resident)?;
-        let carrier = self
-            .access
+        self.access
             .with_machine(context, move |session, _, _| {
-                session
+                let prototype = session
                     .retain_host_binding_prototype(&carrier)
                     .map_err(ResidentActorWorkbenchError::Resident)?;
-                Ok(carrier)
+                Ok(PreparedJsonInput {
+                    carrier,
+                    dependencies,
+                    prototype,
+                })
             })
-            .await?;
-        Ok((carrier, dependencies))
+            .await
     }
 
     /// Retain the admitted source and input owners while one compiler
@@ -13580,6 +13586,7 @@ where
         let CapturedObservationScaffold {
             scaffold,
             inspection,
+            json_prototype,
         } = observation;
         let current = PrivateInspectionContext::capture(&self.access.source.config, &context)?;
         if !inspection.actor.same_actor_context(&current.actor)
@@ -13642,6 +13649,7 @@ where
                 let private_scope = admission.private_scope();
                 Ok(ExecutionPrivateScope {
                     inspection,
+                    json_prototype,
                     owner,
                     public_scope,
                     private_scope,
@@ -17832,25 +17840,33 @@ where
         .with_workbench_imports(&source.workbench_imports))
 }
 
-#[derive(Clone, Copy)]
-enum HostInputBinding {
-    CellJson,
-    Activation,
+struct PreparedJsonInput {
+    carrier: HostCarrier,
+    dependencies: CellPreparationLease,
+    prototype: Arc<HostBindingPrototype>,
 }
 
-impl HostInputBinding {
-    fn name(self) -> &'static str {
+enum HostInputType {
+    CellJson(Arc<HostBindingPrototype>),
+    Activation(Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>),
+}
+
+impl HostInputType {
+    fn name(&self) -> &'static str {
         match self {
-            Self::CellJson => "input",
-            Self::Activation => tidepool_runtime::session::RuntimeActivationInput::binding_name(),
+            Self::CellJson(_) => "input",
+            Self::Activation(_) => {
+                tidepool_runtime::session::RuntimeActivationInput::binding_name()
+            }
         }
     }
-}
 
-#[derive(Clone)]
-struct HostInputType {
-    binding: HostInputBinding,
-    prototype: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
+    fn compiler(&self) -> &Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype> {
+        match self {
+            Self::CellJson(prototype) => prototype.compiler(),
+            Self::Activation(prototype) => prototype,
+        }
+    }
 }
 
 /// Session root for retiring the exact mounted host binding under its checkout.
@@ -19059,7 +19075,7 @@ pub(crate) mod request_tests {
                                     workbench.private_execution.clone().unwrap(), None).await
                                     .map(|(check, prepared)| ResidencyPrepared::Private(check, prepared)),
                                 None => workbench.prepare_json_input(operation_context, Some("gapCarrier".into())).await
-                                    .map(|(carrier, dependencies)| ResidencyPrepared::Host(carrier, dependencies)),
+                                    .map(|prepared| ResidencyPrepared::Host(prepared.carrier, prepared.dependencies)),
                             }
                         })).await
                     });
@@ -19208,7 +19224,11 @@ pub(crate) mod request_tests {
                     })
                     .await
                     .unwrap();
-                let (carrier, dependencies) = workbench
+                let PreparedJsonInput {
+                    carrier,
+                    dependencies,
+                    ..
+                } = workbench
                     .prepare_json_input(context.clone(), Some(name.into()))
                     .await
                     .expect("checked JSON carrier compiles off-checkout");
@@ -19281,7 +19301,11 @@ pub(crate) mod request_tests {
                 })
                 .await
                 .unwrap();
-            let (carrier, dependencies) = workbench
+            let PreparedJsonInput {
+                carrier,
+                dependencies,
+                ..
+            } = workbench
                 .prepare_json_input(context.clone(), Some("text_binding".into()))
                 .await
                 .expect("checked JSON carrier compiles off-checkout");
@@ -19311,7 +19335,11 @@ pub(crate) mod request_tests {
                 "an interleaved same-scope write must invalidate the snapshot"
             );
             drop((carrier, dependencies));
-            let (retry, dependencies) = workbench
+            let PreparedJsonInput {
+                carrier: retry,
+                dependencies,
+                ..
+            } = workbench
                 .prepare_json_input(context.clone(), Some("text_binding2".into()))
                 .await
                 .expect("fresh checked carrier preparation succeeds");
@@ -19898,7 +19926,11 @@ pub(crate) mod request_tests {
         let before_second_job = tidepool_extract_cmd::extract_spawn_count();
         let before_second_interface =
             tidepool_toolchain::artifacts::host_binding_interface_request_count();
-        let (carrier, dependencies) = workbench
+        let PreparedJsonInput {
+            carrier,
+            dependencies,
+            ..
+        } = workbench
             .prepare_json_input(
                 crate::ActorSessionContext {
                     haskell_effects_alias: dispatcher_context.haskell_effects_alias.clone(),
@@ -20300,7 +20332,11 @@ pub(crate) mod request_tests {
             let (workbench, private, _workbench_cleanup) = workbench
                 .admit_private_cell_with_source_for_test(public, captured, source_owner)
                 .await;
-            let (carrier, dependencies) = workbench
+            let PreparedJsonInput {
+                carrier,
+                dependencies,
+                ..
+            } = workbench
                 .prepare_json_input(private.clone(), None)
                 .await
                 .expect("prepare the hidden private JSON carrier");
@@ -20470,7 +20506,11 @@ pub(crate) mod request_tests {
             .execute_cell_for_test(private.clone(), "afterTwo <- pure (45 :: Int)")
             .await
             .unwrap();
-        let (carrier, hidden_dependencies) = workbench
+        let PreparedJsonInput {
+            carrier,
+            dependencies: hidden_dependencies,
+            ..
+        } = workbench
             .prepare_json_input(private.clone(), None)
             .await
             .expect("prepare the hidden operand carrier");
@@ -24872,7 +24912,11 @@ pub(crate) mod request_tests {
             binding: Option<String>,
             value: serde_json::Value,
         ) -> Result<HostInputRetirement, ResidentActorWorkbenchError> {
-            let (carrier, dependencies) = self.prepare_json_input(context.clone(), binding).await?;
+            let PreparedJsonInput {
+                carrier,
+                dependencies,
+                ..
+            } = self.prepare_json_input(context.clone(), binding).await?;
             let mounted = self
                 .mount_prepared_json_input(context, carrier, value, false)
                 .await?;
@@ -35205,7 +35249,11 @@ pub(crate) mod request_tests {
             .admit_private_cell_for_test(public.clone())
             .await
             .unwrap();
-        let (carrier, host_dependencies) = workbench
+        let PreparedJsonInput {
+            carrier,
+            dependencies: host_dependencies,
+            ..
+        } = workbench
             .prepare_json_input(context.clone(), None)
             .await
             .expect("host JSON has its original checked interface");
@@ -35378,7 +35426,11 @@ pub(crate) mod request_tests {
             .execute_cell_for_test(context.clone(), "data Value = SourceValue Bool")
             .await
             .unwrap();
-        let (carrier, host_dependencies) = workbench
+        let PreparedJsonInput {
+            carrier,
+            dependencies: host_dependencies,
+            ..
+        } = workbench
             .prepare_json_input(context.clone(), None)
             .await
             .expect("second JSON mount authenticates retained Value and Scientific owners");
@@ -36824,6 +36876,7 @@ pub(crate) mod request_tests {
             let decision = tidepool_runtime::session::PublicationDecision::new();
             let execution = Arc::new(ExecutionPrivateScope {
                 inspection: original.inspection.clone(),
+                json_prototype: original.json_prototype.clone(),
                 owner: original.owner.clone(),
                 public_scope: original.public_scope,
                 private_scope: original.private_scope,
@@ -37150,7 +37203,7 @@ pub(crate) mod request_tests {
                         let prototype = session
                             .host_binding_prototype(HostBindingType::JSON_VALUE, digest)
                             .expect("cold preparation retains the exact JSON TYPE owner");
-                        Ok((world, prototype.compiler().clone()))
+                        Ok((world, prototype))
                     },
                 )
                 .await
@@ -37163,23 +37216,18 @@ pub(crate) mod request_tests {
                     .render_observation(&context, ObservationTemplate::JsonCarrier)
                     .unwrap(),
             );
+            let issued = Arc::downgrade(&prototype);
             let expected = next
                 .access
                 .source
                 .config
-                .observation_scaffold(
-                    &context,
-                    Some(&HostInputType {
-                        binding: HostInputBinding::CellJson,
-                        prototype,
-                    }),
-                )
+                .observation_scaffold(&context, Some(&HostInputType::CellJson(prototype)))
                 .unwrap()
                 .scaffold;
             assert_ne!(expected, other_id.scaffold);
             let (admitted, _guard) = runner
                 .begin_activation_private_execution(
-                    context,
+                    context.clone(),
                     owner,
                     tidepool_runtime::session::PublicationDecision::new(),
                     fresh,
@@ -37189,6 +37237,99 @@ pub(crate) mod request_tests {
                 .unwrap();
             assert_admitted_observation(&admitted, expected);
             assert_admitted_observation(&prior, other_id.scaffold);
+
+            // Another actor on this machine replaces the prototype cache
+            // between admission and the first mount in the admitted cell.
+            let sibling = runner
+                .access
+                .with_machine(context.clone(), |session, current, _| {
+                    let placement = crate::ActorPlacement {
+                        lexical_scope: session.mint_isolated_scope(),
+                        ..current.placement
+                    };
+                    let mut sibling = crate::ActorDescriptor::new("JSON sibling", placement)
+                        .admit_independent_world()
+                        .session_context(crate::ActorRef::first(crate::ActorId(
+                            current.actor.id.0 + 1,
+                        )));
+                    sibling.haskell_effects_alias = current.haskell_effects_alias.clone();
+                    sibling.effect_policy = current.effect_policy;
+                    sibling.live_payload = current.live_payload;
+                    sibling.source_layer = current.source_layer.clone();
+                    Ok(sibling)
+                })
+                .await
+                .unwrap();
+            runner
+                .adopt_final_source_scope(sibling.clone())
+                .await
+                .unwrap();
+            let sibling_authority =
+                crate::resident_actor::WorkbenchCompilationAuthority::for_test(sibling.clone());
+            let sibling_digest = sibling_authority.authority_digest();
+            assert_ne!(sibling_digest, digest);
+            runner
+                .application_workbench()
+                .with_compilation_authority(sibling_authority)
+                .with_json_input(Some(serde_json::json!(43)))
+                .capture_observation_scaffold(&sibling)
+                .await
+                .expect("the sibling installs its own JSON prototype");
+            runner
+                .access
+                .with_machine(sibling, move |session, _, _| {
+                    assert!(session
+                        .host_binding_prototype(HostBindingType::JSON_VALUE, sibling_digest)
+                        .is_some());
+                    assert!(session
+                        .host_binding_prototype(HostBindingType::JSON_VALUE, digest)
+                        .is_none());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let mut private = context;
+            private.placement.lexical_scope = admitted.private_scope;
+            let next = next.with_private_execution(Arc::new(admitted));
+            assert!(
+                issued.upgrade().is_some(),
+                "the private scope pins its own constructor"
+            );
+            let before = tidepool_toolchain::artifacts::host_binding_interface_request_count();
+            let leased = next
+                .lease_cell_input(&private)
+                .await
+                .expect("the original actor mounts its admitted JSON input after replacement")
+                .unwrap();
+            assert_eq!(
+                tidepool_toolchain::artifacts::host_binding_interface_request_count(),
+                before + 1
+            );
+            let execution = next.private_execution.as_ref().unwrap().admission.clone();
+            assert_eq!(execution.pending_host_count(), 1);
+            let name = leased.mounted_input().name.clone();
+            drop(leased);
+            next.wait_for_host_input_retirement_for_test(private.clone(), name)
+                .await;
+            assert_eq!(execution.pending_host_count(), 0);
+            drop(next);
+            assert!(
+                issued.upgrade().is_none(),
+                "the evicted constructor retires with the private scope"
+            );
+            runner
+                .access
+                .with_machine(private, move |session, _, _| {
+                    assert!(session
+                        .host_binding_prototype(HostBindingType::JSON_VALUE, sibling_digest)
+                        .is_some());
+                    assert!(session
+                        .host_binding_prototype(HostBindingType::JSON_VALUE, digest)
+                        .is_none());
+                    Ok(())
+                })
+                .await
+                .unwrap();
         })
         .await;
     }

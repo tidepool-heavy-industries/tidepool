@@ -1407,8 +1407,7 @@ pub struct HostBindingPrototype {
     compiler: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
     code: Arc<TurnCode<'static>>,
     representation: HostRepresentation,
-    authority_digest: [u8; 32],
-    _source_owner: super::admission::RuntimeHostPrototypeSource,
+    pub(super) receipt: super::admission::RuntimeHostPrototypeReceipt,
 }
 
 impl HostBindingPrototype {
@@ -1416,7 +1415,7 @@ impl HostBindingPrototype {
         &self.compiler
     }
     pub fn authority_digest(&self) -> [u8; 32] {
-        self.authority_digest
+        self.receipt.authority_digest
     }
 }
 
@@ -5548,20 +5547,17 @@ where
         Ok(super::PrivateCellPreparation { snapshot, operand })
     }
 
+    /// Select a checked constructor or pin the original prototype for a
+    /// fresh interface. A later cache replacement cannot change this choice.
     pub fn prepare_private_host_carrier(
         &mut self,
         execution: Arc<super::PrivateExecutionAdmission>,
         authority_digest: [u8; 32],
+        prototype: Option<Arc<HostBindingPrototype>>,
     ) -> Result<Arc<super::PrivateHostCarrierPreparation>, SessionError> {
         self.settle_dropped_custody();
-        let prototypes = self
-            .host_binding_prototypes
-            .iter()
-            .filter(|prototype| prototype.authority_digest == authority_digest)
-            .map(|prototype| prototype.compiler.clone())
-            .collect::<Vec<_>>();
         self.state
-            .prepare_private_host_carrier(execution, authority_digest, &prototypes)
+            .prepare_private_host_carrier(execution, authority_digest, prototype)
     }
 
     pub fn admit_world_planned_private_host_carrier(
@@ -7622,7 +7618,7 @@ where
     pub fn retain_host_binding_prototype(
         &mut self,
         carrier: &HostCarrier,
-    ) -> Result<(), ResidentError> {
+    ) -> Result<Arc<HostBindingPrototype>, ResidentError> {
         let (admission, _) = carrier.checked_binding()?;
         if !admission.prefix().admission().belongs_to(&self.state) {
             return Err(ResidentError::UnsupportedCheckedTurn);
@@ -7638,13 +7634,12 @@ where
             compiler,
             code: Arc::new(code),
             representation: carrier.representation,
-            authority_digest: receipt.authority_digest,
-            _source_owner: receipt.source,
+            receipt,
         });
         self.host_binding_prototypes
             .retain(|old| old.representation.host_type() != prototype.representation.host_type());
-        self.host_binding_prototypes.push(prototype);
-        Ok(())
+        self.host_binding_prototypes.push(prototype.clone());
+        Ok(prototype)
     }
 
     pub fn host_binding_prototype(
@@ -7656,7 +7651,8 @@ where
             .iter()
             .find(|prototype| {
                 prototype.representation.host_type() == expected
-                    && prototype.authority_digest == authority_digest
+                    && prototype.authority_digest() == authority_digest
+                    && prototype.receipt.belongs_to(&self.state)
             })
             .cloned()
     }
@@ -7669,6 +7665,7 @@ where
     ) -> Result<Arc<super::RuntimeHostBindingAdmission>, ResidentError> {
         self.settle_dropped_custody();
         if self.run_context.lexical_scope != scope
+            || !prototype.receipt.belongs_to(&self.state)
             || !self
                 .host_binding_prototypes
                 .iter()
@@ -7685,19 +7682,13 @@ where
         &mut self,
         preparation: Arc<super::PrivateHostCarrierPreparation>,
         binding: String,
-        prototype: Arc<HostBindingPrototype>,
     ) -> Result<Arc<super::RuntimeHostBindingAdmission>, ResidentError> {
         self.settle_dropped_custody();
-        if self.run_context.lexical_scope != preparation.scope()
-            || !self
-                .host_binding_prototypes
-                .iter()
-                .any(|original| Arc::ptr_eq(original, &prototype))
-        {
+        if self.run_context.lexical_scope != preparation.scope() {
             return Err(ResidentError::UnsupportedCheckedTurn);
         }
         self.state
-            .admit_private_host_binding_interface(preparation, binding, prototype)
+            .admit_private_host_binding_interface(preparation, binding)
             .map_err(ResidentError::Session)
     }
 

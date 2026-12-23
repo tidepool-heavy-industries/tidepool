@@ -471,9 +471,20 @@ impl PrivateCellPreparation {
 pub struct PrivateHostCarrierPreparation {
     execution: Arc<PrivateExecutionAdmission>,
     association: Arc<super::inspection::InspectionWorldAssociation>,
-    types: PreparedHostTypes,
-    authority_digest: [u8; 32],
+    constructor: PrivateHostConstructor,
     mode: PrivateCarrierMode,
+}
+
+/// A checked constructor has no reusable interface. A fresh interface keeps
+/// the exact runtime constructor that supplied its compiler projection.
+enum PrivateHostConstructor {
+    Checked {
+        authority_digest: [u8; 32],
+    },
+    Retained {
+        prototype: Arc<super::resident::HostBindingPrototype>,
+        types: PreparedHostTypes,
+    },
 }
 
 enum PrivateCarrierMode {
@@ -483,7 +494,10 @@ enum PrivateCarrierMode {
 
 impl PrivateHostCarrierPreparation {
     pub fn world(&self) -> &Arc<tidepool_toolchain::compiler_world::CompilerWorld> {
-        self.types.world()
+        match &self.constructor {
+            PrivateHostConstructor::Checked { .. } => &self.association.world,
+            PrivateHostConstructor::Retained { types, .. } => types.world(),
+        }
     }
 
     pub(super) fn scope(&self) -> ScopeId {
@@ -809,8 +823,11 @@ impl PersistentSession {
             BindingInterfaceTarget::PrivateHost(preparation) => {
                 digest.update(b"private-host");
                 digest.update(preparation.world().logical_id());
-                preparation
-                    .types
+                let PrivateHostConstructor::Retained { types, .. } = &preparation.constructor
+                else {
+                    return Err(SessionError::StaleStagedDeclaration);
+                };
+                types
                     .get(&prototype)
                     .ok_or(SessionError::StaleStagedDeclaration)?
                     .clone()
@@ -859,11 +876,11 @@ impl PersistentSession {
         &mut self,
         preparation: Arc<PrivateHostCarrierPreparation>,
         binding: String,
-        prototype: Arc<super::resident::HostBindingPrototype>,
     ) -> Result<Arc<RuntimeHostBindingAdmission>, SessionError> {
-        if prototype.authority_digest() != preparation.authority_digest {
+        let PrivateHostConstructor::Retained { prototype, .. } = &preparation.constructor else {
             return Err(SessionError::StaleStagedDeclaration);
-        }
+        };
+        let prototype = prototype.clone();
         let reservation = self.admit_binding_interface_target(
             binding,
             prototype.compiler().clone(),
@@ -2018,15 +2035,25 @@ enum RuntimeCellPurpose {
     },
 }
 
-/// Source custody for a reusable host type prototype, without runtime target custody.
-pub(super) struct RuntimeHostPrototypeSource {
+/// A prototype can outlive its cache entry. Keep source custody and identify
+/// the issuing machine independently of the original source and lexical target.
+pub(super) struct RuntimeHostPrototypeReceipt {
+    pub(super) authority_digest: [u8; 32],
+    issuer: std::sync::Weak<RuntimeAdmissionOwner>,
+    epoch: u64,
+    session: super::SessionId,
     _original_source: Arc<RuntimeOriginalSource>,
     _reservation: Arc<tidepool_toolchain::cell_plan::CompilerWorldCellReservation>,
 }
 
-pub(super) struct RuntimeHostPrototypeReceipt {
-    pub(super) authority_digest: [u8; 32],
-    pub(super) source: RuntimeHostPrototypeSource,
+impl RuntimeHostPrototypeReceipt {
+    pub(super) fn belongs_to(&self, session: &PersistentSession) -> bool {
+        self.issuer
+            .ptr_eq(&Arc::downgrade(session.admission_owner()))
+            && self.epoch == session.admission_owner().epoch()
+            && session.has_lib()
+            && self.session == session.lib().session_id()
+    }
 }
 
 impl RuntimeCellPurpose {
@@ -4957,13 +4984,13 @@ impl RuntimeCellAdmission {
         else {
             return Err(SessionError::StaleStagedDeclaration);
         };
-        let source = RuntimeHostPrototypeSource {
-            _original_source: self.compiler_basis.original_source.clone(),
-            _reservation: self.compiler_basis.reservation.clone(),
-        };
         Ok(RuntimeHostPrototypeReceipt {
             authority_digest: *authority_digest,
-            source,
+            issuer: Arc::downgrade(&self.owner),
+            epoch: self.owner_epoch,
+            session: self.session,
+            _original_source: self.compiler_basis.original_source.clone(),
+            _reservation: self.compiler_basis.reservation.clone(),
         })
     }
 
@@ -5037,8 +5064,13 @@ impl PersistentSession {
         &mut self,
         execution: Arc<PrivateExecutionAdmission>,
         authority_digest: [u8; 32],
-        prototypes: &[Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>],
+        prototype: Option<Arc<super::resident::HostBindingPrototype>>,
     ) -> Result<Arc<PrivateHostCarrierPreparation>, SessionError> {
+        if prototype.as_ref().is_some_and(|p| {
+            p.authority_digest() != authority_digest || !p.receipt.belongs_to(self)
+        }) {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
         let ready = matches!(
             execution.state.lock().authored,
             PrivateAuthoredProgram::Ready(_)
@@ -5068,14 +5100,21 @@ impl PersistentSession {
             _ => return Err(SessionError::WorldCellPublicationIncomplete),
         };
         drop(state);
-        // Host constructor compilation borrows its retained prototype TYPE owners.
-        // This request-local projection never advances the authored SOURCE basis.
-        let types = association.world.prepare_host_types(prototypes)?;
+        // Only this occurrence's prototype contributes TYPE owners. Its
+        // request-local projection never advances the authored SOURCE basis.
+        let constructor = match prototype {
+            Some(prototype) => {
+                let types = association
+                    .world
+                    .prepare_host_types(std::slice::from_ref(prototype.compiler()))?;
+                PrivateHostConstructor::Retained { prototype, types }
+            }
+            None => PrivateHostConstructor::Checked { authority_digest },
+        };
         Ok(Arc::new(PrivateHostCarrierPreparation {
             execution,
             association,
-            types,
-            authority_digest,
+            constructor,
             mode,
         }))
     }
@@ -7439,7 +7478,8 @@ impl PersistentSession {
     ) -> Result<CellAdmissionWork, SessionError> {
         residency.validate_for(self)?;
         self.validate_private_host_carrier(&preparation)?;
-        if authority_digest != preparation.authority_digest {
+        if !matches!(&preparation.constructor, PrivateHostConstructor::Checked { authority_digest: prepared } if authority_digest == *prepared)
+        {
             return Err(SessionError::StaleStagedDeclaration);
         }
         self.admit_world_planned_host_carrier(
