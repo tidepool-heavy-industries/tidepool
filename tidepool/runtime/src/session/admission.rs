@@ -6181,9 +6181,8 @@ impl PersistentSession {
     }
 
     fn clear_independent_source_observation(&mut self, scope: ScopeId) {
-        // A copied association observes the old original-source/canonical pair.
-        // Independent ownership keeps facts/facades, but must establish its own
-        // inspection world. Borrowing private scopes never take this path.
+        // Re-adopting the same scope under a new source invalidates any
+        // World that still observes its previous lease.
         if self.has_lib() {
             if let Some(state) = self.lib_mut().tips.get_mut(&scope) {
                 state.inspection_world.evict();
@@ -6226,9 +6225,7 @@ impl PersistentSession {
                 },
             );
         }
-        let lease = self.prepared_lexical_scope_lease(scope)?;
-        self.clear_independent_source_observation(scope);
-        Ok(lease)
+        self.prepared_lexical_scope_lease(scope)
     }
 
     pub(super) fn capture_checkpoint_scope(

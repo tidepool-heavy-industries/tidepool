@@ -222,6 +222,61 @@ fn cold_world_acquisition_checks_original_before_capturing_source() {
         .is_none_or(|tip| tip.inspection_world.live().is_none()));
 }
 
+fn assert_borrowed_scope_requires_its_own_world(
+    session: &mut PersistentSession,
+    parent: &crate::session::CompletedCompilerWorld,
+) {
+    let target = &parent.custody.target;
+    let child = session.retain_lexical_scope(target.scope()).unwrap();
+    // Hold the same original source throughout. Only the target changes.
+    let capture = |session: &PersistentSession, scope| {
+        session.capture_inspection_world_in(
+            scope,
+            &parent.association.base.source,
+            &parent.custody.original_source,
+            parent.custody.residency.clone(),
+        )
+    };
+    let admitted = capture(session, child.scope()).unwrap();
+    assert_eq!(admitted.base.scope, child.scope());
+    assert_eq!(
+        session.compile_view_key_in(child.scope()).as_ref(),
+        Some(&admitted.base.key)
+    );
+    assert!(Arc::ptr_eq(&admitted.custody.target, &child));
+    assert!(Arc::ptr_eq(
+        &admitted.custody.original_source,
+        &parent.custody.original_source
+    ));
+    drop(admitted);
+
+    let before = session.scope_tree().len();
+    assert!(matches!(
+        session.begin_private_execution(child.scope()),
+        Err(SessionError::MissingPublishedCompilerWorld(scope)) if scope == child.scope()
+    ));
+    assert_eq!(session.scope_tree().len(), before);
+
+    let entry =
+        crate::session::prepared::tests::rooted_publication_fixture(session, "childOnly", 1409);
+    let module = entry.module;
+    session
+        .bind_with_visibility_in(
+            child.scope(),
+            entry,
+            crate::session::HostInputVisibility::Visible,
+        )
+        .unwrap();
+    assert!(matches!(
+        capture(session, child.scope()),
+        Err(SessionError::MissingRetainedValueInterface(owner)) if owner == module
+    ));
+    let current = capture(session, target.scope()).unwrap();
+    assert!(!current.needs_source_capture());
+    assert_eq!(current.base.key, parent.association.base.key);
+    assert!(Arc::ptr_eq(&current.custody.target, target));
+}
+
 #[test]
 #[ignore = "requires the dedicated rooted compiler-world lifetime group"]
 fn completed_world_holds_exact_source_custody_until_install_and_abandonment() {
@@ -339,6 +394,7 @@ fn completed_world_holds_exact_source_custody_until_install_and_abandonment() {
             None,
             |_| {},
             |session, _| {
+                assert_borrowed_scope_requires_its_own_world(session, &completed);
                 let entry = crate::session::prepared::tests::rooted_publication_fixture(
                     session, "held", 1408,
                 );

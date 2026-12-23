@@ -1227,6 +1227,22 @@ pub(crate) struct ScopeDeclarationState {
     pub(crate) initial_facades: Option<lexical_projection::InitialDeclarationFacades>,
 }
 
+impl ScopeDeclarationState {
+    /// A fork can share lexical facts and completed native work. A live
+    /// World also observes its original target lease, which belongs to the
+    /// parent alone. The destination installs its own association.
+    fn fork(&self) -> Self {
+        Self {
+            tip: self.tip,
+            exact_context: self.exact_context.clone(),
+            published_sources: self.published_sources.clone(),
+            native_sources: self.native_sources.clone(),
+            inspection_world: self.inspection_world.evicted(),
+            initial_facades: self.initial_facades.clone(),
+        }
+    }
+}
+
 struct DurableDeclarationGraph {
     owner: Option<Arc<recovery_hydration::OwnedRecoveryManifest>>,
     readiness_lifetime: Arc<()>,
@@ -2159,7 +2175,7 @@ impl SessionLib {
     }
 
     pub(crate) fn inherit_source_context(&mut self, parent: ScopeId, child: ScopeId) {
-        if let Some(state) = self.tips.get(&parent).cloned() {
+        if let Some(state) = self.tips.get(&parent).map(ScopeDeclarationState::fork) {
             self.tips.insert(child, state);
         }
     }
