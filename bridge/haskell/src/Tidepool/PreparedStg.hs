@@ -135,6 +135,7 @@ import GHC.Unit.Home.ModInfo (hm_iface, hm_details)
 import Tidepool.ExactScope (ExactScope)
 import Tidepool.HomeProducts
   ( CanonicalOriginalInput, CanonicalOriginalInputs, lookupCanonicalOriginalInput, canonicalOriginalVersion, recoverCanonicalOriginalWithPrevious
+  , LiveOriginal, liveOriginalVersion, liveFinalization
   , OriginalVersion, originalVersionOwner, originalVersionInRecoveryScope, AdmittedFinalizedOriginal
   , admittedOriginalModule, admittedOriginalLocation, admitOriginalRecoveryScope
   , recoverAdmittedFinalizedOriginalWithPrevious )
@@ -1001,9 +1002,11 @@ mergeHomePreparation (HomePreparation first previous) (HomePreparation _ incomin
 
 -- Live units obtain a portable original identity only from the writer that
 -- matched this exact finalization. Keep the same allocation for source hits.
-certifyHomePreparation :: PreparedBodyCache -> BS.ByteString -> OriginalVersion -> FinalizedModule -> IO Bool
-certifyHomePreparation cache domain version original = modifyMVar (cachedHomeUnits cache) $ \known -> do
-  let owner = originalVersionOwner version
+certifyHomePreparation :: PreparedBodyCache -> BS.ByteString -> LiveOriginal -> IO Bool
+certifyHomePreparation cache domain live = modifyMVar (cachedHomeUnits cache) $ \known -> do
+  let version = liveOriginalVersion live
+      original = liveFinalization live
+      owner = originalVersionOwner version
       entries = Map.findWithDefault Map.empty owner known
       additions = Map.fromList
         [(HomeKey (CertifiedHome (Just domain) version) profile, issued)

@@ -13,7 +13,8 @@ module Tidepool.HomeProducts
   , recoverCanonicalOriginalWithPrevious
   , AdmittedFinalizedOriginal, recoverAdmittedFinalizedOriginal, admitCompiledCanonicalOriginal
   , admittedOriginalModule, admittedOriginalProof, admittedOriginalInterface
-  , admittedOriginalLocation, OriginalVersion, originalVersionOwner, certifiedOriginalVersion, originalVersionInScope, originalVersionLookup, originalVersionSeal
+  , LiveOriginal, matchLiveOriginal, liveOriginalVersion, liveFinalization
+  , admittedOriginalLocation, OriginalVersion, originalVersionOwner, originalVersionInScope, originalVersionLookup, originalVersionSeal
   , OriginalRecoveryScope, admitOriginalRecoveryScope, originalVersionInRecoveryScope, recoverAdmittedFinalizedOriginalWithPrevious
   , validateCapturedAdmittedCore ) where
 
@@ -90,6 +91,8 @@ import Tidepool.ExactScope
   , canonicalProofMatchesOwner )
 import Tidepool.FinalizedCore (FinalizedCoreFailure, attachFinalizedCore, decodeFinalizedCore, captureFinalizedCore)
 import Tidepool.FinalizedModule (FinalizedModule, finalizedHomeModInfo, captureFinalizedInterface)
+import Tidepool.FinalizedModuleArtifacts
+  ( LocalFinalizedAdmission, localFinalizedInterface, localFinalizedCore, matchesCapturedFinalization )
 import Tidepool.PackageWitness (PackageImportEvidence, encodePackageImports)
 import System.Directory (getModificationTime, getTemporaryDirectory, removeDirectoryRecursive)
 import System.FilePath ((</>))
@@ -321,6 +324,31 @@ certifiedOriginalVersion producer owner proof = do
   let (artifact,_,packageSha) = canonicalInterfaceInput proof
   pure (OriginalVersion owner producer (canonicalCertificateSha256 proof)
     (canonicalCoreSha256 core) (exactSha256 artifact) packageSha)
+
+-- A local artifact and a published canonical version are two views of a
+-- source. A matching module name cannot transfer a preparation between them.
+data LiveOriginal = LiveOriginal !OriginalVersion !FinalizedModule
+
+liveOriginalVersion :: LiveOriginal -> OriginalVersion
+liveOriginalVersion (LiveOriginal version _) = version
+
+liveFinalization :: LiveOriginal -> FinalizedModule
+liveFinalization (LiveOriginal _ original) = original
+
+matchLiveOriginal :: String -> CanonicalInterfaceProof -> LocalFinalizedAdmission
+  -> FinalizedModule -> PackageImportEvidence -> IO (Maybe LiveOriginal)
+matchLiveOriginal producer proof local original packages = do
+  same <- matchesCapturedFinalization local original packages
+  pure $ do
+    let owner = mi_module (hm_iface (finalizedHomeModInfo original))
+        (artifact,_,imports) = localFinalizedInterface local
+    unless same Nothing
+    (_,core) <- localFinalizedCore local
+    version@(OriginalVersion _ _ _ expectedCore expectedIface expectedImports) <-
+      certifiedOriginalVersion producer owner proof
+    unless (core == expectedCore && exactSha256 artifact == expectedIface
+      && imports == expectedImports) Nothing
+    pure (LiveOriginal version original)
 
 -- Diagnostic rendering of the same complete canonical cache identity. The
 -- length-delimited representation excludes paths and request-local identity.
