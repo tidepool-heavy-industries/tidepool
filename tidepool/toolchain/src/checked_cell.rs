@@ -432,6 +432,9 @@ pub struct RequestTypeSignatures {
 }
 
 impl RequestTypeSignatures {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ExactCheckedSignature> {
+        std::iter::once(&self.reply).chain(self.progress.iter())
+    }
     pub fn reply(&self) -> &ExactCheckedSignature {
         &self.reply
     }
@@ -3484,12 +3487,12 @@ impl ExactCompiledItem {
     }
 
     /// Validate the complete output before lending its requested type source.
-    pub fn original_source(
-        &self,
+    pub fn original_source<'a>(
+        &'a self,
         target: &tidepool_repr::execution_schema::PreparedProgram,
         table: &tidepool_repr::DataConTable,
-        sites: &[crate::YieldSite],
-    ) -> Result<crate::declaration_context::ValidatedOriginalSource<'_>, CompileError> {
+        sites: &'a [crate::YieldSite],
+    ) -> Result<crate::declaration_context::ValidatedOriginalSource<'a>, CompileError> {
         if !self.matches_target(target) {
             return Err(failure(
                 "original source belongs to another prepared target",
@@ -3500,6 +3503,10 @@ impl ExactCompiledItem {
         Ok(
             crate::declaration_context::ValidatedOriginalSource::inputs_from(
                 &self.original_execution,
+                &self.target,
+                sites,
+                self.selected_native_sites(),
+                self.selected_source_originals(),
             ),
         )
     }
@@ -8008,65 +8015,6 @@ mod tests {
                 Value::Null
             },
         ])
-    }
-
-    #[test]
-    fn request_annotations_require_signatures_and_preserve_helper_mode() {
-        use crate::declaration_join::{
-            ExactCompileContext, ExactDeclarationContext, RequestHelperRecipe,
-        };
-        let ordinary = ExactCompileContext::new(std::sync::Arc::new(
-            ExactDeclarationContext::new(&[], &[], Vec::new()).unwrap(),
-        ));
-        assert!(ordinary
-            .clone()
-            .with_request_helper_recipe(RequestHelperRecipe::None)
-            .unwrap()
-            .same_authenticated_context(&ordinary));
-        assert!(ordinary
-            .clone()
-            .with_request_helper_recipe(RequestHelperRecipe::ActorReply)
-            .is_err());
-        assert!(ordinary.request_annotations().is_none());
-
-        for progress in [false, true] {
-            let mut bytes = Vec::new();
-            ciborium::into_writer(&request_signature_codec_fixture(progress), &mut bytes).unwrap();
-            let signatures =
-                std::sync::Arc::new(RequestTypeSignatures::from_bytes(&bytes).unwrap());
-            let type_only = ordinary.clone().with_request_types(signatures.clone());
-            let annotations = type_only.request_annotations().unwrap();
-            assert!(std::sync::Arc::ptr_eq(
-                annotations.signatures(),
-                &signatures
-            ));
-            assert_eq!(annotations.helper_recipe(), RequestHelperRecipe::None);
-            let reply = type_only
-                .with_request_helper_recipe(RequestHelperRecipe::ActorReply)
-                .unwrap();
-            let annotations = reply.request_annotations().unwrap();
-            assert!(std::sync::Arc::ptr_eq(
-                annotations.signatures(),
-                &signatures
-            ));
-            assert_eq!(annotations.helper_recipe(), RequestHelperRecipe::ActorReply);
-            let mut replacement_bytes = Vec::new();
-            ciborium::into_writer(
-                &request_signature_codec_fixture(!progress),
-                &mut replacement_bytes,
-            )
-            .unwrap();
-            let replacement =
-                std::sync::Arc::new(RequestTypeSignatures::from_bytes(&replacement_bytes).unwrap());
-            assert_ne!(replacement.metadata_digest(), signatures.metadata_digest());
-            let replaced = reply.with_request_types(replacement.clone());
-            let annotations = replaced.request_annotations().unwrap();
-            assert!(std::sync::Arc::ptr_eq(
-                annotations.signatures(),
-                &replacement
-            ));
-            assert_eq!(annotations.helper_recipe(), RequestHelperRecipe::ActorReply);
-        }
     }
 
     #[test]

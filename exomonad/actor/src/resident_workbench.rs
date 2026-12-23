@@ -289,8 +289,7 @@ impl ActorWorkbenchSource {
         context: &crate::ActorSessionContext,
     ) -> Result<tidepool_runtime::session::RuntimeCompileInputs, ResidentActorWorkbenchError> {
         tidepool_runtime::session::RuntimeCompileInputs::new(
-            self.request_annotations()
-                .map_err(ResidentActorWorkbenchError::Compile)?,
+            self.request_annotations.clone(),
             context.source_imports.declaration_projections()?,
         )
         .map_err(ResidentActorWorkbenchError::Compile)
@@ -360,26 +359,6 @@ impl ActorWorkbenchSource {
         )
     }
 
-    fn request_annotations(
-        &self,
-    ) -> Result<Option<tidepool_runtime::session::RequestCompileAnnotations>, CompileError> {
-        match &self.request_evidence {
-            Some(evidence) => tidepool_runtime::session::RequestCompileAnnotations::new(
-                evidence.clone(),
-                self.request_helper_recipe,
-            )
-            .map(Some),
-            None if self.request_helper_recipe
-                == tidepool_toolchain::declaration_join::RequestHelperRecipe::None =>
-            {
-                Ok(None)
-            }
-            None => Err(CompileError::ExtractFailed(
-                "actor reply helpers require authenticated request evidence".into(),
-            )),
-        }
-    }
-
     fn request_preamble_for(
         &self,
         request: crate::RequestId,
@@ -388,9 +367,9 @@ impl ActorWorkbenchSource {
     ) -> String {
         let preamble = &self.preamble;
         let signatures = self
-            .request_evidence
+            .request_annotations
             .as_ref()
-            .and_then(|evidence| evidence.request_type_signatures());
+            .map(|annotations| annotations.evidence().request_types().signatures());
         let mut preamble = insert_preamble_imports(
             preamble,
             "qualified Tidepool.Agent.Reply.Internal as TidepoolReplies",
@@ -564,8 +543,7 @@ pub struct ActorWorkbenchSource {
     installed_effect_support: Arc<[exomonad_tool::ToolEffectKey]>,
     tool_surface_validator:
         Option<Arc<dyn Fn(&[exomonad_tool::HostedTool]) -> Result<(), String> + Send + Sync>>,
-    request_evidence: Option<Arc<tidepool_runtime::session::SiteTypeEvidence>>,
-    request_helper_recipe: tidepool_toolchain::declaration_join::RequestHelperRecipe,
+    request_annotations: Option<tidepool_runtime::session::RequestCompileAnnotations>,
     toolset_support: Arc<[PathBuf]>,
     toolset_support_manifests:
         Arc<std::sync::OnceLock<Vec<tidepool_toolchain::cache::SourceRootManifest>>>,
@@ -1052,8 +1030,7 @@ impl ActorWorkbenchSource {
             workspace_modules: Arc::from([]),
             installed_effect_support: Arc::from([]),
             tool_surface_validator: None,
-            request_evidence: None,
-            request_helper_recipe: Default::default(),
+            request_annotations: None,
             prepared_toolset: None,
         }
     }
@@ -6704,19 +6681,25 @@ pub struct RequestWorkbenchScope {
 }
 
 impl ActorWorkbenchSource {
-    fn for_activation(mut self, context: &crate::ActorSessionContext) -> Self {
-        // Pure activation previews consume native input; authored
-        // reply helpers belong to subsequent request workbench cells.
-        self.request_helper_recipe =
-            tidepool_toolchain::declaration_join::RequestHelperRecipe::None;
-        self.for_workbench(context, None)
+    fn for_activation(
+        mut self,
+        context: &crate::ActorSessionContext,
+        evidence: &Arc<tidepool_runtime::session::AuthenticatedSiteTypes>,
+    ) -> Self {
+        // Pure previews retain the request types but install no reply helpers.
+        self.request_annotations = Some(
+            evidence.annotations(tidepool_toolchain::declaration_join::RequestHelperRecipe::None),
+        );
+        self.preamble =
+            actor_preamble_for(&self.preamble, context, PreambleBindings::Runtime).into();
+        self
     }
 
     fn for_workbench(
         self,
         context: &crate::ActorSessionContext,
         request_scope: Option<&RequestWorkbenchScope>,
-    ) -> Self {
+    ) -> Result<Self, ResidentActorWorkbenchError> {
         self.with_helpers(context, request_scope, PreambleBindings::Runtime)
     }
 
@@ -6725,10 +6708,16 @@ impl ActorWorkbenchSource {
         context: &crate::ActorSessionContext,
         request_scope: Option<&RequestWorkbenchScope>,
         bindings: PreambleBindings,
-    ) -> Self {
+    ) -> Result<Self, ResidentActorWorkbenchError> {
         if let Some(scope) = request_scope {
-            self.request_helper_recipe =
-                tidepool_toolchain::declaration_join::RequestHelperRecipe::ActorReply;
+            let request = self.request_annotations.as_ref().ok_or_else(|| {
+                ResidentActorWorkbenchError::ActorProtocol(
+                    "actor reply helpers require authenticated request evidence".into(),
+                )
+            })?;
+            self.request_annotations = Some(request.evidence().annotations(
+                tidepool_toolchain::declaration_join::RequestHelperRecipe::ActorReply,
+            ));
             self.preamble = self
                 .request_preamble_for(
                     scope.request,
@@ -6738,7 +6727,7 @@ impl ActorWorkbenchSource {
                 .into();
         }
         self.preamble = actor_preamble_for(&self.preamble, context, bindings).into();
-        self
+        Ok(self)
     }
 
     fn template_imports(
@@ -6763,7 +6752,7 @@ impl ActorWorkbenchSource {
         use tidepool_toolchain::compiler_world::{
             WorldObservationProfile, WorldObservationScaffold,
         };
-        let source = self.with_helpers(context, request, PreambleBindings::TypeObservation);
+        let source = self.with_helpers(context, request, PreambleBindings::TypeObservation)?;
         let mut fragment = cell_module_preamble(
             &hide_preamble_exports(
                 &source.preamble,
@@ -6779,62 +6768,17 @@ impl ActorWorkbenchSource {
         };
         let inert = PreambleBindings::TypeObservation.body(String::new);
         fragment.push_str(&format!("\n__tidepool_inspection_row :: Eff {effects} ()\n__tidepool_inspection_row = {inert}\n"));
-        let mut type_interfaces = Vec::new();
-        let request_types = if source.request_helper_recipe
-            == tidepool_toolchain::declaration_join::RequestHelperRecipe::ActorReply
-        {
-            let annotations = source
-                .request_annotations()
-                .map_err(ResidentActorWorkbenchError::Compile)?
-                .ok_or_else(|| {
-                    ResidentActorWorkbenchError::ActorProtocol(
-                        "request observation lacks original type annotations".into(),
-                    )
-                })?;
-            let original = annotations
-                .evidence()
-                .original_request_type_interfaces()
-                .ok_or_else(|| {
-                    ResidentActorWorkbenchError::ActorProtocol(
-                        "request observation lacks original type context".into(),
-                    )
-                })?;
-            let signatures = annotations
-                .evidence()
-                .request_type_signatures()
-                .ok_or_else(|| {
-                    ResidentActorWorkbenchError::ActorProtocol(
-                        "request observation lacks original native signatures".into(),
-                    )
-                })?;
-            let mut selected = vec![signatures.reply()];
-            selected.extend(signatures.progress());
-            type_interfaces.push(Arc::new(
-                original
-                    .select(&[], &selected)
-                    .map_err(ResidentActorWorkbenchError::Compile)?,
+        let request = source
+            .request_annotations
+            .as_ref()
+            .map(tidepool_runtime::session::RequestCompileAnnotations::compiler_annotations);
+        let input = input.map(|input| {
+            fragment.push_str(&format!(
+                "\n{binding} :: TidepoolActivationInput\n{binding} = {inert}\n",
+                binding = input.binding.name()
             ));
-            Some((annotations.helper_recipe(), signatures.clone()))
-        } else {
-            None
-        };
-        let input_type = match input {
-            Some(input) => {
-                let signature = &input.signature;
-                type_interfaces.push(Arc::new(
-                    input
-                        .type_interfaces
-                        .select(&[], &[signature.as_ref()])
-                        .map_err(ResidentActorWorkbenchError::Compile)?,
-                ));
-                fragment.push_str(&format!(
-                    "\n{binding} :: TidepoolActivationInput\n{binding} = {inert}\n",
-                    binding = input.binding.name()
-                ));
-                Some(signature.clone())
-            }
-            None => None,
-        };
+            input.prototype.clone()
+        });
         let imports = source.template_imports(context);
         let selected = context
             .source_imports
@@ -6854,9 +6798,8 @@ impl ActorWorkbenchSource {
                 profile,
                 fragment.into(),
                 imports.specs().to_vec(),
-                request_types,
-                input_type,
-                type_interfaces,
+                request,
+                input,
             )
             .and_then(|scaffold| scaffold.with_declaration_projections(selected))
             .map_err(ResidentActorWorkbenchError::Compile)?,
@@ -8678,10 +8621,12 @@ impl<H, O> ResidentActorRunner<H, O> {
         &self,
         response: ResponseExpectation,
         request: crate::RequestId,
-        evidence: Arc<tidepool_runtime::session::SiteTypeEvidence>,
+        evidence: Arc<tidepool_runtime::session::AuthenticatedSiteTypes>,
     ) -> ResidentActorWorkbench<H, O> {
         let mut access = self.access.sharing();
-        access.source.config.request_evidence = Some(evidence);
+        access.source.config.request_annotations = Some(
+            evidence.annotations(tidepool_toolchain::declaration_join::RequestHelperRecipe::None),
+        );
         ResidentActorWorkbench::from_access(
             access,
             Some(RequestWorkbenchScope { response, request }),
@@ -10999,8 +10944,12 @@ where
                 declaration_worth_showing(module, &self.access.source.config.workspace_modules)
             })
         });
-        let mut source = self.access.source.config.clone().for_activation(&context);
-        source.request_evidence = Some(input.type_evidence().clone());
+        let source = self
+            .access
+            .source
+            .config
+            .clone()
+            .for_activation(&context, input.type_evidence());
 
         #[cfg(test)]
         let preview_observer = self.activation_preview_observer.clone();
@@ -11358,11 +11307,9 @@ where
         context: &crate::ActorSessionContext,
         input: &tidepool_runtime::session::RuntimeActivationInput,
     ) -> Result<CapturedObservationScaffold, ResidentActorWorkbenchError> {
-        let prototype = input.type_prototype();
         let input = HostInputType {
             binding: HostInputBinding::Activation,
-            signature: Arc::new(prototype.signature().clone()),
-            type_interfaces: prototype.type_interfaces().clone(),
+            prototype: input.type_prototype().clone(),
         };
         let scaffold = self.access.source.config.clone().observation_scaffold(
             self.request_scope.as_ref(),
@@ -11402,8 +11349,7 @@ where
                     .host_binding_prototype(HostBindingType::JSON_VALUE, digest)
                     .map(|prototype| HostInputType {
                         binding: HostInputBinding::CellJson,
-                        signature: Arc::new(prototype.compiler().signature().clone()),
-                        type_interfaces: prototype.compiler().type_interfaces().clone(),
+                        prototype: prototype.compiler().clone(),
                     }))
             })
             .await?;
@@ -11413,14 +11359,8 @@ where
         let (carrier, dependencies) = self.prepare_json_input(context.clone(), None).await?;
         let evidence = HostInputType {
             binding: HostInputBinding::CellJson,
-            signature: Arc::new(
-                carrier
-                    .type_signature()
-                    .map_err(ResidentActorWorkbenchError::Resident)?
-                    .clone(),
-            ),
-            type_interfaces: carrier
-                .type_interfaces()
+            prototype: carrier
+                .type_owner()
                 .map_err(ResidentActorWorkbenchError::Resident)?
                 .clone(),
         };
@@ -11483,14 +11423,8 @@ where
             .map(|scope| scope.admission.clone());
         self.access
             .with_compiler_machine(context.clone(), move |session, context, _, settlement| {
-                let type_signature = Arc::new(
-                    carrier
-                        .type_signature()
-                        .map_err(ResidentActorWorkbenchError::Resident)?
-                        .clone(),
-                );
-                let type_interfaces = carrier
-                    .type_interfaces()
+                let prototype = carrier
+                    .type_owner()
                     .map_err(ResidentActorWorkbenchError::Resident)?
                     .clone();
                 let original_binder = carrier
@@ -11554,8 +11488,7 @@ where
                     binder,
                     type_evidence: Some(HostInputType {
                         binding: HostInputBinding::CellJson,
-                        signature: type_signature,
-                        type_interfaces,
+                        prototype,
                     }),
                 };
                 Ok(HostInputRetirement::new(
@@ -11700,9 +11633,7 @@ where
         );
         let mut installer = Self::from_access(self.access.sharing(), None);
         installer.access.source.config.workbench_imports = json_input_carrier_imports();
-        installer.access.source.config.request_evidence = None;
-        installer.access.source.config.request_helper_recipe =
-            tidepool_toolchain::declaration_join::RequestHelperRecipe::None;
+        installer.access.source.config.request_annotations = None;
         let (checked, prepared) = Box::pin(installer.prepare_checked_host_cell(
             context.clone(),
             cell,
@@ -11809,7 +11740,7 @@ where
             .source
             .config
             .clone()
-            .for_workbench(&context, self.request_scope.as_ref());
+            .for_workbench(&context, self.request_scope.as_ref())?;
         if let Some(input) = input {
             source
                 .workbench_imports
@@ -17879,7 +17810,7 @@ where
             "resident cell session has no declaration plane".into(),
         )
     })?;
-    let source = source.for_workbench(context, request_scope);
+    let source = source.for_workbench(context, request_scope)?;
     let inputs = source.compile_inputs(context)?;
     let session_view = session
         .compile_view_in(context.placement.lexical_scope)
@@ -17994,8 +17925,7 @@ impl HostInputBinding {
 #[derive(Clone)]
 struct HostInputType {
     binding: HostInputBinding,
-    signature: Arc<tidepool_toolchain::checked_cell::ExactCheckedSignature>,
-    type_interfaces: Arc<tidepool_toolchain::declaration_join::SelectedTypeInterfaces>,
+    prototype: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
 }
 
 /// Session root for retiring the exact mounted host binding under its checkout.
@@ -35137,13 +35067,19 @@ let execution = Arc::new(execution);
             let (session, public_context, mut source, inputs, _root) =
                 activation_input_fixture(|_| {});
             let evidence = inputs[0].type_evidence().clone();
-            let signatures = evidence.request_type_signatures().unwrap().clone();
-            source.request_evidence = Some(evidence.clone());
+            let signatures = evidence.request_types().signatures().clone();
+            source.request_annotations = Some(
+                evidence
+                    .annotations(tidepool_toolchain::declaration_join::RequestHelperRecipe::None),
+            );
             let issuer_view = actor_compile_view(&session, &public_context, &source).unwrap();
             let issuer = issuer_view.session_view().exact_compile_context().unwrap();
             let producer = issuer.declarations().toolchain_identity_sha256();
             assert_ne!(producer, [0; 32]);
-            assert!(Arc::ptr_eq(issuer.request_types().unwrap(), &signatures));
+            assert!(Arc::ptr_eq(
+                issuer.request_annotations().unwrap().signatures(),
+                &signatures
+            ));
             let original_context = issuer.declarations().semantic_sha256();
             let public_before = session
                 .public_visibility_snapshot_in(public_context.placement.lexical_scope)
@@ -35184,9 +35120,12 @@ let execution = Arc::new(execution);
             // Checked World advancement does not issue permanent request authority.
             let assert_original_request_issuer = || {
                 assert_eq!(issuer.declarations().toolchain_identity_sha256(), producer);
-                assert!(Arc::ptr_eq(issuer.request_types().unwrap(), &signatures));
                 assert!(Arc::ptr_eq(
-                    evidence.request_type_signatures().unwrap(),
+                    issuer.request_annotations().unwrap().signatures(),
+                    &signatures
+                ));
+                assert!(Arc::ptr_eq(
+                    evidence.request_types().signatures(),
                     &signatures
                 ));
                 assert_eq!(
@@ -36601,7 +36540,10 @@ let execution = Arc::new(execution);
             &execution.original_source().unwrap(),
             fixture_source.original_source(),
         ));
-        let receiver_source = source.clone().for_workbench(&private_context, None);
+        let receiver_source = source
+            .clone()
+            .for_workbench(&private_context, None)
+            .unwrap();
         let preamble = cell_module_preamble(
             &hide_preamble_exports(
                 &receiver_source.preamble,
@@ -37073,16 +37015,15 @@ let execution = Arc::new(execution);
     #[tokio::test]
     async fn request_annotations_survive_actor_compile_view() {
         with_test_compiler_owner(|_| async {
-            use tidepool_runtime::session::RequestCompileAnnotations;
             use tidepool_toolchain::declaration_join::RequestHelperRecipe;
             let (session, context, source, inputs, _root) = activation_input_fixture(|_| {});
             let evidence = inputs[0].type_evidence().clone();
-            let signatures = evidence.request_type_signatures().unwrap().clone();
+            let signatures = evidence.request_types().signatures().clone();
             let view = session
                 .compile_view_in(context.placement.lexical_scope)
                 .unwrap();
             for helper in [RequestHelperRecipe::None, RequestHelperRecipe::ActorReply] {
-                let annotations = RequestCompileAnnotations::new(evidence.clone(), helper).unwrap();
+                let annotations = evidence.annotations(helper);
                 assert!(Arc::ptr_eq(annotations.evidence(), &evidence));
                 let actor = context
                     .compile_view_with_inputs(view.clone(), annotations.into())
@@ -37092,9 +37033,51 @@ let execution = Arc::new(execution);
                 assert!(Arc::ptr_eq(annotations.signatures(), &signatures));
                 assert_eq!(annotations.helper_recipe(), helper);
             }
-            let mut missing = source;
-            missing.request_helper_recipe = RequestHelperRecipe::ActorReply;
-            assert!(missing.request_annotations().is_err());
+            let scope = RequestWorkbenchScope {
+                request: crate::RequestId(1),
+                response: ResponseExpectation::new("()"),
+            };
+            assert!(source
+                .clone()
+                .for_workbench(&context, Some(&scope))
+                .is_err());
+
+            // Equal text and signature bytes do not transfer the original
+            // prototype's authority to a separately admitted host input.
+            let [first, second] = inputs.as_slice() else {
+                panic!("two authentic activations");
+            };
+            assert_eq!(
+                first.type_prototype().signature(),
+                second.type_prototype().signature()
+            );
+            assert!(!Arc::ptr_eq(
+                first.type_prototype(),
+                second.type_prototype()
+            ));
+            let observation = |input: &tidepool_runtime::session::RuntimeActivationInput,
+                               request: bool| {
+                let mut source = source.clone();
+                if request {
+                    source.request_annotations =
+                        Some(evidence.annotations(RequestHelperRecipe::None));
+                }
+                source
+                    .observation_scaffold(
+                        None,
+                        &context,
+                        tidepool_toolchain::compiler_world::WorldObservationProfile::Workbench,
+                        Some(&HostInputType {
+                            binding: HostInputBinding::Activation,
+                            prototype: input.type_prototype().clone(),
+                        }),
+                    )
+                    .unwrap()
+            };
+            let original = observation(first, true);
+            assert_eq!(original, observation(first, true));
+            assert_ne!(original, observation(second, true));
+            assert_ne!(original, observation(first, false));
         })
         .await;
     }

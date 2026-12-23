@@ -1201,13 +1201,47 @@ pub struct SiteTypeEvidence {
     constructors: Arc<[(ConstructorIdentity, DataConId)]>,
     input: TypeNodeId,
     answer: TypeNodeId,
-    request_context: Option<AuthenticatedRequestTypes>,
 }
 
-#[derive(Clone, Debug)]
-struct AuthenticatedRequestTypes {
-    interfaces: Arc<tidepool_toolchain::declaration_join::SelectedTypeInterfaces>,
-    signatures: Arc<tidepool_toolchain::checked_cell::RequestTypeSignatures>,
+/// The installed graph for the request selected by the original compiler.
+/// Constructed by the machine from the checked site ID, never a supplied graph.
+#[derive(Debug)]
+pub struct AuthenticatedSiteTypes {
+    graph: Arc<SiteTypeEvidence>,
+    request: Arc<tidepool_toolchain::declaration_join::AuthenticatedRequestTypes>,
+    commitment: OnceLock<[u8; 32]>,
+}
+
+impl AuthenticatedSiteTypes {
+    pub fn site_graph(&self) -> &Arc<SiteTypeEvidence> {
+        &self.graph
+    }
+
+    pub fn request_types(
+        &self,
+    ) -> &Arc<tidepool_toolchain::declaration_join::AuthenticatedRequestTypes> {
+        &self.request
+    }
+
+    pub fn annotations(
+        self: &Arc<Self>,
+        helper_recipe: tidepool_toolchain::declaration_join::RequestHelperRecipe,
+    ) -> RequestCompileAnnotations {
+        RequestCompileAnnotations {
+            evidence: self.clone(),
+            helper_recipe,
+        }
+    }
+
+    pub(crate) fn commitment(&self) -> [u8; 32] {
+        *self.commitment.get_or_init(|| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"Tidepool.AuthenticatedSiteTypes.v1");
+            hash.update(&self.graph.commitment());
+            hash.update(&self.request.commitment());
+            *hash.finalize().as_bytes()
+        })
+    }
 }
 
 /// Authenticated request types and the helper mode for one compiler admission.
@@ -1215,7 +1249,7 @@ struct AuthenticatedRequestTypes {
 /// reconstructs its compile view from a retained request snapshot.
 #[derive(Clone, Debug)]
 pub struct RequestCompileAnnotations {
-    evidence: Arc<SiteTypeEvidence>,
+    evidence: Arc<AuthenticatedSiteTypes>,
     helper_recipe: tidepool_toolchain::declaration_join::RequestHelperRecipe,
 }
 
@@ -1284,23 +1318,32 @@ impl From<RequestCompileAnnotations> for RuntimeCompileInputs {
 }
 
 impl RequestCompileAnnotations {
-    pub fn new(
-        evidence: Arc<SiteTypeEvidence>,
-        helper_recipe: tidepool_toolchain::declaration_join::RequestHelperRecipe,
-    ) -> Result<Self, crate::CompileError> {
-        if evidence.request_type_signatures().is_none() {
-            return Err(crate::CompileError::ExtractFailed(
-                "request annotations require original compiler authentication".into(),
-            ));
-        }
-        Ok(Self {
-            evidence,
-            helper_recipe,
-        })
+    pub fn evidence(&self) -> &Arc<AuthenticatedSiteTypes> {
+        &self.evidence
     }
 
-    pub fn evidence(&self) -> &Arc<SiteTypeEvidence> {
-        &self.evidence
+    pub fn compiler_annotations(&self) -> tidepool_toolchain::declaration_join::RequestAnnotations {
+        tidepool_toolchain::declaration_join::RequestAnnotations::new(
+            self.evidence.request_types().clone(),
+            self.helper_recipe,
+        )
+    }
+
+    pub(super) fn compile_context(
+        &self,
+        declarations: Option<&Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
+    ) -> Result<Arc<tidepool_toolchain::declaration_join::ExactCompileContext>, crate::CompileError>
+    {
+        let base = declarations.map_or_else(
+            tidepool_toolchain::declaration_join::ExactDeclarationContext::empty,
+            |declarations| (**declarations).clone(),
+        );
+        Ok(Arc::new(
+            tidepool_toolchain::declaration_join::ExactCompileContext::for_request(
+                base,
+                self.compiler_annotations(),
+            )?,
+        ))
     }
 
     pub fn helper_recipe(&self) -> tidepool_toolchain::declaration_join::RequestHelperRecipe {
@@ -1314,57 +1357,6 @@ impl RequestCompileAnnotations {
 }
 
 impl SiteTypeEvidence {
-    /// Original selected TYPE interfaces; observation grants no execution.
-    pub fn original_request_type_interfaces(
-        &self,
-    ) -> Option<&Arc<tidepool_toolchain::declaration_join::SelectedTypeInterfaces>> {
-        self.request_context
-            .as_ref()
-            .map(|request| &request.interfaces)
-    }
-
-    pub fn request_type_signatures(
-        &self,
-    ) -> Option<&Arc<tidepool_toolchain::checked_cell::RequestTypeSignatures>> {
-        self.request_context
-            .as_ref()
-            .map(|request| &request.signatures)
-    }
-
-    pub(crate) fn authenticate_request_types(
-        mut self,
-        signatures: tidepool_toolchain::checked_cell::RequestTypeSignatures,
-        interfaces: &Arc<tidepool_toolchain::declaration_join::SelectedTypeInterfaces>,
-    ) -> Result<Self, crate::CompileError> {
-        self.request_context = Some(AuthenticatedRequestTypes {
-            interfaces: interfaces.clone(),
-            signatures: Arc::new(signatures),
-        });
-        self.commitment.take();
-        Ok(self)
-    }
-
-    pub(crate) fn compile_context(
-        &self,
-        declarations: Option<&Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
-    ) -> Result<Arc<tidepool_toolchain::declaration_join::ExactCompileContext>, crate::CompileError>
-    {
-        let request = self.request_context.as_ref().ok_or_else(|| {
-            crate::CompileError::ExtractFailed(
-                "request type evidence lacks its original compiler authentication".into(),
-            )
-        })?;
-        let base = match declarations {
-            Some(declarations) => (**declarations).clone(),
-            None => tidepool_toolchain::declaration_join::ExactDeclarationContext::empty(),
-        };
-        let declarations = Arc::new(base.extend_type_interfaces(&request.interfaces)?);
-        Ok(Arc::new(
-            tidepool_toolchain::declaration_join::ExactCompileContext::new(declarations)
-                .with_request_types(request.signatures.clone()),
-        ))
-    }
-
     /// Commit to the complete canonical site type graph with explicit framing
     /// and a versioned domain. This is evidence identity, not a type renderer.
     pub(crate) fn commitment(&self) -> [u8; 32] {
@@ -1423,14 +1415,7 @@ impl SiteTypeEvidence {
         }
         type_node_id(&mut hash, self.input);
         type_node_id(&mut hash, self.answer);
-        match &self.request_context {
-            Some(request) => {
-                frame(&mut hash, &[1]);
-                frame(&mut hash, &request.signatures.metadata_digest());
-                frame(&mut hash, &request.interfaces.semantic_sha256());
-            }
-            None => frame(&mut hash, &[0]),
-        }
+        frame(&mut hash, &[0]);
         *hash.finalize().as_bytes()
     }
 }
@@ -2906,8 +2891,19 @@ fn build_host_text_node<'build>(
 }
 
 impl PreparedEngine {
-    /// Capture the request site's compiler-authenticated graph before its
-    /// input travels to another actor's machine session.
+    pub(super) fn authenticated_request_types(
+        &self,
+        request: &Arc<tidepool_toolchain::declaration_join::AuthenticatedRequestTypes>,
+    ) -> Option<Arc<AuthenticatedSiteTypes>> {
+        let graph = self.request_site_type_evidence(request.site())?;
+        Some(Arc::new(AuthenticatedSiteTypes {
+            graph: Arc::new(graph),
+            request: request.clone(),
+            commitment: OnceLock::new(),
+        }))
+    }
+
+    /// Observe the installed graph for request-scope compatibility checks.
     pub fn request_site_type_evidence(&self, site: u64) -> Option<SiteTypeEvidence> {
         let witness = self.sites.get(&site)?;
         let facts = self.programs.get(&witness.owner)?;
@@ -2918,7 +2914,6 @@ impl PreparedEngine {
             constructors: Arc::clone(&facts.constructors),
             input: *row.inputs.first()?,
             answer: row.wire,
-            request_context: None,
         })
     }
 
@@ -9526,7 +9521,7 @@ pub(super) mod tests {
             // repetitions add equal/ABA comparisons and shrink independently.
             revisions.extend(0..4);
             let facts = revisions.iter().map(|revision| ProgramFacts::of(&versioned_reply_program(*revision, 1))).collect::<Vec<_>>();
-            let evidence = facts.iter().map(|facts| SiteTypeEvidence { commitment:OnceLock::new(),types:facts.types.clone(),constructors:facts.constructors.clone(),input:TypeNodeId(0),answer:TypeNodeId(1),request_context:None }).collect::<Vec<_>>();
+            let evidence = facts.iter().map(|facts| SiteTypeEvidence { commitment:OnceLock::new(),types:facts.types.clone(),constructors:facts.constructors.clone(),input:TypeNodeId(0),answer:TypeNodeId(1) }).collect::<Vec<_>>();
             // Logical revisions are the independent oracle; no hashes or
             // descriptor addresses enter the expected equality relation.
             for left in 0..revisions.len() { for right in 0..revisions.len() {
@@ -9612,21 +9607,10 @@ pub(super) mod tests {
             constructors: vec![(constructor.identity.clone(), constructor.host_id)].into(),
             input: TypeNodeId(0),
             answer: TypeNodeId(1),
-            request_context: None,
         };
         let commitment = evidence.commitment();
         assert_eq!(commitment, evidence.clone().commitment());
-        assert!(evidence.request_type_signatures().is_none());
-        for helper in [
-            tidepool_toolchain::declaration_join::RequestHelperRecipe::None,
-            tidepool_toolchain::declaration_join::RequestHelperRecipe::ActorReply,
-        ] {
-            assert!(RequestCompileAnnotations::new(Arc::new(evidence.clone()), helper).is_err());
-        }
-        assert!(
-            evidence.compile_context(None).is_err(),
-            "public type graphs cannot authenticate native request signatures"
-        );
+        static_assertions::assert_not_impl_any!(SiteTypeEvidence: Into<AuthenticatedSiteTypes>, Into<RequestCompileAnnotations>);
 
         let mut renamed = evidence.clone();
         renamed.commitment.take();

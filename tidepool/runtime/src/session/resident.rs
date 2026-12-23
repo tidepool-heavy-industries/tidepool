@@ -585,16 +585,7 @@ impl RuntimeSourceOrigin {
 pub(super) struct CompiledProvenancePlan {
     sites: BTreeMap<u64, YieldSite>,
     fresh_completion_sites: std::collections::BTreeSet<u64>,
-    source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
-    native_sites: tidepool_toolchain::checked_cell::SelectedNativeSites,
-    authenticated_inputs: BTreeMap<
-        u64,
-        (
-            Arc<tidepool_toolchain::declaration_join::SelectedTypeInterfaces>,
-            [u8; 32],
-        ),
-    >,
-    execution_source: Option<tidepool_toolchain::declaration_join::OriginalExecutionSource>,
+    inputs: Option<tidepool_toolchain::declaration_join::OriginalProgramInputs>,
 }
 
 impl CompiledProvenancePlan {
@@ -603,12 +594,7 @@ impl CompiledProvenancePlan {
             sites: ProgramProvenance::from_sites(&code.sites)?.sites,
             ..Self::default()
         };
-        let certification = code.certification.as_ref().as_ref();
-        if let Some((original_source, issued_sites, source_originals)) = code
-            .original_source_observations()
-            .map_err(SessionError::Compile)?
-        {
-            provenance.source_originals = source_originals.to_vec();
+        if let Some(original_source) = code.original_source().map_err(SessionError::Compile)? {
             provenance.fresh_completion_sites.extend(
                 code.prepared()
                     .sites()
@@ -623,153 +609,76 @@ impl CompiledProvenancePlan {
                     })
                     .map(|site| site.site),
             );
-            provenance.execution_source = Some(original_source.execution());
-            // Site observations and installed native custody can include
-            // earlier entries. A typed target retains its exact issued closure.
-            let mut selected_sites = code
-                .prepared()
-                .sites()
-                .iter()
-                .map(|site| site.site)
-                .collect::<std::collections::BTreeSet<_>>();
-            if let Some(issued_sites) = issued_sites {
-                issued_sites
-                    .validate_observations(code.sites.iter())
-                    .map_err(SessionError::Compile)?;
-                provenance
-                    .native_sites
-                    .merge(issued_sites)
-                    .map_err(SessionError::Compile)?;
-                selected_sites.extend(issued_sites.ids());
-                for site in issued_sites.observations() {
-                    if let Some(previous) = provenance.sites.get(&site.site) {
-                        if !previous.same_metadata(site) {
-                            return Err(ProgramProvenanceError::SiteMetadata(YieldSiteCollision {
-                                site: site.site,
-                                first: Box::new(previous.clone()),
-                                second: Box::new(site.clone()),
-                            })
-                            .into());
-                        }
-                    } else {
-                        provenance.sites.insert(site.site, site.clone());
-                    }
+            provenance.inputs = original_source
+                .program_inputs()
+                .map_err(SessionError::Compile)?;
+            if let Some(inputs) = &provenance.inputs {
+                // Issuance validated all overlaps against the target's observed sites.
+                for site in inputs.native_sites().observations() {
+                    provenance
+                        .sites
+                        .entry(site.site)
+                        .or_insert_with(|| site.clone());
                 }
-            } else {
-                selected_sites.extend(
-                    certification
-                        .into_iter()
-                        .filter_map(super::turn::TurnCertification::original_output)
-                        .flat_map(|output| output.certified_groups.iter())
-                        .flat_map(|group| group.group().definitions().sites())
-                        .map(|site| site.site),
-                );
-            }
-            for site in provenance.sites.values().filter(|site| {
-                selected_sites.contains(&site.site)
-                    && site.input_type_witnesses.len() == site.inputs.len()
-                    && site.input_type_witnesses.iter().any(Option::is_some)
-            }) {
-                let witnesses = site
-                    .input_type_witnesses
-                    .iter()
-                    .flatten()
-                    .collect::<Vec<_>>();
-                let signatures = site
-                    .request_type_signatures
-                    .iter()
-                    .flat_map(|signatures| {
-                        std::iter::once(signatures.reply()).chain(signatures.progress())
-                    })
-                    .collect::<Vec<_>>();
-                let interfaces = original_source
-                    .project_type_interfaces(&witnesses, &signatures)
-                    .map_err(SessionError::Compile)?;
-                let identity = interfaces.semantic_sha256();
-                provenance
-                    .authenticated_inputs
-                    .insert(site.site, (Arc::new(interfaces), identity));
             }
         }
         Ok(provenance)
     }
 
     fn instantiate(&self, display_owners: &Arc<ActivationDisplayOwners>) -> Arc<ProgramProvenance> {
-        let execution = self
-            .execution_source
-            .as_ref()
-            .and_then(|source| match source {
-                tidepool_toolchain::declaration_join::OriginalExecutionSource::Original(
-                    evidence,
-                ) => Some(Arc::new(OriginalExecutionContext {
-                    evidence: evidence.clone(),
-                    display_owners: display_owners.clone(),
-                    displays: Mutex::default(),
-                })),
-                tidepool_toolchain::declaration_join::OriginalExecutionSource::PurePreview(_) => {
-                    None
-                }
-            });
-        Arc::new(ProgramProvenance {
+        let mut provenance = ProgramProvenance {
             sites: self.sites.clone(),
             fresh_completion_sites: self.fresh_completion_sites.clone(),
-            source_originals: self
-                .source_originals
+            original_sources: NativeSourceCustody::unknown(self.sites.keys().copied()),
+            ..ProgramProvenance::default()
+        };
+        if let Some(inputs) = &self.inputs {
+            provenance.source_originals = inputs
+                .source_originals()
                 .iter()
                 .cloned()
                 .map(Into::into)
-                .collect(),
-            native_sites: self.native_sites.clone(),
-            original_sources: NativeSourceCustody::unknown(self.sites.keys().copied()),
-            authenticated_inputs: self
-                .authenticated_inputs
-                .iter()
-                .map(|(site, (types, identity))| {
-                    (
-                        *site,
-                        AuthenticatedInputContext {
-                            types: types.clone(),
-                            type_identity: *identity,
-                            execution: OriginalExecutionContexts::Unique(
-                                execution
-                                    .as_ref()
-                                    .expect("authenticated input has execution custody")
-                                    .clone(),
-                            ),
-                        },
-                    )
-                })
-                .collect(),
-        })
+                .collect();
+            provenance.native_sites = inputs.native_sites().clone();
+            if !inputs.site_types().is_empty() {
+                let execution = Arc::new(OriginalExecutionContext {
+                    evidence: Arc::clone(inputs.execution()),
+                    display_owners: Arc::clone(display_owners),
+                    displays: Mutex::default(),
+                });
+                provenance.authenticated_inputs = inputs
+                    .site_types()
+                    .iter()
+                    .map(|(site, types)| {
+                        (
+                            *site,
+                            AuthenticatedInputContext {
+                                types: types.clone(),
+                                execution: OriginalExecutionContexts::Unique(Arc::clone(
+                                    &execution,
+                                )),
+                            },
+                        )
+                    })
+                    .collect();
+            }
+        }
+        Arc::new(provenance)
     }
 }
 
 #[derive(Clone, Debug)]
 struct AuthenticatedInputContext {
-    types: Arc<tidepool_toolchain::declaration_join::SelectedTypeInterfaces>,
-    type_identity: [u8; 32],
+    types: tidepool_toolchain::declaration_join::OriginalSiteTypes,
     execution: OriginalExecutionContexts,
 }
 
 impl AuthenticatedInputContext {
     fn same_selected_acquisitions(&self, other: &Self) -> bool {
-        self.type_identity == other.type_identity
-            && self.types.same_authenticated_interfaces(&other.types)
+        self.types.same_authenticated_types(&other.types)
             && self
                 .execution
                 .same_authenticated_execution(&other.execution)
-    }
-
-    #[cfg(test)]
-    fn capture(
-        types: Arc<tidepool_toolchain::declaration_join::SelectedTypeInterfaces>,
-        execution: OriginalExecutionContexts,
-    ) -> Self {
-        Self {
-            type_identity: types.semantic_sha256(),
-            types,
-            execution,
-        }
     }
 }
 
@@ -1164,16 +1073,18 @@ impl ProgramProvenance {
             }
         }
         for (site, interfaces) in &other.authenticated_inputs {
-            if self.authenticated_inputs.get(site).is_some_and(|previous| {
-                previous.type_identity != interfaces.type_identity
-                    || !previous
-                        .types
-                        .same_authenticated_interfaces(&interfaces.types)
-            }) {
+            if self
+                .authenticated_inputs
+                .get(site)
+                .is_some_and(|previous| !previous.types.same_authenticated_types(&interfaces.types))
+            {
                 return Err(ProgramProvenanceError::AuthenticatedInputTypeContext {
                     site: *site,
-                    existing: self.authenticated_inputs[site].type_identity,
-                    incoming: interfaces.type_identity,
+                    existing: self.authenticated_inputs[site]
+                        .types
+                        .interfaces()
+                        .semantic_sha256(),
+                    incoming: interfaces.types.interfaces().semantic_sha256(),
                 });
             }
         }
@@ -1688,7 +1599,9 @@ impl HostCarrier {
         }
     }
 
-    fn type_owner(
+    /// Borrow the original prototype. Its native signature and TYPE selection
+    /// must travel together across observation and host binding issuance.
+    pub fn type_owner(
         &self,
     ) -> Result<&Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>, ResidentError>
     {
@@ -1697,22 +1610,6 @@ impl HostCarrier {
             HostCarrierOrigin::Interface { proof, .. } => Ok(proof.prototype()),
             HostCarrierOrigin::Reusable(_) => Err(ResidentError::UnsupportedCheckedTurn),
         }
-    }
-
-    /// Borrow the native type already retained by this exact checked carrier.
-    /// Generic representation-only embeddings do not supply this witness.
-    pub fn type_signature(
-        &self,
-    ) -> Result<&tidepool_toolchain::checked_cell::ExactCheckedSignature, ResidentError> {
-        Ok(self.type_owner()?.signature())
-    }
-
-    /// Retain the selected original TYPE interfaces, without execution custody.
-    pub fn type_interfaces(
-        &self,
-    ) -> Result<&Arc<tidepool_toolchain::declaration_join::SelectedTypeInterfaces>, ResidentError>
-    {
-        Ok(self.type_owner()?.type_interfaces())
     }
 
     pub fn session_root(&self) -> Result<&Path, ResidentError> {
@@ -2044,7 +1941,7 @@ pub struct RuntimeActivationInput {
     original_source: Arc<super::RuntimeOriginalSource>,
     site: u64,
     input_type: String,
-    type_evidence: Arc<super::prepared::SiteTypeEvidence>,
+    type_evidence: Arc<super::prepared::AuthenticatedSiteTypes>,
     input_type_witness: Arc<tidepool_toolchain::checked_cell::CanonicalInputTypeWitness>,
     prototype: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
     original_execution: Arc<tidepool_toolchain::declaration_join::OriginalExecutionEvidence>,
@@ -2077,7 +1974,7 @@ impl RuntimeActivationInput {
         &self.input_type
     }
 
-    pub fn type_evidence(&self) -> &Arc<super::prepared::SiteTypeEvidence> {
+    pub fn type_evidence(&self) -> &Arc<super::prepared::AuthenticatedSiteTypes> {
         &self.type_evidence
     }
 
@@ -4661,6 +4558,16 @@ struct AuthenticatedParkedSite<'a> {
 }
 
 impl AuthenticatedParkedSite<'_> {
+    fn request_types(
+        &self,
+    ) -> Result<&Arc<tidepool_toolchain::declaration_join::AuthenticatedRequestTypes>, ResidentError>
+    {
+        self.interfaces
+            .types
+            .request_for(self.metadata)
+            .ok_or(ResidentError::UnauthenticatedActivationInputWitness { site: self.site })
+    }
+
     fn canonical_input(
         &self,
         input: usize,
@@ -7095,7 +7002,7 @@ where
             })?;
         let input_type_witness = layout.input().clone();
         let input_type = input_type_witness.signature().presentation().to_owned();
-        let signatures = layout.signatures().clone();
+        let request = parked.request_types()?;
         let progress_type_witness = layout.progress().map(|witness| Arc::new(witness.clone()));
         let interfaces = parked.interfaces;
         let execution_owner = interfaces.execution.require_unique(site)?;
@@ -7103,14 +7010,12 @@ where
         let type_evidence = self
             .state
             .prepared()
-            .and_then(|engine| engine.request_site_type_evidence(site))
-            .ok_or_else(|| invalid(ActivationInputRefusal::MissingSiteTypeEvidence))?
-            .authenticate_request_types(signatures, &interfaces.types)
-            .map_err(SessionError::Compile)?;
+            .and_then(|engine| engine.authenticated_request_types(request))
+            .ok_or_else(|| invalid(ActivationInputRefusal::MissingSiteTypeEvidence))?;
         let prototype =
             tidepool_toolchain::checked_cell::ExactHostBindingPrototype::from_original_input(
                 input_type_witness.clone(),
-                interfaces.types.clone(),
+                request.interfaces().clone(),
             )
             .map_err(SessionError::Compile)?;
         let renderer_owner = execution_owner
@@ -7123,7 +7028,7 @@ where
             original_source,
             site,
             input_type,
-            type_evidence: Arc::new(type_evidence),
+            type_evidence,
             input_type_witness: Arc::new(input_type_witness),
             prototype,
             original_execution,
@@ -7169,12 +7074,14 @@ where
         hole: &ResidentHole,
     ) -> Result<crate::RequestInputLayout<'_>, ResidentError> {
         let parked = self.authenticated_parked_site(hole.cont_id(), Some(site))?;
-        parked.metadata.request_input_layout().map_err(|error| {
+        let layout = parked.metadata.request_input_layout().map_err(|error| {
             ResidentError::InvalidActivationInput {
                 site,
                 reason: ActivationInputRefusal::RequestLayout(error),
             }
-        })
+        })?;
+        parked.request_types()?;
+        Ok(layout)
     }
 
     /// An observer's own parked typed helper issues its expected result type.

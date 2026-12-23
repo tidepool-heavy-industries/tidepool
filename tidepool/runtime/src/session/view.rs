@@ -435,7 +435,8 @@ impl SessionCompileView {
             Arc::make_mut(&mut self.projection).exact_context = Some(Arc::new(context));
         }
         if let Some(annotations) = inputs.annotations() {
-            self = self.with_request_annotations(annotations)?;
+            self.request_context =
+                Some(annotations.compile_context(self.projection.exact_context.as_ref())?);
         } else if !inputs.projections().is_empty() && self.request_context.is_some() {
             return Err(crate::CompileError::ExtractFailed(
                 "certified projections must be applied before request annotations".into(),
@@ -451,47 +452,6 @@ impl SessionCompileView {
             self.projection.exact_context.clone();
         current.request_context = self.request_context;
         current
-    }
-
-    /// Request annotations and retained type interfaces are local to this
-    /// compile view; the cached lexical projection remains unchanged.
-    pub fn with_request_type_evidence(
-        mut self,
-        evidence: &super::SiteTypeEvidence,
-    ) -> Result<Self, crate::CompileError> {
-        self.request_context =
-            Some(evidence.compile_context(self.projection.exact_context.as_ref())?);
-        Ok(self)
-    }
-
-    /// Reconstruct the complete request-local compiler authority atomically.
-    pub fn with_request_annotations(
-        self,
-        annotations: &super::RequestCompileAnnotations,
-    ) -> Result<Self, crate::CompileError> {
-        self.with_request_type_evidence(annotations.evidence())?
-            .with_request_helper_recipe(annotations.helper_recipe())
-    }
-
-    /// Bind helpers only to the authenticated request context in this view.
-    pub fn with_request_helper_recipe(
-        mut self,
-        recipe: tidepool_toolchain::declaration_join::RequestHelperRecipe,
-    ) -> Result<Self, crate::CompileError> {
-        match self.request_context.take() {
-            Some(context) => {
-                self.request_context = Some(Arc::new(
-                    (*context).clone().with_request_helper_recipe(recipe)?,
-                ));
-            }
-            None if recipe == tidepool_toolchain::declaration_join::RequestHelperRecipe::None => {}
-            None => {
-                return Err(crate::CompileError::ExtractFailed(
-                    "actor reply helpers require an authenticated request context".into(),
-                ));
-            }
-        }
-        Ok(self)
     }
 
     #[must_use]

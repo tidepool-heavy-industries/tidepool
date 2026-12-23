@@ -115,6 +115,10 @@ impl SealedOriginalCompileInput {
         Ok(
             crate::declaration_context::ValidatedOriginalSource::inputs_from(
                 &self.original_execution,
+                &self.target,
+                &self.sites,
+                self.selected_native_sites(),
+                &[],
             ),
         )
     }

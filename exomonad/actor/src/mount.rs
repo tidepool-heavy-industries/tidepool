@@ -881,7 +881,7 @@ impl ActorCompileView {
         }
         if let Some(context) = self.exact_compile_context() {
             if let Some(annotations) = context.request_annotations() {
-                field(&mut hasher, &annotations.signatures().metadata_digest());
+                field(&mut hasher, &annotations.request().commitment());
                 field(&mut hasher, annotations.helper_recipe().as_str().as_bytes());
                 field(&mut hasher, &context.declarations().semantic_sha256());
             }

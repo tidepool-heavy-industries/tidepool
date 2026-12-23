@@ -144,15 +144,61 @@ pub struct ValidatedOriginalSource<'a> {
     execution: OriginalExecutionSourceRef<'a>,
 }
 
+/// Immutable inputs selected for the same validated target. In particular,
+/// typed sites cannot be installed without their execution scope.
+#[derive(Debug)]
+pub struct OriginalProgramInputs {
+    execution: Arc<OriginalExecutionEvidence>,
+    native_sites: crate::checked_cell::SelectedNativeSites,
+    source_originals: Vec<Arc<crate::artifacts::PublishedSourceOriginalSelection>>,
+    site_types: BTreeMap<u64, OriginalSiteTypes>,
+}
+
+impl OriginalProgramInputs {
+    pub fn execution(&self) -> &Arc<OriginalExecutionEvidence> {
+        &self.execution
+    }
+
+    pub fn native_sites(&self) -> &crate::checked_cell::SelectedNativeSites {
+        &self.native_sites
+    }
+
+    pub fn source_originals(&self) -> &[Arc<crate::artifacts::PublishedSourceOriginalSelection>] {
+        &self.source_originals
+    }
+
+    pub fn site_types(&self) -> &BTreeMap<u64, OriginalSiteTypes> {
+        &self.site_types
+    }
+}
+
 enum OriginalExecutionSourceRef<'a> {
-    Original(&'a Arc<OriginalExecutionEvidence>),
+    Original {
+        evidence: &'a Arc<OriginalExecutionEvidence>,
+        target: &'a tidepool_repr::execution_schema::PreparedProgram,
+        sites: &'a [crate::YieldSite],
+        native_sites: &'a crate::checked_cell::SelectedNativeSites,
+        source_originals: &'a [Arc<crate::artifacts::PublishedSourceOriginalSelection>],
+    },
     PurePreview(&'a Arc<crate::activation_preview::OriginalDisplayContext>),
 }
 
 impl<'a> ValidatedOriginalSource<'a> {
-    pub(crate) fn inputs_from(execution: &'a Arc<OriginalExecutionEvidence>) -> Self {
+    pub(crate) fn inputs_from(
+        evidence: &'a Arc<OriginalExecutionEvidence>,
+        target: &'a tidepool_repr::execution_schema::PreparedProgram,
+        sites: &'a [crate::YieldSite],
+        native_sites: &'a crate::checked_cell::SelectedNativeSites,
+        source_originals: &'a [Arc<crate::artifacts::PublishedSourceOriginalSelection>],
+    ) -> Self {
         Self {
-            execution: OriginalExecutionSourceRef::Original(execution),
+            execution: OriginalExecutionSourceRef::Original {
+                evidence,
+                target,
+                sites,
+                native_sites,
+                source_originals,
+            },
         }
     }
     pub(crate) fn pure_preview(
@@ -162,13 +208,74 @@ impl<'a> ValidatedOriginalSource<'a> {
             execution: OriginalExecutionSourceRef::PurePreview(display),
         }
     }
+    /// An earlier item in this compilation can contribute observations
+    /// without selecting a site for this target. Pure previews issue no inputs.
+    pub fn program_inputs(&self) -> Result<Option<OriginalProgramInputs>, CompileError> {
+        let OriginalExecutionSourceRef::Original {
+            evidence,
+            target,
+            sites,
+            native_sites,
+            source_originals,
+        } = self.execution
+        else {
+            return Ok(None);
+        };
+        native_sites.validate_observations(sites.iter())?;
+        let selected = target
+            .sites()
+            .iter()
+            .map(|row| row.site)
+            .chain(native_sites.ids())
+            .collect::<BTreeSet<_>>();
+        let mut result = BTreeMap::new();
+        for site in sites.iter().chain(native_sites.observations()) {
+            if !selected.contains(&site.site)
+                || result.contains_key(&site.site)
+                || site.input_type_witnesses.len() != site.inputs.len()
+                || !site.input_type_witnesses.iter().any(Option::is_some)
+            {
+                continue;
+            }
+            let witnesses = site
+                .input_type_witnesses
+                .iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            let signatures = site
+                .request_type_signatures
+                .iter()
+                .flat_map(crate::checked_cell::RequestTypeSignatures::iter)
+                .collect::<Vec<_>>();
+            let interfaces = Arc::new(self.project_type_interfaces(&witnesses, &signatures)?);
+            // A partial site still supplies its observed input witnesses. It
+            // cannot supply a request, whose full layout is required at use.
+            let types = match site.request_input_layout() {
+                Ok(layout) => OriginalSiteTypes::Request(Arc::new(AuthenticatedRequestTypes {
+                    site: site.site,
+                    metadata: site.metadata_digest(),
+                    signatures: Arc::new(layout.signatures().clone()),
+                    interfaces,
+                })),
+                Err(_) => OriginalSiteTypes::Inputs(interfaces),
+            };
+            result.insert(site.site, types);
+        }
+        Ok(Some(OriginalProgramInputs {
+            execution: Arc::clone(evidence),
+            native_sites: native_sites.clone(),
+            source_originals: source_originals.to_vec(),
+            site_types: result,
+        }))
+    }
+
     pub fn project_type_interfaces(
         &self,
         witnesses: &[&crate::checked_cell::CanonicalInputTypeWitness],
         signatures: &[&crate::checked_cell::ExactCheckedSignature],
     ) -> Result<SelectedTypeInterfaces, CompileError> {
         match &self.execution {
-            OriginalExecutionSourceRef::Original(evidence) => evidence
+            OriginalExecutionSourceRef::Original { evidence, .. } => evidence
                 .context()
                 .select_original_type_interfaces(witnesses, signatures),
             OriginalExecutionSourceRef::PurePreview(_) => Err(failure(
@@ -178,7 +285,7 @@ impl<'a> ValidatedOriginalSource<'a> {
     }
     pub fn execution(&self) -> OriginalExecutionSource {
         match &self.execution {
-            OriginalExecutionSourceRef::Original(evidence) => {
+            OriginalExecutionSourceRef::Original { evidence, .. } => {
                 OriginalExecutionSource::Original(Arc::clone(evidence))
             }
             OriginalExecutionSourceRef::PurePreview(display) => {
@@ -745,26 +852,114 @@ pub(crate) fn encode_request_authorization(
     ])
 }
 
-/// Request-local signatures together with their trusted helper recipe.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestAnnotations {
-    signatures: Arc<crate::checked_cell::RequestTypeSignatures>,
-    helper_recipe: RequestHelperRecipe,
+/// Input-only observations cannot issue request annotations. A complete
+/// request carries the exact signatures and TYPE graph selected together.
+#[derive(Clone, Debug)]
+pub enum OriginalSiteTypes {
+    Inputs(Arc<SelectedTypeInterfaces>),
+    Request(Arc<AuthenticatedRequestTypes>),
 }
 
-impl RequestAnnotations {
-    fn new(
-        signatures: Arc<crate::checked_cell::RequestTypeSignatures>,
-        helper_recipe: RequestHelperRecipe,
-    ) -> Self {
-        Self {
-            signatures,
-            helper_recipe,
+impl OriginalSiteTypes {
+    pub fn interfaces(&self) -> &Arc<SelectedTypeInterfaces> {
+        match self {
+            Self::Inputs(interfaces) => interfaces,
+            Self::Request(request) => request.interfaces(),
         }
+    }
+
+    pub fn same_authenticated_types(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Inputs(a), Self::Inputs(b)) => a.same_authenticated_interfaces(b),
+            (Self::Request(a), Self::Request(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    pub fn request_for(&self, site: &crate::YieldSite) -> Option<&Arc<AuthenticatedRequestTypes>> {
+        match self {
+            Self::Request(request)
+                if request.site == site.site && request.metadata == site.metadata_digest() =>
+            {
+                Some(request)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Issued only while projecting a validated compiler output. The live input,
+/// progress, canonical response and reply signatures share one issuing scope.
+#[derive(Debug)]
+pub struct AuthenticatedRequestTypes {
+    site: u64,
+    metadata: [u8; 32],
+    signatures: Arc<crate::checked_cell::RequestTypeSignatures>,
+    interfaces: Arc<SelectedTypeInterfaces>,
+}
+
+impl AuthenticatedRequestTypes {
+    pub fn site(&self) -> u64 {
+        self.site
+    }
+
+    /// The typed site's complete metadata and its originally selected TYPE
+    /// dependencies must travel together in compile and inspection identities.
+    pub fn commitment(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"Tidepool.AuthenticatedRequestTypes.v1");
+        hash.update(self.metadata);
+        hash.update(self.interfaces.semantic_sha256());
+        hash.finalize().into()
     }
 
     pub fn signatures(&self) -> &Arc<crate::checked_cell::RequestTypeSignatures> {
         &self.signatures
+    }
+
+    pub fn interfaces(&self) -> &Arc<SelectedTypeInterfaces> {
+        &self.interfaces
+    }
+}
+
+impl PartialEq for AuthenticatedRequestTypes {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (self.site == other.site
+                && self.metadata == other.metadata
+                && self.signatures == other.signatures
+                && self
+                    .interfaces
+                    .same_authenticated_interfaces(&other.interfaces))
+    }
+}
+impl Eq for AuthenticatedRequestTypes {}
+
+/// Request-local types together with the helper recipe for this admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestAnnotations {
+    request: Arc<AuthenticatedRequestTypes>,
+    helper_recipe: RequestHelperRecipe,
+}
+
+impl RequestAnnotations {
+    pub fn new(
+        request: Arc<AuthenticatedRequestTypes>,
+        helper_recipe: RequestHelperRecipe,
+    ) -> Self {
+        Self {
+            request,
+            helper_recipe,
+        }
+    }
+
+    pub fn request(&self) -> &Arc<AuthenticatedRequestTypes> {
+        &self.request
+    }
+
+    pub fn signatures(&self) -> &Arc<crate::checked_cell::RequestTypeSignatures> {
+        self.request.signatures()
     }
 
     pub fn helper_recipe(&self) -> RequestHelperRecipe {
@@ -6191,53 +6386,34 @@ impl ExactCompileContext {
         &self.declarations
     }
 
-    pub fn request_types(&self) -> Option<&Arc<crate::checked_cell::RequestTypeSignatures>> {
-        self.request_annotations
-            .as_ref()
-            .map(RequestAnnotations::signatures)
+    /// Prepare this request against a lexical baseline. Metadata cannot be
+    /// replaced independently of the imported type graph.
+    pub fn for_request(
+        declarations: ExactDeclarationContext,
+        annotations: RequestAnnotations,
+    ) -> Result<Self, CompileError> {
+        let declarations = declarations.extend_type_interfaces(annotations.request.interfaces())?;
+        Ok(Self {
+            declarations: Arc::new(declarations),
+            request_annotations: Some(annotations),
+            protected_scaffold: Default::default(),
+        })
     }
 
     pub fn request_annotations(&self) -> Option<&RequestAnnotations> {
         self.request_annotations.as_ref()
     }
 
-    /// Replace signature authentication while preserving the chosen helper mode.
-    pub fn with_request_types(
+    pub(crate) fn with_checked_values(
         mut self,
-        signatures: Arc<crate::checked_cell::RequestTypeSignatures>,
-    ) -> Self {
-        self.request_annotations = Some(RequestAnnotations::new(
-            signatures,
-            self.request_helper_recipe(),
-        ));
-        self
-    }
-
-    pub fn with_request_helper_recipe(
-        mut self,
-        recipe: RequestHelperRecipe,
+        inputs: &crate::checked_cell::CheckedValueInputs,
     ) -> Result<Self, CompileError> {
-        match &mut self.request_annotations {
-            Some(annotations) => annotations.helper_recipe = recipe,
-            None if recipe == RequestHelperRecipe::None => {}
-            None => {
-                return Err(CompileError::ExtractFailed(
-                    "actor reply helpers require original request type signatures".into(),
-                ));
-            }
-        }
+        self.declarations = Arc::new(
+            (*self.declarations)
+                .clone()
+                .extend_retained_value_artifacts(&inputs.certified_artifacts())?,
+        );
         Ok(self)
-    }
-
-    pub fn request_helper_recipe(&self) -> RequestHelperRecipe {
-        self.request_annotations
-            .as_ref()
-            .map_or(RequestHelperRecipe::None, RequestAnnotations::helper_recipe)
-    }
-
-    pub(crate) fn with_declarations(mut self, declarations: Arc<ExactDeclarationContext>) -> Self {
-        self.declarations = declarations;
-        self
     }
 
     pub(crate) fn with_generated_planned_imports<'a>(
@@ -6323,8 +6499,8 @@ impl ExactCompileContext {
     fn authorization(&self, purpose: Option<Value>) -> Option<Value> {
         match &self.request_annotations {
             Some(annotations) => Some(encode_request_authorization(
-                &annotations.signatures,
-                annotations.helper_recipe,
+                annotations.signatures(),
+                annotations.helper_recipe(),
                 purpose,
             )),
             None => purpose,
@@ -40622,10 +40798,15 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .selected_native_groups()
             .is_empty());
         let mut private_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let private_request = ExactCompileContext::new(context.clone())
-            .with_generated_planned_imports(Some(&certificate), [source.as_str()])
+        let issued = context.compiler_metadata_snapshot().unwrap();
+        let private_request = ExactCompileContext::new(Arc::new(type_baseline))
+            .with_planned_scaffold_role(
+                issued.retained.artifacts[&original_id].clone(),
+                Arc::clone(&certificate),
+                Arc::from([source.clone()]),
+                &issued,
+            )
             .unwrap()
-            .with_declarations(Arc::new(type_baseline))
             .prepare_compilation_with_private_input(
                 &directory.path().join("private-planned"),
                 producer,

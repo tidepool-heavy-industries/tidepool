@@ -2132,35 +2132,16 @@ impl<'a> TurnCode<'a> {
         Option<tidepool_toolchain::declaration_join::ValidatedOriginalSource<'_>>,
         CompileError,
     > {
-        Ok(self
-            .original_source_observations()?
-            .map(|(source, _, _)| source))
-    }
-
-    pub(super) fn original_source_observations(
-        &self,
-    ) -> Result<
-        Option<(
-            tidepool_toolchain::declaration_join::ValidatedOriginalSource<'_>,
-            Option<&tidepool_toolchain::checked_cell::SelectedNativeSites>,
-            &[Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>],
-        )>,
-        CompileError,
-    > {
         let Some(certification) = self.certification() else {
             return Ok(None);
         };
-        let (source, sites, originals) = match certification.purpose() {
-            TurnPurpose::Execution { execution, .. } | TurnPurpose::HostPrototype(execution) => (
-                execution.original_source(self.prepared(), self.table(), self.sites())?,
-                Some(execution.selected_native_sites()),
-                execution.selected_source_originals(),
-            ),
-            TurnPurpose::ActivationPreview(proof) => (
-                proof.original_source(self.prepared(), self.table(), self.sites())?,
-                None,
-                &[][..],
-            ),
+        let source = match certification.purpose() {
+            TurnPurpose::Execution { execution, .. } | TurnPurpose::HostPrototype(execution) => {
+                execution.original_source(self.prepared(), self.table(), self.sites())?
+            }
+            TurnPurpose::ActivationPreview(proof) => {
+                proof.original_source(self.prepared(), self.table(), self.sites())?
+            }
             TurnPurpose::Ordinary => {
                 let Some(output) = certification.original_output() else {
                     return Ok(None);
@@ -2168,21 +2149,17 @@ impl<'a> TurnCode<'a> {
                 let Some(proof) = output.original_compile_input() else {
                     return Ok(None);
                 };
-                (
-                    proof.validated_original_source(
-                        self.prepared(),
-                        &output.certified_groups,
-                        output.pending_imports(),
-                        &output.package_interfaces,
-                        self.table(),
-                        self.sites(),
-                    )?,
-                    Some(proof.selected_native_sites()),
-                    &[][..],
-                )
+                proof.validated_original_source(
+                    self.prepared(),
+                    &output.certified_groups,
+                    output.pending_imports(),
+                    &output.package_interfaces,
+                    self.table(),
+                    self.sites(),
+                )?
             }
         };
-        Ok(Some((source, sites, originals)))
+        Ok(Some(source))
     }
 
     /// Borrow the same admitted pair without reconstructing its ownership.

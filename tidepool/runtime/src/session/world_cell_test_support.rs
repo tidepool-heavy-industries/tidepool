@@ -471,7 +471,6 @@ pub(in crate::session) fn observation_scaffold(
         modules,
         None,
         None,
-        Vec::new(),
     )
     .unwrap()
 }

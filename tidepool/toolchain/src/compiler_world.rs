@@ -1102,14 +1102,17 @@ pub struct WorldObservationScaffold {
     profile: WorldObservationProfile,
     fragment: Arc<str>,
     static_imports: Arc<[String]>,
-    request_types: Option<(
-        crate::declaration_join::RequestHelperRecipe,
-        Arc<crate::checked_cell::RequestTypeSignatures>,
-    )>,
-    input_type: Option<Arc<crate::checked_cell::ExactCheckedSignature>>,
-    type_interfaces: Arc<[Arc<crate::declaration_context::SelectedTypeInterfaces>]>,
+    request: Option<ObservedRequest>,
+    input: Option<Arc<crate::checked_cell::ExactHostBindingPrototype>>,
     declaration_projections: Arc<[crate::declaration_join::PublicationComposition]>,
     metadata_bytes: u64,
+}
+
+/// The original issuer and only the name owners used by the observation.
+#[derive(Clone, Debug)]
+struct ObservedRequest {
+    issuer: crate::declaration_join::RequestAnnotations,
+    interfaces: Arc<crate::declaration_context::SelectedTypeInterfaces>,
 }
 
 impl PartialEq for WorldObservationScaffold {
@@ -1117,8 +1120,13 @@ impl PartialEq for WorldObservationScaffold {
         self.profile == other.profile
             && self.fragment == other.fragment
             && self.static_imports == other.static_imports
-            && self.request_types == other.request_types
-            && self.input_type == other.input_type
+            && self.request.as_ref().map(|request| &request.issuer)
+                == other.request.as_ref().map(|request| &request.issuer)
+            && match (self.input_prototype(), other.input_prototype()) {
+                (Some(input), Some(other)) => Arc::ptr_eq(input, other),
+                (None, None) => true,
+                _ => false,
+            }
             && same_declaration_projections(
                 &self.declaration_projections,
                 &other.declaration_projections,
@@ -1143,12 +1151,8 @@ impl WorldObservationScaffold {
         profile: WorldObservationProfile,
         fragment: Arc<str>,
         static_imports: Vec<String>,
-        request_types: Option<(
-            crate::declaration_join::RequestHelperRecipe,
-            Arc<crate::checked_cell::RequestTypeSignatures>,
-        )>,
-        input_type: Option<Arc<crate::checked_cell::ExactCheckedSignature>>,
-        type_interfaces: Vec<Arc<crate::declaration_context::SelectedTypeInterfaces>>,
+        request: Option<crate::declaration_join::RequestAnnotations>,
+        input: Option<Arc<crate::checked_cell::ExactHostBindingPrototype>>,
     ) -> Result<Self, CompileError> {
         if fragment.is_empty() || fragment.contains('\0') {
             return Err(source_failure("invalid protected observation fragment"));
@@ -1170,13 +1174,22 @@ impl WorldObservationScaffold {
         if input_bytes > allowance {
             return Err(binding_capture_refusal(input_bytes, allowance));
         }
+        let request = request
+            .map(|issuer| -> Result<_, CompileError> {
+                let signatures = issuer.signatures().iter().collect::<Vec<_>>();
+                let interfaces = issuer.request().interfaces().select(&[], &signatures)?;
+                Ok(ObservedRequest {
+                    issuer,
+                    interfaces: Arc::new(interfaces),
+                })
+            })
+            .transpose()?;
         let mut scaffold = Self {
             profile,
             fragment,
             static_imports: static_imports.into(),
-            request_types,
-            input_type,
-            type_interfaces: type_interfaces.into(),
+            request,
+            input,
             declaration_projections: Arc::default(),
             metadata_bytes: 0,
         };
@@ -1235,8 +1248,19 @@ impl WorldObservationScaffold {
 
     /// Actual selected original TYPE owners, retained separately from wire data.
     /// The World primary issuer validates and incorporates their canonical roles.
-    pub fn type_interfaces(&self) -> &[Arc<crate::declaration_context::SelectedTypeInterfaces>] {
-        &self.type_interfaces
+    fn type_interfaces(
+        &self,
+    ) -> impl Iterator<Item = &Arc<crate::declaration_context::SelectedTypeInterfaces>> {
+        self.request
+            .iter()
+            .map(|request| &request.interfaces)
+            .chain(self.input.iter().map(|input| input.type_interfaces()))
+    }
+
+    pub(crate) fn input_prototype(
+        &self,
+    ) -> Option<&Arc<crate::checked_cell::ExactHostBindingPrototype>> {
+        self.input.as_ref()
     }
 
     fn value(
@@ -1261,23 +1285,21 @@ impl WorldObservationScaffold {
                     .map(world_text)
                     .collect(),
             ),
-            if self.request_types.is_none() && self.input_type.is_none() {
+            if self.request.is_none() && self.input.is_none() {
                 ciborium::value::Value::Null
             } else {
                 world_array(vec![
-                    self.request_types.as_ref().map_or(
-                        ciborium::value::Value::Null,
-                        |(recipe, signatures)| {
-                            world_array(vec![
-                                world_text(recipe.as_str()),
-                                signatures.authorization_value(),
-                            ])
-                        },
-                    ),
-                    self.input_type
+                    self.request
                         .as_ref()
-                        .map_or(ciborium::value::Value::Null, |signature| {
-                            crate::checked_cell::encode_signature(signature)
+                        .map_or(ciborium::value::Value::Null, |request| {
+                            world_array(vec![
+                                world_text(request.issuer.helper_recipe().as_str()),
+                                request.issuer.signatures().authorization_value(),
+                            ])
+                        }),
+                    self.input_prototype()
+                        .map_or(ciborium::value::Value::Null, |prototype| {
+                            crate::checked_cell::encode_signature(prototype.signature())
                         }),
                 ])
             },
@@ -1324,10 +1346,10 @@ impl CompilerWorldLexicalSurface {
     /// Original TYPE selections attached by the protected source issuer.
     pub(crate) fn observation_type_interfaces(
         &self,
-    ) -> &[Arc<crate::declaration_context::SelectedTypeInterfaces>] {
+    ) -> impl Iterator<Item = &Arc<crate::declaration_context::SelectedTypeInterfaces>> {
         self.observation
-            .as_ref()
-            .map_or(&[], |scaffold| scaffold.type_interfaces())
+            .iter()
+            .flat_map(|scaffold| scaffold.type_interfaces())
     }
 
     /// Complete Haskell import statements used to render compiler source.
@@ -2304,7 +2326,13 @@ impl CompilerWorld {
                 position: None,
             }));
         }
-        self.with_primary_and_lexical(lexical.observation_type_interfaces(), Some(&lexical))
+        self.with_primary_and_lexical(
+            &lexical
+                .observation_type_interfaces()
+                .cloned()
+                .collect::<Vec<_>>(),
+            Some(&lexical),
+        )
     }
 }
 
@@ -5240,7 +5268,6 @@ fn world_value_transport_fixture_rows(
             Vec::new(),
             None,
             None,
-            Vec::new(),
         )?)))?;
     let primary_only = current.with_primary_and_lexical(
         &[crate::declaration_context::SelectedTypeInterfaces::from_checked_value(&first)],
@@ -5447,7 +5474,13 @@ impl WorldInputResources {
         );
         let primary = Arc::new(context).capture_world_primary_inputs(producer)?;
         Ok(primary
-            .import_type_interfaces(self.lexical.observation_type_interfaces())?
+            .import_type_interfaces(
+                &self
+                    .lexical
+                    .observation_type_interfaces()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )?
             .primary)
     }
 
@@ -14780,7 +14813,6 @@ mod identity_tests {
                     imports.iter().map(|spec| (*spec).to_owned()).collect(),
                     None,
                     None,
-                    Vec::new(),
                 )
                 .unwrap(),
             )
@@ -14837,7 +14869,6 @@ mod identity_tests {
                 imports,
                 None,
                 None,
-                Vec::new(),
             )
             .is_err());
         }

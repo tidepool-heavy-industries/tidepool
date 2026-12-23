@@ -179,7 +179,7 @@ pub use planned_cell::{
     RuntimePlannedCellSlot,
 };
 pub use prepared::{
-    CancelHandle, CertifiedTargetOwnershipRefusal, MajorCollectionOutcome,
+    AuthenticatedSiteTypes, CancelHandle, CertifiedTargetOwnershipRefusal, MajorCollectionOutcome,
     MissingHistoricalNativeSource, PreparedEngine, PreparedFailureKind, PreparedFailureStage,
     PreparedRequestDeclaration, PreparedRuntimeError, PreparedSettlement, PreparedSourceEntry,
     RealmId, RequestCompileAnnotations, RuntimeCompileInputs, SiteTypeEvidence,

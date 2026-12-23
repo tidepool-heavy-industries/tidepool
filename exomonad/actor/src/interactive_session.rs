@@ -139,7 +139,7 @@ impl ActivationContract {
 
 #[derive(Debug, Clone)]
 pub struct InteractiveSessionRequest {
-    pub(crate) type_evidence: Arc<tidepool_runtime::session::SiteTypeEvidence>,
+    pub(crate) type_evidence: Arc<tidepool_runtime::session::AuthenticatedSiteTypes>,
     pub request: crate::RequestId,
     pub initial_user_message: Option<String>,
     pub input_type: String,

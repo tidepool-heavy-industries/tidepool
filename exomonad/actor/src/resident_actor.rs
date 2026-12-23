@@ -2413,7 +2413,7 @@ enum InitialActorConfiguration {
 struct OutstandingInteractive {
     response: crate::ResponseExpectation,
     request: crate::RequestId,
-    type_evidence: Arc<tidepool_runtime::session::SiteTypeEvidence>,
+    type_evidence: Arc<tidepool_runtime::session::AuthenticatedSiteTypes>,
     facades: Option<Arc<[tidepool_runtime::session::MaterializedFacade]>>,
     input_binding: tidepool_repr::SessionVarId,
     input_scope: tidepool_codegen::scope::ScopeId,
@@ -7378,7 +7378,7 @@ where
                 let current = self.outstanding_interactive.as_ref().map(|active| {
                     (
                         active.request,
-                        active.type_evidence.clone(),
+                        active.type_evidence.site_graph().clone(),
                         active.input_scope,
                         active.input_binding,
                     )

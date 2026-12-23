@@ -1283,39 +1283,6 @@ pub(crate) fn encode_inspection_authorization(owners: &BTreeSet<String>, baselin
     encode_inspection_authorization_for(CheckedPurpose::Inspection, owners, baseline)
 }
 
-fn compile_context_with_declarations(
-    context: Option<Arc<crate::declaration_context::ExactCompileContext>>,
-    declarations: Arc<crate::declaration_join::ExactDeclarationContext>,
-) -> crate::declaration_context::ExactCompileContext {
-    match context {
-        Some(context) => (*context).clone().with_declarations(declarations),
-        None => crate::declaration_context::ExactCompileContext::new(declarations),
-    }
-}
-
-fn checked_offer_context(
-    context: Option<Arc<crate::declaration_join::ExactDeclarationContext>>,
-) -> Result<Arc<crate::declaration_join::ExactDeclarationContext>, CompileError> {
-    match context {
-        Some(context) => Ok(context),
-        None => Ok(Arc::new(
-            crate::declaration_join::ExactDeclarationContext::empty(),
-        )),
-    }
-}
-
-fn checked_value_context(
-    context: Option<Arc<crate::declaration_join::ExactDeclarationContext>>,
-    inputs: &crate::checked_cell::CheckedValueInputs,
-) -> Result<Arc<crate::declaration_join::ExactDeclarationContext>, CompileError> {
-    let context = checked_offer_context(context)?;
-    Ok(Arc::new(
-        (*context)
-            .clone()
-            .extend_retained_value_artifacts(&inputs.certified_artifacts())?,
-    ))
-}
-
 fn empty_exact_context(context: &crate::declaration_join::ExactDeclarationContext) -> bool {
     context.recovery_products().is_empty()
         && context.joined_interfaces().is_empty()
@@ -1366,7 +1333,8 @@ impl ModuleCandidateOffer {
         sources: Arc<crate::compiler_world::CapturedCompilerSources>,
         lexical: crate::compiler_world::CompilerWorldLexicalSurface,
     ) -> Result<crate::compiler_world::CompilerWorldOpenInputs, CompileError> {
-        let primary = checked_offer_context(primary)?;
+        let primary = primary
+            .unwrap_or_else(|| Arc::new(crate::declaration_join::ExactDeclarationContext::empty()));
         let directory = Arc::new(compiler_scratch_directory()?);
         crate::compiler_world::CompilerWorldOpenInputs::from_primary_selection(
             primary, bindings, sources, lexical, directory,
@@ -1516,17 +1484,20 @@ impl ModuleCandidateOffer {
                 .as_ref()
                 .map(|context| context.declarations().compiler_input_projection()),
         );
-        let declarations = checked_value_context(
-            context
-                .as_ref()
-                .map(|context| context.declarations().clone()),
-            &inputs,
-        )?;
+        let context = context
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::declaration_context::ExactCompileContext::new(Arc::new(
+                    crate::declaration_join::ExactDeclarationContext::empty(),
+                ))
+            })
+            .with_checked_values(&inputs)?;
+        let declarations = context.declarations();
         crate::declaration_context::trace_native_input_roles(
             "inspection_after_value_extension",
             Some(declarations.compiler_input_projection()),
         );
-        let context = compile_context_with_declarations(context, declarations.clone());
         let authorization = checked_search_authorization(
             encode_inspection_authorization_for(
                 purpose.checked(),
@@ -1536,7 +1507,7 @@ impl ModuleCandidateOffer {
             include,
         )?;
         let selected =
-            immutable_candidates_in_context(&declarations, producer, include, scratch, owners)?;
+            immutable_candidates_in_context(declarations, producer, include, scratch, owners)?;
         let root = scratch.join("exact-scope");
         let exact = match purpose {
             InspectionPurpose::Query => {
@@ -1544,7 +1515,7 @@ impl ModuleCandidateOffer {
             }
             InspectionPurpose::Reload => {
                 let private =
-                    private_native_availability(&declarations, producer, selected.as_deref())?;
+                    private_native_availability(declarations, producer, selected.as_deref())?;
                 context.prepare_compilation_with_private_input(
                     &root,
                     producer,

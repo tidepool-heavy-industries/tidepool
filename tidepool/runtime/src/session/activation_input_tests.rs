@@ -313,6 +313,7 @@ use std::sync::Arc;
 use tidepool_codegen::scope::ScopeId;
 use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
 use tidepool_testing::effect_surface::TestEffectSurface;
+use tidepool_toolchain::declaration_join::{OriginalSiteTypes, RequestHelperRecipe};
 
 fn same_selected_input_contexts(
     left: &BTreeMap<u64, AuthenticatedInputContext>,
@@ -2734,7 +2735,7 @@ fn resident_parcel_preserves_original_authenticated_request_across_sessions() {
         "the original selected immutable interface view survives source retirement"
     );
     let realm = destination.parked_realm(&activation).unwrap();
-    let retained_context = &original.authenticated_inputs[&site].types;
+    let retained_context = original.authenticated_inputs[&site].types.interfaces();
     let certification = fixture.producer.certification.as_ref().unwrap();
     let output = certification.original_output().unwrap();
     let compiler_source = certification
@@ -2803,13 +2804,19 @@ fn resident_parcel_preserves_original_authenticated_request_across_sessions() {
         !compiler_context.artifact_view().descriptors().is_empty(),
         "the compiler proof retains its original home closure before type projection"
     );
+    let input_only = OriginalSiteTypes::Inputs(Arc::clone(retained_context));
+    assert!(!original.authenticated_inputs[&site]
+        .types
+        .same_authenticated_types(&input_only));
+    let package_only = OriginalSiteTypes::Inputs(Arc::new(package_types));
+    assert!(!input_only.same_authenticated_types(&package_only));
     let mut conflicting = (*original).clone();
     conflicting.authenticated_inputs.insert(
         site,
-        AuthenticatedInputContext::capture(
-            Arc::new(package_types),
-            original.authenticated_inputs[&site].execution.clone(),
-        ),
+        AuthenticatedInputContext {
+            types: package_only,
+            execution: original.authenticated_inputs[&site].execution.clone(),
+        },
     );
     assert!(
         matches!(
@@ -2827,46 +2834,38 @@ fn resident_parcel_preserves_original_authenticated_request_across_sessions() {
         .capture_activation_input(&activation, realm, site)
         .unwrap();
     let observations = destination.request_site_type_evidence(site).unwrap();
-    assert!(observations.original_request_type_interfaces().is_none());
-    assert!(input
-        .type_evidence()
-        .original_request_type_interfaces()
-        .is_some());
     assert_ne!(
         observations.commitment(),
         input.type_evidence().commitment(),
         "request authority commitment includes original compiler authentication"
     );
-    let repeated_evidence = observations
-        .clone()
-        .authenticate_request_types(
-            original.sites[&site]
-                .request_type_signatures
-                .clone()
-                .unwrap(),
-            retained_context,
-        )
+    let authenticated = parked.authenticated_inputs[&site]
+        .types
+        .request_for(&original.sites[&site])
         .unwrap();
-    assert_ne!(observations.commitment(), repeated_evidence.commitment(),
-        "reauthenticating a clone replaces its initialized commitment without changing the original");
-    assert!(repeated_evidence
-        .original_request_type_interfaces()
+    let repeated_evidence = destination
+        .state
+        .prepared()
         .unwrap()
-        .same_authenticated_interfaces(
-            input
-                .type_evidence()
-                .original_request_type_interfaces()
-                .unwrap()
-        ));
+        .authenticated_request_types(authenticated)
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        repeated_evidence.request_types(),
+        input.type_evidence().request_types()
+    ));
     assert_eq!(
-        repeated_evidence.request_type_signatures(),
-        input.type_evidence().request_type_signatures()
+        observations.commitment(),
+        repeated_evidence.site_graph().commitment()
     );
     assert_eq!(
         repeated_evidence.commitment(),
         input.type_evidence().commitment()
     );
-    let request_context = input.type_evidence().compile_context(None).unwrap();
+    let request_context = input
+        .type_evidence()
+        .annotations(RequestHelperRecipe::None)
+        .compile_context(None)
+        .unwrap();
     assert_eq!(
         request_context.declarations().toolchain_identity_sha256(),
         producer
@@ -2880,6 +2879,7 @@ fn resident_parcel_preserves_original_authenticated_request_across_sessions() {
         .same_authenticated_interfaces(retained_context));
     let compile_context = input
         .type_evidence()
+        .annotations(RequestHelperRecipe::None)
         .compile_context(Some(&compiler_context))
         .unwrap();
     assert_eq!(
@@ -3049,9 +3049,12 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
     );
     for (site, left, right) in &overlap {
         assert!(original.sites[site].same_metadata(&receiver_original.sites[site]));
-        assert_eq!(left.type_identity, right.type_identity);
+        assert_eq!(
+            left.types.interfaces().semantic_sha256(),
+            right.types.interfaces().semantic_sha256()
+        );
         assert!(
-            left.types.same_authenticated_interfaces(&right.types),
+            left.types.same_authenticated_types(&right.types),
             "composition requires identical authenticated TYPE acquisitions"
         );
         assert!(
@@ -3449,7 +3452,7 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
             let independent = recomputed
                 .authenticated_inputs
                 .values()
-                .find(|other| other.type_identity == input.type_identity)
+                .find(|other| other.types.same_authenticated_types(&input.types))
                 .unwrap()
                 .execution
                 .require_unique(0)
@@ -4605,11 +4608,14 @@ fn original_input_type_consumers_select_canonical_roles_over_native_custody() {
     let plan = plan.expect("actual program provenance selects its issuer's canonical type roles");
     let prototype =
         prototype.expect("actual host prototype selects its issuer's canonical type roles");
-    let request_types = &plan
-        .authenticated_inputs
+    let request_types = plan
+        .inputs
+        .as_ref()
+        .unwrap()
+        .site_types()
         .get(&site.site)
         .expect("actual selected request site authenticated")
-        .0;
+        .interfaces();
     assert!(prototype.type_interfaces().same_authenticated_interfaces(
         &context
             .select_original_type_interfaces(&[&witness], &[])
@@ -4632,10 +4638,14 @@ fn original_input_type_consumers_select_canonical_roles_over_native_custody() {
         .unwrap();
     assert!(input
         .type_evidence()
-        .original_request_type_interfaces()
-        .unwrap()
+        .request_types()
+        .interfaces()
         .same_authenticated_interfaces(request_types));
-    let request = input.type_evidence().compile_context(None).unwrap();
+    let request = input
+        .type_evidence()
+        .annotations(RequestHelperRecipe::None)
+        .compile_context(None)
+        .unwrap();
     let declarations = request.declarations();
     assert_interface_only_roles_without_native_selection(declarations);
     assert!(declarations.lexical_graph().is_empty());
@@ -4734,7 +4744,10 @@ fn native_input_generation_retains_original_type_owner_after_source_readers_drop
     drop(producer);
     std::fs::remove_dir_all(root.path().join("home")).unwrap();
     std::fs::remove_dir_all(original_home).unwrap();
-    let retained = evidence.compile_context(None).unwrap();
+    let retained = evidence
+        .annotations(RequestHelperRecipe::None)
+        .compile_context(None)
+        .unwrap();
     let retained_descriptors = retained.declarations().artifact_view().descriptors();
     eprintln!(
         "ACTIVATION_TYPE_CUSTODY {}",
@@ -5176,7 +5189,7 @@ fn activation_preview_executes_original_ordinary_home_custom_display_after_reade
         "a renderer cannot substitute its original display execution for an input type source"
     );
     let plan = CompiledProvenancePlan::build(&code).unwrap();
-    assert!(plan.authenticated_inputs.is_empty());
+    assert!(plan.inputs.is_none());
     let other_target = tidepool_repr::execution_schema::testing::prepare(
         tidepool_repr::execution_schema::testing::wire_program(),
     )
@@ -5434,11 +5447,15 @@ fn activation_preview_package_only_input_preserves_original_producer_and_renders
     let (_, hole) = fixture.deliver(&mut resident, reservation, 1);
     let site = parked_site(&mut resident, &hole);
     let original = resident.parked_program_provenance(&hole).unwrap();
-    let joint_types = &original.authenticated_inputs[&site].types;
+    let joint_types = original.authenticated_inputs[&site].types.interfaces();
     let input = resident
         .capture_activation_input(&hole, RealmId::ROOT, site)
         .unwrap();
-    let request = input.type_evidence().compile_context(None).unwrap();
+    let request = input
+        .type_evidence()
+        .annotations(RequestHelperRecipe::None)
+        .compile_context(None)
+        .unwrap();
     let joint_descriptors = request.declarations().artifact_view().descriptors();
     assert!(
         !joint_descriptors.is_empty(),
@@ -9001,7 +9018,7 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
             let held = &composed.authenticated_inputs[&site];
             assert!(held
                 .types
-                .same_authenticated_interfaces(&genuine.authenticated_inputs[&site].types));
+                .same_authenticated_types(&genuine.authenticated_inputs[&site].types));
             assert_eq!(
                 held.execution.contexts().count(),
                 genuine.authenticated_inputs[&site]
@@ -9262,11 +9279,36 @@ fn request_input_layout_captures_original_nominal_input_and_optional_progress() 
             baseline,
             "incomplete final response evidence cannot capture a value"
         );
+        let mut crossed = (*genuine).clone();
+        let metadata = crossed.sites.get_mut(&site).unwrap();
+        assert_ne!(layout.input(), layout.response());
+        metadata.input_type_witnesses[layout.response_index()] = Some(layout.input().clone());
+        metadata
+            .request_input_layout()
+            .expect("well-formed but different metadata");
+        resident.parked[row].provenance = Arc::new(crossed);
+        assert!(
+            matches!(resident.capture_activation_input(&activation, RealmId::ROOT, site),
+            Err(ResidentError::UnauthenticatedActivationInputWitness { site: rejected }) if rejected == site),
+            "an unrelated complete response witness cannot borrow the original request proof"
+        );
+        assert_eq!(resident.outstanding_custody(), baseline);
         resident.parked[row].provenance = genuine;
 
         let input = resident
             .capture_activation_input(&activation, RealmId::ROOT, site)
             .unwrap();
+        let evidence = input.type_evidence();
+        assert_eq!(
+            evidence.request_types().signatures().as_ref(),
+            layout.signatures()
+        );
+        for recipe in [RequestHelperRecipe::None, RequestHelperRecipe::ActorReply] {
+            let context = evidence.annotations(recipe).compile_context(None).unwrap();
+            let actual = context.request_annotations().unwrap();
+            assert_eq!(actual.helper_recipe(), recipe);
+            assert!(Arc::ptr_eq(actual.request(), evidence.request_types()));
+        }
         assert_eq!(input.input_type_witness.as_ref(), layout.input());
         assert_eq!(input.progress_type_witness.is_some(), progress);
         if let Some(witness) = &input.progress_type_witness {
@@ -10604,10 +10646,9 @@ fn historical_response_poll_retains_authenticated_result_type() {
         let code = compiled.code();
         let prepared_selected = code.prepared().sites().iter().any(|row| row.site == site);
         let issued_selected = code
-            .original_source_observations()
-            .unwrap()
-            .and_then(|(_, selected, _)| selected)
-            .is_some_and(|selected| selected.ids().any(|id| id == site));
+            .certification()
+            .and_then(|certification| certification.checked_execution())
+            .is_some_and(|execution| execution.selected_native_sites().ids().any(|id| id == site));
         let metadata = compiled.asks.iter().find(|row| row.site == site);
         let plan = CompiledProvenancePlan::build(&code).unwrap();
         let parked = resident.parked_program_provenance(&hole).unwrap();
@@ -10621,7 +10662,7 @@ fn historical_response_poll_retains_authenticated_result_type() {
                 "input_count": metadata.map(|row| row.inputs.len()),
                 "witness_count": metadata.map(|row| row.input_type_witnesses.len()),
                 "some_witness": metadata.map(|row| row.input_type_witnesses.iter().any(Option::is_some)),
-                "plan_authenticated": plan.authenticated_inputs.contains_key(&site),
+                "plan_authenticated": plan.inputs.as_ref().is_some_and(|inputs| inputs.site_types().contains_key(&site)),
                 "parked_authenticated": parked.authenticated_inputs.contains_key(&site),
             })
         );

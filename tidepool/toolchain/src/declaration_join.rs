@@ -20,11 +20,12 @@ pub(crate) use planned::certify_same_offer_planned_declaration;
 pub(crate) use planned::certify_world_stage_planned_declaration;
 
 pub use crate::declaration_context::{
-    CompletedOriginalExecution, ExactCompileContext, ExactDeclarationContext, ExactSourceWitness,
-    IncompleteOriginalExecution, MaterializedExactDeclarationContext, OriginalExecutionEvidence,
-    OriginalExecutionSource, RecoveredArtifactAcquisition, RecoveredArtifactInventory,
-    RecoveryInventoryError, RecoveryPayloadReference, RequestAnnotations, RequestHelperRecipe,
-    SelectedTypeInterfaces, ValidatedOriginalSource,
+    AuthenticatedRequestTypes, CompletedOriginalExecution, ExactCompileContext,
+    ExactDeclarationContext, ExactSourceWitness, IncompleteOriginalExecution,
+    MaterializedExactDeclarationContext, OriginalExecutionEvidence, OriginalExecutionSource,
+    OriginalProgramInputs, OriginalSiteTypes, RecoveredArtifactAcquisition,
+    RecoveredArtifactInventory, RecoveryInventoryError, RecoveryPayloadReference,
+    RequestAnnotations, RequestHelperRecipe, SelectedTypeInterfaces, ValidatedOriginalSource,
 };
 
 mod recovery;
@@ -3382,7 +3383,6 @@ mod authored_tests {
                 vec![facade_module.into()],
                 None,
                 None,
-                Vec::new(),
             )
             .unwrap()
             .with_declaration_projections(vec![publication])

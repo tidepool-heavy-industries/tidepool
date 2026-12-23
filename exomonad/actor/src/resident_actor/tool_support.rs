@@ -47,7 +47,7 @@ impl<H, O> ResidentEnvironment<H, O> {
         &self,
         response: crate::ResponseExpectation,
         request: crate::RequestId,
-        evidence: std::sync::Arc<tidepool_runtime::session::SiteTypeEvidence>,
+        evidence: std::sync::Arc<tidepool_runtime::session::AuthenticatedSiteTypes>,
     ) -> crate::ResidentActorWorkbench<H, O> {
         self.runner
             .workbench(response, request, evidence)
