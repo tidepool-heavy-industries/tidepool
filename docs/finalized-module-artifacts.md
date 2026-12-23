@@ -57,18 +57,20 @@ admitted exact canonical original with its original certificate and captured
 Core; it cannot issue a current source row or source execution recipe. `null` expressly has no source-free recovery input;
 later native demand refuses instead of compiling from source.
 
-Retained native versions use the `retained-core-home-v1` domain and the finite
-reachable graph of actual retained groups. Each node binds the original canonical
-certificate, singleton native product and package sidecar digests. Local promoted
-edges name nodes and original ordinals; external native edges bind complete
-resolved owners, while retained and package edges bind their generations and
-exact selected interface seals. Both producers bind a captured package interface
-under its issuing stage as `package-interfaces/<seal>.hi`. The absolute receipt
-path still authenticates the physical capture. Independent package selections
-keep their full path. Existing stored versions remain distinct and reopen with
-their original certificates. Sorted node traversal handles cycles and excludes
-unrelated request context. Haskell and Rust derive this identity independently
-from existing validated witnesses; it creates no additional authority store.
+The SHA-256 of the canonical finalized certificate identifies the original
+across native demands. A native delivery can carry a different set of groups
+from that same original. Each newly delivered group keeps a local coordinate
+in the worker receipt until Rust admits the actual delivery. Borrowed groups
+retain their issued physical version, interface seal and native seal.
+
+Rust computes a retained delivery's physical version as SHA-256 over the ASCII
+domain `Tidepool retained HOME delivery v2`, a zero byte, the 32-byte canonical
+certificate SHA and the 32-byte singleton native product SHA, in that order.
+The selection graph owns the resolved dependencies, including cycles. Equal
+physical versions can therefore occur with different dependencies. Reusing an
+existing issuance requires matching all group bodies, ordered import owners,
+typed sites and package witnesses against the current observations. Retained
+outputs cannot acquire a source execution recipe through that reuse.
 
 Paths name distinct captured files beneath the worker output directory. No
 absolute, parent, current-directory, symlink or aliased payload path is admitted.

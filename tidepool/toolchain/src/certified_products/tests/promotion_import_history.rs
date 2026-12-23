@@ -327,7 +327,32 @@ fn retained_core_promotion_rekeys_nonempty_source_import_history() {
                 product.module_interface(),
                 original[index].module_interface()
             );
-            assert_eq!(product.product_bytes(), original[index].product_bytes());
+            let complete = original[index].original_native();
+            let selected = product.original_native();
+            assert_eq!(complete.coverage, ModuleProductCoverage::Complete);
+            assert_eq!(selected.coverage, ModuleProductCoverage::Selected);
+            // Only the two NOINLINE 'second' definitions are demanded. Look up
+            // each in the ordinary producer independently of the retained ordinal.
+            let demanded = complete
+                .groups
+                .iter()
+                .filter(|group| {
+                    group.group().binders().iter().any(|binder| {
+                        binder.module == product.owner().module && binder.occurrence == "second"
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(demanded.len(), 1);
+            assert!(complete.groups.len() > demanded.len());
+            assert_eq!(selected.groups.len(), demanded.len());
+            let actual = selected.groups[0].as_ref();
+            let expected = demanded[0].as_ref();
+            assert_eq!(
+                actual.group().original_ordinal(),
+                expected.group().original_ordinal()
+            );
+            assert_eq!(actual.group(), expected.group());
+            assert_eq!(actual.site_metadata, expected.site_metadata);
             assert_ne!(
                 product.owner().module_version,
                 original[index].owner().module_version
@@ -700,24 +725,69 @@ fn assert_actual_selected_native_refusal(
         )
         .unwrap();
     let issues = HOME_CERTIFICATION_ISSUES.with(std::cell::Cell::get);
-    let error = certify_products(
-        None,
-        &packet,
-        &raw,
-        &crate::artifacts::SourceEvidenceAdmission::from_exact(source),
-        exact.receipt_directory(),
-        &fixture.producer_bytes,
-        &fixture.includes,
-        None,
-    )
-    .err()
-    .expect("retained Core cannot replace a selected native owner");
+    let source = crate::artifacts::SourceEvidenceAdmission::from_exact(source);
+    let refusal = |packet: &CertifiedReceipt, products: &ParsedModuleProducts| {
+        certify_products(
+            None,
+            packet,
+            products,
+            &source,
+            exact.receipt_directory(),
+            &fixture.producer_bytes,
+            &fixture.includes,
+            None,
+        )
+        .err()
+        .expect("retained Core cannot replace a selected native owner")
+    };
+    // A partial World delivery cannot enter an ordinary request. Exercise that
+    // boundary independently of the owner's protection against replacement.
+    let error = refusal(&packet, &raw);
+    assert!(
+        matches!(
+            error,
+            CertificationError::Mismatch("selected World support stage")
+        ),
+        "unexpected refusal for a World fragment in an ordinary request: {error:?}"
+    );
     let crate::artifact_inventory::ArtifactPayload::Original(helper) = &fixture.helper.payload
     else {
         unreachable!()
     };
+    // Supply the full authenticated helper so the second refusal is reached
+    // through the ordinary carrier grammar with every ordinal present.
+    let row = &mut packet.modules[0];
+    let complete = ParsedModuleProducts::decode_with_operation(
+        helper.product_bytes(),
+        &receipt_bytes(&value_array([
+            value_text("TPPKGBUNDLES"),
+            Value::Integer(1.into()),
+            value_array([value_array([
+                value_text(&row.unit),
+                value_text(&row.module),
+                Value::Bytes(helper.package_imports_bytes().to_vec()),
+            ])]),
+        ])),
+        Arc::clone(raw.operation()),
+    )
+    .unwrap();
+    let original = decode_home_witness(helper.certification_bytes()).unwrap();
+    row.product_sha256 = complete.inventory.digest();
+    row.groups = original
+        .groups
+        .into_iter()
+        .map(|(original_ordinal, _, globals)| AcceptedGroup {
+            original_ordinal,
+            globals,
+            site_metadata: original.site_metadata.get(&original_ordinal).cloned(),
+        })
+        .collect();
+    packet.source_recipe =
+        WorkerExecutionSource::ExactUnavailable(SourceRecipeUnavailable::NoFreshOriginals);
+    let error = refusal(&packet, &complete);
     assert!(
-        matches!(error, CertificationError::RetainedCoreReplacesNativeOwner { owner } if owner == *helper.owner())
+        matches!(&error, CertificationError::RetainedCoreReplacesNativeOwner { owner } if owner == helper.owner()),
+        "unexpected refusal for a complete selected helper: {error:?}"
     );
     assert_eq!(HOME_CERTIFICATION_ISSUES.with(std::cell::Cell::get), issues);
     assert_eq!(

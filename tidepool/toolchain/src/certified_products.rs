@@ -2833,6 +2833,7 @@ impl OriginalNativeWitness {
             .map(|position| self.groups[*position].as_ref())
     }
 
+    #[cfg(test)]
     fn validate_promoted_groups(
         &self,
         current: &[(&ProjectedGroup, Vec<PendingImportOwner>)],
@@ -2844,31 +2845,9 @@ impl OriginalNativeWitness {
         )
     }
 
-    fn validate_promoted_nominal_groups(
-        &self,
-        current: &[(&ProjectedGroup, Vec<ReceiptImportOwner>)],
-    ) -> CertResult<()> {
-        self.validate_group_metadata(
-            current
-                .iter()
-                .map(|(group, imports)| (*group, imports.as_slice())),
-            |original, imports| Ok(original.imports() == imports),
-        )
-    }
-
     fn validate_groups<'a>(
         &self,
         current: impl ExactSizeIterator<Item = (&'a ProjectedGroup, &'a [PendingImportOwner])>,
-    ) -> CertResult<()> {
-        self.validate_group_metadata(current, |original, imports| {
-            Ok(original.source_imports(self)?.as_slice() == imports)
-        })
-    }
-
-    fn validate_group_metadata<'a, I: 'a>(
-        &self,
-        current: impl ExactSizeIterator<Item = (&'a ProjectedGroup, &'a [I])>,
-        imports_match: impl Fn(&AuthenticatedOriginalGroup, &[I]) -> CertResult<bool>,
     ) -> CertResult<()> {
         if current.len() != self.groups.len() {
             return Err(original_group_conflict(
@@ -2905,7 +2884,7 @@ impl OriginalNativeWitness {
                     },
                 ));
             }
-            if !imports_match(original, imports)? {
+            if original.source_imports(self)?.as_slice() != imports {
                 return Err(original_group_conflict(
                     &self.owner,
                     OriginalGroupFailure::PromotionImports {
@@ -3160,7 +3139,6 @@ pub enum EvidenceReadFailure {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceBinderPhase {
-    NativePromotion,
     SelectedGroups,
     InheritedNativeWitness,
     InheritedInventory,
@@ -3179,29 +3157,11 @@ pub struct SourceBinderConflict {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OriginalGroupFailure {
-    PromotionCensus {
-        current: usize,
-        original: usize,
-    },
-    PromotionDuplicateOrdinal {
-        ordinal: u32,
-    },
-    PromotionMissingOrdinal {
-        ordinal: u32,
-    },
-    PromotionBody {
-        ordinal: u32,
-    },
-    PromotionImports {
-        ordinal: u32,
-    },
-    SelectionOverlap {
-        ordinal: u32,
-        current_origin: ProductOrigin,
-        inherited_origin: ProductOrigin,
-        body_matches: bool,
-        imports_match: bool,
-    },
+    PromotionCensus { current: usize, original: usize },
+    PromotionDuplicateOrdinal { ordinal: u32 },
+    PromotionMissingOrdinal { ordinal: u32 },
+    PromotionBody { ordinal: u32 },
+    PromotionImports { ordinal: u32 },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -8670,24 +8630,6 @@ impl CertifiedSourceSelection {
         );
         Ok(())
     }
-
-    fn promote(&mut self, versions: &BTreeMap<(String, String), ModuleVersion>) -> CertResult<()> {
-        for (key, selected) in Arc::make_mut(&mut self.modules) {
-            let ReceiptSourceSelection::Native {
-                native: selected, ..
-            } = selected
-            else {
-                continue;
-            };
-            if matches!(selected.version(), ReceiptSourceVersion::RetainedCore) {
-                selected.owner.module_version = versions
-                    .get(key)
-                    .ok_or(CertificationError::Mismatch("retained derived identity"))?
-                    .clone();
-            }
-        }
-        Ok(())
-    }
 }
 
 fn current_module_interface<'a>(
@@ -8716,10 +8658,6 @@ fn current_module_interface<'a>(
         "native canonical module carrier",
     ))
 }
-
-/// Exact originals whose complete current promotion has been compared with custody.
-#[derive(Default)]
-struct ValidatedPromotionSharing(BTreeSet<CachedHomeOwner>);
 
 #[derive(Default)]
 struct SourceGroupMap {
@@ -9029,47 +8967,6 @@ impl SourceGroupMap {
                 .original
                 .as_ref()
                 .is_some_and(|original| original.sources.contains_module(unit, module))
-    }
-
-    fn promote(
-        &mut self,
-        versions: &BTreeMap<CachedHomeOwner, ModuleVersion>,
-        sharing: &ValidatedPromotionSharing,
-    ) -> CertResult<()> {
-        // Unchanged selected rows may also exist in immutable availability.
-        // They keep their overlay provenance and need no new uniqueness check.
-        let changed = self
-            .groups
-            .keys()
-            .filter(|(owner, _, _)| {
-                versions
-                    .get(owner)
-                    .is_some_and(|version| version != &owner.module_version)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        // Remove every changing key before inserting destinations, so a move
-        // into another changing key is independent of source-key order.
-        let staged = changed
-            .into_iter()
-            .map(|key| {
-                let value = self.groups.remove(&key).expect("changing source group");
-                (key, value)
-            })
-            .collect::<Vec<_>>();
-        for ((mut key_owner, ordinal, binder), (mut owner, origin)) in staged {
-            if let Some(version) = versions.get(&key_owner) {
-                owner.module_version = version.clone();
-                key_owner.module_version = version.clone();
-            }
-            let key = (key_owner, ordinal, binder);
-            if self.get(&key).is_some() && sharing.0.contains(&key.0) {
-                // Two validated provenance paths name one exact original membership.
-                continue;
-            }
-            self.insert_unique(key, (owner, origin), SourceBinderPhase::NativePromotion)?;
-        }
-        Ok(())
     }
 }
 
@@ -10260,77 +10157,6 @@ fn validate_original_group_receipts(
         }
     }
     original.admitted(witness)
-}
-
-/// Merge equal current and prior selected groups using their original arenas.
-/// Proved promotions retain the current event; cached reoffers retain the prior
-/// selected event. Full-original equality is issued once at the owner boundary.
-fn append_original_selection(
-    groups: &mut Vec<PendingCertifiedGroup>,
-    inherited: &[PendingCertifiedGroup],
-    operation: &InventoryOperation,
-    sharing: &ValidatedPromotionSharing,
-) -> CertResult<()> {
-    for group in groups.iter().chain(inherited) {
-        operation.charge(
-            2 * (group.owner.unit.len() + group.owner.module.len())
-                + 2 * std::mem::size_of::<(CachedHomeOwner, u32)>(),
-        )?;
-    }
-    let mut positions = BTreeMap::new();
-    for (index, group) in groups.iter().enumerate() {
-        if positions
-            .insert((group.owner.clone(), group.group.original_ordinal()), index)
-            .is_some()
-        {
-            return Err(CertificationError::Mismatch(
-                "duplicate current original ordinal",
-            ));
-        }
-    }
-    let mut seen = BTreeSet::new();
-    for group in inherited {
-        let key = (group.owner.clone(), group.group.original_ordinal());
-        if !seen.insert(key.clone()) {
-            return Err(CertificationError::Mismatch(
-                "duplicate selected original ordinal",
-            ));
-        }
-        if let Some(index) = positions.get(&key) {
-            let current = &groups[*index];
-            let shared = sharing.0.contains(&current.owner);
-            if (current.origin != ProductOrigin::Cached && !shared)
-                || current.group != group.group
-                || current.imports != group.imports
-                || current.site_metadata != group.site_metadata
-            {
-                return Err(original_group_conflict(
-                    &current.owner,
-                    OriginalGroupFailure::SelectionOverlap {
-                        ordinal: current.group.original_ordinal(),
-                        current_origin: current.origin,
-                        inherited_origin: group.origin,
-                        body_matches: current.group == group.group,
-                        imports_match: current.imports == group.imports,
-                    },
-                ));
-            }
-            groups[*index] = if shared {
-                // Compiler input roles and selected execution groups are separate.
-                // The same proved original may be re-emitted and already selected;
-                // retain the current event while sharing immutable original arenas.
-                PendingCertifiedGroup {
-                    origin: current.origin,
-                    ..group.clone()
-                }
-            } else {
-                group.clone()
-            };
-        } else {
-            groups.push(group.clone());
-        }
-    }
-    Ok(())
 }
 
 /// Resolve a source receipt from the authenticated owner declaration. Cold
@@ -15032,8 +14858,7 @@ struct OriginalIssuanceWork {
     encoded_certificate_bytes: u64,
 }
 
-// Preserve the receipt join through promotion. A module owns its group rows
-// and the one mutable version being derived for all of them.
+// Each delivery and its receipt stay paired through admission and selection.
 struct MatchedModule<'a> {
     coverage: ModuleProductCoverage,
     owner: CachedHomeOwner,
@@ -15707,9 +15532,7 @@ fn certify_products_with_support(
                     selected_root.as_ref(),
                 )?;
                 let source_sha = canonical.source_sha256();
-                // Local source edges are validated before assigning stable
-                // promotion versions. This placeholder never leaves staging.
-                let version = ModuleVersion([0; 32]);
+                let version = retained_core::delivery_version(canonical, framed.framing_sha256());
                 fresh_modules.insert(key.clone());
                 (
                     product,
@@ -16020,7 +15843,7 @@ fn certify_products_with_support(
             for binder in group.binders() {
                 let key = (owner.clone(), group.original_ordinal(), binder.clone());
                 if let Some((_, existing_origin)) = source_groups.get(&key) {
-                    if *origin != ProductOrigin::Cached {
+                    if *origin == ProductOrigin::Fresh {
                         return Err(duplicate_source_binder(
                             SourceBinderPhase::CurrentReceipt,
                             &key,
@@ -16028,148 +15851,14 @@ fn certify_products_with_support(
                             *origin,
                         ));
                     }
-                    // The complete body and imports are checked against the original
-                    // below, after every current source owner has entered the map.
+                    // Membership is physical. The exact issuing certificate is
+                    // matched only after authenticating the ordered imports.
                 } else {
                     source_groups.insert(key, (owner.clone(), *origin));
                 }
             }
         }
     }
-    let mut promoted = BTreeMap::new();
-    for module in &module_bytes {
-        let owner = &module.owner;
-        if module.receipt.origin != ProductOrigin::RetainedCore {
-            continue;
-        }
-        let canonical = inherited_module_interfaces
-            .iter()
-            .find(|interface| interface.unit() == owner.unit && interface.module() == owner.module)
-            .ok_or(CertificationError::Mismatch("retained canonical identity"))?;
-        let mut groups = BTreeMap::new();
-        for MatchedGroup { group, imports, .. } in &module.groups {
-            let imports = imports
-                .iter()
-                .cloned()
-                .map(|import| {
-                    retained_core::NominalImportOwner::authenticate(
-                        import,
-                        &source_groups,
-                        &source_selection,
-                        &receipt.packages,
-                        validation,
-                    )
-                })
-                .collect::<CertResult<Vec<_>>>()?;
-            groups.insert(group.original_ordinal(), imports);
-        }
-        promoted.insert(
-            (owner.unit.clone(), owner.module.clone()),
-            retained_core::PromotedModule {
-                canonical_sha256: canonical.certificate_sha256(),
-                product_sha256: owner.product_sha256,
-                package_sha256: canonical.package_imports_sha256(),
-                groups,
-            },
-        );
-    }
-    let promotion_versions = retained_core::module_versions_in_output(
-        &promoted,
-        &receipt.packages,
-        captured_payload_root,
-    )?;
-    let mut promotion_owners = BTreeMap::new();
-    for module in &mut module_bytes {
-        if module.receipt.origin == ProductOrigin::RetainedCore {
-            let owner = &mut module.owner;
-            let version = promotion_versions
-                .get(&(owner.unit.clone(), owner.module.clone()))
-                .ok_or(CertificationError::Mismatch("retained derived identity"))?;
-            promotion_owners.insert(owner.clone(), version.clone());
-            owner.module_version = version.clone();
-        }
-    }
-    // A stable derived owner can already be present in full custody even when
-    // only its canonical/Core carrier was offered to this compiler request.
-    // Prove complete equality before merging those two membership paths.
-    let mut sharing = ValidatedPromotionSharing::default();
-    for MatchedModule {
-        owner,
-        receipt: accepted,
-        interface,
-        product_bytes,
-        package_bytes,
-        groups,
-        ..
-    } in &module_bytes
-    {
-        let source_sha = &accepted.source_sha256;
-        if accepted.origin != ProductOrigin::RetainedCore {
-            continue;
-        }
-        let Some(original) = available_originals
-            .iter()
-            .find(|product| product.owner() == owner)
-        else {
-            continue;
-        };
-        let canonical = inherited_module_interfaces
-            .iter()
-            .find(|interface| interface.unit() == owner.unit && interface.module() == owner.module)
-            .ok_or(CertificationError::Mismatch("retained canonical identity"))?;
-        if original.interface_bytes() != *interface
-            || original.product_bytes() != *product_bytes
-            || original.package_imports_bytes() != *package_bytes
-            // Sharing compares immutable identity, not current SOURCE admission.
-            || original.module_interface().source_sha256() != *source_sha
-            || original.module_interface().certificate_bytes() != canonical.certificate_bytes()
-        {
-            return Err(CertificationError::Mismatch("shared original native bytes"));
-        }
-        let native = original.original_native();
-        let resolved = &promoted[&(owner.unit.clone(), owner.module.clone())].groups;
-        let current = groups
-            .iter()
-            .map(|MatchedGroup { group, witness, .. }| {
-                if native
-                    .group(group.original_ordinal())
-                    .and_then(|row| row.site_metadata.as_ref())
-                    != witness.site_metadata.as_ref()
-                {
-                    return Err(CertificationError::Mismatch(
-                        "promoted original typed-site metadata",
-                    ));
-                }
-                let imports = resolved[&group.original_ordinal()]
-                    .iter()
-                    .map(|import| match import {
-                        retained_core::NominalImportOwner::Source {
-                            owner,
-                            original_ordinal,
-                            binder,
-                        } => ReceiptImportOwner::Source {
-                            unit: owner.unit.clone(),
-                            module: owner.module.clone(),
-                            module_version: Some(
-                                promotion_owners
-                                    .get(owner)
-                                    .unwrap_or(&owner.module_version)
-                                    .clone(),
-                            ),
-                            original_ordinal: *original_ordinal,
-                            binder: binder.clone(),
-                        },
-                        _ => import.receipt(),
-                    })
-                    .collect::<Vec<_>>();
-                Ok((*group, imports))
-            })
-            .collect::<CertResult<Vec<_>>>()?;
-        native.validate_promoted_nominal_groups(&current)?;
-        sharing.0.insert(owner.clone());
-    }
-    source_selection.promote(&promotion_versions)?;
-    source_groups.promote(&promotion_owners, &sharing)?;
     // A closed support receipt admits only local, unversioned Fresh edges
     // and package edges. All current owners and binder coordinates have
     // entered the namespace above, including duplicate checks on a hit.
@@ -16212,24 +15901,8 @@ fn certify_products_with_support(
         }
         let owner = &module.owner;
         let origin = module.receipt.origin;
-        // A promotion can re-encounter a recovered original. Its receipt
-        // describes this event, but the selected rows belong to that issuer.
-        let inherited = if origin == ProductOrigin::Cached || sharing.0.contains(owner) {
-            available_originals
-                .iter()
-                .find(|product| product.owner() == owner)
-        } else {
-            None
-        };
-        let native = inherited.map(|product| product.original_native());
-        let start = groups.len();
-        for MatchedGroup {
-            group,
-            witness,
-            imports,
-        } in std::mem::take(&mut module.groups)
-        {
-            let imports = imports
+        for row in &mut module.groups {
+            row.imports = std::mem::take(&mut row.imports)
                 .into_iter()
                 .map(|import| {
                     normalize_receipt_metadata(
@@ -16242,10 +15915,42 @@ fn certify_products_with_support(
                     )
                 })
                 .collect::<CertResult<Vec<_>>>()?;
-            let site_metadata = &witness.site_metadata;
-            if let Some(metadata) = site_metadata {
-                metadata.validate_for(group)?;
+            if let Some(metadata) = &row.witness.site_metadata {
+                metadata.validate_for(row.group)?;
             }
+        }
+        let inherited = match origin {
+            ProductOrigin::RetainedCore => {
+                let canonical = current_module_interface(
+                    owner,
+                    origin,
+                    candidates,
+                    &module_interfaces,
+                    &inherited_module_interfaces,
+                )?;
+                retained_core::matching_original(
+                    &module,
+                    canonical,
+                    &available_originals,
+                    &source_metadata,
+                    &receipt.packages,
+                    &validation.inventory,
+                )?
+            }
+            ProductOrigin::Cached => available_originals
+                .iter()
+                .find(|product| product.owner() == owner),
+            ProductOrigin::Fresh => None,
+        };
+        let native = inherited.map(|product| product.original_native());
+        let start = groups.len();
+        for MatchedGroup {
+            group,
+            witness,
+            imports,
+        } in std::mem::take(&mut module.groups)
+        {
+            let site_metadata = &witness.site_metadata;
             if let Some(native) = native {
                 let original = native
                     .group(group.original_ordinal())
@@ -16478,9 +16183,8 @@ fn certify_products_with_support(
         (Some((_, pending, context, count)), _) => {
             Some((pending, context, (0..count).collect::<Vec<_>>()))
         }
-        (None, Some(world)) if execution_graph.is_none() && sharing.0.is_empty() => {
-            let partition =
-                retained_support_partition(&authenticated, &groups, &promotion_versions);
+        (None, Some(world)) if execution_graph.is_none() => {
+            let partition = retained_support_partition(&authenticated, &groups);
             if let Some((context, indices)) = &partition {
                 support_work = SupportWork::Retained(Vec::with_capacity(indices.len()));
                 if let Some(generation) =
@@ -16822,18 +16526,23 @@ type AuthenticatedModule<'a> = (
 fn retained_support_partition(
     rows: &[AuthenticatedModule<'_>],
     groups: &[Arc<AuthenticatedOriginalGroup>],
-    promoted: &BTreeMap<(String, String), ModuleVersion>,
 ) -> Option<([u8; 32], Vec<usize>)> {
-    if promoted.is_empty() {
+    let mut identities = BTreeSet::new();
+    for (module, _, inherited) in rows {
+        if module.receipt.origin == ProductOrigin::RetainedCore {
+            if inherited.is_some() {
+                return None;
+            }
+            let owner = &module.owner;
+            identities.insert((&owner.unit, &owner.module, &owner.module_version));
+        }
+    }
+    if identities.is_empty() {
         return None;
     }
-    let identities: BTreeSet<_> = promoted
-        .iter()
-        .map(|((unit, module), version)| (unit, module, version))
-        .collect();
-    let mut indices = Vec::with_capacity(promoted.len());
+    let mut indices = Vec::with_capacity(identities.len());
     let mut digest = Sha256::new();
-    digest.update(b"Tidepool promoted World support v1\0");
+    digest.update(b"Tidepool promoted World support v2\0");
     for (index, (row, range, _)) in rows.iter().enumerate() {
         if row.receipt.origin != ProductOrigin::RetainedCore {
             continue;
@@ -16853,12 +16562,12 @@ fn retained_support_partition(
                 _ => return None,
             }
         }
-        // Each promotion version commits to its canonical certificate,
-        // singleton, package sidecar and reachable nominal import graph.
+        // Index physical deliveries only. acquire_retained compares every
+        // normalized input, typed site, package and canonical carrier.
         digest.update(row.owner.module_version.0);
         indices.push(index);
     }
-    (indices.len() == promoted.len()).then(|| (digest.finalize().into(), indices))
+    (indices.len() == identities.len()).then(|| (digest.finalize().into(), indices))
 }
 
 struct SupportGeneration {
@@ -20228,7 +19937,7 @@ pub(crate) mod tests {
             "retained private bytes alone cannot authenticate HOME membership"
         );
     }
-    fn full_native_fixture(
+    pub(super) fn full_native_fixture(
         module: &str,
         groups: Vec<(u32, Vec<PendingImportOwner>)>,
         version: u8,
@@ -21337,14 +21046,6 @@ pub(crate) mod tests {
         config
     }
 
-    #[derive(Clone, Debug)]
-    enum SourcePromotionStep {
-        Empty,
-        Identity,
-        Rekey(u8),
-        Recover,
-    }
-
     /// Read-only source membership from complete authenticated original witnesses.
     /// This index does not admit executable groups or add inventory roots.
     fn available_original_source_map(
@@ -21414,10 +21115,7 @@ pub(crate) mod tests {
         Ok(issued)
     }
 
-    fn check_authenticated_source_promotion_history(
-        sparse: &[(u32, bool)],
-        history: &[SourcePromotionStep],
-    ) {
+    fn check_authenticated_source_delivery(sparse: &[(u32, bool)]) {
         let cached = full_native_fixture(
             "PromotionCached",
             sparse
@@ -21427,7 +21125,7 @@ pub(crate) mod tests {
             7,
         );
         let fresh = full_native_fixture("PromotionFresh", vec![(3, vec![])], 9);
-        let retained = full_native_fixture("PromotionRetained", vec![(3, vec![])], 0);
+        let retained = full_native_fixture("PromotionRetained", vec![(3, vec![])], 5);
         let products = [cached];
         let selected = products[0]
             .original_native()
@@ -21494,7 +21192,7 @@ pub(crate) mod tests {
             |sources: &SourceGroupMap,
              current: &[(SourceGroupKey, (CachedHomeOwner, ProductOrigin))]| {
                 // Recompute from immutable witnesses and current rows, independently
-                // of the source map's incremental reindexing and fallback lookup.
+                // of the source map's selected overlay and fallback lookup.
                 let expected = base
                     .iter()
                     .chain(current)
@@ -21506,17 +21204,17 @@ pub(crate) mod tests {
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect::<BTreeMap<_, _>>(),
                     expected,
-                    "history={history:?}"
+                    "sparse={sparse:?}"
                 );
                 assert_eq!(
                     sources.groups,
                     current.iter().cloned().collect::<BTreeMap<_, _>>(),
-                    "selected/current overlay must keep its exact provenance; history={history:?}"
+                    "selected/current overlay must keep its exact provenance; sparse={sparse:?}"
                 );
                 assert_eq!(
                     sources.original.as_ref().unwrap().sources.groups,
                     base.iter().cloned().collect::<BTreeMap<_, _>>(),
-                    "promotion must not change authenticated availability; history={history:?}"
+                    "delivery must not change authenticated availability; sparse={sparse:?}"
                 );
                 for (key, value) in &expected {
                     assert_eq!(sources.get(key), Some(value));
@@ -21543,97 +21241,30 @@ pub(crate) mod tests {
                 }
             };
         check(&sources, &current);
-        let mut counts = [0; 4];
-        for step in history {
-            let versions = match step {
-                SourcePromotionStep::Empty => {
-                    counts[0] += 1;
-                    BTreeMap::new()
-                }
-                SourcePromotionStep::Identity => {
-                    counts[1] += 1;
-                    current
-                        .iter()
-                        .map(|(key, _)| (key.0.clone(), key.0.module_version.clone()))
-                        .collect()
-                }
-                SourcePromotionStep::Rekey(version) => {
-                    counts[2] += 1;
-                    let old = current
-                        .iter()
-                        .find(|(_, (_, origin))| *origin == ProductOrigin::RetainedCore)
-                        .map(|(key, _)| key.0.clone())
-                        .expect("retained source row");
-                    let version = ModuleVersion([*version; 32]);
-                    let versions = BTreeMap::from([(old, version.clone())]);
-                    for (key, (owner, origin)) in &mut current {
-                        if *origin == ProductOrigin::RetainedCore {
-                            key.0.module_version = version.clone();
-                            owner.module_version = version.clone();
-                        }
-                    }
-                    versions
-                }
-                SourcePromotionStep::Recover => {
-                    counts[3] += 1;
-                    let recovered = recovered_witness_fixtures(&products)
-                        .into_iter()
-                        .map(|row| row.product)
-                        .collect::<Vec<_>>();
-                    let recovered_original =
-                        AvailableOriginalSources::authenticate(&recovered, &operation).unwrap();
-                    sources = recovered_original
-                        .overlay(
-                            crate::declaration_context::ProductInputGroups::Exact(
-                                &issue_source_overlay_groups(&recovered, &selected).unwrap(),
-                            ),
-                            &operation,
-                        )
-                        .unwrap();
-                    for (key, value) in current
-                        .iter()
-                        .filter(|(_, (_, origin))| *origin != ProductOrigin::Cached)
-                    {
-                        sources.insert(key.clone(), value.clone());
-                    }
-                    BTreeMap::new()
-                }
-            };
-            sources
-                .promote(&versions, &ValidatedPromotionSharing::default())
-                .unwrap();
-            check(&sources, &current);
+        let recovered = recovered_witness_fixtures(&products)
+            .into_iter()
+            .map(|row| row.product)
+            .collect::<Vec<_>>();
+        let mut restored =
+            available_original_source_map(&recovered, &selected, &operation).unwrap();
+        for (key, value) in current
+            .iter()
+            .rev()
+            .filter(|(_, (_, origin))| *origin != ProductOrigin::Cached)
+        {
+            restored.insert(key.clone(), value.clone());
         }
-        eprintln!("source_promotion_history sparse_groups={} selected={} empty={} identity={} rekey={} recovery={}",
-            sparse.len(), selected.len(), counts[0], counts[1], counts[2], counts[3]);
+        check(&restored, &current);
     }
 
     #[test]
-    fn authenticated_selected_overlay_preserves_empty_and_identity_promotion_after_recovery() {
-        check_authenticated_source_promotion_history(
-            &[(0, true), (29, false), (u32::MAX, true)],
-            &[
-                SourcePromotionStep::Empty,
-                SourcePromotionStep::Identity,
-                SourcePromotionStep::Recover,
-                SourcePromotionStep::Identity,
-            ],
-        );
-    }
-
-    #[test]
-    fn authenticated_sparse_overlay_promotes_retained_and_preserves_cached_and_fresh_rows() {
-        check_authenticated_source_promotion_history(
-            &[(0, false), (3, true), (11, false), (u32::MAX, true)],
-            &[
-                SourcePromotionStep::Rekey(5),
-                SourcePromotionStep::Empty,
-                SourcePromotionStep::Rekey(5),
-                SourcePromotionStep::Recover,
-                SourcePromotionStep::Rekey(2),
-                SourcePromotionStep::Identity,
-            ],
-        );
+    fn authenticated_sparse_overlay_preserves_exact_deliveries_after_recovery() {
+        check_authenticated_source_delivery(&[
+            (0, false),
+            (3, true),
+            (11, false),
+            (u32::MAX, true),
+        ]);
     }
 
     proptest::proptest! {
@@ -21649,21 +21280,12 @@ pub(crate) mod tests {
             check_original_native_index_against_linear_scan(&groups, query);
         }
         #[test]
-        fn authenticated_source_promotion_histories_match_recomputed_membership(
+        fn authenticated_source_deliveries_match_recomputed_membership(
             sparse in proptest::collection::vec((proptest::prelude::any::<u32>(), proptest::prelude::any::<bool>()), 1..24),
-            history in proptest::collection::vec((0u8..4, 1u8..6), 0..32),
         ) {
             let mut seen = BTreeSet::new();
             let sparse = sparse.into_iter().filter(|(ordinal, _)| seen.insert(*ordinal)).collect::<Vec<_>>();
-            let mut steps = vec![SourcePromotionStep::Empty, SourcePromotionStep::Rekey(1),
-                SourcePromotionStep::Identity, SourcePromotionStep::Recover];
-            steps.extend(history.into_iter().map(|(operation, version)| match operation {
-                0 => SourcePromotionStep::Empty,
-                1 => SourcePromotionStep::Identity,
-                2 => SourcePromotionStep::Rekey(version),
-                _ => SourcePromotionStep::Recover,
-            }));
-            check_authenticated_source_promotion_history(&sparse, &steps);
+            check_authenticated_source_delivery(&sparse);
         }
         #[test]
         fn retained_original_membership_matches_raw_prefix_overlays(
@@ -28048,72 +27670,21 @@ pub(crate) mod tests {
             original.package_imports_bytes(),
             different_canonical.module_interface()
         ));
-        let mut selected = vec![admitted.clone()];
-        let inherited = native_group.admitted(original.original_native()).unwrap();
-        append_original_selection(
-            &mut selected,
-            std::slice::from_ref(&inherited),
-            &validation.inventory,
-            &ValidatedPromotionSharing::default(),
-        )
-        .unwrap();
-        assert_eq!(selected, vec![inherited.clone()]);
-        assert!(Arc::ptr_eq(&selected[0].group, &inherited.group));
-        assert!(Arc::ptr_eq(&selected[0].imports, &inherited.imports));
+        assert!(Arc::ptr_eq(&admitted.group, &native_group.group));
         let before = original.original_byte_anchors();
         let retained_original = original.clone();
         assert!(before
             .iter()
             .zip(retained_original.original_byte_anchors())
             .all(|(old, retained)| Arc::ptr_eq(old, retained)));
-        assert!(matches!(
-            append_original_selection(
-                &mut vec![admitted.clone(), admitted.clone()],
-                &[],
-                &validation.inventory,
-                &ValidatedPromotionSharing::default(),
-            ),
-            Err(CertificationError::Mismatch(
-                "duplicate current original ordinal"
-            ))
-        ));
-        let mut unproved_promotion = admitted.clone();
-        unproved_promotion.origin = ProductOrigin::RetainedCore;
-        assert!(matches!(append_original_selection(
-            &mut vec![unproved_promotion], std::slice::from_ref(&inherited),
-            &validation.inventory, &ValidatedPromotionSharing::default(),
-        ), Err(CertificationError::OriginalGroupConflict(conflict))
-            if conflict.owner == *original.owner()
-                && conflict.failure == (OriginalGroupFailure::SelectionOverlap {
-                    ordinal: 11,
-                    current_origin: ProductOrigin::RetainedCore,
-                    inherited_origin: ProductOrigin::Cached,
-                    body_matches: true,
-                    imports_match: true,
-                })
-        ));
-        let mut contradictory = inherited.clone();
-        contradictory.imports = vec![retained(99)].into();
-        assert!(matches!(
-            append_original_selection(&mut vec![admitted], &[contradictory], &validation.inventory,
-                &ValidatedPromotionSharing::default()),
-            Err(CertificationError::OriginalGroupConflict(conflict))
-                if conflict.owner == *original.owner()
-                    && conflict.failure == (OriginalGroupFailure::SelectionOverlap {
-                        ordinal: 11,
-                        current_origin: ProductOrigin::Cached,
-                        inherited_origin: ProductOrigin::Cached,
-                        body_matches: true,
-                        imports_match: false,
-                    })
-        ));
     }
 
     #[test]
     fn home_source_certificate_keeps_promoted_normalized_owner() {
         let product = full_native_fixture("PromotedMetadata", vec![(3, vec![])], 7);
         let mut staged = product.owner().clone();
-        staged.module_version = ModuleVersion([0; 32]);
+        staged.module_version =
+            retained_core::delivery_version(product.module_interface(), &staged.product_sha256);
         let binder = testing::identity("PromotedMetadata", "entry_3");
         let mut validation = PackageInterfaceValidation::default();
         let mut sources = SourceGroupMap::new();
@@ -28130,21 +27701,7 @@ pub(crate) mod tests {
                 &validation.inventory,
             )
             .unwrap();
-        let version = ModuleVersion([3; 32]);
-        selection
-            .promote(&BTreeMap::from([(
-                (staged.unit.clone(), staged.module.clone()),
-                version.clone(),
-            )]))
-            .unwrap();
-        sources
-            .promote(
-                &BTreeMap::from([(staged.clone(), version.clone())]),
-                &ValidatedPromotionSharing::default(),
-            )
-            .unwrap();
-        let mut promoted = staged;
-        promoted.module_version = version;
+        let promoted = staged;
         let mut metadata = HomeSourceMetadata::default();
         let normalized = normalize_receipt_metadata(
             ReceiptImportOwner::Source {
@@ -28373,223 +27930,6 @@ pub(crate) mod tests {
                 )
                 .unwrap(),
             old.owner()
-        );
-    }
-
-    #[test]
-    fn retained_promotion_rekeys_only_its_exact_source_owner() {
-        let original = full_native_fixture("Promoted", vec![(3, vec![])], 7);
-        let old = original.owner().clone();
-        let mut staged = old.clone();
-        staged.module_version = ModuleVersion([0; 32]);
-        staged.product_sha256 = [9; 32];
-        let binder = testing::identity("Promoted", "entry");
-        let mut sources = SourceGroupMap::new();
-        sources.insert(
-            (old.clone(), 3, binder.clone()),
-            (old.clone(), ProductOrigin::RetainedCore),
-        );
-        sources.insert(
-            (staged.clone(), 3, binder.clone()),
-            (staged.clone(), ProductOrigin::RetainedCore),
-        );
-        let operation = InventoryOperation::new(Default::default());
-        let mut selection = CertifiedSourceSelection::new_product_ingress();
-        selection
-            .admit_current(
-                &staged,
-                ProductOrigin::RetainedCore,
-                original.module_interface(),
-                &operation,
-            )
-            .unwrap();
-        let versions = BTreeMap::from([(
-            (staged.unit.clone(), staged.module.clone()),
-            ModuleVersion([3; 32]),
-        )]);
-        selection.promote(&versions).unwrap();
-        sources
-            .promote(
-                &BTreeMap::from([(staged.clone(), ModuleVersion([3; 32]))]),
-                &ValidatedPromotionSharing::default(),
-            )
-            .unwrap();
-        let mut final_owner = staged.clone();
-        final_owner.module_version = ModuleVersion([3; 32]);
-        assert!(sources.get(&(staged, 3, binder.clone())).is_none());
-        assert!(sources.get(&(old, 3, binder.clone())).is_some());
-        assert_eq!(
-            selection.receipt_native_body_owners().collect::<Vec<_>>(),
-            vec![&final_owner]
-        );
-        assert_eq!(
-            resolve_receipt_owner_with_validation(
-                ReceiptImportOwner::Source {
-                    unit: final_owner.unit.clone(),
-                    module: final_owner.module.clone(),
-                    module_version: None,
-                    original_ordinal: 3,
-                    binder: binder.clone(),
-                },
-                &sources,
-                Some(&selection),
-                &BTreeMap::new(),
-                &mut PackageInterfaceValidation::default()
-            )
-            .unwrap(),
-            PendingImportOwner::Source {
-                owner: final_owner,
-                original_ordinal: 3,
-                binder
-            }
-        );
-    }
-
-    #[test]
-    fn retained_promotion_conflict_reports_exact_identity_and_provenance() {
-        let original = inherited_owner("Promoted");
-        let mut staged = original.clone();
-        staged.module_version = ModuleVersion([0; 32]);
-        let binder = testing::identity("Promoted", "entry");
-        let mut sources = SourceGroupMap::new();
-        sources.insert(
-            (original.clone(), 3, binder.clone()),
-            (original.clone(), ProductOrigin::Cached),
-        );
-        sources.insert(
-            (staged.clone(), 3, binder.clone()),
-            (staged.clone(), ProductOrigin::RetainedCore),
-        );
-        let failure = sources.promote(
-            &BTreeMap::from([(staged, original.module_version.clone())]),
-            &ValidatedPromotionSharing::default(),
-        );
-        let Err(CertificationError::DuplicateSourceBinder(conflict)) = failure else {
-            panic!("convergent promotion must retain its exact conflict");
-        };
-        assert_eq!(conflict.phase, SourceBinderPhase::NativePromotion);
-        assert_eq!(conflict.owner, original);
-        assert_eq!(conflict.original_ordinal, 3);
-        assert_eq!(conflict.binder, binder);
-        assert!(matches!(
-            (conflict.existing_origin, conflict.incoming_origin),
-            (ProductOrigin::Cached, ProductOrigin::RetainedCore)
-                | (ProductOrigin::RetainedCore, ProductOrigin::Cached)
-        ));
-    }
-
-    #[test]
-    fn authenticated_promotion_convergence_requires_exact_sharing_proof() {
-        let original =
-            full_native_fixture("PromotedAuthenticated", vec![(3, vec![]), (11, vec![])], 7);
-        let native = original.original_native();
-        let selected = [native.groups[0].admitted(native).unwrap()];
-        let operation = InventoryOperation::new(Default::default());
-        let membership =
-            AvailableOriginalSources::authenticate(std::slice::from_ref(&original), &operation)
-                .unwrap();
-        let mut sources = membership
-            .overlay(
-                crate::declaration_context::ProductInputGroups::Exact(
-                    &issue_source_overlay_groups(std::slice::from_ref(&original), &selected)
-                        .unwrap(),
-                ),
-                &operation,
-            )
-            .unwrap();
-        let mut staged = original.owner().clone();
-        staged.module_version = ModuleVersion([0; 32]);
-        let binder = native.groups[0].group.binders()[0].clone();
-        sources.insert(
-            (staged.clone(), 3, binder.clone()),
-            (staged.clone(), ProductOrigin::RetainedCore),
-        );
-        let failure = sources.promote(
-            &BTreeMap::from([(staged, original.owner().module_version.clone())]),
-            &ValidatedPromotionSharing::default(),
-        );
-        let Err(CertificationError::DuplicateSourceBinder(conflict)) = failure else {
-            panic!("authenticated convergence cannot infer sharing from equal owner stamps");
-        };
-        assert_eq!(conflict.phase, SourceBinderPhase::NativePromotion);
-        assert_eq!(conflict.owner, *original.owner());
-        assert_eq!(conflict.original_ordinal, 3);
-        assert_eq!(conflict.binder, binder.clone());
-        assert_eq!(conflict.existing_origin, ProductOrigin::Cached);
-        assert_eq!(conflict.incoming_origin, ProductOrigin::RetainedCore);
-        assert_eq!(
-            sources.get(&(original.owner().clone(), 3, binder.clone())),
-            Some(&(original.owner().clone(), ProductOrigin::Cached))
-        );
-        assert_eq!(membership.sources.groups.len(), 2);
-
-        // A matching module name and version with a different exact byte stamp
-        // remains a distinct membership, rather than gaining sharing authority.
-        let mut different = original.owner().clone();
-        different.product_sha256[0] ^= 1;
-        different.module_version = ModuleVersion([0; 32]);
-        let mut distinct = membership
-            .overlay(
-                crate::declaration_context::ProductInputGroups::Exact(
-                    &issue_source_overlay_groups(std::slice::from_ref(&original), &selected)
-                        .unwrap(),
-                ),
-                &operation,
-            )
-            .unwrap();
-        distinct.insert(
-            (different.clone(), 3, binder.clone()),
-            (different.clone(), ProductOrigin::RetainedCore),
-        );
-        distinct
-            .promote(
-                &BTreeMap::from([(different.clone(), original.owner().module_version.clone())]),
-                &ValidatedPromotionSharing::default(),
-            )
-            .unwrap();
-        different.module_version = original.owner().module_version.clone();
-        assert_eq!(
-            distinct.get(&(different.clone(), 3, binder.clone())),
-            Some(&(different, ProductOrigin::RetainedCore))
-        );
-        assert_eq!(
-            distinct.get(&(original.owner().clone(), 3, binder)),
-            Some(&(original.owner().clone(), ProductOrigin::Cached))
-        );
-    }
-
-    #[test]
-    fn source_promotion_removes_all_changed_keys_before_inserting_destinations() {
-        let first = inherited_owner("PromotionOrder");
-        let mut second = first.clone();
-        second.module_version.0[0] ^= 1;
-        let binder = testing::identity("PromotionOrder", "entry");
-        let mut sources = SourceGroupMap::new();
-        sources.insert(
-            (first.clone(), 3, binder.clone()),
-            (first.clone(), ProductOrigin::Fresh),
-        );
-        sources.insert(
-            (second.clone(), 3, binder.clone()),
-            (second.clone(), ProductOrigin::RetainedCore),
-        );
-        sources
-            .promote(
-                &BTreeMap::from([
-                    (first.clone(), second.module_version.clone()),
-                    (second.clone(), first.module_version.clone()),
-                ]),
-                &ValidatedPromotionSharing::default(),
-            )
-            .unwrap();
-        assert_eq!(sources.groups.len(), 2);
-        assert_eq!(
-            sources.get(&(first.clone(), 3, binder.clone())),
-            Some(&(first, ProductOrigin::RetainedCore))
-        );
-        assert_eq!(
-            sources.get(&(second.clone(), 3, binder)),
-            Some(&(second, ProductOrigin::Fresh))
         );
     }
 
@@ -37626,33 +36966,13 @@ pub(crate) mod tests {
             let bytes = nonempty_sidecar(body_tag);
             let parsed = ParsedModuleProducts::decode(&bytes, &empty_package_bundle()).unwrap();
             packet.modules[0].product_sha256 = sha(&bytes);
-            // Independent finite graph oracle: this fixture has two complete groups
-            // and no imports. Neither membership nor the production graph builder
-            // supplies the expected owner or group census.
-            let package_bytes =
-                &parsed.package_imports.as_ref().unwrap()[&("main".into(), "Fresh".into())];
-            let graph =
-                value_array([value_array([
-                    value_text("main"),
-                    value_text("Fresh"),
-                    value_text(hex(&sha(canonical.certificate_bytes()))),
-                    value_text(hex(&sha(&parsed.products()[0].framing()))),
-                    value_text(hex(&sha(package_bytes))),
-                    value_array([7_u32, 11].into_iter().map(|ordinal| {
-                        value_array([Value::Integer(ordinal.into()), value_array([])])
-                    })),
-                ])]);
-            let graph_bytes = receipt_bytes(&graph);
+            // This is a delivery of the same canonical input even when the
+            // selected singleton changes. Neither mutable request context nor
+            // dependency edges can participate in its physical version.
             let mut hash = Sha256::new();
-            for field in [
-                b"retained-core-home-v1".as_slice(),
-                b"main",
-                b"Fresh",
-                graph_bytes.as_slice(),
-            ] {
-                hash.update((field.len() as u64).to_be_bytes());
-                hash.update(field);
-            }
+            hash.update(b"Tidepool retained HOME delivery v2\0");
+            hash.update(sha(canonical.certificate_bytes()));
+            hash.update(sha(&parsed.products()[0].framing()));
             let owner = CachedHomeOwner {
                 unit: "main".into(),
                 module: "Fresh".into(),
@@ -37757,8 +37077,8 @@ pub(crate) mod tests {
                 .unwrap();
             // Retained Core preserves canonical identity without issuing SOURCE.
             assert_eq!(
-                current.module_interface().source_sha256(),
-                canonical.source_sha256()
+                current.module_interface().certificate_bytes(),
+                canonical.certificate_bytes()
             );
             assert!(current.source_admission().is_none());
             assert_eq!(current.original_native().groups.len(), 2);
@@ -42873,32 +42193,43 @@ pub(crate) mod tests {
             &[reference]
         );
         let native = product.original_native();
-        let nominal_groups = native
-            .groups
-            .iter()
-            .map(|group| (group.group(), group.imports().to_vec()))
-            .collect::<Vec<_>>();
-        native
-            .validate_promoted_nominal_groups(&nominal_groups)
-            .unwrap();
+        let group = native.group(7).unwrap();
+        let observed = AcceptedGroup {
+            original_ordinal: 7,
+            globals: decode_home_witness(product.certification_bytes())
+                .unwrap()
+                .groups
+                .remove(0)
+                .2,
+            site_metadata: group.site_metadata.clone(),
+        };
+        let mut rows = [MatchedGroup {
+            group: group.group(),
+            witness: &observed,
+            imports: group.imports().to_vec(),
+        }];
+        let matches = |rows: &[MatchedGroup<'_>]| {
+            retained_core::matches_groups(
+                native,
+                rows,
+                &HomeSourceMetadata::default(),
+                &BTreeMap::new(),
+                &InventoryOperation::new(Default::default()),
+            )
+        };
+        assert!(matches(&rows).unwrap());
         assert!(
             native
-                .validate_promoted_groups(
-                    &nominal_groups
-                        .iter()
-                        .map(|(group, _)| { (*group, vec![]) })
-                        .collect::<Vec<_>>()
-                )
+                .validate_promoted_groups(&[(group.group(), vec![])])
                 .is_err(),
             "metadata sharing must not imply executable Original resolution"
         );
-        let mut changed = nominal_groups.clone();
-        let ReceiptImportOwner::OriginalBinding { binder, .. } = &mut changed[0].1[0] else {
+        let ReceiptImportOwner::OriginalBinding { binder, .. } = &mut rows[0].imports[0] else {
             unreachable!()
         };
         binder.occurrence.push_str("_foreign");
-        assert!(native.validate_promoted_nominal_groups(&changed).is_err());
-        assert!(native.validate_promoted_nominal_groups(&[]).is_err());
+        assert!(!matches(&rows).unwrap());
+        assert!(matches(&[]).is_err());
         let fresh = ArtifactInventory::default();
         let restored = fresh
             .recover_selection(
