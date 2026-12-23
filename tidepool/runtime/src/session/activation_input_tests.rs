@@ -9122,8 +9122,8 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
     assert_eq!(&expected, captured.type_witness());
     assert_eq!(source.outstanding_custody(), baseline + 1);
     assert_eq!(source.value_handle_count(), native_roots + 1);
-    let source_lease = source.lease_bindings(&[]);
-    assert!(captured.belongs_to_bindings(&source_lease));
+    let source_lease = source.acquire_session_residency();
+    assert!(captured.belongs_to_residency(&source_lease));
     let parcel = source.export_result_shared(&captured).unwrap();
     assert!(matches!(
         source_action(&mut source, |source, settlement| {
@@ -9178,8 +9178,10 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
         Some(protocol_original),
     );
     let imported = destination.import_result(parcel).unwrap();
-    let destination_lease = destination.lease_bindings(&[]);
-    assert!(imported.belongs_to_bindings(&destination_lease));
+    let destination_lease = destination.acquire_session_residency();
+    assert!(imported.belongs_to_residency(&destination_lease));
+    let mut foreign = RuntimeTestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
+    assert!(!imported.belongs_to_residency(&foreign.acquire_session_residency()));
     assert_eq!(&expected, imported.type_witness());
     let probe = destination
         .retain_visible_binding_custody("ownedResultProbe")
@@ -10340,6 +10342,140 @@ mod admission_pair_tests {
             })
             .unwrap();
         (resident, recipe, execution, root)
+    }
+
+    #[test]
+    fn declaration_only_capture_holds_the_exact_existing_input_until_prefix_release() {
+        use tidepool_toolchain::compiler_world::WorldCellInputOrigin;
+        let (mut resident, recipe, execution, _root) = private_input_fixture();
+        let (binder, _) = run_checked_binding(
+            &mut resident,
+            &recipe,
+            execution.clone(),
+            "supplied <- pure (7 :: Int)",
+            None,
+        );
+        let id = tidepool_repr::SessionVarId::from_extract(binder.var_id);
+        let source = "borrowedCapture :: Int\nborrowedCapture = supplied\n";
+        let admission = plan_fixture_cell(&mut resident, &recipe, source, execution.clone());
+        let (checked, program) = compile_admission(&resident, admission);
+        let [item] = program.items() else {
+            panic!("one declaration")
+        };
+        let inputs = item.checked_item().world_selected_runtime_inputs();
+        let [selected] = inputs.inputs() else {
+            panic!("one direct input")
+        };
+        assert_eq!(selected.origin(), WorldCellInputOrigin::BaseWorld);
+        assert_eq!(selected.session_var(), id);
+        assert_eq!(selected.defining_scope(), execution.private_scope().0);
+        assert!(item.checked_item().planned_declaration().is_some());
+        assert!(item.native().is_none());
+        assert_eq!(
+            item.checked_item()
+                .world_stage_dependencies()
+                .terminals()
+                .len(),
+            0
+        );
+        resident.settle_dropped_custody();
+        let before = resident.state.bindings().lease_count(id);
+        let prefix = resident.begin_cell_program(program).unwrap().unwrap();
+        assert_eq!(resident.state.bindings().lease_count(id), before + 1);
+        assert_eq!(
+            prefix.snapshot().actual_retained_imports().count(),
+            0,
+            "direct declaration custody cannot add executable imports"
+        );
+        // Cancellation before adoption must release just this program's hold.
+        drop(prefix);
+        resident.settle_dropped_custody();
+        assert_eq!(resident.state.bindings().lease_count(id), before);
+        assert!(resident
+            .current_binding_in(execution.private_scope(), "supplied")
+            .is_some());
+        assert!(checked
+            .checked_item(0)
+            .unwrap()
+            .planned_declaration()
+            .is_some());
+
+        let declaration = check_fixture_cell(&mut resident, &recipe, source, execution.clone(), 1);
+        declaration.adopt_declaration(&mut resident);
+        drop(declaration);
+        run_checked_binding(
+            &mut resident,
+            &recipe,
+            execution,
+            "seen <- pure borrowedCapture",
+            Some(serde_json::json!(7)),
+        );
+    }
+
+    #[test]
+    fn prior_stage_demand_waits_for_the_producing_capture() {
+        use tidepool_toolchain::compiler_world::WorldCellInputOrigin;
+        let (mut resident, recipe, execution, _root) = private_input_fixture();
+        let admission = plan_fixture_cell(
+            &mut resident,
+            &recipe,
+            include_str!("fixtures/checked-produced-native-capture.hs"),
+            execution,
+        );
+        let (checked, program) = compile_admission(&resident, admission);
+        let [producer, declaration, consumer] = program.items() else {
+            panic!("one producer, a declaration capturing it, then its consumer")
+        };
+        assert!(producer
+            .checked_item()
+            .world_selected_runtime_inputs()
+            .inputs()
+            .is_empty());
+        let selected = declaration.checked_item().world_selected_runtime_inputs();
+        let [capture] = selected.inputs() else {
+            panic!("one produced input")
+        };
+        let future = capture.session_var();
+        // The declaration's stage selects the producer. The downstream
+        // executable retains that same selection through the declaration.
+        assert_eq!(selected.stage_first_ordinal(), 1);
+        for item in [declaration, consumer] {
+            let inputs = item.checked_item().world_selected_runtime_inputs();
+            let [selected] = inputs.inputs() else {
+                panic!("one stage input")
+            };
+            assert_eq!(selected.session_var(), future);
+            assert_eq!(
+                selected.origin(),
+                WorldCellInputOrigin::PriorStage {
+                    producer: 0,
+                    consumer: 1
+                }
+            );
+        }
+        let prefix = resident.begin_cell_program(program).unwrap().unwrap();
+        assert!(resident.state.bindings().get(future).is_none());
+        assert_eq!(resident.state.bindings().lease_count(future), 0);
+        let cell = CheckedFixtureCell { checked, prefix };
+        let (bound, compiled, reservation) = cell.compile_binding(&mut resident, 0);
+        let [binder] = bound.as_slice() else {
+            panic!("one producer")
+        };
+        assert_eq!(binder.var_id, future.raw());
+        let crate::session::resident::CheckedStep::Executable(images) = resident
+            .checked_step(&cell.prefix, reservation.item())
+            .unwrap()
+        else {
+            panic!("the producer has an executable body")
+        };
+        let images = images.prepare().unwrap();
+        let outcome = source_action(&mut resident, |resident, settlement| {
+            resident.run_checked_item_with_images(compiled.code(), &bound, images, settlement)
+        })
+        .unwrap();
+        assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+        assert!(resident.state.bindings().get(future).is_some());
+        assert_eq!(resident.state.bindings().lease_count(future), 1);
     }
 
     fn mount_hidden_input(

@@ -2294,7 +2294,7 @@ fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
             );
             // Retirement can spend the last epoch while a prepared operand
             // still holds the value. Releasing it must need no further epoch.
-            let retained = resident.lease_bindings(&[binding.var()]);
+            let retained = resident.lease_binding(binding);
             resident
                 .retire_private_host_binding_lease(&mut lease)
                 .unwrap();

@@ -2010,9 +2010,9 @@ impl RuntimeResultPublication {
     ) -> &Arc<tidepool_toolchain::checked_cell::CanonicalInputTypeWitness> {
         &self.type_witness
     }
-    /// The destination lease and incorporated root must share their issuer.
-    pub fn belongs_to_bindings(&self, lease: &BindingLease) -> bool {
-        Arc::ptr_eq(&self.custody.cleanup.0, &lease.cleanup.0)
+    /// The destination and incorporated root must share their resident machine.
+    pub fn belongs_to_residency(&self, destination: &ResidentSessionResidency) -> bool {
+        destination.issued_by(&self.custody.cleanup.0)
     }
 }
 
@@ -2664,13 +2664,6 @@ pub struct BindingLease {
     cleanup: CustodyLease,
 }
 
-impl BindingLease {
-    /// Exact IDs held by this lease, including reservations awaiting capture.
-    pub fn retained_bindings(&self) -> &[SessionVarId] {
-        &self.retained
-    }
-}
-
 /// Exact private mount custody. Refused acceptance and retirement keep the
 /// original write available; abandonment transfers it to this session's queue.
 #[must_use]
@@ -2725,7 +2718,7 @@ pub struct PreparedStartupEntry {
     cleanup: Arc<CustodyCleanup>,
     compile_identity: StartupCompileIdentity,
     // Drop queues the program, then provenance releases, before custody signals.
-    _lease: BindingLease,
+    _residency: ResidentSessionResidency,
 }
 
 #[derive(Debug)]
@@ -2839,8 +2832,12 @@ struct CustodyLease(Arc<CustodyCleanup>);
 pub struct ResidentSessionResidency(CustodyLease);
 
 impl ResidentSessionResidency {
+    fn issued_by(&self, cleanup: &Arc<CustodyCleanup>) -> bool {
+        Arc::ptr_eq(&self.0 .0, cleanup)
+    }
+
     pub(super) fn validate_for(&self, session: &PersistentSession) -> Result<(), SessionError> {
-        if Arc::ptr_eq(&self.0 .0, &session.custody_cleanup) {
+        if self.issued_by(&session.custody_cleanup) {
             Ok(())
         } else {
             Err(SessionError::ForeignSessionResidency)
@@ -5512,11 +5509,7 @@ where
         let snapshot = self
             .state
             .prepare_private_execution_snapshot_with_input(execution, input, residency)?;
-        let selected = input.map(|input| {
-            let binding = self.lease_bindings(&[tidepool_repr::VarId(input.id().raw())]);
-            (input, binding)
-        });
-        super::PrivateCellPreparation::issue(&self.state, snapshot, selected)
+        super::PrivateCellPreparation::issue(&mut self.state, snapshot, input)
     }
 
     /// Select a checked constructor or pin the original prototype for a
@@ -5921,12 +5914,10 @@ where
         self.state.set_val_gen(generation);
     }
 
-    /// Retain prepared closure dependencies through the existing binding owner.
-    /// Reserved future bindings can be leased before they materialize.
-    pub fn lease_bindings(&mut self, referenced: &[tidepool_repr::VarId]) -> BindingLease {
+    /// Retain one binding and its observation dependencies until owner cleanup.
+    pub fn lease_binding(&mut self, id: SessionVarId) -> BindingLease {
         self.settle_dropped_custody();
-        self.state
-            .lease_binding_ids(referenced.iter().copied().map(SessionVarId::from_var))
+        self.state.lease_binding_ids([id])
     }
 
     pub fn retain_lexical_scope(
@@ -9595,7 +9586,7 @@ where
             realm: self.run_context.resource_scope,
             cleanup: Arc::clone(&self.custody_cleanup),
             compile_identity,
-            _lease: self.lease_bindings(&[]),
+            _residency: self.acquire_session_residency(),
         })
     }
 
@@ -11677,7 +11668,7 @@ mod custody_release_tests {
 
     #[test]
     fn final_external_lease_is_released_before_its_cleanup_notification() {
-        for mode in 0..5 {
+        for mode in 0..6 {
             let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
             let cleanup = Arc::clone(&session.custody_cleanup);
             let lexical = session.mint_isolated_scope_with_lease().unwrap();
@@ -11706,7 +11697,12 @@ mod custody_release_tests {
                 }
                 3 => {
                     drop(provenance);
-                    let token = session.lease_bindings(&[]);
+                    let token = session.lease_binding(SessionVarId::from_extract(1));
+                    Box::new(move || drop(token))
+                }
+                5 => {
+                    drop(provenance);
+                    let token = session.acquire_session_residency();
                     Box::new(move || drop(token))
                 }
                 _ => {
@@ -11717,7 +11713,10 @@ mod custody_release_tests {
             };
             drop(cleanup);
             assert_eq!(session.outstanding_custody(), 1);
-            assert_eq!(released_source.strong_count(), usize::from(mode != 3));
+            assert_eq!(
+                released_source.strong_count(),
+                usize::from(!matches!(mode, 3 | 5))
+            );
             let (notification, observing) = std::sync::mpsc::sync_channel(0);
             let (checked, after_check) = std::sync::mpsc::sync_channel(0);
             let after_check = Mutex::new(after_check);
@@ -12091,7 +12090,7 @@ mod custody_release_tests {
             session
                 .state
                 .record_binding_provenance(id.raw(), Arc::clone(&provenance));
-            let binding_lease = retain_binding.then(|| session.lease_bindings(&[id.var()]));
+            let binding_lease = retain_binding.then(|| session.lease_binding(id));
             let lexical_lease =
                 retain_lexical.then(|| session.retain_lexical_scope(scope).unwrap());
             let retained_scope = lexical_lease.as_ref().map(|lease| lease.scope());
@@ -13481,7 +13480,7 @@ mod authored_publication_tests {
             HostInputVisibility::Visible,
         );
         session.state.commit_stub_module(fresh);
-        let lease = session.lease_bindings(&[orphan.var()]);
+        let lease = session.lease_binding(orphan);
         session.state.retire_scope(orphan_owner);
         assert!(session.state.bindings().get(orphan).is_some());
         assert_eq!(
@@ -13518,7 +13517,7 @@ mod authored_publication_tests {
                 .unwrap();
             id
         });
-        let lease = session.lease_bindings(&[id.var()]);
+        let lease = session.lease_binding(id);
         let public_key = session.state.compile_view_key_in(ScopeId::ROOT).unwrap();
         session.retire_binding_owner(id);
         assert!(session.state.bindings().get(id).is_some());
@@ -13666,7 +13665,7 @@ mod authored_publication_tests {
             919,
             HostInputVisibility::Visible,
         );
-        let _lease = session.lease_bindings(&[old.var()]);
+        let _lease = session.lease_binding(old);
         fixture_value_in(
             &mut session,
             ScopeId::ROOT,
@@ -15269,7 +15268,7 @@ mod authored_publication_tests {
             realm: RealmId::ROOT,
             cleanup: Arc::clone(&session.custody_cleanup),
             compile_identity: StartupCompileIdentity::Fixture,
-            _lease: session.lease_bindings(&[]),
+            _residency: session.acquire_session_residency(),
         };
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tidepool_testing::with_settlement(|settlement| {

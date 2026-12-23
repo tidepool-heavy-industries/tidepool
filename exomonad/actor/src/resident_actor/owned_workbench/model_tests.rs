@@ -145,7 +145,6 @@ fn execution_with_id(
                 initial_context: false,
                 display_receipt_owner: None,
                 context,
-                public_visibility: None,
                 control: Some(control),
                 model: Some(model),
                 context_binding: None,

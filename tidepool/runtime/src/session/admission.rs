@@ -460,15 +460,15 @@ pub struct PrivateCellPreparation {
 
 impl PrivateCellPreparation {
     pub(super) fn issue(
-        session: &PersistentSession,
+        session: &mut PersistentSession,
         snapshot: PrivatePreparationWork,
-        selected: Option<(&PendingHostValueWrite, super::resident::BindingLease)>,
+        selected: Option<&PendingHostValueWrite>,
     ) -> Result<Self, SessionError> {
-        if snapshot.selected_input != selected.as_ref().map(|(input, _)| input.id) {
+        if snapshot.selected_input != selected.map(PendingHostValueWrite::id) {
             return Err(SessionError::StaleStagedDeclaration);
         }
         let operand = selected
-            .map(|(input, binding)| input.world_cell_operand(session, &snapshot, binding))
+            .map(|input| input.world_cell_operand(session, &snapshot))
             .transpose()?;
         snapshot.ensure_current()?;
         Ok(Self { snapshot, operand })
@@ -1219,7 +1219,7 @@ pub(super) struct PrivateVisibleHostPublication {
 struct RuntimeWorldCellOperand {
     compiler: Arc<tidepool_toolchain::compiler_world::CompilerWorldCellOperand>,
     write: CertifiedPrivateValueWrite,
-    _binding: super::resident::BindingLease,
+    binding: Arc<super::resident::BindingLease>,
 }
 
 impl RuntimeWorldCellOperand {
@@ -1339,14 +1339,10 @@ impl PendingHostValueWrite {
 
     fn world_cell_operand(
         &self,
-        session: &PersistentSession,
+        session: &mut PersistentSession,
         snapshot: &PrivatePreparationSnapshot,
-        binding: super::resident::BindingLease,
     ) -> Result<Arc<RuntimeWorldCellOperand>, SessionError> {
         self.private_hidden_mount_key(session, snapshot.execution())?;
-        if !binding.retained_bindings().contains(&self.id) {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
         let world = snapshot.world();
         use tidepool_toolchain::compiler_world::{
             CompilerWorldCellOperand, WorldCellOperandExposure,
@@ -1379,7 +1375,7 @@ impl PendingHostValueWrite {
         Ok(Arc::new(RuntimeWorldCellOperand {
             compiler,
             write: self.write.clone(),
-            _binding: binding,
+            binding: Arc::new(session.lease_binding_ids([self.id])),
         }))
     }
 
@@ -2067,7 +2063,7 @@ struct RuntimeWorldCellInputs {
     original_source: Arc<RuntimeOriginalSource>,
     historical_native_sources: super::resident::HistoricalNativeSources,
     // The operand's binding custody outlives source and private preparation release.
-    _operand: Option<Arc<RuntimeWorldCellOperand>>,
+    operand: Option<Arc<RuntimeWorldCellOperand>>,
 }
 
 /// The purpose retained by an actual World cell reservation.
@@ -5662,26 +5658,7 @@ impl PersistentSession {
                 let selected = item.world_selected_runtime_inputs();
                 prior.scoped_inputs.validate_item(self, item)?;
                 for input in selected.inputs() {
-                    let entry = self
-                        .bindings()
-                        .get(input.session_var())
-                        .filter(|entry| {
-                            entry.value.identity == *input.symbol()
-                                && entry.scope.0 == input.defining_scope()
-                                && entry.module
-                                    == tidepool_repr::SessionModule::val(Generation(
-                                        input.generation(),
-                                    ))
-                        })
-                        .ok_or(SessionError::StaleStagedDeclaration)?;
-                    let handle = entry.value.handle;
-                    if self
-                        .prepared()
-                        .and_then(|engine| engine.prepared_handle_of(handle.raw()))
-                        != Some(handle)
-                    {
-                        return Err(SessionError::StaleStagedDeclaration);
-                    }
+                    self.validate_selected_stage_input(input)?;
                 }
                 timing.advance("prepare_and_install");
                 self.adopt_staged_declaration_with_world_activation(
@@ -6493,8 +6470,7 @@ impl PersistentSession {
             .map(AdmittedValueInterface::from_checked)
             .collect::<Vec<_>>();
         let (interfaces, interface_index) = CheckedInterfaces::base(&baseline);
-        let scoped_inputs =
-            self.bind_world_scoped_inputs(&program, Arc::clone(&admission._retained_scope))?;
+        let scoped_inputs = self.bind_world_scoped_inputs(&program, &admission)?;
         let mut visibility = self
             .public_visibility_snapshot_in(scope)
             .ok_or(SessionError::DeadScope(scope))?;
@@ -7774,7 +7750,7 @@ impl PersistentSession {
                         .ok_or(SessionError::StaleStagedDeclaration)?
                         .native_sources
                         .clone(),
-                    _operand: operand,
+                    operand,
                 },
                 digest,
             },

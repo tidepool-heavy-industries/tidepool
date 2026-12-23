@@ -653,7 +653,6 @@ mod cancellation_receipt_tests {
                         lifecycle: None,
                         initial_context: false,
                         display_receipt_owner: None,
-                        public_visibility: None,
                         model: None,
                         context_binding: None,
                         operation: crate::kernel::WorkbenchToolOperation::Unbound(None),

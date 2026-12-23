@@ -339,7 +339,7 @@ impl Fixture {
             owner,
             FIXTURE_SESSION,
             witness,
-            self.resident.lease_bindings(&[]),
+            self.resident.acquire_session_residency(),
         )
     }
 
@@ -650,7 +650,7 @@ fn capture_reply_tool_request(
         owner,
         FIXTURE_SESSION,
         witness,
-        fixture.resident.lease_bindings(&[]),
+        fixture.resident.acquire_session_residency(),
     );
     registry
         .admit_result_destination(owner, request, destination)

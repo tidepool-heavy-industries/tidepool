@@ -189,7 +189,7 @@ impl ResidentActorStart {
             parent_actor,
             session_id,
             witness,
-            session.lease_bindings(&[]),
+            session.acquire_session_residency(),
         ));
         let mut captured = Self::capture_decoded(
             session,

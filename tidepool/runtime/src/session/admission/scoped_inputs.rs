@@ -7,8 +7,9 @@ use tidepool_repr::SessionVarId;
 use tidepool_toolchain::checked_cell::{
     CellStageRetainedInput, CheckedValueArtifact, ExactCheckedItem, ExactCompiledItem,
 };
-use tidepool_toolchain::compiler_world::SelectedDependencyTerminal;
-use tidepool_toolchain::compiler_world::{DependencyTerminalOrigin, WorldCellInputOrigin};
+use tidepool_toolchain::compiler_world::{
+    DependencyTerminalOrigin, SelectedDependencyTerminal, WorldCellInput, WorldCellInputOrigin,
+};
 use tidepool_toolchain::linked_native::{
     CellStageSlotWitness, HistoricalSlotWitness, LinkedNativeTarget, VerifiedRetainedSlotDemander,
 };
@@ -152,21 +153,26 @@ struct ScopedTerminalUse {
     value: Arc<ScopedResolvedValue>,
 }
 
-/// The sole persistent runtime value owner for a checked prefix. The map is
-/// both the import projection and the lookup index; stage uses borrow its
-/// actual immutable values instead of maintaining another identity ledger.
+/// The binding owner holds the union of existing stage roots. Only executable
+/// imports and exact terminals enter the value index. A declaration can capture
+/// a World binding without authorizing any executable to use it.
 #[derive(Clone, Debug)]
 pub(in crate::session) struct ScopedResolvedInputs {
     scope: Arc<RuntimeLexicalScopeLease>,
+    bindings: Option<Arc<super::super::resident::BindingLease>>,
     values: imbl::OrdMap<(SymbolIdentity, u64), Arc<ScopedResolvedValue>>,
     stages: Arc<BTreeMap<usize, Vec<ScopedTerminalUse>>>,
     pub(super) commitment: [u8; 32],
 }
 
 impl ScopedResolvedInputs {
-    fn empty(scope: Arc<RuntimeLexicalScopeLease>) -> Self {
+    fn new(
+        scope: Arc<RuntimeLexicalScopeLease>,
+        bindings: Option<Arc<super::super::resident::BindingLease>>,
+    ) -> Self {
         Self {
             scope,
+            bindings,
             values: Default::default(),
             stages: Arc::new(BTreeMap::new()),
             commitment: *blake3::hash(b"TidepoolScopedResolvedInputs1").as_bytes(),
@@ -559,6 +565,37 @@ impl RuntimeCheckedPrefix {
 }
 
 impl PersistentSession {
+    /// A reserved ID can be leased before capture. Demand for an existing
+    /// input must first identify its actual live issuer and prepared value.
+    pub(super) fn validate_selected_stage_input(
+        &self,
+        input: &WorldCellInput,
+    ) -> Result<(), SessionError> {
+        let entry = self
+            .bindings()
+            .get(input.session_var())
+            .filter(|entry| {
+                entry.value.identity == *input.symbol()
+                    && entry.scope.0 == input.defining_scope()
+                    && entry.module
+                        == tidepool_repr::SessionModule::val(Generation(input.generation()))
+            })
+            .ok_or(SessionError::StaleStagedDeclaration)?;
+        let handle = entry.value.handle;
+        if self
+            .prepared()
+            .and_then(|engine| engine.prepared_handle_of(handle.raw()))
+            != Some(handle)
+            || input.checked_row().is_some_and(|row| {
+                self.retained_checked_value_artifact(entry.module)
+                    .is_none_or(|held| !Arc::ptr_eq(row, held))
+            })
+        {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        Ok(())
+    }
+
     fn resolved_value(
         &self,
         entry: &tidepool_codegen::binding_table::BindingEntry,
@@ -603,18 +640,42 @@ impl PersistentSession {
     pub(super) fn bind_world_scoped_inputs(
         &mut self,
         program: &tidepool_toolchain::checked_cell::CellProgram,
-        scope: Arc<RuntimeLexicalScopeLease>,
+        admission: &RuntimeCellAdmission,
     ) -> Result<ScopedResolvedInputs, SessionError> {
         use tidepool_toolchain::checked_cell::CheckedPlannedCellSlot as Slot;
-        self.validate_lexical_scope_lease(scope.scope(), &scope)?;
+        let scope = &admission._retained_scope;
+        let operand = admission.compiler_basis.operand.as_deref();
+        let scoped = self.scoped_prepared_bindings_in(scope.scope());
+        let mut existing = std::collections::HashSet::new();
         let mut stage_terminals = BTreeMap::new();
         for item in program.items() {
             let checked = item.checked_item();
-            let stage = checked
-                .world_selected_runtime_inputs()
-                .stage_first_ordinal();
+            let inputs = checked.world_selected_runtime_inputs();
+            let stage = inputs.stage_first_ordinal();
             if let std::collections::btree_map::Entry::Vacant(entry) = stage_terminals.entry(stage)
             {
+                for input in inputs.inputs() {
+                    let id = input.session_var();
+                    match input.origin() {
+                        WorldCellInputOrigin::PriorStage { .. } => continue,
+                        WorldCellInputOrigin::BaseWorld => {
+                            existing.insert(id);
+                        }
+                        WorldCellInputOrigin::CellOperand => {
+                            if operand.is_none_or(|held| held.compiler.session_var() != id) {
+                                return Err(SessionError::StaleStagedDeclaration);
+                            }
+                        }
+                    }
+                    let module = tidepool_repr::SessionModule::val(Generation(input.generation()));
+                    if scoped
+                        .get(&(input.symbol(), module))
+                        .is_none_or(|entry| entry.id != id)
+                    {
+                        return Err(SessionError::StaleStagedDeclaration);
+                    }
+                    self.validate_selected_stage_input(input)?;
+                }
                 entry.insert(
                     checked
                         .world_stage_dependencies()
@@ -632,7 +693,6 @@ impl PersistentSession {
                 _ => None,
             })
             .collect::<std::collections::BTreeSet<_>>();
-        let scoped = self.scoped_prepared_bindings_in(scope.scope());
         let mut selected_ids = BTreeMap::new();
         for (identity, generation) in stage_terminals
             .values()
@@ -660,20 +720,26 @@ impl PersistentSession {
                 ))
                 .ok_or(super::super::SessionTransitionReason::RetainedValueUnavailable)?;
             selected_ids.insert((identity.clone(), generation), entry.id);
+            if operand.is_none_or(|held| held.compiler.session_var() != entry.id) {
+                existing.insert(entry.id);
+            }
         }
         drop(scoped);
-        // This is the existing binding owner's real dependency custody, issued
-        // before a compiler owner can outlive the mutable session checkout.
-        let mut owner = ScopedResolvedInputs::empty(scope);
-        if !selected_ids.is_empty() {
-            let bindings = Arc::new(self.lease_binding_ids(selected_ids.values().copied()));
-            for id in selected_ids.into_values() {
-                let entry = self
-                    .bindings()
-                    .get(id)
-                    .ok_or(super::super::SessionTransitionReason::RetainedValueUnavailable)?;
-                owner.insert(self.resolved_value(entry, Arc::clone(&bindings))?)?;
-            }
+        // Each incoming root is retained once. The hidden input already owns
+        // its exact lease from preparation. Produced values arrive at capture.
+        let bindings = (!existing.is_empty()).then(|| Arc::new(self.lease_binding_ids(existing)));
+        let mut owner = ScopedResolvedInputs::new(Arc::clone(scope), bindings);
+        for id in selected_ids.into_values() {
+            let entry = self
+                .bindings()
+                .get(id)
+                .ok_or(super::super::SessionTransitionReason::RetainedValueUnavailable)?;
+            let bindings = operand
+                .filter(|held| held.compiler.session_var() == id)
+                .map(|held| &held.binding)
+                .or(owner.bindings.as_ref())
+                .ok_or(super::super::SessionTransitionReason::RetainedValueUnavailable)?;
+            owner.insert(self.resolved_value(entry, Arc::clone(bindings))?)?;
         }
         let mut stages = BTreeMap::new();
         for (stage, terminals) in stage_terminals {

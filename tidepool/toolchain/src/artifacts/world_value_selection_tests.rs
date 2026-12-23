@@ -4,7 +4,7 @@ use crate::checked_cell::ProducedValueTypeInterfaces;
 use crate::compiler_world::{
     CapturedCompilerSourceRoot, CapturedCompilerSources, CheckedWorldCellProgram, CompilerWorld,
     CompilerWorldCellOperand, CompilerWorldLexicalSurface, VisibleWorldBindings,
-    WorldCellOperandExposure, WorldSourceSelection,
+    WorldCellInputOrigin, WorldCellOperandExposure, WorldSourceSelection,
 };
 use crate::linked_native::{
     AcquiredNativeCode, AcquiredNativeImport, LinkedNativeTargetImport, NativeCodeGrant,
@@ -500,12 +500,19 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
             }?;
             assert_eq!(checked.stages().len(), 1);
             assert_eq!(checked.stages()[0].ordinals(), &[0, 1]);
-            let demand = checked.runtime_binding_demand();
-            assert!(demand.prior_stage().is_empty());
+            let inputs = checked.item(0).unwrap().selected_runtime_inputs();
             if used {
-                assert_eq!(demand.existing(), &[operand.session_var()]);
+                let [selected] = inputs.inputs() else {
+                    panic!("one selected operand")
+                };
+                assert_eq!(selected.origin(), WorldCellInputOrigin::CellOperand);
+                assert_eq!(selected.session_var(), operand.session_var());
+                assert!(Arc::ptr_eq(
+                    selected.checked_row().unwrap(),
+                    operand.checked_row()
+                ));
             } else {
-                assert!(demand.existing().is_empty());
+                assert!(inputs.inputs().is_empty());
                 assert!(checked.stages()[0].runtime_rows().is_empty());
             }
             assert_eq!(
@@ -664,11 +671,17 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
                 .is_none(),
             "the visible value must remain outside the request primary TYPE selection"
         );
-        assert_eq!(
-            checked.runtime_binding_demand().existing(),
-            &[operand.session_var()],
-            "the actual authored declaration demands the sealed visible value"
-        );
+        let inputs = checked.item(0).unwrap().selected_runtime_inputs();
+        let [selected] = inputs.inputs() else {
+            panic!("one declared capture")
+        };
+        assert_eq!(selected.origin(), WorldCellInputOrigin::BaseWorld);
+        assert_eq!(selected.session_var(), operand.session_var());
+        assert_eq!(selected.defining_scope(), operand.defining_scope());
+        assert!(Arc::ptr_eq(
+            selected.checked_row().unwrap(),
+            operand.checked_row()
+        ));
         Ok((prepare_world_cell_program(Arc::clone(&checked))?, checked))
     });
     let program = prepared
@@ -759,8 +772,10 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
             let stage = &checked.stages()[0];
             assert_eq!(stage.compiler_rows().len(), expected_compiler_rows);
             assert!(stage.runtime_rows().is_empty());
-            assert!(checked.runtime_binding_demand().existing().is_empty());
-            assert!(checked.runtime_binding_demand().prior_stage().is_empty());
+            assert!(checked
+                .items()
+                .iter()
+                .all(|item| item.selected_runtime_inputs().inputs().is_empty()));
             let imports = crate::checked_cell::CheckedValueImportAuthority::from_world_stage(
                 &checked, stage,
             )?;
@@ -988,8 +1003,10 @@ fn real_world_produced_value_prefix_preserves_closed_indexes_without_an_operand(
         )?;
         assert_eq!(checked.stages().len(), 1);
         assert_eq!(checked.stages()[0].ordinals(), &[0, 1]);
-        assert!(checked.runtime_binding_demand().existing().is_empty());
-        assert!(checked.runtime_binding_demand().prior_stage().is_empty());
+        assert!(checked
+            .items()
+            .iter()
+            .all(|item| item.selected_runtime_inputs().inputs().is_empty()));
         assert_physical_selection(&checked, None)?;
         let operation = Arc::clone(&checked.validation().inventory);
         Ok((prepare_world_cell_program(checked)?, operation))
@@ -3552,8 +3569,10 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
                 .map(|binder| binder.occurrence.as_str())
                 .collect();
             assert!(exports.contains("leaf") && exports.contains("parent"));
-            assert!(checked.runtime_binding_demand().existing().is_empty());
-            assert!(checked.runtime_binding_demand().prior_stage().is_empty());
+            assert!(checked
+                .items()
+                .iter()
+                .all(|item| item.selected_runtime_inputs().inputs().is_empty()));
             prepare_world_cell_program_observing_home_contracts(checked, &mut |stage, originals| {
                 if stage == 2 {
                     assert!(later_manifest
@@ -4053,9 +4072,15 @@ fn assert_physical_selection(
             module: operand.symbol().module.clone(),
         };
         let demanded = checked
-            .runtime_binding_demand()
-            .existing()
-            .contains(&operand.session_var());
+            .item(0)
+            .unwrap()
+            .selected_runtime_inputs()
+            .inputs()
+            .iter()
+            .any(|selected| {
+                selected.origin() == WorldCellInputOrigin::CellOperand
+                    && selected.session_var() == operand.session_var()
+            });
         assert_eq!(
             segment
                 .originals

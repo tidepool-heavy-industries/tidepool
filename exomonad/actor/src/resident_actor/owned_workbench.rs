@@ -1106,7 +1106,6 @@ where
                     initial_context,
                     display_receipt_owner,
                     context: context.clone(),
-                    public_visibility: None,
                     control,
                     model,
                     context_binding,
@@ -1178,7 +1177,6 @@ where
                     owned.resources.retain_private(private.admission.clone())?;
                     owned.state.effects.callback_scope =
                         Some(private.admission.retained_lexical_scope());
-                    owned.state.effects.public_visibility = Some(private.admitted_public.clone());
                     owned.state.effects.context.placement.lexical_scope = private.private_scope;
                     let workbench = owned
                         .workbench

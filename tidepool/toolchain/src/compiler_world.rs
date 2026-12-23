@@ -6367,7 +6367,6 @@ struct WorldCellOutputAdmission {
     pub(crate) common_files: BTreeMap<PathBuf, [u8; 32]>,
     package_sets: BTreeMap<PathBuf, WorldPackageSet>,
     pub(crate) demanded_rows: Vec<Arc<CheckedValueArtifact>>,
-    demanded_session_bindings: Vec<tidepool_repr::SessionVarId>,
     pub(crate) captured_files: BTreeMap<PathBuf, WorldOutputFile>,
     pub(crate) validation: crate::recovery_artifacts::PackageInterfaceValidation,
     native_demands: Arc<native_demand::WorldNativeDemandCompletion>,
@@ -6930,7 +6929,6 @@ pub(crate) struct CheckedWorldCellStage {
     runtime_inputs: Vec<WorldCellInput>,
     dependencies: Arc<SealedStageDependencies>,
     runtime_rows: Vec<Arc<CheckedValueArtifact>>,
-    demanded_session_bindings: Vec<tidepool_repr::SessionVarId>,
 }
 impl CheckedWorldCellStage {
     pub(crate) fn private(&self) -> bool {
@@ -6962,26 +6960,8 @@ impl CheckedWorldCellStage {
     pub(crate) fn runtime_rows(&self) -> &[Arc<CheckedValueArtifact>] {
         &self.runtime_rows
     }
-    pub(crate) fn demanded_session_bindings(&self) -> &[tidepool_repr::SessionVarId] {
-        &self.demanded_session_bindings
-    }
     pub(crate) fn dependencies(&self) -> &Arc<SealedStageDependencies> {
         &self.dependencies
-    }
-}
-
-/// Runtime roots selected before execution and those produced inside this cell.
-/// Both lists derive only from the same authenticated stage references.
-pub struct WorldCellBindingDemand {
-    existing: Vec<tidepool_repr::SessionVarId>,
-    prior_stage: Vec<tidepool_repr::SessionVarId>,
-}
-impl WorldCellBindingDemand {
-    pub fn existing(&self) -> &[tidepool_repr::SessionVarId] {
-        &self.existing
-    }
-    pub fn prior_stage(&self) -> &[tidepool_repr::SessionVarId] {
-        &self.prior_stage
     }
 }
 
@@ -7813,41 +7793,6 @@ impl CheckedWorldCellProgram {
         &self.items
     }
 
-    /// Runtime identities observed in the same admitted preparation demand.
-    /// These descriptions grant no value access; runtime leases remain owned
-    /// by the receiving session and its source admission.
-    pub fn demanded_session_bindings(&self) -> &[tidepool_repr::SessionVarId] {
-        &self.output.demanded_session_bindings
-    }
-    /// Select only already existing roots for the preexecution lease. A prior
-    /// stage's reserved value is installed by its ordered runtime item first.
-    pub fn runtime_binding_demand(&self) -> WorldCellBindingDemand {
-        let mut existing = std::collections::BTreeSet::new();
-        let mut prior_stage = std::collections::BTreeSet::new();
-        for stage in &self.output.stages {
-            for input in &stage.runtime_inputs {
-                match input.origin() {
-                    WorldCellInputOrigin::BaseWorld | WorldCellInputOrigin::CellOperand => {
-                        existing.insert(input.session_var().raw());
-                    }
-                    WorldCellInputOrigin::PriorStage { .. } => {
-                        prior_stage.insert(input.session_var().raw());
-                    }
-                }
-            }
-        }
-        WorldCellBindingDemand {
-            existing: existing
-                .into_iter()
-                .map(tidepool_repr::SessionVarId::from_extract)
-                .collect(),
-            prior_stage: prior_stage
-                .into_iter()
-                .map(tidepool_repr::SessionVarId::from_extract)
-                .collect(),
-        }
-    }
-
     pub fn item(&self, ordinal: usize) -> Option<&CheckedWorldCellItem> {
         self.items.get(ordinal)
     }
@@ -8032,19 +7977,7 @@ impl CheckedWorldCellProgram {
             &logical,
             &items,
             &output,
-        );
-        if certificate_sha256 == [0; 32] {
-            return Err(source_failure("world cell output certificate is empty"));
-        }
-        tracing::debug!(target: "exomonad_harness::timing",
-            logical_world = ?logical.logical_id(),
-            compile_request = %output.request_correlation,
-            output_certificate = ?certificate_sha256,
-            visible_bindings = plan.world().restoration.inputs.bindings.entries.len(),
-            demanded_runtime_roots = output.demanded_session_bindings.len(),
-            demanded_binding_ids = ?output.demanded_session_bindings.iter().map(|id| id.raw()).collect::<Vec<_>>(),
-            retained_type_rows = output.demanded_rows.len(),
-            "checked World cell output admitted");
+        )?;
         Ok(Self {
             output,
             original,
@@ -8066,7 +7999,7 @@ fn world_cell_output_certificate(
     logical: &WorldCellLogicalIdentity,
     items: &[CheckedWorldCellItem],
     output: &WorldCellOutputAdmission,
-) -> [u8; 32] {
+) -> Result<[u8; 32], CompileError> {
     let mut digest = blake3::Hasher::new();
     let mut frame = |bytes: &[u8]| {
         digest.update(&(bytes.len() as u64).to_le_bytes());
@@ -8179,13 +8112,30 @@ fn world_cell_output_certificate(
             }
         }
     }
+    // The certificate frames a sorted set of runtime IDs in addition to
+    // per-stage references. Only the references retain the issuing evidence.
+    let count = output
+        .stages
+        .iter()
+        .map(|stage| stage.runtime_inputs.len())
+        .sum();
+    output
+        .validation
+        .inventory
+        .reserve::<u64>(count)
+        .map_err(|e| CompileError::CompilerEvidence(Box::new(e.into())))?;
+    let mut bindings = Vec::with_capacity(count);
     frame(&(output.stages.len() as u64).to_le_bytes());
     for stage in &output.stages {
         frame_world_stage_inputs(
             &stage.identity,
             &stage.ordinals,
             stage.compiler_inputs.iter().map(WorldCellInput::view),
-            stage.runtime_inputs.iter().map(WorldCellInput::view),
+            stage
+                .runtime_inputs
+                .iter()
+                .map(WorldCellInput::view)
+                .inspect(|input| bindings.push(input.session_var)),
             &mut frame,
         );
         frame(&(stage.dependencies.rows.len() as u64).to_le_bytes());
@@ -8194,8 +8144,10 @@ fn world_cell_output_certificate(
             frame_dependency_terminal(terminal, &mut frame);
         }
     }
-    for id in &output.demanded_session_bindings {
-        frame(&id.raw().to_le_bytes());
+    bindings.sort_unstable();
+    bindings.dedup();
+    for id in &bindings {
+        frame(&id.to_le_bytes());
     }
     for row in &output.demanded_rows {
         let (producer, interface) = row.world_issuer();
@@ -8222,7 +8174,20 @@ fn world_cell_output_certificate(
         frame(path.as_os_str().as_encoded_bytes());
         frame(file.sha256());
     }
-    *digest.finalize().as_bytes()
+    let certificate_sha256 = *digest.finalize().as_bytes();
+    if certificate_sha256 == [0; 32] {
+        return Err(source_failure("world cell output certificate is empty"));
+    }
+    tracing::debug!(target: "exomonad_harness::timing",
+        logical_world = ?logical.logical_id(),
+        compile_request = %output.request_correlation,
+        output_certificate = ?certificate_sha256,
+        visible_bindings = reservation.plan().world().restoration.inputs.bindings.entries.len(),
+        demanded_runtime_roots = bindings.len(),
+        demanded_binding_ids = ?bindings,
+        retained_type_rows = output.demanded_rows.len(),
+        "checked World cell output admitted");
+    Ok(certificate_sha256)
 }
 
 fn frame_dependency_terminal(
@@ -8993,7 +8958,6 @@ impl SelectedDependencyTerminal {
 struct LinkedWorldInputReferences {
     selected: Vec<WorldCellInput>,
     rows: Vec<Arc<CheckedValueArtifact>>,
-    session_bindings: Vec<tidepool_repr::SessionVarId>,
 }
 
 #[derive(Clone, Copy)]
@@ -9053,12 +9017,10 @@ fn link_world_input_references(
     operation
         .reserve::<WorldCellInput>(inputs.len())
         .and_then(|_| operation.reserve::<(String, Arc<CheckedValueArtifact>)>(inputs.len()))
-        .and_then(|_| operation.reserve::<tidepool_repr::SessionVarId>(inputs.len()))
         .map_err(|e| CompileError::CompilerEvidence(Box::new(e.into())))?;
     let plan = reservation.plan();
     let world = plan.world();
     let mut rows = BTreeMap::<String, Arc<CheckedValueArtifact>>::new();
-    let mut bindings = std::collections::BTreeSet::new();
     let mut selected_inputs = Vec::with_capacity(inputs.len());
     for input in inputs {
         crate::host_work::checkpoint()?;
@@ -9151,7 +9113,6 @@ fn link_world_input_references(
             occurrence: input.occurrence.clone(),
             source,
         };
-        bindings.insert(selected.session_var().raw());
         if let Some(row) = selected.checked_row() {
             operation
                 .charge(64)
@@ -9175,10 +9136,6 @@ fn link_world_input_references(
     Ok(LinkedWorldInputReferences {
         selected: selected_inputs,
         rows: rows.into_values().collect(),
-        session_bindings: bindings
-            .into_iter()
-            .map(tidepool_repr::SessionVarId::from_extract)
-            .collect(),
     })
 }
 
@@ -9201,7 +9158,6 @@ fn admit_world_stage_inputs(
         runtime_inputs: linked.runtime.selected,
         dependencies,
         runtime_rows: linked.runtime.rows,
-        demanded_session_bindings: linked.runtime.session_bindings,
     })
 }
 
@@ -9764,19 +9720,11 @@ fn admit_world_preparation_response(
         })
         .collect();
     let mut demanded = BTreeMap::<String, Arc<CheckedValueArtifact>>::new();
-    let mut demanded_session_bindings = std::collections::BTreeSet::new();
     for stage in &stages {
         validation
             .inventory
-            .reserve::<u64>(stage.demanded_session_bindings().len())
-            .and_then(|_| {
-                validation
-                    .inventory
-                    .reserve::<(String, Arc<CheckedValueArtifact>)>(stage.runtime_rows().len())
-            })
+            .reserve::<(String, Arc<CheckedValueArtifact>)>(stage.runtime_rows().len())
             .map_err(|e| CompileError::CompilerEvidence(Box::new(e.into())))?;
-        demanded_session_bindings
-            .extend(stage.demanded_session_bindings().iter().map(|id| id.raw()));
         for row in stage.runtime_rows() {
             validation
                 .inventory
@@ -9823,10 +9771,6 @@ fn admit_world_preparation_response(
         stages,
         item_proofs,
         demanded_rows: demanded.into_values().collect(),
-        demanded_session_bindings: demanded_session_bindings
-            .into_iter()
-            .map(tidepool_repr::SessionVarId::from_extract)
-            .collect(),
     }))
 }
 

@@ -3320,7 +3320,7 @@ fn install_cell_preparation(
     } = prepared;
     cursor.cell = Some(CheckedCellCursor {
         remaining: items.into_iter(),
-        dependencies: dependencies.into(),
+        dependencies,
         checked,
     });
     Ok(None)
@@ -3488,7 +3488,6 @@ struct WorkbenchEffectState {
     initial_context: bool,
     display_receipt_owner: Option<Arc<DisplayExecutionSettlement>>,
     context: ActorSessionContext,
-    public_visibility: Option<tidepool_runtime::session::PublicVisibilitySnapshot>,
     control: Option<Arc<crate::resident_tools::WorkbenchExecutionControl>>,
     model: Option<Arc<dyn crate::CellModelBinding>>,
     context_binding: Option<Arc<dyn crate::HostedContextBinding>>,

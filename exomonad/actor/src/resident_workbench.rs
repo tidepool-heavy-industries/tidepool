@@ -7157,7 +7157,6 @@ pub(crate) struct ExecutionPrivateScope {
     pub owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
     pub public_scope: tidepool_codegen::scope::ScopeId,
     pub private_scope: tidepool_codegen::scope::ScopeId,
-    pub admitted_public: tidepool_runtime::session::PublicVisibilitySnapshot,
     pub decision: Arc<tidepool_runtime::session::PublicationDecision>,
     pub admission: Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
 }
@@ -11495,7 +11494,8 @@ where
                             .map_err(ResidentActorWorkbenchError::Resident)?,
                     ),
                 };
-                let lease = session.lease_bindings(&[tidepool_repr::VarId(binder.var_id)]);
+                let lease =
+                    session.lease_binding(tidepool_repr::SessionVarId::from_extract(binder.var_id));
                 Ok(HostInputRetirement::new(
                     &mount_access,
                     guard_context,
@@ -11585,17 +11585,11 @@ where
                         ),
                     }
                     .map_err(ResidentActorWorkbenchError::Resident)?;
-                    let lease = session.lease_bindings(&[]);
                     Ok((
                         residency,
                         JsonCarrierPlan::Reuse {
                             admission,
                             prototype,
-                            dependencies: CellPreparationLease {
-                                _bindings: lease,
-                                _input: None,
-                                _checked_prefix: None,
-                            },
                         },
                     ))
                 })
@@ -11604,7 +11598,6 @@ where
             JsonCarrierPlan::Reuse {
                 admission,
                 prototype,
-                dependencies,
             } => {
                 let mut cancel_on_drop = CancelCompilerTransactionOnDrop(None);
                 let compiler_work =
@@ -11644,7 +11637,11 @@ where
                     .map_err(ResidentActorWorkbenchError::Resident)?;
                 return Ok(PreparedJsonInput {
                     carrier,
-                    dependencies,
+                    dependencies: CellPreparationLease {
+                        _input: None,
+                        _checked_prefix: None,
+                        _residency: residency,
+                    },
                     prototype,
                 });
             }
@@ -11885,8 +11882,9 @@ where
             }
         };
         let mut cancel_on_drop = CancelCompilerTransactionOnDrop(None);
-        // Bridge gaps between the compiler tickets and the final binding lease.
-        let handoff = preparation.residency().clone();
+        // The cursor must keep the machine resident through cleanup even when
+        // an empty cell has no prefix or an executable needs no live values.
+        let residency = preparation.residency().clone();
         let parser_source = context.source_dependency().clone();
         let compiler_work =
             crate::capabilities::CompilerOwnerScope::current().and_then(|scope| {
@@ -12002,25 +12000,6 @@ where
             .await
             .map_err(ResidentActorWorkbenchError::Join)??;
         cancel_on_drop.0 = None;
-        let world_output = program.world_program();
-        let compiler_binding_ids = world_output
-            .demanded_session_bindings()
-            .iter()
-            .map(|id| id.raw())
-            .collect::<Vec<_>>();
-        let runtime_demand = world_output.runtime_binding_demand();
-        let demanded_bindings = runtime_demand
-            .existing()
-            .iter()
-            .map(|id| tidepool_repr::VarId(id.raw()))
-            .collect::<Vec<_>>();
-        let prior_stage_binding_ids = runtime_demand
-            .prior_stage()
-            .iter()
-            .map(|id| id.raw())
-            .collect::<Vec<_>>();
-        let logical_world = *world_output.logical().logical_id();
-        let output_certificate = *world_output.certificate_sha256();
         let item_capabilities = program
             .items()
             .iter()
@@ -12028,63 +12007,41 @@ where
             .collect::<Vec<_>>();
         #[cfg(test)]
         split_probe::before_cell_program_admission().await;
-        let (prefix, items, bindings) = self
+        let (prefix, items) = self
             .access
             .with_machine(context, move |session, _, _| {
-                let prefix = session.begin_cell_program(program).map_err(ResidentError::Session)?;
+                let prefix = session
+                    .begin_cell_program(program)
+                    .map_err(ResidentError::Session)?;
                 let mut items = Vec::with_capacity(item_capabilities.len());
                 for item in item_capabilities {
-                    let prefix = prefix.as_ref().expect("nonempty complete cell has a prefix");
+                    let prefix = prefix
+                        .as_ref()
+                        .expect("nonempty complete cell has a prefix");
                     items.push(PreparedCellItem {
                         step: session.checked_step(prefix, &item)?,
-                        ready: PreparedCellStep { prefix: prefix.clone(), item },
+                        ready: PreparedCellStep {
+                            prefix: prefix.clone(),
+                            item,
+                        },
                     });
                 }
-                let bindings = session.lease_bindings(&demanded_bindings);
-                let mut retained = bindings
-                    .retained_bindings()
-                    .iter()
-                    .map(|id| id.raw())
-                    .collect::<Vec<_>>();
-                retained.sort_unstable();
-                if demanded_bindings
-                    .iter()
-                    .any(|expected| retained.binary_search(&expected.0).is_err())
-                {
-                    return Err(ResidentActorWorkbenchError::Resident(ResidentError::Session(
-                        tidepool_runtime::session::SessionError::StaleStagedDeclaration,
-                    )));
-                }
-                tracing::debug!(target: "exomonad_harness::timing",
-                    logical_world = ?logical_world,
-                    output_certificate = ?output_certificate,
-                    compiler_demanded_runtime_roots = compiler_binding_ids.len(),
-                    compiler_demanded_binding_ids = ?compiler_binding_ids,
-                    prior_stage_runtime_roots = prior_stage_binding_ids.len(),
-                    prior_stage_binding_ids = ?prior_stage_binding_ids,
-                    demanded_runtime_roots = demanded_bindings.len(),
-                    demanded_binding_ids = ?demanded_bindings.iter().map(|id| id.0).collect::<Vec<_>>(),
-                    leased_runtime_roots = retained.len(),
-                    leased_binding_ids = ?retained,
-                    "checked World runtime binding demand");
-                Ok((prefix, items, bindings))
+                Ok((prefix, items))
             })
             .await?;
         #[cfg(test)]
-        host_residency_probe::binding_lease_handoff().await;
-        let result = (
+        host_residency_probe::prepared_cell_handoff().await;
+        Ok((
             checked,
             PreparedCell {
                 items,
                 dependencies: CellPreparationLease {
-                    _bindings: bindings,
                     _input: leased_input,
                     _checked_prefix: prefix,
+                    _residency: residency,
                 },
             },
-        );
-        drop(handoff);
-        Ok(result)
+        ))
     }
 
     pub(crate) async fn status_discovery(
@@ -13637,10 +13594,6 @@ where
                         permit.enroll(cleanup)
                     }
                 };
-                let admitted_public = admission
-                    .admitted_public()
-                    .map_err(ResidentError::Session)?
-                    .clone();
                 let private_scope = admission.private_scope();
                 Ok(ExecutionPrivateScope {
                     inspection,
@@ -13648,7 +13601,6 @@ where
                     owner,
                     public_scope,
                     private_scope,
-                    admitted_public,
                     decision,
                     admission,
                 })
@@ -14919,7 +14871,7 @@ where
                             session, &layout, context, &source.base_include, settlement,
                         )?;
                         let destination = crate::owned_result::RequestResultDestination::new(
-                            context.actor, context.placement.session, witness, session.lease_bindings(&[]),
+                            context.actor, context.placement.session, witness, session.acquire_session_residency(),
                         );
                         let custody = session
                             .live_payload_handle_owned_by(hole.cont_id(), actor_realm)
@@ -17467,8 +17419,8 @@ pub(crate) struct PreparedCellItem {
 pub(crate) struct CellPreparationLease {
     _input: Option<HostInputRetirement>,
     _checked_prefix: Option<Arc<tidepool_runtime::session::RuntimeCheckedPrefix>>,
-    // Input and prefix drops publish cleanup before the final handoff lease.
-    _bindings: tidepool_runtime::session::resident::BindingLease,
+    // Input and prefix drops queue cleanup before the machine can retire.
+    _residency: tidepool_runtime::session::ResidentSessionResidency,
 }
 
 impl CellPreparationLease {
@@ -17482,21 +17434,10 @@ impl CellPreparationLease {
     }
 }
 
-impl From<tidepool_runtime::session::resident::BindingLease> for CellPreparationLease {
-    fn from(bindings: tidepool_runtime::session::resident::BindingLease) -> Self {
-        Self {
-            _bindings: bindings,
-            _input: None,
-            _checked_prefix: None,
-        }
-    }
-}
-
 enum JsonCarrierPlan {
     Reuse {
         admission: Arc<tidepool_runtime::session::RuntimeHostBindingAdmission>,
         prototype: Arc<HostBindingPrototype>,
-        dependencies: CellPreparationLease,
     },
     Check(CheckedHostTarget),
 }
@@ -18079,7 +18020,7 @@ mod host_residency_probe {
         Parser,
         Checking,
         ReusedInterface,
-        BindingLeaseHandoff,
+        PreparedCellHandoff,
         ImagePreparation,
     }
 
@@ -18149,11 +18090,11 @@ mod host_residency_probe {
             .filter(|probe| probe.stage == Stage::ImagePreparation)
     }
 
-    pub(super) async fn binding_lease_handoff() {
+    pub(super) async fn prepared_cell_handoff() {
         let Some(probe) = PROBE
             .try_with(Arc::clone)
             .ok()
-            .filter(|probe| probe.stage == Stage::BindingLeaseHandoff)
+            .filter(|probe| probe.stage == Stage::PreparedCellHandoff)
         else {
             return;
         };
@@ -19045,7 +18986,7 @@ pub(crate) mod request_tests {
                     let (workbench, context, _workbench_cleanup) = residency_frontend(&fixture, private).await;
                     let baseline = observed_external_work(&fixture, &context);
                     assert_eq!(baseline, 0, "the fixture and retained prototypes own no external work");
-                    let probe = Probe::new(Stage::BindingLeaseHandoff);
+                    let probe = Probe::new(Stage::PreparedCellHandoff);
                     let scope = crate::capabilities::CompilerOwnerScope::current().unwrap();
                     let operation_context = context.clone();
                     let operation_probe = probe.clone();
@@ -22389,11 +22330,15 @@ pub(crate) mod request_tests {
                 ))
                 .await
                 .unwrap();
-            assert!(prepared
-                .dependencies
-                ._bindings
-                .retained_bindings()
-                .contains(&id));
+            assert!(checked
+                .checked_item(0)
+                .unwrap()
+                .world_selected_runtime_inputs()
+                .inputs()
+                .iter()
+                .any(|input| input.session_var() == id
+                    && input.origin()
+                        == tidepool_toolchain::compiler_world::WorldCellInputOrigin::CellOperand));
             assert_eq!(checked.items.len(), 1);
             prepared
                 .dependencies
@@ -22402,8 +22347,7 @@ pub(crate) mod request_tests {
                 .unwrap();
             drop(prepared.dependencies);
             assert_eq!(execution.pending_host_count(), 0);
-            // The checked item still holds its actual operand after both the
-            // actor input guard and the general dependency lease have gone.
+            // The checked item still holds its operand after actor cleanup.
             observe(&frontend, &context, &name).await;
             let mut second = frontend.lease_cell_input(&context).await.unwrap().unwrap();
             assert_eq!(execution.pending_host_count(), 1);
@@ -23236,8 +23180,12 @@ pub(crate) mod request_tests {
                 assert!(closes.compiler_close_observations().iter().filter(|close| matches!(close,
                     crate::termination::CompilerWorkClose::Settled(tidepool_runtime::CompilerTransactionClose::Clean))).count() >= 2,
                     "parser and preparation must both confirm their separate END");
-                assert_eq!(prepared.dependencies._bindings.retained_bindings().contains(&input_id), used,
-                    "compiler availability of the protected input helper is distinct from execution demand");
+                let item = checked.checked_item(0).unwrap();
+                let inputs = item.world_selected_runtime_inputs();
+                assert_eq!(inputs.inputs().iter().any(|input| {
+                    input.session_var() == input_id
+                        && input.origin() == tidepool_toolchain::compiler_world::WorldCellInputOrigin::CellOperand
+                }), used, "the hidden input is available even when execution does not select it");
                 assert_eq!(checked.items.len(), 1);
                 let PreparedCell { mut items, dependencies } = prepared;
                 let result = frontend.begin_prepared_cell_item(context.clone(), ParsedBlock {
@@ -34179,13 +34127,13 @@ pub(crate) mod request_tests {
         )
     }
 
-    fn child_session_with_binding_lease(
+    fn child_session_with_residency(
         preparation_client: crate::CompilerPreparationClient,
     ) -> (
         ResidentActorRunner<frunk::HNil, tidepool_mcp::CapturedOutput>,
         Arc<ActorMachineRegistry<frunk::HNil, tidepool_mcp::CapturedOutput>>,
         tidepool_repr::SessionId,
-        tidepool_runtime::session::resident::BindingLease,
+        tidepool_runtime::session::ResidentSessionResidency,
         tempfile::TempDir,
     ) {
         let (machines, runner, context, root) = child_admission_fixture(preparation_client.clone());
@@ -34199,7 +34147,7 @@ pub(crate) mod request_tests {
             .insert(id);
         let mut receipt = machines.checkout_run(id).unwrap().detach();
         let session = receipt.machine();
-        let lease = session.lease_bindings(&[]);
+        let lease = session.acquire_session_residency();
         receipt.restore_suspended(Vec::new());
         (runner, machines, id, lease, root)
     }
@@ -34447,7 +34395,7 @@ pub(crate) mod request_tests {
             let lease = workbench
                 .access
                 .with_machine(context.clone(), |session, _, _| {
-                    Ok(session.lease_bindings(&[]))
+                    Ok(session.acquire_session_residency())
                 })
                 .await
                 .unwrap();
@@ -34521,7 +34469,7 @@ pub(crate) mod request_tests {
                 .expect("A provisions the real dedicated child");
             provisioned.startup_lease.admitted();
             let mut checkout = machines.checkout_run(id).unwrap();
-            let custody = checkout.machine().lease_bindings(&[]);
+            let custody = checkout.machine().acquire_session_residency();
             checkout.restore_suspended(Vec::new());
 
             // A fresh constructor must recover child coordination from the
@@ -34595,7 +34543,7 @@ pub(crate) mod request_tests {
         preparation_client: crate::CompilerPreparationClient,
     ) {
         let (runner, machines, id, lease, _root) =
-            child_session_with_binding_lease(preparation_client.clone());
+            child_session_with_residency(preparation_client.clone());
         runner.retire_child_session(id, false).await.unwrap();
         assert!(
             machines.kind(id).is_some(),
@@ -34623,7 +34571,7 @@ pub(crate) mod request_tests {
         preparation_client: crate::CompilerPreparationClient,
     ) {
         let (runner, machines, id, lease, _root) =
-            child_session_with_binding_lease(preparation_client.clone());
+            child_session_with_residency(preparation_client.clone());
         runner.retire_child_session(id, false).await.unwrap();
         let owner = runner
             .access
@@ -34673,7 +34621,7 @@ pub(crate) mod request_tests {
         preparation_client: crate::CompilerPreparationClient,
     ) {
         let (runner, _machines, id, lease, _root) =
-            child_session_with_binding_lease(preparation_client.clone());
+            child_session_with_residency(preparation_client.clone());
         runner.retire_child_session(id, false).await.unwrap();
         let owner = runner
             .access
@@ -34759,7 +34707,7 @@ pub(crate) mod request_tests {
         preparation_client: crate::CompilerPreparationClient,
     ) {
         let (runner, _machines, id, lease, _root) =
-            child_session_with_binding_lease(preparation_client.clone());
+            child_session_with_residency(preparation_client.clone());
         let owner = Arc::new(PendingChildTeardown::new());
         runner
             .access
@@ -34909,7 +34857,7 @@ pub(crate) mod request_tests {
         preparation_client: crate::CompilerPreparationClient,
     ) {
         let (runner, machines, child_id, custody, _root) =
-            child_session_with_binding_lease(preparation_client.clone());
+            child_session_with_residency(preparation_client.clone());
         let (first, second) = tokio::join!(
             runner.retire_child_session(child_id, false),
             runner.retire_child_session(child_id, false),
@@ -34954,7 +34902,7 @@ pub(crate) mod request_tests {
         preparation_client: crate::CompilerPreparationClient,
     ) {
         let (runner, machines, child_id, custody, _root) =
-            child_session_with_binding_lease(preparation_client.clone());
+            child_session_with_residency(preparation_client.clone());
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let blocker_access = runner.access.sharing();
@@ -37015,7 +36963,6 @@ pub(crate) mod request_tests {
                 owner: original.owner.clone(),
                 public_scope: original.public_scope,
                 private_scope: original.private_scope,
-                admitted_public: original.admitted_public.clone(),
                 admission: original.admission.clone(),
                 decision: decision.clone(),
             });

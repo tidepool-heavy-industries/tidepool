@@ -3,7 +3,7 @@
 use std::sync::{Arc, Weak};
 
 use tidepool_repr::SessionId;
-use tidepool_runtime::session::{resident::BindingLease, RootCustody, RuntimeResultPublication};
+use tidepool_runtime::session::{ResidentSessionResidency, RootCustody, RuntimeResultPublication};
 use tidepool_toolchain::checked_cell::CanonicalInputTypeWitness;
 
 use crate::{request::ReplyError, ActorRef};
@@ -13,7 +13,7 @@ pub(crate) struct RequestResultDestination {
     issuer: ActorRef,
     session: SessionId,
     type_witness: Arc<CanonicalInputTypeWitness>,
-    bindings: BindingLease,
+    residency: ResidentSessionResidency,
 }
 
 impl RequestResultDestination {
@@ -21,13 +21,13 @@ impl RequestResultDestination {
         issuer: ActorRef,
         session: SessionId,
         type_witness: Arc<CanonicalInputTypeWitness>,
-        bindings: BindingLease,
+        residency: ResidentSessionResidency,
     ) -> Self {
         Self {
             issuer,
             session,
             type_witness,
-            bindings,
+            residency,
         }
     }
 
@@ -39,9 +39,6 @@ impl RequestResultDestination {
     }
     pub(crate) fn type_witness(&self) -> &Arc<CanonicalInputTypeWitness> {
         &self.type_witness
-    }
-    pub(crate) fn bindings(&self) -> &BindingLease {
-        &self.bindings
     }
 }
 
@@ -73,7 +70,7 @@ impl OwnedResultSnapshot {
         if publication.type_witness() != destination.type_witness() {
             return Err(ReplyError::ReplyResultTypeMismatch);
         }
-        if !publication.belongs_to_bindings(destination.bindings()) {
+        if !publication.belongs_to_residency(&destination.residency) {
             return Err(ReplyError::ReplyResultUnavailable);
         }
         Ok(Arc::new(Self {

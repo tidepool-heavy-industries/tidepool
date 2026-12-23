@@ -8005,9 +8005,6 @@ mod module_product_tests {
                 };
                 assert_eq!(base.name(), "baseStage");
                 let base = tidepool_repr::SessionVarId::from_extract(base.varid());
-                let demand = checked.runtime_binding_demand();
-                assert!(demand.existing().is_empty());
-                assert_eq!(demand.prior_stage(), &[base]);
                 assert!(checked.demanded_rows().is_empty());
                 assert!(first.selected_runtime_inputs().inputs().is_empty());
                 for ordinal in [1, 2] {
