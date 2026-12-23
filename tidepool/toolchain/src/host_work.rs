@@ -57,6 +57,8 @@ pub enum HostWorkCounter {
     InputFdSliceVisit,
     /// Physical graph entries examined or digest lookups attempted, including misses.
     MaterializationGraphVisit,
+    /// Enumerations of exact execution bindings for physical input selection.
+    NativeExecutionSelection,
     MaterializationCacheVisit,
     MaterializationCacheEntryVisit,
     TypeRowOwnerVisit,
@@ -235,6 +237,7 @@ impl HostWorkCounter {
         Self::InputFdSelectedRowVisit,
         Self::InputFdSliceVisit,
         Self::MaterializationGraphVisit,
+        Self::NativeExecutionSelection,
         Self::MaterializationCacheVisit,
         Self::MaterializationCacheEntryVisit,
         Self::TypeRowOwnerVisit,

@@ -926,7 +926,8 @@ mod tests {
         let parent = right_scope
             .bindings(&operation)
             .unwrap()
-            .into_iter()
+            .iter()
+            .copied()
             .find(|group| {
                 group.binding.artifact() == fixture.root.descriptor.id
                     && group.original_ordinal == fixture.root_ordinals[1]
@@ -944,7 +945,7 @@ mod tests {
                 .is_err(),
             "acquired traversal requires complete explicit children"
         );
-        assert_eq!(scope.bindings(&operation).unwrap(), vec![left_group]);
+        assert_eq!(scope.bindings(&operation).unwrap().as_ref(), &explicit);
         assert_eq!(both.capture_graph_selection(), before);
     }
     #[test]

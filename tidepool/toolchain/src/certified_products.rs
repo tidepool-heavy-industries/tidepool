@@ -12837,16 +12837,12 @@ impl<'a> OriginalValidationInventory<'a> {
         let bindings = scope
             .bindings(&operation)
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-        operation.reserve::<(crate::artifact_inventory::NativeGroupBinding, [usize; 4])>(
-            bindings.len(),
-        )?;
-        let selected = bindings.iter().copied().collect::<BTreeSet<_>>();
-        if current.keys().any(|binding| !selected.contains(binding)) {
+        if current.keys().any(|binding| !bindings.contains(binding)) {
             return Err(CertificationError::Mismatch(
                 "current group outside selected binding closure",
             ));
         }
-        for binding in &bindings {
+        for binding in bindings.iter() {
             crate::host_work::checkpoint().map_err(|error| {
                 CertificationError::OriginalClosure(Box::new(crate::CompileError::Io(error)))
             })?;
@@ -12861,7 +12857,7 @@ impl<'a> OriginalValidationInventory<'a> {
             }
         }
         let mut rows = BTreeMap::new();
-        for binding in bindings {
+        for &binding in bindings.iter() {
             crate::host_work::checkpoint().map_err(|error| {
                 CertificationError::OriginalClosure(Box::new(crate::CompileError::Io(error)))
             })?;
@@ -21247,8 +21243,9 @@ pub(crate) mod tests {
         assert_eq!(
             SelectedOriginalGroupScope::selected(&right_view)
                 .bindings(&validation.inventory)
-                .unwrap(),
-            vec![*binding]
+                .unwrap()
+                .as_ref(),
+            &BTreeSet::from([*binding])
         );
         assert!(matches!(
             certify(&right, &right_view, &mut validation),
@@ -21544,9 +21541,11 @@ pub(crate) mod tests {
         for (binding, repeated_row) in &repeated {
             assert!(repeated_row.product().same_issuance(baseline[binding]));
         }
-        let wrong = SelectedOriginalGroupScope::selected(&other)
+        let wrong = *SelectedOriginalGroupScope::selected(&other)
             .bindings(&validation.inventory)
-            .unwrap()[0];
+            .unwrap()
+            .first()
+            .unwrap();
         let mut substituted = baseline;
         let child_row = substituted.remove(&child_binding).unwrap();
         substituted.insert(wrong, child_row);
@@ -22676,8 +22675,9 @@ pub(crate) mod tests {
             .bindings(&operation)
             .unwrap();
         assert_eq!(held_groups.len(), 1);
-        assert_eq!(held_groups[0].binding.artifact(), original.artifact);
-        assert_eq!(held_groups[0].original_ordinal, 7);
+        let held = held_groups.first().unwrap();
+        assert_eq!(held.binding.artifact(), original.artifact);
+        assert_eq!(held.original_ordinal, 7);
         let consumer = "LatentSiblingConsumer";
         let cohort = |local_owner: &CachedHomeOwner| {
             let external = |ordinal| PendingImportOwner::Source {
@@ -31874,7 +31874,7 @@ pub(crate) mod tests {
             original.original_native().groups[0].origin(),
             "target admission preserves its original witness origin",
         );
-        let (_, selected) = admitted.artifacts().selected_native_binding_rows();
+        let selected = admitted.artifacts().selected_native_bindings();
         let binding = *selected.first().unwrap();
         assert_eq!(selected.len(), 1);
         assert!(std::ptr::eq(
@@ -31917,10 +31917,7 @@ pub(crate) mod tests {
             )
             .unwrap(),
         );
-        assert_eq!(
-            foreign.artifacts().selected_native_binding_rows().1,
-            selected
-        );
+        assert_eq!(foreign.artifacts().selected_native_bindings(), selected);
         assert!(!foreign_owner.matches_view(&admitted_view));
         assert!(foreign.with_certified_groups(Arc::clone(&owner)).is_err());
 
@@ -31942,7 +31939,7 @@ pub(crate) mod tests {
                 &mut validation,
             )
             .unwrap();
-        let (_, independent_bindings) = independent.artifacts().selected_native_binding_rows();
+        let independent_bindings = independent.artifacts().selected_native_bindings();
         let independent_binding = *independent_bindings
             .iter()
             .find(|group| {
@@ -34069,7 +34066,7 @@ pub(crate) mod tests {
                 .rows;
             assert_eq!(selected.len(), 1);
             let (binding, group) = selected.first_key_value().unwrap();
-            assert_eq!(*binding, expected_bindings[0]);
+            assert_eq!(Some(binding), expected_bindings.first());
             assert_eq!(binding.binding.artifact(), entry.descriptor.id);
             assert_eq!(binding.original_ordinal, 7);
             assert_eq!(group.product().imports(), &[expected_import.clone()]);

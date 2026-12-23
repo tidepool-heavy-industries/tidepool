@@ -647,8 +647,7 @@ fn materialization_frontier_preserves_issuer_precedence_and_narrow_release() {
             &metadata.retained,
             &first
                 .artifact_view()
-                .selected_native_binding_rows()
-                .1
+                .selected_native_bindings()
                 .into_iter()
                 .collect(),
         )
@@ -672,11 +671,7 @@ fn materialization_frontier_preserves_issuer_precedence_and_narrow_release() {
     let captured = RetainedArtifactMaterialization::select_custody_inputs(
         &[first_owner.clone()],
         &selected_metadata,
-        &selected_view
-            .selected_native_binding_rows()
-            .1
-            .into_iter()
-            .collect(),
+        selected_view.fixture_active_native_groups().bindings(),
     )
     .unwrap();
     assert_eq!(captured.len(), 1);
@@ -818,9 +813,10 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
             .facts
             .compiler_support
             .artifacts()
+            .fixture_active_native_groups()
             .retain_materialization(&metadata, |parents| {
                 context.materialize_retained_artifacts(
-                    context.artifact_view(),
+                    &context.artifact_view().fixture_active_native_groups(),
                     &metadata,
                     parents,
                     tempfile::tempdir().unwrap(),
@@ -837,7 +833,7 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
     let independent_metadata = context.compiler_metadata_snapshot().unwrap();
     let independent_b = context
         .materialize_retained_artifacts(
-            context.artifact_view(),
+            &context.artifact_view().fixture_active_native_groups(),
             &independent_metadata,
             vec![],
             tempfile::tempdir().unwrap(),
@@ -1245,8 +1241,7 @@ fn late_private_native_literals_and_graphs_survive_detached_capture() {
             .issued_group_rows(
                 &inputs
                     .artifacts()
-                    .selected_native_binding_rows()
-                    .1
+                    .selected_native_bindings()
                     .into_iter()
                     .collect(),
                 &PackageInterfaceValidation::default().inventory,
@@ -1254,9 +1249,10 @@ fn late_private_native_literals_and_graphs_survive_detached_capture() {
             .unwrap();
         inputs
             .artifacts()
+            .fixture_active_native_groups()
             .retain_materialization(metadata, |parents| {
                 context.materialize_retained_artifacts(
-                    inputs.artifacts(),
+                    &inputs.artifacts().fixture_active_native_groups(),
                     metadata,
                     parents,
                     tempfile::tempdir().unwrap(),
@@ -1327,8 +1323,7 @@ fn late_private_native_literals_and_graphs_survive_detached_capture() {
             [owner],
             &inputs
                 .artifacts()
-                .selected_native_binding_rows()
-                .1
+                .selected_native_bindings()
                 .into_iter()
                 .collect(),
         )

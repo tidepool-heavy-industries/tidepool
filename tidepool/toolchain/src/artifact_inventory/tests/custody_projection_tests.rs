@@ -475,8 +475,7 @@ fn ordered_custody_shared_home_cohorts_preserve_exact_occurrences_through_recove
             .unwrap();
         let payload = Arc::downgrade(&issued.lease.payloads[&id]);
         let bindings = issued
-            .selected_native_binding_rows()
-            .1
+            .selected_native_bindings()
             .into_iter()
             .collect::<BTreeSet<_>>();
         assert_eq!(bindings.len(), width as usize);
@@ -511,7 +510,7 @@ fn ordered_custody_shared_home_cohorts_preserve_exact_occurrences_through_recove
                     Vec::new(),
                 ))
                 .unwrap();
-            assert_eq!(selected.selected_native_binding_rows().1, vec![first]);
+            assert_eq!(selected.selected_native_bindings(), vec![first]);
             let widened = OrderedCustodyAssembly::begin(&selected)
                 .unwrap()
                 .push(&cohort)
@@ -519,7 +518,7 @@ fn ordered_custody_shared_home_cohorts_preserve_exact_occurrences_through_recove
                 .finish()
                 .unwrap();
             assert_eq!(
-                widened.selected_native_binding_rows().1,
+                widened.selected_native_bindings(),
                 vec![first],
                 "custody growth cannot promote the other HOME groups to receiving demand"
             );

@@ -390,7 +390,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         )
         .unwrap();
     assert_eq!(
-        initial_target.artifacts().selected_native_binding_rows().1,
+        initial_target.artifacts().selected_native_bindings(),
         [initial_binding]
     );
     let closure = issued
@@ -511,11 +511,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         "carried compiler choices do not execute their groups"
     );
     let effective = request.compiler_inputs();
-    assert!(effective
-        .artifacts()
-        .selected_native_binding_rows()
-        .1
-        .is_empty());
+    assert!(effective.artifacts().selected_native_bindings().is_empty());
     let choice = effective
         .compiler_source_support()
         .checked_native_input_decision(

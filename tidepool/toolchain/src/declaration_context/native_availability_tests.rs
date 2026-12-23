@@ -211,6 +211,66 @@ fn scope(request: &ExactCompilationRequest) -> Vec<Value> {
 }
 
 #[test]
+fn active_group_index_is_charged_once_and_lent_to_certification() {
+    use crate::artifact_inventory::{NativeGroupBinding, SelectedOriginalGroupScope};
+    use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation};
+    let context = native_context(&product("IndexBudget", 39));
+    let view = context.artifact_view();
+    let index_bytes = 2 * std::mem::size_of::<(NativeGroupBinding, [usize; 4])>();
+    let budget = |max_work| {
+        InventoryOperation::new(InventoryDecodeLimits {
+            max_work,
+            ..Default::default()
+        })
+    };
+    let short = budget(index_bytes - 1);
+    assert!(view.active_native_groups(&short).is_err());
+    let exact = budget(index_bytes);
+    let active = view.active_native_groups(&exact).unwrap();
+    assert_eq!(active.bindings().len(), 2);
+    assert!(active.stamp().matches_view(view));
+    assert_eq!(exact.work_usage().unwrap(), (index_bytes, 0));
+    let checked = SelectedOriginalGroupScope::active(&active)
+        .bindings(&exact)
+        .unwrap();
+    assert!(std::ptr::eq(checked.as_ref(), active.bindings()));
+}
+
+#[test]
+fn compiler_materialization_observes_one_execution_selection_on_cold_and_cached_requests() {
+    use crate::host_work::{HostWorkCounter, HostWorkObservation};
+    let context = native_context(&product("NativeDemand", 37));
+    let root = tempfile::tempdir().unwrap();
+    let runs = ["initial", "repeat"].map(|name| {
+        let work = HostWorkObservation::new();
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let request = work.scope(|| {
+            context
+                .prepare_compilation(&root.path().join(name), PRODUCER)
+                .unwrap()
+                .materialize(&mut resources)
+                .unwrap()
+        });
+        assert_eq!(request.groups.selected.len(), 2);
+        assert_eq!(
+            wire_row(&request, "NativeDemand").selected_ordinals,
+            [7, 9001]
+        );
+        (
+            work.snapshot()
+                .get(HostWorkCounter::NativeExecutionSelection),
+            request,
+        )
+    });
+    let [(initial, first), (repeat, second)] = runs;
+    assert!(Arc::ptr_eq(&first.materialization, &second.materialization));
+    for (binding, row) in &first.groups.selected {
+        assert!(Arc::ptr_eq(row, &second.groups.selected[binding]));
+    }
+    assert_eq!([initial, repeat], [1, 1]);
+}
+
+#[test]
 fn census_transport_charges_projection_and_preflights_encoding() {
     use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation};
     let context = native_context(&product("CensusBudget", 35));
@@ -431,11 +491,12 @@ fn partial_context(
     ))
 }
 
-struct NativeWireRow {
-    artifact: ArtifactId,
-    selected_ordinals: Vec<u32>,
-    availability: Value,
-    classification: Value,
+pub(super) struct NativeWireRow {
+    pub(super) artifact: ArtifactId,
+    pub(super) selected_ordinals: Vec<u32>,
+    pub(super) certificate: Value,
+    pub(super) availability: Value,
+    pub(super) classification: Value,
 }
 
 fn native_wire_rows(
@@ -444,7 +505,7 @@ fn native_wire_rows(
     let fields = scope(request);
     let mut rows = BTreeMap::new();
     for row in fields[6].as_array().expect("native rows") {
-        let [unit, module, _, _, _, _, selected, _, availability, classification, artifact] =
+        let [unit, module, _, _, _, _, selected, certificate, availability, classification, artifact] =
             row.as_array().expect("native row").as_slice()
         else {
             panic!("native row has eleven fields");
@@ -484,6 +545,7 @@ fn native_wire_rows(
                         artifact.as_bytes().unwrap().as_slice().try_into().unwrap()
                     ),
                     selected_ordinals,
+                    certificate: certificate.clone(),
                     availability: availability.clone(),
                     classification: classification.clone(),
                 }
@@ -495,7 +557,7 @@ fn native_wire_rows(
     rows
 }
 
-fn wire_row(request: &ExactCompilationRequest, module: &str) -> NativeWireRow {
+pub(super) fn wire_row(request: &ExactCompilationRequest, module: &str) -> NativeWireRow {
     let mut matches = native_wire_rows(request)
         .into_iter()
         .filter(|((_, name), _)| name == module);
@@ -1082,19 +1144,16 @@ fn issued_offer_retention_preserves_materialization_parent_precedence() {
             let metadata = projection
                 .project_metadata(issuer.metadata_snapshot())
                 .unwrap();
-            let groups = issuer
-                .selected_native_binding_rows()
-                .1
-                .into_iter()
-                .collect();
+            let groups = issuer.selected_native_bindings().into_iter().collect();
             let rows = support
                 .native_availability()
                 .issued_group_rows(&groups, &offer_validation.inventory)
                 .unwrap();
             let owner = issuer
+                .fixture_active_native_groups()
                 .retain_materialization(&metadata, |parents| {
                     context.materialize_retained_artifacts(
-                        issuer,
+                        &issuer.fixture_active_native_groups(),
                         &metadata,
                         parents,
                         tempfile::tempdir().unwrap(),
@@ -1120,12 +1179,14 @@ fn issued_offer_retention_preserves_materialization_parent_precedence() {
                 .project_metadata(view.metadata_snapshot())
                 .unwrap();
             let mut observed = None;
-            let result = view.retain_materialization(&metadata, |parents| {
-                observed = Some(parents);
-                Err(failure(
-                    "observe inherited materialization owners without publishing a result",
-                ))
-            });
+            let result =
+                view.fixture_active_native_groups()
+                    .retain_materialization(&metadata, |parents| {
+                        observed = Some(parents);
+                        Err(failure(
+                            "observe inherited materialization owners without publishing a result",
+                        ))
+                    });
             assert!(result.is_err());
             observed.expect("new merge has no completed local materialization")
         };
@@ -1146,11 +1207,7 @@ fn issued_offer_retention_preserves_materialization_parent_precedence() {
         let metadata = projection
             .project_metadata(actual.metadata_snapshot())
             .unwrap();
-        let groups = actual
-            .selected_native_binding_rows()
-            .1
-            .into_iter()
-            .collect();
+        let groups = actual.selected_native_bindings().into_iter().collect();
         for (index, offer) in offers.iter().enumerate() {
             assert!(offers[index + 1..]
                 .iter()
@@ -1978,7 +2035,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
             }]),
         )
         .unwrap();
-    let selected_b7 = selected_b.selected_native_binding_rows().1;
+    let selected_b7 = selected_b.selected_native_bindings();
     let [selected_b7] = selected_b7.as_slice() else {
         panic!("the input request selects exactly B7");
     };
@@ -1987,8 +2044,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
         .admit_shared(&selected_b, entries.clone())
         .unwrap();
     let ancestor_group = full
-        .selected_native_binding_rows()
-        .1
+        .selected_native_bindings()
         .into_iter()
         .find(|group| group.binding.artifact() == entries[0].descriptor.id)
         .unwrap();
@@ -2139,7 +2195,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
         .unwrap()
         .retain_custody(&full.select_roots(vec![b_id]).unwrap())
         .unwrap();
-    assert_eq!(b.selected_native_binding_rows().1, [selected_b7]);
+    assert_eq!(b.selected_native_bindings(), [selected_b7]);
     assert!(b
         .capture_graph_selection()
         .native_groups
@@ -9406,7 +9462,7 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                 panic!("expected a refusal naming the unavailable choice: {error:?}");
             };
             assert_eq!(chosen.binding.artifact(), current_native);
-            assert!(updated.selected_native_binding_rows().1.contains(&chosen));
+            assert!(updated.selected_native_bindings().contains(&chosen));
             let prior = issued.recorded_input_decisions();
             let winner = &prior[&identity("main", &module)][&chosen.original_ordinal];
             assert_ne!(*winner, chosen);
@@ -13699,7 +13755,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
         published
             .compiler_source_support()
             .seed_native_group_rows(
-                &view.selected_native_binding_rows().1.into_iter().collect(),
+                view.fixture_active_native_groups().bindings(),
                 &mut offer_validation,
             )
             .unwrap();

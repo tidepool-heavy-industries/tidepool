@@ -601,8 +601,7 @@ fn assert_transferred_original_choices(
             panic!("the transferred Original retains its issued exact group choices");
         };
         let expected = admitted
-            .selected_native_binding_rows()
-            .1
+            .selected_native_bindings()
             .into_iter()
             .filter(|group| group.binding.artifact() == *id)
             .collect::<BTreeSet<_>>();

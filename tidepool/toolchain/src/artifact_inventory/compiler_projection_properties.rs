@@ -1348,7 +1348,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
         match *operation {
             Op::Reacquire { domain, relation } => {
                 if let Some(previous) = &segments[domain] {
-                    let bindings = previous.selected_native_binding_rows().1;
+                    let bindings = previous.selected_native_bindings();
                     let next = previous
                         .inventory()
                         .admit_shared_with_demand(
@@ -1366,7 +1366,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                         "equal payload custody adds no executable permission"
                     );
                     assert_eq!(
-                        next.selected_native_binding_rows().1,
+                        next.selected_native_bindings(),
                         bindings,
                         "reacquisition cannot replace selected group identities"
                     );

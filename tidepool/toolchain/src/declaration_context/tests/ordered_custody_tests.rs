@@ -70,28 +70,30 @@ fn ordered_custody_a_b_a_preserves_last_physical_issuer_and_releases_losers() {
     );
     let refreshed = pending.push(&b_unmaterialized).unwrap().finish().unwrap();
     let mut refreshed_observed = false;
-    let result = refreshed.retain_materialization(metadata, |owners| {
-        refreshed_observed = true;
-        let facts = RetainedArtifactMaterialization::select_custody_facts(
-            &owners,
-            &metadata.retained.artifacts,
-            &BTreeSet::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            facts
-                .rows
-                .iter()
-                .map(|(id, row)| (*id, Arc::as_ptr(row) as usize))
-                .collect::<BTreeMap<_, _>>(),
-            expected_b,
-            "repeating an immutable view must still observe its newly completed physical cache"
-        );
-        Err(CompileError::Io(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "inspection complete",
-        )))
-    });
+    let result = refreshed
+        .fixture_active_native_groups()
+        .retain_materialization(metadata, |owners| {
+            refreshed_observed = true;
+            let facts = RetainedArtifactMaterialization::select_custody_facts(
+                &owners,
+                &metadata.retained.artifacts,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                facts
+                    .rows
+                    .iter()
+                    .map(|(id, row)| (*id, Arc::as_ptr(row) as usize))
+                    .collect::<BTreeMap<_, _>>(),
+                expected_b,
+                "repeating an immutable view must still observe its newly completed physical cache"
+            );
+            Err(CompileError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "inspection complete",
+            )))
+        });
     assert!(refreshed_observed);
     assert!(
         matches!(result, Err(CompileError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
@@ -112,29 +114,31 @@ fn ordered_custody_a_b_a_preserves_last_physical_issuer_and_releases_losers() {
     assert!(actual.selection_snapshot().namespace.is_empty());
     assert!(actual.selected_native_groups().is_empty());
     let mut observed = false;
-    let result = actual.retain_materialization(metadata, |owners| {
-        observed = true;
-        let facts = RetainedArtifactMaterialization::select_custody_facts(
-            &owners,
-            &metadata.retained.artifacts,
-            &BTreeSet::new(),
-        )
-        .unwrap();
-        let actual = facts
-            .rows
-            .iter()
-            .map(|(id, row)| (*id, Arc::as_ptr(row) as usize))
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            actual, expected,
-            "A then B then A must end with actual A row owners"
-        );
-        // Inspection stops before writing or installing a new materialization.
-        Err(CompileError::Io(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "inspection complete",
-        )))
-    });
+    let result = actual
+        .fixture_active_native_groups()
+        .retain_materialization(metadata, |owners| {
+            observed = true;
+            let facts = RetainedArtifactMaterialization::select_custody_facts(
+                &owners,
+                &metadata.retained.artifacts,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            let actual = facts
+                .rows
+                .iter()
+                .map(|(id, row)| (*id, Arc::as_ptr(row) as usize))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                actual, expected,
+                "A then B then A must end with actual A row owners"
+            );
+            // Inspection stops before writing or installing a new materialization.
+            Err(CompileError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "inspection complete",
+            )))
+        });
     assert!(observed);
     assert!(
         matches!(result, Err(CompileError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)

@@ -1320,7 +1320,7 @@ mod tests {
                         }]),
                     )
                     .unwrap();
-                let first_groups = first.selected_native_binding_rows().1;
+                let first_groups = first.selected_native_bindings();
                 assert_eq!(first_groups.len(), 1);
                 assert_eq!(first_groups[0].binding.artifact(), native.descriptor.id);
                 assert_eq!(first_groups[0].original_ordinal, 7);
@@ -1331,7 +1331,7 @@ mod tests {
                         &offer_validation.inventory,
                     )
                     .unwrap();
-                assert_eq!(first.selected_native_binding_rows().1, first_groups);
+                assert_eq!(first.selected_native_bindings(), first_groups);
                 let support = crate::declaration_context::recover_fixture_compiler_support(
                     issued.clone(),
                     first.clone(),

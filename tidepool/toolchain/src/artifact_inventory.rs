@@ -6066,7 +6066,10 @@ pub(crate) struct SelectedOriginalGroupScope<'a>(OriginalGroupScope<'a>);
 
 #[derive(Clone, Copy)]
 enum OriginalGroupScope<'a> {
+    // Point lookups can read membership directly from the immutable view.
+    // Whole-input certification borrows the materializer's existing index.
     Selected(&'a ArtifactView),
+    Active(&'a ActiveNativeGroups<'a>),
     Contribution(&'a NativeOfferContribution),
     Acquired {
         view: &'a ArtifactView,
@@ -6077,6 +6080,10 @@ enum OriginalGroupScope<'a> {
 impl<'a> SelectedOriginalGroupScope<'a> {
     pub(crate) fn selected(view: &'a ArtifactView) -> Self {
         Self(OriginalGroupScope::Selected(view))
+    }
+
+    pub(crate) fn active(active: &'a ActiveNativeGroups<'_>) -> Self {
+        Self(OriginalGroupScope::Active(active))
     }
 
     pub(crate) fn contribution(contribution: &'a NativeOfferContribution) -> Self {
@@ -6109,6 +6116,7 @@ impl<'a> SelectedOriginalGroupScope<'a> {
 
     fn require_group(&self, group: NativeGroupBinding) -> Result<(), CompileError> {
         let contains = match self.0 {
+            OriginalGroupScope::Active(active) => active.bindings().contains(&group),
             OriginalGroupScope::Selected(view) => {
                 let state = view.lease.inventory.0.lock().expect("inventory lock");
                 view.selected_nodes(&state)
@@ -6133,7 +6141,8 @@ impl<'a> SelectedOriginalGroupScope<'a> {
         self.require_group(group)?;
         match self.0 {
             OriginalGroupScope::Contribution(proof) => proof.group_carrier_pair(group, canonical),
-            OriginalGroupScope::Selected(view) => {
+            OriginalGroupScope::Selected(view)
+            | OriginalGroupScope::Active(&ActiveNativeGroups { view, .. }) => {
                 let state = view.lease.inventory.0.lock().expect("inventory lock");
                 native_availability::scoped_carrier_pair(
                     view,
@@ -6157,15 +6166,20 @@ impl<'a> SelectedOriginalGroupScope<'a> {
     pub(crate) fn bindings(
         &self,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
-    ) -> Result<Vec<NativeGroupBinding>, CompileError> {
+    ) -> Result<std::borrow::Cow<'a, BTreeSet<NativeGroupBinding>>, CompileError> {
+        use std::borrow::Cow;
         match self.0 {
-            OriginalGroupScope::Selected(view) => view.original_group_bindings(operation),
-            OriginalGroupScope::Contribution(proof) => proof.original_group_bindings(operation),
-            OriginalGroupScope::Acquired { bindings, .. } => {
+            OriginalGroupScope::Active(active) => Ok(Cow::Borrowed(active.bindings())),
+            OriginalGroupScope::Acquired { bindings, .. } => Ok(Cow::Borrowed(bindings)),
+            OriginalGroupScope::Selected(view) => {
+                Ok(Cow::Owned(view.active_native_groups(operation)?.bindings))
+            }
+            OriginalGroupScope::Contribution(proof) => {
+                let bindings = proof.original_group_bindings(operation)?;
                 operation
-                    .reserve::<NativeGroupBinding>(bindings.len())
+                    .reserve::<(NativeGroupBinding, [usize; 4])>(bindings.len())
                     .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-                Ok(bindings.iter().copied().collect())
+                Ok(Cow::Owned(bindings.into_iter().collect()))
             }
         }
     }
@@ -6177,7 +6191,10 @@ impl<'a> SelectedOriginalGroupScope<'a> {
     ) -> Result<Vec<NativeGroupBinding>, CompileError> {
         self.require_group(group)?;
         match self.0 {
-            OriginalGroupScope::Selected(view) => view.original_group_children(group, operation),
+            OriginalGroupScope::Selected(view)
+            | OriginalGroupScope::Active(&ActiveNativeGroups { view, .. }) => {
+                view.original_group_children(group, operation)
+            }
             OriginalGroupScope::Contribution(proof) => {
                 proof.original_group_children(group, operation)
             }
@@ -6208,7 +6225,8 @@ impl<'a> SelectedOriginalGroupScope<'a> {
     ) -> Result<ArtifactBinding, CompileError> {
         self.require_group(group)?;
         match self.0 {
-            OriginalGroupScope::Selected(view) => {
+            OriginalGroupScope::Selected(view)
+            | OriginalGroupScope::Active(&ActiveNativeGroups { view, .. }) => {
                 view.original_group_retained_binding(group, identity, generation, operation)
             }
             OriginalGroupScope::Contribution(proof) => {
@@ -6235,7 +6253,8 @@ impl<'a> SelectedOriginalGroupScope<'a> {
                 proof.contains_artifact_binding(binding),
                 &proof.offer().custody_lease().payloads,
             ),
-            OriginalGroupScope::Selected(view) => {
+            OriginalGroupScope::Selected(view)
+            | OriginalGroupScope::Active(&ActiveNativeGroups { view, .. }) => {
                 let state = view.lease.inventory.0.lock().expect("inventory lock");
                 (
                     view.selected_nodes(&state)
@@ -6286,9 +6305,9 @@ impl<'a> SelectedOriginalGroupScope<'a> {
         self.require_group(group)?;
         let lease = match self.0 {
             OriginalGroupScope::Contribution(proof) => proof.offer().custody_lease(),
-            OriginalGroupScope::Selected(view) | OriginalGroupScope::Acquired { view, .. } => {
-                &view.lease
-            }
+            OriginalGroupScope::Selected(view)
+            | OriginalGroupScope::Active(&ActiveNativeGroups { view, .. })
+            | OriginalGroupScope::Acquired { view, .. } => &view.lease,
         };
         let state = lease.inventory.0.lock().expect("inventory lock");
         let mut carrier = None;
@@ -6315,9 +6334,9 @@ impl<'a> SelectedOriginalGroupScope<'a> {
             module: module.to_owned(),
         };
         match self.0 {
-            OriginalGroupScope::Selected(view) | OriginalGroupScope::Acquired { view, .. } => {
-                view.has_home_owner(&owner)
-            }
+            OriginalGroupScope::Selected(view)
+            | OriginalGroupScope::Active(&ActiveNativeGroups { view, .. })
+            | OriginalGroupScope::Acquired { view, .. } => view.has_home_owner(&owner),
             OriginalGroupScope::Contribution(proof) => proof.has_home_original_owner(&owner),
         }
     }
@@ -7539,18 +7558,24 @@ fn artifact_ids(nodes: &imbl::OrdSet<InventoryNodeKey>) -> BTreeSet<ArtifactId> 
         })
         .collect()
 }
+fn native_group_bindings(
+    nodes: &imbl::OrdSet<InventoryNodeKey>,
+) -> impl Iterator<Item = NativeGroupBinding> + '_ {
+    nodes.iter().filter_map(|node| match node {
+        InventoryNodeKey::Group(group) => Some(*group),
+        _ => None,
+    })
+}
+
 fn native_groups(nodes: &imbl::OrdSet<InventoryNodeKey>) -> BTreeSet<NativeGroupKey> {
-    nodes
-        .iter()
-        .filter_map(|key| match key {
-            InventoryNodeKey::Group(key) => Some(NativeGroupKey {
-                artifact: key.binding.artifact(),
-                original_ordinal: key.original_ordinal,
-            }),
-            _ => None,
+    native_group_bindings(nodes)
+        .map(|group| NativeGroupKey {
+            artifact: group.binding.artifact(),
+            original_ordinal: group.original_ordinal,
         })
         .collect()
 }
+
 /// Select only an owned group whose exact carrier edge names this artifact
 /// binding. The group and carrier have independent issuing scopes.
 #[track_caller]
@@ -7642,6 +7667,108 @@ fn projected_dependencies(
 pub struct ArtifactView {
     lease: Arc<ViewLease>,
     reads: Arc<ViewReadCache>,
+}
+
+/// The active binding nodes of one acquisition, excluding custody-only support.
+pub(crate) struct ActiveNativeGroups<'a> {
+    view: &'a ArtifactView,
+    bindings: BTreeSet<NativeGroupBinding>,
+}
+
+impl<'a> ActiveNativeGroups<'a> {
+    pub(crate) fn view(&self) -> &'a ArtifactView {
+        self.view
+    }
+
+    pub(crate) fn bindings(&self) -> &BTreeSet<NativeGroupBinding> {
+        &self.bindings
+    }
+
+    pub(crate) fn stamp(&self) -> NativeGroupViewStamp {
+        NativeGroupViewStamp(Arc::downgrade(&self.view.lease))
+    }
+
+    /// Private materialization belongs to this immutable graph view. Failed
+    /// preparation leaves no retained entry; descendants borrow completed owners.
+    pub(crate) fn retain_materialization(
+        &self,
+        metadata: &CompilerArtifactMetadata,
+        prepare: impl FnOnce(
+            Vec<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
+        ) -> Result<
+            crate::declaration_context::RetainedArtifactMaterialization,
+            CompileError,
+        >,
+    ) -> Result<Arc<crate::declaration_context::RetainedArtifactMaterialization>, CompileError>
+    {
+        self.retain_materialization_with_reuse(metadata, MaterializationReuse::Allowed, prepare)
+    }
+
+    /// Packet delivery cannot reuse a process-owned winner. Refuse that winner
+    /// under the same lock that publishes a successfully prepared owner.
+    #[cfg(test)]
+    pub(crate) fn retain_fresh_materialization(
+        &self,
+        metadata: &CompilerArtifactMetadata,
+        prepare: impl FnOnce(
+            Vec<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
+        ) -> Result<
+            crate::declaration_context::RetainedArtifactMaterialization,
+            CompileError,
+        >,
+    ) -> Result<Arc<crate::declaration_context::RetainedArtifactMaterialization>, CompileError>
+    {
+        self.retain_materialization_with_reuse(metadata, MaterializationReuse::FreshOnly, prepare)
+    }
+
+    fn retain_materialization_with_reuse(
+        &self,
+        metadata: &CompilerArtifactMetadata,
+        reuse: MaterializationReuse,
+        prepare: impl FnOnce(
+            Vec<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
+        ) -> Result<
+            crate::declaration_context::RetainedArtifactMaterialization,
+            CompileError,
+        >,
+    ) -> Result<Arc<crate::declaration_context::RetainedArtifactMaterialization>, CompileError>
+    {
+        // Waiting for another producer must remain responsive to this scope's
+        // stop edge without interrupting that producer or evicting its result.
+        let mut retained = self.view.lease.lock_materialization()?;
+        let key = MaterializationKey::Compilation(metadata.materialization_key());
+        let leaves = self
+            .view
+            .checked_value_materializations(&retained, metadata);
+        if let Some(complete) = retained.get(&key) {
+            match reuse {
+                MaterializationReuse::Allowed => {}
+                #[cfg(test)]
+                MaterializationReuse::FreshOnly => {
+                    return Err(failure(
+                        "fresh materialization already has a retained owner",
+                    ));
+                }
+            }
+            let complete = crate::declaration_context::RetainedArtifactMaterialization::overlay_checked_value_products(complete, &leaves, metadata, self.bindings())?;
+            retained.insert(key, complete.clone());
+            return Ok(complete);
+        }
+        let mut parents = Vec::new();
+        self.view
+            .lease
+            .collect_inherited_materializations(&mut parents, &mut BTreeSet::new())?;
+        parents.extend(leaves);
+        let parents =
+            crate::declaration_context::RetainedArtifactMaterialization::select_custody_inputs(
+                &parents,
+                &metadata.retained,
+                self.bindings(),
+            )?;
+        let materialization = Arc::new(prepare(parents)?);
+        retained.insert(key, Arc::clone(&materialization));
+        Ok(materialization)
+    }
 }
 
 /// Identity of an actual acquisition, without retaining its resource closure.
@@ -8184,85 +8311,6 @@ impl ArtifactView {
         leaves
     }
 
-    /// Private materialization belongs to this immutable graph view. Failed
-    /// preparation leaves no retained entry; descendants borrow completed owners.
-    pub(crate) fn retain_materialization(
-        &self,
-        metadata: &CompilerArtifactMetadata,
-        prepare: impl FnOnce(
-            Vec<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
-        ) -> Result<
-            crate::declaration_context::RetainedArtifactMaterialization,
-            CompileError,
-        >,
-    ) -> Result<Arc<crate::declaration_context::RetainedArtifactMaterialization>, CompileError>
-    {
-        self.retain_materialization_with_reuse(metadata, MaterializationReuse::Allowed, prepare)
-    }
-
-    /// Packet delivery cannot reuse a process-owned winner. Refuse that winner
-    /// under the same lock that publishes a successfully prepared owner.
-    #[cfg(test)]
-    pub(crate) fn retain_fresh_materialization(
-        &self,
-        metadata: &CompilerArtifactMetadata,
-        prepare: impl FnOnce(
-            Vec<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
-        ) -> Result<
-            crate::declaration_context::RetainedArtifactMaterialization,
-            CompileError,
-        >,
-    ) -> Result<Arc<crate::declaration_context::RetainedArtifactMaterialization>, CompileError>
-    {
-        self.retain_materialization_with_reuse(metadata, MaterializationReuse::FreshOnly, prepare)
-    }
-
-    fn retain_materialization_with_reuse(
-        &self,
-        metadata: &CompilerArtifactMetadata,
-        reuse: MaterializationReuse,
-        prepare: impl FnOnce(
-            Vec<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
-        ) -> Result<
-            crate::declaration_context::RetainedArtifactMaterialization,
-            CompileError,
-        >,
-    ) -> Result<Arc<crate::declaration_context::RetainedArtifactMaterialization>, CompileError>
-    {
-        // Waiting for another producer must remain responsive to this scope's
-        // stop edge without interrupting that producer or evicting its result.
-        let mut retained = self.lease.lock_materialization()?;
-        let key = MaterializationKey::Compilation(metadata.materialization_key());
-        let leaves = self.checked_value_materializations(&retained, metadata);
-        if let Some(complete) = retained.get(&key) {
-            match reuse {
-                MaterializationReuse::Allowed => {}
-                #[cfg(test)]
-                MaterializationReuse::FreshOnly => {
-                    return Err(failure(
-                        "fresh materialization already has a retained owner",
-                    ));
-                }
-            }
-            let complete = crate::declaration_context::RetainedArtifactMaterialization::overlay_checked_value_products(complete, &leaves, metadata, &self.selected_native_binding_rows().1.into_iter().collect())?;
-            retained.insert(key, complete.clone());
-            return Ok(complete);
-        }
-        let mut parents = Vec::new();
-        self.lease
-            .collect_inherited_materializations(&mut parents, &mut BTreeSet::new())?;
-        parents.extend(leaves);
-        let parents =
-            crate::declaration_context::RetainedArtifactMaterialization::select_custody_inputs(
-                &parents,
-                &metadata.retained,
-                &self.selected_native_binding_rows().1.into_iter().collect(),
-            )?;
-        let materialization = Arc::new(prepare(parents)?);
-        retained.insert(key, Arc::clone(&materialization));
-        Ok(materialization)
-    }
-
     fn collect_cached_materializations(
         &self,
         materializations: &mut Vec<
@@ -8318,7 +8366,7 @@ impl ArtifactView {
             return Ok(None);
         };
         let leaves = self.checked_value_materializations(&retained, metadata);
-        let complete = crate::declaration_context::RetainedArtifactMaterialization::overlay_checked_value_products(complete, &leaves, metadata, &self.selected_native_binding_rows().1.into_iter().collect())?;
+        let complete = crate::declaration_context::RetainedArtifactMaterialization::overlay_checked_value_products(complete, &leaves, metadata, &self.active_bindings().collect())?;
         retained.insert(key, complete.clone());
         Ok(Some(complete))
     }
@@ -8640,39 +8688,49 @@ impl ArtifactView {
         native_requirements_for_exact_groups_in_custody(state, &self.lease.payloads, owned, pending)
     }
 
-    /// Borrow this view's selected native rows, excluding custody-only support.
-    /// The stamp identifies the same acquisition independently of graph equality.
-    pub(crate) fn selected_native_binding_rows(
-        &self,
-    ) -> (NativeGroupViewStamp, Vec<NativeGroupBinding>) {
-        let state = self.lease.inventory.0.lock().expect("inventory lock");
-        let bindings = self
-            .selected_nodes(&state)
-            .iter()
-            .filter_map(|node| match node {
-                InventoryNodeKey::Group(group) => Some(*group),
-                _ => None,
-            })
-            .collect();
-        (NativeGroupViewStamp(Arc::downgrade(&self.lease)), bindings)
+    fn active_bindings(&self) -> impl Iterator<Item = NativeGroupBinding> + '_ {
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::NativeExecutionSelection,
+            1,
+        );
+        // The view owns the initialized membership. Index it outside the inventory lock.
+        let nodes = {
+            let state = self.lease.inventory.0.lock().expect("inventory lock");
+            self.selected_nodes(&state)
+        };
+        native_group_bindings(nodes)
     }
 
-    fn original_group_bindings(
+    /// The issuer and exact binding set stay together through materialization,
+    /// including a cache hit where the bytes may come from a different view.
+    pub(crate) fn active_native_groups(
         &self,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
-    ) -> Result<Vec<NativeGroupBinding>, CompileError> {
-        let state = self.lease.inventory.0.lock().expect("inventory lock");
-        let selected = self.selected_nodes(&state);
-        operation
-            .reserve::<NativeGroupBinding>(selected.len())
-            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-        Ok(selected
-            .iter()
-            .filter_map(|node| match node {
-                InventoryNodeKey::Group(group) => Some(*group),
-                _ => None,
-            })
-            .collect())
+    ) -> Result<ActiveNativeGroups<'_>, CompileError> {
+        let mut bindings = BTreeSet::new();
+        for binding in self.active_bindings() {
+            operation
+                .reserve::<(NativeGroupBinding, [usize; 4])>(1)
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            bindings.insert(binding);
+        }
+        Ok(ActiveNativeGroups {
+            view: self,
+            bindings,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_active_native_groups(&self) -> ActiveNativeGroups<'_> {
+        self.active_native_groups(&tidepool_repr::execution_schema::InventoryOperation::new(
+            Default::default(),
+        ))
+        .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_native_bindings(&self) -> Vec<NativeGroupBinding> {
+        self.active_bindings().collect()
     }
 
     fn original_group_children(
@@ -9217,11 +9275,7 @@ impl ArtifactView {
                     .iter()
                     .map(|(id, entry)| (*id, Arc::clone(entry)))
                     .collect(),
-                &selected
-                    .selected_native_binding_rows()
-                    .1
-                    .into_iter()
-                    .collect(),
+                &selected.active_bindings().collect(),
             )?;
         Arc::get_mut(&mut selected.lease)
             .expect("new fragment selection lease")
@@ -9263,7 +9317,7 @@ impl ArtifactView {
             view.collect_materializations(&mut files, &mut BTreeSet::new())
                 .unwrap();
             crate::declaration_context::RetainedArtifactMaterialization::custody_input_owner_addresses(
-                &files, &view.metadata_snapshot(), &view.selected_native_binding_rows().1.into_iter().collect())
+                &files, &view.metadata_snapshot(), &view.active_bindings().collect())
         };
         let expected = addresses(&expected);
         assert!(!expected.is_empty());
@@ -9349,7 +9403,7 @@ impl ArtifactView {
             .unwrap();
         let physical = crate::declaration_context::RetainedArtifactMaterialization::assert_same_custody_input_owners(
             &actual_files, &expected_files, &actual.metadata_snapshot(),
-            &actual.selected_native_binding_rows().1.into_iter().collect(),
+            &actual.active_bindings().collect(),
         );
         (availability.custody_contributions().len(), physical)
     }
@@ -9819,7 +9873,7 @@ impl ArtifactView {
             crate::declaration_context::RetainedArtifactMaterialization::select_custody_inputs(
                 owners,
                 &self.metadata_snapshot(),
-                &self.selected_native_binding_rows().1.into_iter().collect(),
+                &self.active_bindings().collect(),
             )?;
         if custody.is_empty() {
             return Ok(custody);
@@ -9902,7 +9956,7 @@ impl ArtifactView {
                 crate::declaration_context::RetainedArtifactMaterialization::select_custody_inputs(
                     materializations,
                     &self.metadata_snapshot(),
-                    &self.selected_native_binding_rows().1.into_iter().collect(),
+                    &self.active_bindings().collect(),
                 )?;
             Arc::get_mut(&mut self.lease)
                 .expect("new selection lease")
@@ -13485,8 +13539,8 @@ mod tests {
             assert_eq!(after.namespace, expected.namespace);
             assert_eq!(after.native_groups, expected.native_groups);
             assert_eq!(
-                projected.selected_native_binding_rows().1,
-                view.selected_native_binding_rows().1
+                projected.selected_native_bindings(),
+                view.selected_native_bindings()
             );
             assert_eq!(
                 projected.binding_dependencies(),
@@ -15076,6 +15130,7 @@ mod tests {
                                     .map(|_| ())
                             } else {
                                 receiver
+                                    .fixture_active_native_groups()
                                     .retain_materialization(metadata, |_| {
                                         panic!("cancelled waiter cannot prepare")
                                     })
@@ -15773,7 +15828,7 @@ mod tests {
                     .unwrap();
                 let expected = target.resolve().unwrap().groups().clone();
                 let target = target.artifacts();
-                let groups = target.selected_native_binding_rows().1;
+                let groups = target.selected_native_bindings();
                 assert_eq!(
                     groups.iter().copied().collect::<BTreeSet<_>>(),
                     expected,
@@ -19382,7 +19437,7 @@ mod tests {
                         .is_err());
                     let selected = select_retained_target(&interfaces, &inherited, &root, 12);
                     let check_target = |target: &ArtifactView| {
-                        assert_eq!(target.selected_native_binding_rows().1, expected);
+                        assert_eq!(target.selected_native_bindings(), expected);
                         let held = target.capture_graph_selection();
                         assert_eq!(
                             held.native_groups,

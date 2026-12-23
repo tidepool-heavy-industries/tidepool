@@ -173,12 +173,7 @@ impl OrderedCustodyAssembly {
                     .filter(|(id, _)| ids.contains(id))
                     .map(|(id, entry)| (*id, Arc::clone(entry)))
                     .collect(),
-                selected_groups: self
-                    .receiver
-                    .selected_native_binding_rows()
-                    .1
-                    .into_iter()
-                    .collect(),
+                selected_groups: self.receiver.active_bindings().collect(),
                 physical: Vec::new(),
                 topology_owners: BTreeMap::new(),
             });

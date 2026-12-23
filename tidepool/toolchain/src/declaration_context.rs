@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use crate::artifact_inventory::{
-    admission_failure, AdmittedCompilerRoles, ArtifactBinding, ArtifactBindingNode,
-    ArtifactDependency, ArtifactEntry, ArtifactGraphSelection, ArtifactId, ArtifactInventory,
-    ArtifactInventoryFailure, ArtifactPayload, ArtifactView, CanonicalProducerIdentity,
-    CompilerArtifactMetadata, CompilerInputProjection, CompilerInputRole, JoinedInterfaceRole,
-    NativeCarrierChoice, NativeGroupKey,
+    admission_failure, ActiveNativeGroups, AdmittedCompilerRoles, ArtifactBinding,
+    ArtifactBindingNode, ArtifactDependency, ArtifactEntry, ArtifactGraphSelection, ArtifactId,
+    ArtifactInventory, ArtifactInventoryFailure, ArtifactPayload, ArtifactView,
+    CanonicalProducerIdentity, CompilerArtifactMetadata, CompilerInputProjection,
+    CompilerInputRole, JoinedInterfaceRole, NativeCarrierChoice, NativeGroupKey,
 };
 use crate::certified_products::{IssuedSelectedNativeGroup, PendingCertifiedGroup};
 use crate::declaration_join::{
@@ -1068,15 +1068,12 @@ impl<'a> PhysicalCohortInputs<'a> {
             .groups
             .lock()
             .expect("physical group issuance lock");
-        let (_, selected) = view.selected_native_binding_rows();
-        validation
-            .inventory
-            .reserve::<(crate::artifact_inventory::NativeGroupBinding, [usize; 4])>(selected.len())
-            .map_err(|error| compiler_evidence_failure(error.into()))?;
+        let active = view.active_native_groups(&validation.inventory)?;
+        let selected = active.bindings();
         let mut offered = self
             .compiler_inputs()
             .native_availability()
-            .issued_group_rows(&selected.iter().copied().collect(), &validation.inventory)?;
+            .issued_group_rows(selected, &validation.inventory)?;
         for (binding, row) in issued.iter() {
             if let Some(prior) = offered.get(binding) {
                 if !prior.same_selected_issuance(row) {
@@ -1087,7 +1084,7 @@ impl<'a> PhysicalCohortInputs<'a> {
             }
         }
         let groups = certify_artifact_view_groups(
-            view,
+            &active,
             Some(candidates),
             baseline,
             validation,
@@ -6222,6 +6219,8 @@ struct PreparedNativeCompilerTransport {
     authorization: Option<Value>,
     inputs: Arc<ExactRequestInputs>,
     selected_native: SelectedNativeInputs,
+    groups: Arc<CertifiedArtifactGroupBindings>,
+    operation: Arc<tidepool_repr::execution_schema::InventoryOperation>,
     metadata: Arc<CompilerArtifactMetadata>,
     retained: Arc<RetainedArtifactMaterialization>,
     delivery: RequestInputTransport,
@@ -6244,14 +6243,15 @@ impl NativeCompilerTransport {
         let context = inputs.context();
         let view = inputs.compiler().artifacts();
         let producer = CanonicalProducerIdentity::from_producer_bytes(producer);
+        let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
+            Default::default(),
+        ));
+        let active = view.active_native_groups(&operation)?;
         let offered = inputs
             .compiler()
             .native_selection
             .availability
-            .issued_group_rows(
-                &view.selected_native_binding_rows().1.into_iter().collect(),
-                &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-            )?;
+            .issued_group_rows(active.bindings(), &operation)?;
         let admitted_empty = authorization.is_some()
             && context.owner.facts.producer == [0; 32]
             && metadata.entries.is_empty()
@@ -6310,7 +6310,7 @@ impl NativeCompilerTransport {
                 (directory, packet_root)
             };
             let result = context.materialize_retained_artifacts(
-                view,
+                &active,
                 &metadata,
                 parents,
                 directory,
@@ -6332,15 +6332,37 @@ impl NativeCompilerTransport {
         };
         let retained = match delivery {
             RequestInputTransport::OwnedArena => {
-                view.retain_materialization(&metadata, materialize)?
+                active.retain_materialization(&metadata, materialize)?
             }
             #[cfg(test)]
             RequestInputTransport::DurableFiles => {
-                view.retain_fresh_materialization(&metadata, materialize)?
+                active.retain_fresh_materialization(&metadata, materialize)?
             }
         };
+        let group_rows = RetainedArtifactMaterialization::selected_group_refs(
+            [retained.as_ref()],
+            active.bindings(),
+        )?;
+        // A payload-key cache hit may borrow backing bytes, but cannot replace
+        // a request's exact issued native rows with equal independent facts.
+        for (binding, row) in &offered {
+            if group_rows
+                .get(binding)
+                .is_none_or(|retained| !retained.same_selected_issuance(row))
+            {
+                return Err(failure(
+                    "materialized compiler input changed its offered native row issuer",
+                ));
+            }
+        }
+        let groups = Arc::new(CertifiedArtifactGroupBindings::from_issued_rows(
+            &active,
+            &group_rows,
+        )?);
         Ok(PreparedNativeCompilerTransport {
             root: root.to_path_buf(),
+            groups,
+            operation,
             producer,
             authorization,
             inputs,
@@ -15223,7 +15245,7 @@ pub(crate) fn assert_world_repeated_source_refusals(
                 prior: prior.certified_groups(),
             };
             certify_artifact_view_groups(
-                &combined,
+                &combined.fixture_active_native_groups(),
                 None,
                 Some(baseline),
                 &mut validation,
@@ -15233,7 +15255,7 @@ pub(crate) fn assert_world_repeated_source_refusals(
             .expect("both actual issued baselines retain their exact links");
             assert!(
                 certify_artifact_view_groups(
-                    stage,
+                    &stage.fixture_active_native_groups(),
                     None,
                     Some(baseline),
                     &mut validation,
@@ -15244,7 +15266,7 @@ pub(crate) fn assert_world_repeated_source_refusals(
                 "a stage cannot drop its actual previous target"
             );
             let selected = certify_artifact_view_groups(
-                stage,
+                &stage.fixture_active_native_groups(),
                 None,
                 Some(baseline),
                 &mut validation,
@@ -15255,8 +15277,7 @@ pub(crate) fn assert_world_repeated_source_refusals(
             assert_eq!(
                 selected.selected.keys().copied().collect::<BTreeSet<_>>(),
                 stage
-                    .selected_native_binding_rows()
-                    .1
+                    .selected_native_bindings()
                     .into_iter()
                     .collect::<BTreeSet<_>>()
             );
@@ -15293,7 +15314,7 @@ pub(crate) fn assert_world_repeated_source_refusals(
                 NativeGroupBaselineScope::SelectedBindings,
             ] {
                 let error = certify_artifact_view_groups(
-                    &combined,
+                    &combined.fixture_active_native_groups(),
                     None,
                     Some(CertifiedNativeGroupBaseline::WorldPrefix {
                         stage: &segment.inputs.groups,
@@ -15313,7 +15334,7 @@ pub(crate) fn assert_world_repeated_source_refusals(
             let mut foreign = PackageInterfaceValidation::default();
             assert!(
                 certify_artifact_view_groups(
-                    &combined,
+                    &combined.fixture_active_native_groups(),
                     None,
                     Some(baseline),
                     &mut foreign,
@@ -19653,7 +19674,7 @@ impl ExactDeclarationContext {
 
     fn materialize_retained_artifacts(
         &self,
-        view: &ArtifactView,
+        active: &ActiveNativeGroups<'_>,
         metadata: &CompilerArtifactMetadata,
         parents: Vec<Arc<RetainedArtifactMaterialization>>,
         directory: tempfile::TempDir,
@@ -19666,6 +19687,7 @@ impl ExactDeclarationContext {
         >,
     ) -> Result<RetainedArtifactMaterialization, CompileError> {
         crate::host_work::checkpoint()?;
+        let view = active.view();
         let directory = Arc::new(directory);
         let root = directory.path();
         let mut inherited_rows = BTreeMap::new();
@@ -19836,15 +19858,14 @@ impl ExactDeclarationContext {
             start.elapsed(),
             context_bytes,
         );
-        let selected_bindings = view.selected_native_binding_rows().1.into_iter().collect();
         let inherited_groups = RetainedArtifactMaterialization::selected_group_refs(
             parents.iter().map(Arc::as_ref),
-            &selected_bindings,
+            active.bindings(),
         )?;
         let inherited_group_handle_clones = inherited_groups.len();
         let start = std::time::Instant::now();
         let groups = certify_artifact_view_groups(
-            view,
+            active,
             None,
             Some(CertifiedNativeGroupBaseline::Rows(&inherited_groups)),
             &mut validation,
@@ -20059,15 +20080,14 @@ impl PreparedNativeCompilerTransport {
             inputs,
             selected_native,
             metadata: transport_metadata,
+            groups,
+            operation,
             retained,
             delivery,
             reused: _,
         } = self;
         let context = inputs.context();
         let compiler = inputs.compiler();
-        let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
-            Default::default(),
-        ));
         let metadata = &transport_metadata;
         let compiler_metadata = &compiler.metadata;
         let semantic_sha256 = context.semantic_sha256();
@@ -20078,36 +20098,6 @@ impl PreparedNativeCompilerTransport {
                 .values()
                 .map(|entry| (entry, selected_rows[&entry.descriptor.id]))
         };
-        let selected_bindings = compiler
-            .artifacts()
-            .selected_native_binding_rows()
-            .1
-            .into_iter()
-            .collect();
-        let group_rows = RetainedArtifactMaterialization::selected_group_refs(
-            [retained.as_ref()],
-            &selected_bindings,
-        )?;
-        // A payload-key cache hit may borrow backing bytes, but cannot replace
-        // a request's exact issued native rows with equal independent facts.
-        let offered = compiler
-            .native_selection
-            .availability
-            .issued_group_rows(&selected_bindings, &operation)?;
-        for (binding, row) in &offered {
-            if group_rows
-                .get(binding)
-                .is_none_or(|retained| !retained.same_selected_issuance(row))
-            {
-                return Err(failure(
-                    "materialized compiler input changed its offered native row issuer",
-                ));
-            }
-        }
-        let groups = Arc::new(CertifiedArtifactGroupBindings::from_issued_rows(
-            compiler.artifacts(),
-            &group_rows,
-        )?);
         let execution_scope = retained
             .execution_scope
             .as_ref()
@@ -20515,16 +20505,14 @@ impl PartialEq for CertifiedArtifactGroupBindings {
 impl CertifiedArtifactGroupBindings {
     /// Repackage only rows already certified for these exact scoped bindings.
     fn from_issued_rows(
-        view: &ArtifactView,
+        active: &ActiveNativeGroups<'_>,
         rows: &BTreeMap<
             crate::artifact_inventory::NativeGroupBinding,
             &Arc<IssuedSelectedNativeGroup>,
         >,
     ) -> Result<Self, CompileError> {
-        let (stamp, selected) = view.selected_native_binding_rows();
         Self::from_selection(
-            stamp,
-            selected,
+            active,
             rows.iter()
                 .map(|(binding, row)| (*binding, Arc::clone(row)))
                 .collect(),
@@ -20532,8 +20520,7 @@ impl CertifiedArtifactGroupBindings {
     }
 
     fn from_selection(
-        view: crate::artifact_inventory::NativeGroupViewStamp,
-        bindings: Vec<crate::artifact_inventory::NativeGroupBinding>,
+        active: &ActiveNativeGroups<'_>,
         mut custody: BTreeMap<
             crate::artifact_inventory::NativeGroupBinding,
             Arc<IssuedSelectedNativeGroup>,
@@ -20541,7 +20528,7 @@ impl CertifiedArtifactGroupBindings {
     ) -> Result<Self, CompileError> {
         let mut physical = BTreeMap::<NativeGroupKey, PendingCertifiedGroup>::new();
         let mut selected = BTreeMap::new();
-        for binding in bindings {
+        for &binding in active.bindings() {
             crate::host_work::checkpoint()?;
             let row = custody
                 .remove(&binding)
@@ -20567,7 +20554,7 @@ impl CertifiedArtifactGroupBindings {
         }
         let groups = physical.into_values().collect::<Vec<_>>().into();
         Ok(Self {
-            view,
+            view: active.stamp(),
             custody,
             groups,
             selected,
@@ -20660,7 +20647,7 @@ pub(crate) fn certify_selected_artifact_view_groups_with_validation(
     validation: &mut PackageInterfaceValidation,
 ) -> Result<CertifiedArtifactGroupBindings, CompileError> {
     certify_artifact_view_groups(
-        view,
+        &view.active_native_groups(&validation.inventory)?,
         None,
         baseline.map(CertifiedNativeGroupBaseline::Target),
         validation,
@@ -20677,7 +20664,7 @@ pub(crate) fn certify_issued_artifact_view_groups_with_validation(
     validation: &mut PackageInterfaceValidation,
 ) -> Result<CertifiedArtifactGroupBindings, CompileError> {
     certify_artifact_view_groups(
-        view,
+        &view.active_native_groups(&validation.inventory)?,
         Some(candidates),
         baseline.map(CertifiedNativeGroupBaseline::Target),
         validation,
@@ -20693,7 +20680,7 @@ enum NativeGroupBaselineScope {
 }
 
 fn certify_artifact_view_groups(
-    view: &ArtifactView,
+    active: &ActiveNativeGroups<'_>,
     candidates: Option<&crate::certified_products::IssuedGroupCandidates>,
     bound_baseline: Option<CertifiedNativeGroupBaseline<'_>>,
     validation: &mut PackageInterfaceValidation,
@@ -20709,6 +20696,7 @@ fn certify_artifact_view_groups(
             ));
         }
     }
+    let view = active.view();
     let metadata = view.metadata_snapshot();
     let available = metadata
         .artifacts
@@ -20718,14 +20706,7 @@ fn certify_artifact_view_groups(
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
-    let (view_stamp, selected_bindings) = view.selected_native_binding_rows();
-    validation
-        .inventory
-        .reserve::<(crate::artifact_inventory::NativeGroupBinding, [usize; 4])>(
-            selected_bindings.len(),
-        )
-        .map_err(|error| compiler_evidence_failure(error.into()))?;
-    let selected = selected_bindings.iter().copied().collect::<BTreeSet<_>>();
+    let selected = active.bindings();
     let mut candidate_keys = BTreeSet::new();
     for (group, key) in candidates.into_iter().flat_map(|issued| {
         issued.iter().map(move |group| {
@@ -20759,9 +20740,9 @@ fn certify_artifact_view_groups(
         .reserve::<(
             crate::artifact_inventory::NativeGroupBinding,
             Arc<IssuedSelectedNativeGroup>,
-        )>(selected_bindings.len())
+        )>(selected.len())
         .map_err(|error| compiler_evidence_failure(error.into()))?;
-    let mut shared_rows = selected_bindings
+    let mut shared_rows = selected
         .iter()
         .filter_map(|binding| {
             issued_rows
@@ -20834,7 +20815,7 @@ fn certify_artifact_view_groups(
     .map_err(compiler_evidence_failure)?;
     let certification = group_validation
         .certify_selected_scope(
-            crate::artifact_inventory::SelectedOriginalGroupScope::selected(view),
+            crate::artifact_inventory::SelectedOriginalGroupScope::active(active),
             &keyed_current,
             validation,
             Some(&shared_rows),
@@ -20846,11 +20827,7 @@ fn certify_artifact_view_groups(
             metadata.selected_native_groups.len(),
         )
         .map_err(|error| compiler_evidence_failure(error.into()))?;
-    CertifiedArtifactGroupBindings::from_selection(
-        view_stamp,
-        selected_bindings,
-        certification.rows,
-    )
+    CertifiedArtifactGroupBindings::from_selection(active, certification.rows)
 }
 
 #[tracing::instrument(
@@ -30776,7 +30753,11 @@ mod tests {
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             context.materialize_retained_artifacts(
-                lowered.inputs.compiler().artifacts(),
+                &lowered
+                    .inputs
+                    .compiler()
+                    .artifacts()
+                    .fixture_active_native_groups(),
                 &lowered.metadata,
                 vec![],
                 directory,
@@ -30810,7 +30791,11 @@ mod tests {
         );
         context
             .materialize_retained_artifacts(
-                lowered.inputs.compiler().artifacts(),
+                &lowered
+                    .inputs
+                    .compiler()
+                    .artifacts()
+                    .fixture_active_native_groups(),
                 &lowered.metadata,
                 vec![],
                 tempfile::tempdir_in(root.path()).unwrap(),
@@ -30883,9 +30868,10 @@ mod tests {
         let metadata = &lowered.metadata;
         assert!(view.retained_materialization(metadata).unwrap().is_none());
         let arena = view
+            .fixture_active_native_groups()
             .retain_materialization(metadata, |parents| {
                 context.materialize_retained_artifacts(
-                    view,
+                    &view.fixture_active_native_groups(),
                     metadata,
                     parents,
                     tempfile::tempdir().unwrap(),
@@ -30894,9 +30880,11 @@ mod tests {
                 )
             })
             .unwrap();
-        let result = view.retain_fresh_materialization(metadata, |_| {
-            panic!("fresh-only admission must not invoke allocation after an arena winner")
-        });
+        let result = view
+            .fixture_active_native_groups()
+            .retain_fresh_materialization(metadata, |_| {
+                panic!("fresh-only admission must not invoke allocation after an arena winner")
+            });
         assert!(result.is_err());
         assert!(
             Arc::ptr_eq(
@@ -30972,6 +30960,31 @@ mod tests {
         let issued =
             issue_fixture_compiler_support(projection.clone(), view.clone(), &mut offer_validation)
                 .unwrap();
+        // Issuing the same roles can preserve the physical view. Give the
+        // request a real root to move out of its compiler namespace.
+        let outside = Arc::new(ArtifactEntry::canonical(
+            crate::certified_products::fixture_module_interface(
+                producer_sha256,
+                "main",
+                "OutsideRequest",
+                BTreeMap::new(),
+            ),
+        ));
+        let outside_id = outside.descriptor.id;
+        let view = inventory
+            .admit_shared_with_demand(
+                &view,
+                vec![outside],
+                crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
+            )
+            .unwrap();
+        let outside = ArtifactBindingNode::Artifact(
+            view.capture_graph_selection()
+                .namespace
+                .into_iter()
+                .find(|binding| binding.artifact == outside_id)
+                .unwrap(),
+        );
         let support = recover_fixture_compiler_support(
             projection,
             view,
@@ -31007,6 +31020,8 @@ mod tests {
                 lexical: crate::exact_context::ExactLexicalSnapshot::default(),
             },
         ));
+        let before = context.artifact_view().capture_graph_selection();
+        assert!(before.roots.contains(&outside));
         let packet = tempfile::tempdir().unwrap();
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
@@ -31039,6 +31054,12 @@ mod tests {
                 .is_none(),
             "request closure must exercise a transformed materialization view"
         );
+        let after = request
+            .compiler_inputs()
+            .artifacts()
+            .capture_graph_selection();
+        assert!(!after.roots.contains(&outside));
+        assert!(after.custody_roots.contains(&outside));
         let owner = &request.materialization;
         assert!(Arc::ptr_eq(
             owner,
@@ -31120,10 +31141,11 @@ mod tests {
                     .facts
                     .compiler_support
                     .artifacts()
+                    .fixture_active_native_groups()
                     .retain_materialization(&metadata, |parents| {
                         let directory = tempfile::tempdir().unwrap();
                         let result = context.materialize_retained_artifacts(
-                            context.artifact_view(),
+                            &context.artifact_view().fixture_active_native_groups(),
                             &metadata,
                             parents,
                             directory,
@@ -31459,8 +31481,7 @@ mod tests {
             .unwrap();
         let artifact = entries[0].descriptor.id;
         let first_bindings = first
-            .selected_native_binding_rows()
-            .1
+            .selected_native_bindings()
             .into_iter()
             .collect::<BTreeSet<_>>();
         let mut graph = broad.capture_graph_selection();
@@ -31475,8 +31496,7 @@ mod tests {
             )
             .unwrap();
         let second_bindings = second
-            .selected_native_binding_rows()
-            .1
+            .selected_native_bindings()
             .into_iter()
             .collect::<BTreeSet<_>>();
         assert_ne!(first_bindings, second_bindings);
@@ -31512,14 +31532,12 @@ mod tests {
         let (second_inputs, second_private) = request_inputs(&second, &mut offer_validation);
         let first_request_bindings = first_inputs
             .artifacts()
-            .selected_native_binding_rows()
-            .1
+            .selected_native_bindings()
             .into_iter()
             .collect::<BTreeSet<_>>();
         let second_request_bindings = second_inputs
             .artifacts()
-            .selected_native_binding_rows()
-            .1
+            .selected_native_bindings()
             .into_iter()
             .collect::<BTreeSet<_>>();
         assert_ne!(first_request_bindings, second_request_bindings);
@@ -31584,7 +31602,10 @@ mod tests {
                 RetainedArtifactMaterialization::selected_group_refs([hit.as_ref()], expected)
                     .unwrap();
             let cached = CertifiedArtifactGroupBindings::from_issued_rows(
-                request.compiler_inputs().artifacts(),
+                &request
+                    .compiler_inputs()
+                    .artifacts()
+                    .fixture_active_native_groups(),
                 &rows,
             )
             .unwrap();
@@ -31593,17 +31614,18 @@ mod tests {
                 .all(|binding| cached.get(*binding).is_some()));
         }
         let materialize = |view: &ArtifactView, metadata: &CompilerArtifactMetadata| {
-            view.retain_materialization(metadata, |parents| {
-                context.materialize_retained_artifacts(
-                    view,
-                    metadata,
-                    parents,
-                    tempfile::tempdir().unwrap(),
-                    &RequestInputTransport::OwnedArena,
-                    None,
-                )
-            })
-            .unwrap()
+            view.fixture_active_native_groups()
+                .retain_materialization(metadata, |parents| {
+                    context.materialize_retained_artifacts(
+                        &view.fixture_active_native_groups(),
+                        metadata,
+                        parents,
+                        tempfile::tempdir().unwrap(),
+                        &RequestInputTransport::OwnedArena,
+                        None,
+                    )
+                })
+                .unwrap()
         };
         let first_owner = materialize(&first, &first_metadata);
         let second_owner = materialize(&second, &second_metadata);
@@ -31617,14 +31639,19 @@ mod tests {
                 RetainedArtifactMaterialization::selected_group_refs([owner.as_ref()], expected)
                     .unwrap();
             assert_eq!(rows.keys().copied().collect::<BTreeSet<_>>(), *expected);
-            let rebound = CertifiedArtifactGroupBindings::from_issued_rows(view, &rows).unwrap();
+            let rebound = CertifiedArtifactGroupBindings::from_issued_rows(
+                &view.fixture_active_native_groups(),
+                &rows,
+            )
+            .unwrap();
             assert!(rebound.matches_view(view));
             assert!(CertifiedArtifactGroupBindings::from_issued_rows(
-                if expected == &first_bindings {
+                &(if expected == &first_bindings {
                     &second
                 } else {
                     &first
-                },
+                })
+                .fixture_active_native_groups(),
                 &rows,
             )
             .is_err());
@@ -31685,7 +31712,7 @@ mod tests {
         let independently_issued = Arc::new(
             context
                 .materialize_retained_artifacts(
-                    &first,
+                    &first.fixture_active_native_groups(),
                     &first_metadata,
                     vec![],
                     tempfile::tempdir().unwrap(),
@@ -31711,7 +31738,7 @@ mod tests {
             .is_err());
             assert!(context
                 .materialize_retained_artifacts(
-                    &first,
+                    &first.fixture_active_native_groups(),
                     &first_metadata,
                     parents.clone(),
                     tempfile::tempdir().unwrap(),
@@ -31746,8 +31773,7 @@ mod tests {
             .project_metadata(joined.metadata_snapshot())
             .unwrap();
         let aliases = joined
-            .selected_native_binding_rows()
-            .1
+            .selected_native_bindings()
             .into_iter()
             .collect::<BTreeSet<_>>();
         // Equal recovered bytes earned independent physical issuances. Neither
@@ -31781,7 +31807,7 @@ mod tests {
             .unwrap();
             let materialized = context
                 .materialize_retained_artifacts(
-                    &joined,
+                    &joined.fixture_active_native_groups(),
                     &joined_metadata,
                     parents.clone(),
                     tempfile::tempdir().unwrap(),
@@ -31792,7 +31818,11 @@ mod tests {
             let rows =
                 RetainedArtifactMaterialization::selected_group_refs([&materialized], &aliases)
                     .unwrap();
-            let shared = CertifiedArtifactGroupBindings::from_issued_rows(&joined, &rows).unwrap();
+            let shared = CertifiedArtifactGroupBindings::from_issued_rows(
+                &joined.fixture_active_native_groups(),
+                &rows,
+            )
+            .unwrap();
             let repeated = certify_selected_artifact_view_groups_with_validation(
                 &joined,
                 Some(&shared),
@@ -31820,7 +31850,7 @@ mod tests {
         let shared_owner = Arc::new(
             context
                 .materialize_retained_artifacts(
-                    &joined,
+                    &joined.fixture_active_native_groups(),
                     &joined_metadata,
                     vec![first_owner.clone()],
                     tempfile::tempdir().unwrap(),
@@ -31854,15 +31884,24 @@ mod tests {
             );
             let original = first_rows.values().next().unwrap().product();
             assert!(shared_rows.values().all(|row| original == row.product()));
-            let shared =
-                CertifiedArtifactGroupBindings::from_issued_rows(&joined, &shared_rows).unwrap();
+            let shared = CertifiedArtifactGroupBindings::from_issued_rows(
+                &joined.fixture_active_native_groups(),
+                &shared_rows,
+            )
+            .unwrap();
             assert_eq!(shared.groups().len(), 1);
             // Repackaging a selected subset retains the remaining issued rows
             // as custody without selecting their physical groups or imports.
-            let subset =
-                CertifiedArtifactGroupBindings::from_issued_rows(&first, &shared_rows).unwrap();
-            let selected_only =
-                CertifiedArtifactGroupBindings::from_issued_rows(&first, &first_rows).unwrap();
+            let subset = CertifiedArtifactGroupBindings::from_issued_rows(
+                &first.fixture_active_native_groups(),
+                &shared_rows,
+            )
+            .unwrap();
+            let selected_only = CertifiedArtifactGroupBindings::from_issued_rows(
+                &first.fixture_active_native_groups(),
+                &first_rows,
+            )
+            .unwrap();
             assert_eq!(
                 subset, selected_only,
                 "custody does not enter selected equality"
@@ -31893,7 +31932,7 @@ mod tests {
         ] {
             let retained = context
                 .materialize_retained_artifacts(
-                    &joined,
+                    &joined.fixture_active_native_groups(),
                     &joined_metadata,
                     parents,
                     tempfile::tempdir().unwrap(),
@@ -31903,7 +31942,11 @@ mod tests {
                 .unwrap();
             let rows = RetainedArtifactMaterialization::selected_group_refs([&retained], &aliases)
                 .unwrap();
-            let rebound = CertifiedArtifactGroupBindings::from_issued_rows(&joined, &rows).unwrap();
+            let rebound = CertifiedArtifactGroupBindings::from_issued_rows(
+                &joined.fixture_active_native_groups(),
+                &rows,
+            )
+            .unwrap();
             assert_eq!(rebound.groups().len(), 1);
         }
         let weak_first = Arc::downgrade(&first_owner);
@@ -31926,8 +31969,11 @@ mod tests {
         let detached_rows =
             RetainedArtifactMaterialization::selected_group_refs([captured.as_ref()], &aliases)
                 .unwrap();
-        let detached =
-            CertifiedArtifactGroupBindings::from_issued_rows(&joined, &detached_rows).unwrap();
+        let detached = CertifiedArtifactGroupBindings::from_issued_rows(
+            &joined.fixture_active_native_groups(),
+            &detached_rows,
+        )
+        .unwrap();
         assert_eq!(aliases.len(), 2);
         assert_eq!(detached.groups().len(), 1);
         let rows = aliases
@@ -31937,7 +31983,11 @@ mod tests {
         assert_eq!(rows[0], rows[1]);
         let mut missing = detached_rows;
         missing.remove(aliases.first().unwrap());
-        assert!(CertifiedArtifactGroupBindings::from_issued_rows(&joined, &missing).is_err());
+        assert!(CertifiedArtifactGroupBindings::from_issued_rows(
+            &joined.fixture_active_native_groups(),
+            &missing
+        )
+        .is_err());
         let paths = captured
             .selected_rows(&joined_metadata)
             .values()
@@ -31992,8 +32042,7 @@ mod tests {
             .issued_group_rows(
                 &inputs
                     .artifacts()
-                    .selected_native_binding_rows()
-                    .1
+                    .selected_native_bindings()
                     .into_iter()
                     .collect(),
                 &PackageInterfaceValidation::default().inventory,
@@ -32021,7 +32070,7 @@ mod tests {
         let request_inputs = Arc::clone(&prepared.inputs);
         let cold_owner = Arc::clone(&prepared.retained);
         let view = prepared.inputs.compiler().artifacts();
-        let bindings = view.selected_native_binding_rows().1.into_iter().collect();
+        let bindings = view.selected_native_bindings().into_iter().collect();
         let issued = RetainedArtifactMaterialization::selected_group_refs(
             [prepared.retained.as_ref()],
             &bindings,
@@ -32087,7 +32136,7 @@ mod tests {
         let inherited = Arc::new(
             context
                 .materialize_retained_artifacts(
-                    view,
+                    &view.fixture_active_native_groups(),
                     &prepared.metadata,
                     vec![detached],
                     tempfile::tempdir().unwrap(),
@@ -32109,7 +32158,10 @@ mod tests {
             // Consume the original request offer together with its materialized
             // baseline through the selected-row join used by target admission.
             let target = certify_artifact_view_groups(
-                request.compiler_inputs().artifacts(),
+                &request
+                    .compiler_inputs()
+                    .artifacts()
+                    .fixture_active_native_groups(),
                 None,
                 Some(CertifiedNativeGroupBaseline::Target(&request.groups)),
                 &mut PackageInterfaceValidation::default(),
@@ -32170,7 +32222,10 @@ mod tests {
         let independent = Arc::new(
             context
                 .materialize_retained_artifacts(
-                    request.compiler_inputs().artifacts(),
+                    &request
+                        .compiler_inputs()
+                        .artifacts()
+                        .fixture_active_native_groups(),
                     &request.transport_metadata,
                     vec![],
                     tempfile::tempdir().unwrap(),
@@ -32215,6 +32270,7 @@ mod tests {
             let cached = first
                 .compiler_inputs()
                 .artifacts()
+                .fixture_active_native_groups()
                 .retain_materialization(&first.transport_metadata, |_| {
                     panic!("the same immutable view must reuse its completed materialization")
                 })
@@ -33002,37 +33058,31 @@ mod tests {
             crate::certified_products::ReceiptImportOwner::Retained { generation: 11, .. }
         ));
         let native_descriptor = |request: &ExactCompilationRequest| {
-            let bytes = std::fs::read(&request.manifest).unwrap();
-            let manifest: Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
-            let row = current_scope_fields(&manifest)[6]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row.as_array().unwrap()[1] == text("Native"))
-                .unwrap();
-            let fields = row.as_array().unwrap();
-            assert_eq!(fields.len(), 10);
-            assert!(fields[6].as_array().unwrap().is_empty());
-            assert_eq!(fields[8], Value::Array(vec![text("full-carrier")]));
-            assert_eq!(fields[9], text("compiler-original"));
-            let descriptor = fields[7].as_array().unwrap();
-            let Value::Text(path) = &descriptor[0] else {
-                unreachable!()
+            let row = native_availability_tests::wire_row(request, "Native");
+            assert!(row.selected_ordinals.is_empty());
+            assert_eq!(row.availability, Value::Array(vec![text("full-carrier")]));
+            assert_eq!(row.classification, text("compiler-original"));
+            let [Value::Text(path), digest] = row.certificate.as_array().unwrap().as_slice() else {
+                panic!("native certificate descriptor")
             };
             assert!(Path::new(path).is_absolute());
             let certificate = std::fs::read(path).unwrap();
-            assert_eq!(descriptor[1], text(sha256(&certificate)));
+            assert_eq!(*digest, text(sha256(&certificate)));
+            let product = request
+                .context()
+                .recovery_products()
+                .into_iter()
+                .find(|product| product.owner().module == "Native")
+                .unwrap();
+            assert_eq!(certificate, product.certification_bytes());
             assert_eq!(
-                certificate,
-                request
-                    .context()
-                    .recovery_products()
-                    .iter()
-                    .find(|product| product.owner().module == "Native")
+                row.artifact,
+                ArtifactEntry::original(request.producer_sha256, product)
                     .unwrap()
-                    .certification_bytes()
+                    .descriptor
+                    .id
             );
-            fields[7].clone()
+            row.certificate
         };
         let base_descriptor = native_descriptor(&base_request);
         let left_product = product("Left", 8, 12);
@@ -33229,8 +33279,7 @@ mod tests {
                     .inputs
                     .compiler
                     .artifacts()
-                    .selected_native_binding_rows()
-                    .1
+                    .selected_native_bindings()
                     .into_iter()
                     .collect(),
             )

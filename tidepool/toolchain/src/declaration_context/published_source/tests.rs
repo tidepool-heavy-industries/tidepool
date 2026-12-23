@@ -1289,8 +1289,8 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                 "transferring compiler choices does not execute their groups"
             );
             assert_eq!(
-                certified.artifacts().selected_native_binding_rows().1,
-                baseline.artifact_view().selected_native_binding_rows().1,
+                certified.artifacts().selected_native_bindings(),
+                baseline.artifact_view().selected_native_bindings(),
                 "existing executable demand keeps its exact bound issuers"
             );
             let Some(crate::exact_context::RecordedNativeChoices::Issued { groups }) =
@@ -1308,8 +1308,7 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                 groups.values().copied().collect::<BTreeSet<_>>(),
                 fresh_originals
                     .native_closure()
-                    .selected_native_binding_rows()
-                    .1
+                    .selected_native_bindings()
                     .into_iter()
                     .filter(|group| group.binding.artifact() == fresh_id)
                     .collect::<BTreeSet<_>>()

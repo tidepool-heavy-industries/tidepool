@@ -113,14 +113,8 @@ fn authored_promotion_preserves_actual_offered_acquisition() {
         })
     });
     assert_eq!(
-        checked_inputs[0][1]
-            .artifacts()
-            .selected_native_binding_rows()
-            .1,
-        checked_inputs[1][1]
-            .artifacts()
-            .selected_native_binding_rows()
-            .1,
+        checked_inputs[0][1].artifacts().selected_native_bindings(),
+        checked_inputs[1][1].artifacts().selected_native_bindings(),
         "equal graph bindings can carry independently allocated native witnesses"
     );
     for issued in &checked_inputs {

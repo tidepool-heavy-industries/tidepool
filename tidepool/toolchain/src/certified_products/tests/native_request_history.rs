@@ -714,8 +714,7 @@ fn replay_native_transport_history(
     assert_eq!(
         joined_support
             .artifacts()
-            .selected_native_binding_rows()
-            .1
+            .selected_native_bindings()
             .into_iter()
             .collect::<BTreeSet<_>>(),
         expected_scoped

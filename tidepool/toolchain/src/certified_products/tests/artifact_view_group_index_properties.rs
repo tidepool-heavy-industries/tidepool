@@ -96,7 +96,7 @@ fn check_admission_shapes(ordinals: &[u32], choices: &[(u8, u8, u8)]) {
             &mut PackageInterfaceValidation::default(),
         )
         .unwrap();
-    for binding in view.selected_native_binding_rows().1 {
+    for binding in view.selected_native_bindings() {
         assert!(std::ptr::eq(
             admitted.get(binding).unwrap().group(),
             repeated.get(binding).unwrap().group()
