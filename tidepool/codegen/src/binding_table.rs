@@ -186,22 +186,13 @@ pub struct PreparedBindingPromotion {
     selection: SourceSelectionView,
 }
 
-/// An admitted World execution's exact source-selection suffix. The binding
-/// owner issues this from the unchanged private scope and the completed private
-/// scope so publication can apply only the private changes to the latest public
-/// selection. The snapshots are deliberately not public authority.
-#[derive(Clone, Debug)]
-pub(crate) struct PreparedWorldExecutionSelection {
-    admitted: BindingScopeSnapshot,
-    completed: BindingScopeSnapshot,
-}
-
 /// The exact writes and native selection of one completed private execution.
 /// Both endpoint scopes come from the fork. A retry chooses a new predecessor
 /// in that same public scope, never a different source or set of writes.
 #[derive(Debug)]
 pub struct FrozenWorldBindings {
-    selection: PreparedWorldExecutionSelection,
+    admitted: BindingScopeSnapshot,
+    completed: BindingScopeSnapshot,
     winners: Vec<(String, SessionVarId)>,
 }
 
@@ -1271,7 +1262,7 @@ mod source_selection_delta_tests {
         let private = table.fork_world_execution_scope(public, &admitted).unwrap();
         let completed = table.scope_snapshot(private).unwrap();
         let delta = table
-            .prepare_world_execution_selection_delta(private, &completed)
+            .freeze_world_bindings(&admitted, &completed, &[])
             .unwrap();
 
         let mut origin = table
@@ -1287,11 +1278,8 @@ mod source_selection_delta_tests {
         let latest = table.scope_snapshot(public).unwrap();
         assert_ne!(latest.selection, admitted.selection);
 
-        let plan = table
-            .prepare_exact_publication_in(private, public, &[], &[])
-            .unwrap();
         let prepared = table
-            .prepare_world_execution_selection(private, public, &delta, plan)
+            .prepare_world_publication(&delta, WorldDeclarationChanges::Unchanged)
             .unwrap();
         table.reserve_promotion(prepared).unwrap().commit();
         let published = table.scope_snapshot(public).unwrap();
@@ -2663,9 +2651,10 @@ impl BindingTable {
         Ok(())
     }
 
-    /// Read-only admission preflight. The publisher prepares reserved install
-    /// slots separately while holding the final exclusive checkout.
-    pub fn validate_exact_publication_in(
+    // Component tests can isolate custody, placement and native selection.
+    // Production publishes only a frozen execution of an admitted fork.
+    #[cfg(test)]
+    fn validate_exact_publication_in(
         &self,
         source: ScopeId,
         target: ScopeId,
@@ -2675,7 +2664,8 @@ impl BindingTable {
         self.check_publication_inputs(source, target, ids, instances, |_, _| {})
     }
 
-    pub fn prepare_exact_publication_in(
+    #[cfg(test)]
+    pub(crate) fn prepare_exact_publication_in(
         &mut self,
         source: ScopeId,
         target: ScopeId,
@@ -2683,11 +2673,12 @@ impl BindingTable {
         instances: &[SourceLeaseKey],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
         let plan = self.exact_publication_plan(source, target, ids, instances)?;
-        self.prepare_promotion_install(plan)
+        self.prepare_promotion_install(plan, self.target_selection(target), &[])
     }
 
     /// Include declaration shadowing in the same pre-durability preparation.
-    pub fn prepare_binding_publication_removals(
+    #[cfg(test)]
+    fn prepare_binding_publication_removals(
         &mut self,
         mut prepared: PreparedBindingPromotion,
         removed_names: &[String],
@@ -2697,11 +2688,17 @@ impl BindingTable {
         Ok(prepared)
     }
 
+    fn target_selection(&self, target: ScopeId) -> SourceSelectionView {
+        self.source_selection
+            .get(&target)
+            .cloned()
+            .unwrap_or_else(|| SourceSelectionView::for_scope(target))
+    }
+
     fn selection_for_promotion(
         plan: &BindingPromotionPlan,
-        base: &SourceSelectionView,
+        mut selection: SourceSelectionView,
     ) -> Result<SourceSelectionView, BindingPromotionError> {
-        let mut selection = base.clone();
         for (domain, record) in &plan.source_domains {
             selection.domains.insert_mut(*domain, record.clone());
         }
@@ -2727,15 +2724,42 @@ impl BindingTable {
         ids: &[SessionVarId],
     ) -> Result<FrozenWorldBindings, BindingPromotionError> {
         let source = completed.scope();
-        let selection = self.prepare_world_execution_selection_delta(source, completed)?;
-        if &selection.admitted != admitted {
+        self.check_private_snapshot(completed)?;
+        let original = self
+            .world_execution_admissions
+            .get(&source)
+            .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
+        if original != admitted {
             return Err(BindingPromotionError::ConflictingSourceOrigin);
         }
         self.require_live(admitted.scope())?;
         let mut winners = Vec::with_capacity(ids.len());
         self.check_binding_writes(source, ids, |name, id| winners.push((name.0.clone(), id)))?;
         winners.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        Ok(FrozenWorldBindings { selection, winners })
+        Ok(FrozenWorldBindings {
+            admitted: original.clone(),
+            completed: completed.clone(),
+            winners,
+        })
+    }
+
+    fn check_private_snapshot(
+        &self,
+        completed: &BindingScopeSnapshot,
+    ) -> Result<(), BindingPromotionError> {
+        let source = completed.scope();
+        self.require_live(source)?;
+        let observed = self.scope_snapshot(source)?;
+        if observed != *completed {
+            tracing::warn!(target: "tidepool_codegen::source_selection", reason = "private_snapshot_changed",
+                ?source, expected_tip = ?completed.inherited, observed_tip = ?observed.inherited,
+                expected_current = ?completed.selection.current, observed_current = ?observed.selection.current,
+                names_match = (observed.names == completed.names), dependencies_match = (observed.dependencies == completed.dependencies),
+                available_match = (observed.available == completed.available), selection_match = (observed.selection == completed.selection),
+                "World source selection refused");
+            return Err(BindingPromotionError::ConflictingSourceOrigin);
+        }
+        Ok(())
     }
 
     /// Rebase the same frozen winners on the current public frame. Private
@@ -2745,90 +2769,35 @@ impl BindingTable {
         frozen: &FrozenWorldBindings,
         declarations: WorldDeclarationChanges<'_>,
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
-        let private = &frozen.selection;
-        let source = private.completed.scope();
-        let target = private.admitted.scope();
-        self.require_live(source)?;
+        let source = frozen.completed.scope();
+        let target = frozen.admitted.scope();
+        self.check_private_snapshot(&frozen.completed)?;
         self.require_live(target)?;
         let writes = frozen
             .winners
             .iter()
             .map(|(name, id)| (BindingName(name.clone()), *id))
             .collect();
-        let plan = self.publication_plan(
-            source,
-            target,
-            writes,
-            private.completed.available_sources(),
-        );
-        let (prepared, replaced) = match declarations {
-            WorldDeclarationChanges::Unchanged => (self.prepare_promotion_install(plan)?, &[][..]),
+        let plan =
+            self.publication_plan(source, target, writes, frozen.completed.available_sources());
+        let (plan, replaced) = match declarations {
+            WorldDeclarationChanges::Unchanged => (plan, &[][..]),
             WorldDeclarationChanges::Joined { owners, replaced } => {
-                (self.prepare_authored_promotion(plan, owners)?, replaced)
+                (self.with_authored_origins(plan, owners)?, replaced)
             }
         };
-        let prepared = self.prepare_world_execution_selection(source, target, private, prepared)?;
-        self.prepare_binding_publication_removals(prepared, replaced)
-    }
-
-    /// Freeze the exact private source-selection suffix before the public base
-    /// can advance. `completed` must be the binding owner's current snapshot of
-    /// the live private scope; a foreign or stale snapshot cannot become a
-    /// publication witness.
-    pub(crate) fn prepare_world_execution_selection_delta(
-        &self,
-        source: ScopeId,
-        completed: &BindingScopeSnapshot,
-    ) -> Result<PreparedWorldExecutionSelection, BindingPromotionError> {
-        let observed = self.scope_snapshot(source)?;
-        if observed != *completed {
-            tracing::warn!(target: "tidepool_codegen::source_selection", reason = "freeze_snapshot_changed", ?source, expected_tip = ?completed.inherited, observed_tip = ?observed.inherited, expected_current = ?completed.selection.current, observed_current = ?observed.selection.current, names_match = (observed.names == completed.names), dependencies_match = (observed.dependencies == completed.dependencies), available_match = (observed.available == completed.available), selection_match = (observed.selection == completed.selection), "World source selection refused");
-            return Err(BindingPromotionError::ConflictingSourceOrigin);
-        }
-        let admitted = self
-            .world_execution_admissions
-            .get(&source)
-            .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
-        // The scope snapshot already checked the completed selection. The
-        // public base is observed at publication, where conflicts can arise.
-        Ok(PreparedWorldExecutionSelection {
-            admitted: admitted.clone(),
-            completed: completed.clone(),
-        })
-    }
-
-    /// Continue only the exact native environment of an admitted World
-    /// execution. Custody-only publication does not select its retained inputs.
-    pub(crate) fn prepare_world_execution_selection(
-        &mut self,
-        source: ScopeId,
-        target: ScopeId,
-        private: &PreparedWorldExecutionSelection,
-        mut prepared: PreparedBindingPromotion,
-    ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
-        let empty = SourceSelectionView::for_scope(target);
-        let target_view = self.source_selection.get(&target).unwrap_or(&empty);
-        self.validate_promotion(&prepared)?;
-        if prepared.plan.source != source || prepared.plan.target != target {
-            tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_target_changed", ?source, ?target, prepared_target = ?prepared.plan.target, "World source selection refused");
-            return Err(BindingPromotionError::ConflictingSourceOrigin);
-        }
-        let observed = self.scope_snapshot(source)?;
-        if observed != private.completed {
-            tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_snapshot_changed", ?source, ?target, prepared_target = ?prepared.plan.target, expected_tip = ?private.completed.inherited, observed_tip = ?observed.inherited, expected_current = ?private.completed.selection.current, observed_current = ?observed.selection.current, names_match = (observed.names == private.completed.names), dependencies_match = (observed.dependencies == private.completed.dependencies), available_match = (observed.available == private.completed.available), selection_match = (observed.selection == private.completed.selection), "World source selection refused");
-            return Err(BindingPromotionError::ConflictingSourceOrigin);
-        }
-        let admitted = &private.admitted.selection;
-        let completed = &private.completed.selection;
+        let latest = self.target_selection(target);
+        let target_view = &latest;
+        let admitted = &frozen.admitted.selection;
+        let completed = &frozen.completed.selection;
         let selection =
             SourceSelectionView::compose_private_delta(target_view, admitted, completed).map_err(|error| {
                 tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_delta_invalid", ?source, ?target, latest_current = ?target_view.current, admitted_current = ?admitted.current, completed_current = ?completed.current, ?error, "World source selection refused");
                 error
             })?;
-        // Accepted authored publication has already issued its frozen domain
-        // additions. Compose those same facts over the completed execution.
-        let selection = Self::selection_for_promotion(&prepared.plan, &selection)?;
-        let source_custody = &private.completed.available;
+        let prepared = self.prepare_promotion_install(plan, selection, replaced)?;
+        let selection = &prepared.selection;
+        let source_custody = &frozen.completed.available;
         let target_custody = &prepared.custody.membership.sources;
         // Only selections that arrived independently in public can sit
         // outside the private scope's physical custody.
@@ -2869,13 +2838,14 @@ impl BindingTable {
             tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_native_selection_invalid", ?source, ?target, current = ?selection.current, ?error, "World source selection refused");
             BindingPromotionError::ConflictingSourceOrigin
         })?;
-        prepared.selection = selection;
         Ok(prepared)
     }
 
     fn prepare_promotion_install(
         &mut self,
         mut plan: BindingPromotionPlan,
+        base: SourceSelectionView,
+        replaced: &[String],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
         let target = plan.target;
         let added = self.unpromoted_bindings(target, plan.retained.iter());
@@ -2886,15 +2856,10 @@ impl BindingTable {
             .filter(|key| !existing.is_some_and(|set| set.contains(*key)))
             .cloned()
             .collect();
-        let base = self
-            .source_selection
-            .get(&target)
-            .cloned()
-            .unwrap_or_else(|| SourceSelectionView::for_scope(target));
-        let selection = Self::selection_for_promotion(&plan, &base)?;
+        let selection = Self::selection_for_promotion(&plan, base)?;
 
         let custody = self.prepare_binding_custody(target, added, added_sources);
-        let names = self.prepare_name_changes(target, std::mem::take(&mut plan.writes), &[]);
+        let names = self.prepare_name_changes(target, std::mem::take(&mut plan.writes), replaced);
         Ok(PreparedBindingPromotion {
             baseline: self.preparation_baseline(),
             plan,
@@ -3143,6 +3108,7 @@ impl BindingTable {
         }
     }
 
+    #[cfg(test)]
     fn check_publication_inputs(
         &self,
         source: ScopeId,
@@ -3164,6 +3130,7 @@ impl BindingTable {
         Ok(())
     }
 
+    #[cfg(test)]
     fn exact_publication_plan(
         &self,
         source: ScopeId,
@@ -3195,11 +3162,8 @@ impl BindingTable {
         prepared
     }
 
-    /// Authored declaration publication preserves the originating private
-    /// lexical choices within the exact custody batch. Dependencies that are
-    /// only retained by that view grant no selection; the installer refuses
-    /// conflicting selected domains rather than choosing a mutable instance.
-    pub fn prepare_authored_source_publication_in(
+    #[cfg(test)]
+    pub(crate) fn prepare_authored_source_publication_in(
         &mut self,
         source: ScopeId,
         target: ScopeId,
@@ -3208,14 +3172,17 @@ impl BindingTable {
         accepted_owners: &[tidepool_repr::execution_schema::HomeCodeOwner],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
         let plan = self.exact_publication_plan(source, target, ids, instances)?;
-        self.prepare_authored_promotion(plan, accepted_owners)
+        let plan = self.with_authored_origins(plan, accepted_owners)?;
+        self.prepare_promotion_install(plan, self.target_selection(target), &[])
     }
 
-    fn prepare_authored_promotion(
-        &mut self,
+    /// Carry only the accepted declarations' originating private lexical
+    /// choices and hidden support. Custody by itself confers no selection.
+    fn with_authored_origins(
+        &self,
         mut prepared: BindingPromotionPlan,
         accepted_owners: &[tidepool_repr::execution_schema::HomeCodeOwner],
-    ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
+    ) -> Result<BindingPromotionPlan, BindingPromotionError> {
         let source = prepared.source;
         let target = prepared.target;
         let reachable = self.scoped_ids(source);
@@ -3286,7 +3253,7 @@ impl BindingTable {
         }
         prepared.source_domains = records;
         prepared.next_tip = Some(next_tip);
-        self.prepare_promotion_install(prepared)
+        Ok(prepared)
     }
 
     /// Only a current plan can cross into the infallible publication stage.

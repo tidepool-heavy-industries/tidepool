@@ -6194,14 +6194,15 @@ pub(super) mod tests {
         assert!(!keys.is_empty());
         let incarnation = snapshot.machine_incarnation().unwrap();
 
-        // A different private scope cannot supply these leases. This is a
-        // binding-table input check, before World publication can issue them.
+        // A foreign scope cannot consume the execution's native selection.
+        // There is no way to substitute a hand-picked inventory at publication.
         let foreign = session.fork_scope(public).unwrap();
+        let other = session.bindings().scope_snapshot(foreign).unwrap();
         assert!(matches!(
             session
                 .bindings()
-                .validate_exact_publication_in(foreign, public, &[], keys),
-            Err(BindingPromotionError::MissingOrForeignSourceInstance)
+                .freeze_world_bindings(&other, snapshot.binding_snapshot(), &[]),
+            Err(BindingPromotionError::ConflictingSourceOrigin)
         ));
         session.retire_scope(foreign);
 

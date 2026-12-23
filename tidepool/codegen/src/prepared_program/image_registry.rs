@@ -1136,7 +1136,7 @@ mod tests {
         use super::super::{
             BatchLeaseRequest, BatchProgram, PreparedMachine, PreparedMachineOptions,
         };
-        use crate::binding_table::BindingPromotionError;
+        use crate::binding_table::{BindingPromotionError, WorldDeclarationChanges::Unchanged};
         use tidepool_repr::execution_schema::ValueId;
         let registry = ImageRegistry::new();
         let package = closed_package(1, &registry);
@@ -1167,7 +1167,7 @@ mod tests {
         let stale_private = table.scope_snapshot(private).unwrap();
         let capture_before = table.scope_snapshot(capture).unwrap();
         let stale_delta = table
-            .prepare_world_execution_selection_delta(private, &stale_private)
+            .freeze_world_bindings(&admitted, &stale_private, &[])
             .unwrap();
         assert!(matches!(
             table.fork_world_execution_scope(public, &capture_before),
@@ -1195,33 +1195,30 @@ mod tests {
         let completed = table.scope_snapshot(private).unwrap();
         let before = table.scope_snapshot(public).unwrap();
         assert!(matches!(
-            table.prepare_world_execution_selection_delta(private, &stale_private),
+            table.freeze_world_bindings(&admitted, &stale_private, &[]),
             Err(BindingPromotionError::ConflictingSourceOrigin)
         ));
         assert_eq!(table.scope_snapshot(public).unwrap(), before);
-        let stale_publication = table
-            .prepare_exact_publication_in(private, public, &[], &owned)
-            .unwrap();
         assert!(matches!(
-            table.prepare_world_execution_selection(
-                private,
-                public,
-                &stale_delta,
-                stale_publication,
-            ),
+            table.prepare_world_publication(&stale_delta, Unchanged),
             Err(BindingPromotionError::ConflictingSourceOrigin)
         ));
         assert_eq!(table.scope_snapshot(public).unwrap(), before);
         let private_selection = table
-            .prepare_world_execution_selection_delta(private, &completed)
+            .freeze_world_bindings(&admitted, &completed, &[])
             .unwrap();
-        let missing = table
-            .prepare_exact_publication_in(private, public, &[], &[])
+        // All of the selected package's custody comes from the fork. Dropping
+        // the preview must leave the public scope exactly as it was.
+        let preview = table
+            .prepare_world_publication(&private_selection, Unchanged)
             .unwrap();
-        assert!(matches!(
-            table.prepare_world_execution_selection(private, public, &private_selection, missing,),
-            Err(BindingPromotionError::MissingOrForeignSourceInstance)
-        ));
+        let (_, projected) = table
+            .prepared_promotion_projection(&preview)
+            .unwrap()
+            .into_scope_facts()
+            .unwrap();
+        assert_eq!(projected.available_sources(), &owned);
+        drop(preview);
         assert_eq!(table.scope_snapshot(public).unwrap(), before);
         let custody = table
             .prepare_exact_publication_in(private, public, &[], &owned)
@@ -1235,11 +1232,8 @@ mod tests {
                 .is_empty(),
             "generic custody publication does not select a package instance"
         );
-        let prepared = table
-            .prepare_exact_publication_in(private, public, &[], &owned)
-            .unwrap();
         assert!(matches!(
-            table.prepare_world_execution_selection(capture, public, &private_selection, prepared,),
+            table.freeze_world_bindings(&capture_before, &completed, &[]),
             Err(BindingPromotionError::ConflictingSourceOrigin)
         ));
         assert!(table
@@ -1248,10 +1242,7 @@ mod tests {
             .roots()
             .is_empty());
         let prepared = table
-            .prepare_exact_publication_in(private, public, &[], &owned)
-            .unwrap();
-        let prepared = table
-            .prepare_world_execution_selection(private, public, &private_selection, prepared)
+            .prepare_world_publication(&private_selection, Unchanged)
             .unwrap();
         table.reserve_promotion(prepared).unwrap().commit();
         let selected = table.native_domain_selection_in(public).unwrap();
@@ -1274,11 +1265,8 @@ mod tests {
         );
         drop(selected);
         let published = table.scope_snapshot(public).unwrap();
-        let stale = table
-            .prepare_exact_publication_in(private, public, &[], &owned)
-            .unwrap();
         let repeated = table
-            .prepare_world_execution_selection(private, public, &private_selection, stale)
+            .prepare_world_publication(&private_selection, Unchanged)
             .unwrap();
         drop(repeated);
         assert_eq!(table.scope_snapshot(public).unwrap(), published);
@@ -1309,18 +1297,17 @@ mod tests {
             )
             .unwrap();
         let merged_actual = merged_install.leases[0].clone();
-        let merged_owned = table
+        table
             .register_source_instances_in_domains(
                 merged_private,
                 merged_install.source_attachments,
                 &machine,
             )
             .ok()
-            .unwrap()
-            .selected_keys();
+            .unwrap();
         let merged_completed = table.scope_snapshot(merged_private).unwrap();
         let merged_delta = table
-            .prepare_world_execution_selection_delta(merged_private, &merged_completed)
+            .freeze_world_bindings(&published, &merged_completed, &[])
             .unwrap();
         let later_domain = table.native_domain_selection_in(later).unwrap().current();
         let later_install = machine
@@ -1336,32 +1323,20 @@ mod tests {
             )
             .unwrap();
         let later_actual = later_install.leases[0].clone();
-        let later_owned = table
+        table
             .register_source_instances_in_domains(later, later_install.source_attachments, &machine)
             .ok()
-            .unwrap()
-            .selected_keys();
+            .unwrap();
         let later_completed = table.scope_snapshot(later).unwrap();
         let later_delta = table
-            .prepare_world_execution_selection_delta(later, &later_completed)
+            .freeze_world_bindings(&published, &later_completed, &[])
             .unwrap();
         let later_prepared = table
-            .prepare_exact_publication_in(later, public, &[], &later_owned)
-            .unwrap();
-        let later_prepared = table
-            .prepare_world_execution_selection(later, public, &later_delta, later_prepared)
+            .prepare_world_publication(&later_delta, Unchanged)
             .unwrap();
         table.reserve_promotion(later_prepared).unwrap().commit();
         let merged_prepared = table
-            .prepare_exact_publication_in(merged_private, public, &[], &merged_owned)
-            .unwrap();
-        let merged_prepared = table
-            .prepare_world_execution_selection(
-                merged_private,
-                public,
-                &merged_delta,
-                merged_prepared,
-            )
+            .prepare_world_publication(&merged_delta, Unchanged)
             .unwrap();
         table.reserve_promotion(merged_prepared).unwrap().commit();
         let latest = table.scope_snapshot(public).unwrap();
@@ -1380,13 +1355,10 @@ mod tests {
 
         let parked_completed = table.scope_snapshot(parked).unwrap();
         let parked_delta = table
-            .prepare_world_execution_selection_delta(parked, &parked_completed)
+            .freeze_world_bindings(&published, &parked_completed, &[])
             .unwrap();
         let unchanged = table
-            .prepare_exact_publication_in(parked, public, &[], &[])
-            .unwrap();
-        let unchanged = table
-            .prepare_world_execution_selection(parked, public, &parked_delta, unchanged)
+            .prepare_world_publication(&parked_delta, Unchanged)
             .unwrap();
         table.reserve_promotion(unchanged).unwrap().commit();
         assert_eq!(table.scope_snapshot(public).unwrap(), latest);
@@ -1426,7 +1398,7 @@ mod tests {
         use super::super::{
             BatchLeaseRequest, BatchProgram, PreparedMachine, PreparedMachineOptions,
         };
-        use crate::binding_table::BindingPromotionError;
+        use crate::binding_table::{BindingPromotionError, WorldDeclarationChanges::Unchanged};
         use crate::suspension::RealmId;
         use tidepool_repr::execution_schema::{HomeCertificate, HomeCodeOwner, ValueId};
 
@@ -1522,7 +1494,7 @@ mod tests {
         publish_selected(&mut table, later, public, owner(5));
         let completed = table.scope_snapshot(private).unwrap();
         let private_selection = table
-            .prepare_world_execution_selection_delta(private, &completed)
+            .freeze_world_bindings(&original, &completed, &[])
             .unwrap();
         let selected = table.native_domain_selection_in(public).unwrap();
         assert_eq!(selected.roots().len(), 2);
@@ -1533,10 +1505,7 @@ mod tests {
         drop(selected);
 
         let prepared = table
-            .prepare_exact_publication_in(private, public, &[], &[])
-            .unwrap();
-        let prepared = table
-            .prepare_world_execution_selection(private, public, &private_selection, prepared)
+            .prepare_world_publication(&private_selection, Unchanged)
             .unwrap();
         table.reserve_promotion(prepared).unwrap().commit();
         assert!(table.retire_scope(private).unwrap().bindings.is_empty());
@@ -1592,37 +1561,19 @@ mod tests {
         );
         let later_completed = table.scope_snapshot(disjoint_later).unwrap();
         let later_selection = table
-            .prepare_world_execution_selection_delta(disjoint_later, &later_completed)
-            .unwrap();
-        let later_keys = table.source_instance_keys_in(disjoint_later);
-        let later_prepared = table
-            .prepare_exact_publication_in(disjoint_later, disjoint_public, &[], &later_keys)
+            .freeze_world_bindings(&original, &later_completed, &[])
             .unwrap();
         let later_prepared = table
-            .prepare_world_execution_selection(
-                disjoint_later,
-                disjoint_public,
-                &later_selection,
-                later_prepared,
-            )
+            .prepare_world_publication(&later_selection, Unchanged)
             .unwrap();
         table.reserve_promotion(later_prepared).unwrap().commit();
 
         let private_completed = table.scope_snapshot(disjoint_private).unwrap();
         let private_selection = table
-            .prepare_world_execution_selection_delta(disjoint_private, &private_completed)
-            .unwrap();
-        let private_keys = table.source_instance_keys_in(disjoint_private);
-        let private_prepared = table
-            .prepare_exact_publication_in(disjoint_private, disjoint_public, &[], &private_keys)
+            .freeze_world_bindings(&original, &private_completed, &[])
             .unwrap();
         let private_prepared = table
-            .prepare_world_execution_selection(
-                disjoint_private,
-                disjoint_public,
-                &private_selection,
-                private_prepared,
-            )
+            .prepare_world_publication(&private_selection, Unchanged)
             .unwrap();
         table.reserve_promotion(private_prepared).unwrap().commit();
         assert_eq!(
@@ -1680,19 +1631,10 @@ mod tests {
         let completed = table.scope_snapshot(conflict_private).unwrap();
         let completed_later = table.scope_snapshot(conflict_later).unwrap();
         let later_selection = table
-            .prepare_world_execution_selection_delta(conflict_later, &completed_later)
-            .unwrap();
-        let later_keys = table.source_instance_keys_in(conflict_later);
-        let public_prepared = table
-            .prepare_exact_publication_in(conflict_later, conflict_public, &[], &later_keys)
+            .freeze_world_bindings(&original, &completed_later, &[])
             .unwrap();
         let public_prepared = table
-            .prepare_world_execution_selection(
-                conflict_later,
-                conflict_public,
-                &later_selection,
-                public_prepared,
-            )
+            .prepare_world_publication(&later_selection, Unchanged)
             .unwrap();
         table.reserve_promotion(public_prepared).unwrap().commit();
         let before = table
@@ -1701,20 +1643,11 @@ mod tests {
             .roots()
             .len();
         assert!(before >= 2);
-        let private_keys = table.source_instance_keys_in(conflict_private);
-        let prepared = table
-            .prepare_exact_publication_in(conflict_private, conflict_public, &[], &private_keys)
-            .unwrap();
         let private_selection = table
-            .prepare_world_execution_selection_delta(conflict_private, &completed)
+            .freeze_world_bindings(&original, &completed, &[])
             .unwrap();
         assert!(matches!(
-            table.prepare_world_execution_selection(
-                conflict_private,
-                conflict_public,
-                &private_selection,
-                prepared,
-            ),
+            table.prepare_world_publication(&private_selection, Unchanged),
             Err(BindingPromotionError::ConflictingSourceOrigin)
         ));
         assert_eq!(

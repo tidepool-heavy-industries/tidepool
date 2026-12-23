@@ -4719,6 +4719,9 @@ mod staged_interface_tests {
 pub(super) mod checkpoint_scope_tests {
     use super::*;
     use crate::session::world_cell_test_support::DurableBindingWorld;
+    use tidepool_codegen::binding_table::{
+        BindingPromotionError, PreparedBindingPromotion, WorldDeclarationChanges,
+    };
     use tidepool_repr::execution_schema::HomeCodeOwner;
 
     #[test]
@@ -5664,6 +5667,23 @@ pub(super) mod checkpoint_scope_tests {
             .collect()
     }
 
+    // These fixtures supply actual native installations and authored origins.
+    // The binding table still has to observe a real World fork before it can
+    // issue a publication, including for custody without any visible writes.
+    fn prepare_fixture_publication(
+        session: &mut PersistentSession,
+        admitted: &BindingScopeSnapshot,
+        private: ScopeId,
+        writes: &[SessionVarId],
+        changes: WorldDeclarationChanges<'_>,
+    ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
+        let completed = session.bindings.scope_snapshot(private)?;
+        let frozen = session
+            .bindings
+            .freeze_world_bindings(admitted, &completed, writes)?;
+        session.bindings.prepare_world_publication(&frozen, changes)
+    }
+
     fn mint_fixture_origin(session: &mut PersistentSession, scope: ScopeId, owner: HomeCodeOwner) {
         mint_fixture_origin_with_custody(session, scope, owner, &[]);
     }
@@ -5935,7 +5955,10 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 822);
         let public = session.fork_scope(ScopeId::ROOT).unwrap();
-        let authored = session.fork_scope(public).unwrap();
+        let admitted = session.bindings.scope_snapshot(public).unwrap();
+        let authored = session
+            .fork_world_execution_scope(public, &admitted)
+            .unwrap();
         let unrelated = session.fork_scope(public).unwrap();
         let (target_a, keys_a, _placement_a) =
             install_runtime_fixture_in(&mut session, authored, targets, "dFirst");
@@ -5953,25 +5976,33 @@ pub(super) mod checkpoint_scope_tests {
         assert_eq!(selected_sources(&session, authored).len(), keys_a.len());
         let owner = authored_domain_owner("SourceDomainD");
         mint_fixture_origin(&mut session, authored, owner.clone());
-        let authored_promotion = session
-            .bindings
-            .prepare_authored_source_publication_in(
-                authored,
-                public,
-                &[],
-                &authored_custody,
-                std::slice::from_ref(&owner),
-            )
-            .unwrap();
+        let authored_promotion = prepare_fixture_publication(
+            &mut session,
+            &admitted,
+            authored,
+            &[],
+            WorldDeclarationChanges::Joined {
+                owners: std::slice::from_ref(&owner),
+                replaced: &[],
+            },
+        )
+        .unwrap();
         session
             .bindings
             .reserve_promotion(authored_promotion)
             .unwrap()
             .commit();
-        let custody = session
-            .bindings
-            .prepare_exact_publication_in(unrelated, public, &[], &keys_b)
-            .unwrap();
+        let latest = session.bindings.scope_snapshot(public).unwrap();
+        let holder = session.fork_world_execution_scope(public, &latest).unwrap();
+        assert!(session.retain_scope_dependencies(unrelated, holder));
+        let custody = prepare_fixture_publication(
+            &mut session,
+            &latest,
+            holder,
+            &[],
+            WorldDeclarationChanges::Unchanged,
+        )
+        .unwrap();
         session
             .bindings
             .reserve_promotion(custody)
@@ -6033,7 +6064,7 @@ pub(super) mod checkpoint_scope_tests {
         for target in [target_a, target_b, late_target] {
             assert!(session.prepared_mut().unwrap().unpin(target));
         }
-        for scope in [authored, unrelated, later, public] {
+        for scope in [authored, unrelated, holder, later, public] {
             session.retire_scope(scope);
         }
         session
@@ -6051,24 +6082,30 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 823);
         let public = session.fork_scope(ScopeId::ROOT).unwrap();
-        let a = session.fork_scope(public).unwrap();
-        let b = session.fork_scope(public).unwrap();
-        let (target_a, keys_a, _placement_a) = install_source_publication_fixture(&mut session, a);
-        let (target_b, keys_b, _placement_b) = install_source_publication_fixture(&mut session, b);
+        let admitted = session.bindings.scope_snapshot(public).unwrap();
+        let a = session
+            .fork_world_execution_scope(public, &admitted)
+            .unwrap();
+        let b = session
+            .fork_world_execution_scope(public, &admitted)
+            .unwrap();
+        let (target_a, _keys_a, _placement_a) = install_source_publication_fixture(&mut session, a);
+        let (target_b, _keys_b, _placement_b) = install_source_publication_fixture(&mut session, b);
         let owner = selected_sources(&session, a)[0].owner().clone();
         for scope in [a, b] {
             mint_fixture_origin(&mut session, scope, owner.clone());
         }
-        let accepted = session
-            .bindings
-            .prepare_authored_source_publication_in(
-                a,
-                public,
-                &[],
-                &keys_a.selected_keys(),
-                &[owner.clone()],
-            )
-            .unwrap();
+        let accepted = prepare_fixture_publication(
+            &mut session,
+            &admitted,
+            a,
+            &[],
+            WorldDeclarationChanges::Joined {
+                owners: std::slice::from_ref(&owner),
+                replaced: &[],
+            },
+        )
+        .unwrap();
         session
             .bindings
             .reserve_promotion(accepted)
@@ -6077,12 +6114,15 @@ pub(super) mod checkpoint_scope_tests {
         let before = session.residency().unwrap();
         let revision = session.bindings.mutation_revision();
         assert!(matches!(
-            session.bindings.prepare_authored_source_publication_in(
+            prepare_fixture_publication(
+                &mut session,
+                &admitted,
                 b,
-                public,
                 &[],
-                &keys_b.selected_keys(),
-                &[owner]
+                WorldDeclarationChanges::Joined {
+                    owners: std::slice::from_ref(&owner),
+                    replaced: &[],
+                },
             ),
             Err(tidepool_codegen::binding_table::BindingPromotionError::ConflictingSourceOrigin)
         ));
@@ -6112,9 +6152,12 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 825);
         let public = session.fork_scope(ScopeId::ROOT).unwrap();
-        let private = session.fork_scope(public).unwrap();
+        let admitted = session.bindings.scope_snapshot(public).unwrap();
+        let private = session
+            .fork_world_execution_scope(public, &admitted)
+            .unwrap();
         let sibling = session.fork_scope(public).unwrap();
-        let (target, keys, placement) = install_source_publication_fixture(&mut session, private);
+        let (target, _keys, placement) = install_source_publication_fixture(&mut session, private);
         let private_source = placement.expect("private placement");
         let sibling_source = session.prepared_lexical_scope_lease(sibling).unwrap();
         let owner = selected_sources(&session, private)[0].owner().clone();
@@ -6190,16 +6233,17 @@ pub(super) mod checkpoint_scope_tests {
             .resolve_native_binding_custody(private, std::slice::from_ref(&requirement))
             .unwrap();
         assert_eq!(custody, vec![old_id]);
-        let prepared = session
-            .bindings
-            .prepare_authored_source_publication_in(
-                private,
-                public,
-                &[shadow_id],
-                &keys.selected_keys(),
-                &[owner],
-            )
-            .unwrap();
+        let prepared = prepare_fixture_publication(
+            &mut session,
+            &admitted,
+            private,
+            &[shadow_id],
+            WorldDeclarationChanges::Joined {
+                owners: std::slice::from_ref(&owner),
+                replaced: &[],
+            },
+        )
+        .unwrap();
         assert_eq!(session.bindings.mutation_revision(), publication_revision);
         session
             .bindings
@@ -6245,6 +6289,73 @@ pub(super) mod checkpoint_scope_tests {
         assert!(session.bindings.source_instances_in(public).is_empty());
     }
 
+    fn publish_unforced_origins(
+        session: &mut PersistentSession,
+        public: ScopeId,
+        owners: &[&HomeCodeOwner],
+    ) {
+        let admitted = session.bindings.scope_snapshot(public).unwrap();
+        let drafts: Vec<_> = owners
+            .iter()
+            .map(|&owner| {
+                let scope = session
+                    .fork_world_execution_scope(public, &admitted)
+                    .unwrap();
+                mint_fixture_origin(session, scope, owner.clone());
+                (scope, owner)
+            })
+            .collect();
+        for (scope, owner) in drafts {
+            let prepared = prepare_fixture_publication(
+                session,
+                &admitted,
+                scope,
+                &[],
+                WorldDeclarationChanges::Joined {
+                    owners: std::slice::from_ref(owner),
+                    replaced: &[],
+                },
+            )
+            .unwrap();
+            session
+                .bindings
+                .reserve_promotion(prepared)
+                .unwrap()
+                .commit();
+            session.retire_scope(scope);
+        }
+        assert!(selected_sources(session, public).is_empty());
+    }
+
+    fn fixture_support(
+        session: &PersistentSession,
+        scope: ScopeId,
+        path: &[&HomeCodeOwner],
+    ) -> SourceInstanceLease {
+        let selected = session.bindings.native_domain_selection_in(scope).unwrap();
+        let domain = path.iter().fold(selected.current(), |caller, owner| {
+            selected.domain_for_owner(caller, owner).unwrap()
+        });
+        let mut supports = selected
+            .roots()
+            .iter()
+            .filter_map(|(key, lease)| match lease {
+                NativeInstanceLease::Home(home)
+                    if key.domain == domain
+                        && home.binder().binder.module == "SourceDomainSupport"
+                        && home.binder().binder.occurrence == "support" =>
+                {
+                    Some(home.clone())
+                }
+                _ => None,
+            });
+        let support = supports
+            .next()
+            .expect("the issued domain must select support");
+        assert!(supports.next().is_none());
+        support
+    }
+
     #[test]
     fn independent_authored_domains_keep_late_group_original_support() {
         use super::super::prepared::tests::{authored_domain_fixture, authored_domain_owner};
@@ -6255,52 +6366,48 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 824);
         let public = session.fork_scope(ScopeId::ROOT).unwrap();
-        let d = session.fork_scope(public).unwrap();
-        let e = session.fork_scope(public).unwrap();
-        let (target_d, keys_d, _placement_d) =
+        // Declare independently, before either declaration can force D.
+        publish_unforced_origins(&mut session, public, &[&d_owner, &e_owner]);
+        let admitted = session.bindings.scope_snapshot(public).unwrap();
+        let d = session
+            .fork_world_execution_scope(public, &admitted)
+            .unwrap();
+        let e = session
+            .fork_world_execution_scope(public, &admitted)
+            .unwrap();
+        let (target_d, _keys_d, _placement_d) =
             super::super::prepared::tests::install_runtime_fixture_in(
                 &mut session,
                 d,
                 targets,
                 "dFirst",
             );
-        let (target_e, keys_e, _placement_e) =
+        let (target_e, _keys_e, _placement_e) =
             super::super::prepared::tests::install_runtime_fixture_in(
                 &mut session,
                 e,
                 targets,
                 "eFirst",
             );
-        let support = |session: &PersistentSession, scope| {
-            selected_sources(session, scope)
-                .into_iter()
-                .find(|lease| {
-                    lease.binder().binder.module == "SourceDomainSupport"
-                        && lease.binder().binder.occurrence == "support"
-                })
-                .expect("the real producer must retain its exact support export")
-        };
-        let original_support = support(&session, d);
-        let independent_support = support(&session, e);
+        let original_support = fixture_support(&session, d, &[&d_owner]);
+        let independent_support = fixture_support(&session, e, &[&e_owner, &d_owner]);
         assert_ne!(original_support.instance(), independent_support.instance());
         assert_eq!(original_support.binding(), independent_support.binding());
-        for (scope, keys, owner) in [(d, &keys_d, d_owner), (e, &keys_e, e_owner)] {
-            mint_fixture_origin(&mut session, scope, owner.clone());
-            let publication = session
-                .bindings
-                .prepare_authored_source_publication_in(
-                    scope,
-                    public,
-                    &[],
-                    &keys.selected_keys(),
-                    &[owner],
-                )
-                .unwrap();
+        for scope in [d, e] {
+            let prepared = prepare_fixture_publication(
+                &mut session,
+                &admitted,
+                scope,
+                &[],
+                WorldDeclarationChanges::Unchanged,
+            )
+            .unwrap();
             session
                 .bindings
-                .reserve_promotion(publication)
+                .reserve_promotion(prepared)
                 .unwrap()
                 .commit();
+            session.retire_scope(scope);
         }
         let later = session.fork_scope(public).unwrap();
         let (target_late, _, _placement_late) =
@@ -6310,14 +6417,17 @@ pub(super) mod checkpoint_scope_tests {
                 targets,
                 "dLater",
             );
-        let later_support = support(&session, later);
+        let later_support = fixture_support(&session, later, &[&d_owner]);
+        let later_independent = fixture_support(&session, later, &[&e_owner, &d_owner]);
+        assert_eq!(later_independent.handle(), independent_support.handle());
+        assert_eq!(later_independent.instance(), independent_support.instance());
         assert_eq!(later_support.instance(), original_support.instance());
         assert_eq!(later_support.handle(), original_support.handle());
         assert_ne!(later_support.instance(), independent_support.instance());
         for target in [target_d, target_e, target_late] {
             assert!(session.prepared_mut().unwrap().unpin(target));
         }
-        for scope in [d, e, later, public] {
+        for scope in [later, public] {
             session.retire_scope(scope);
         }
         session
@@ -6343,54 +6453,79 @@ pub(super) mod checkpoint_scope_tests {
                 crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
             let mut session = publication_session(&recovery, root.path(), 825);
             let public = session.fork_scope(ScopeId::ROOT).unwrap();
-            let d = session.fork_scope(public).unwrap();
-            mint_fixture_origin(&mut session, d, d_owner.clone());
-            let e = session.fork_scope(d).unwrap();
+            // Both executions start with the same unmaterialized D. E
+            // captures that exact view before either branch forces D.
+            publish_unforced_origins(&mut session, public, &[&d_owner]);
+            let admitted = session.bindings.scope_snapshot(public).unwrap();
+            let d = session
+                .fork_world_execution_scope(public, &admitted)
+                .unwrap();
+            let e = session
+                .fork_world_execution_scope(public, &admitted)
+                .unwrap();
             assert!(
                 selected_sources(&session, e).is_empty(),
                 "D is unmaterialized at capture"
             );
             mint_fixture_origin(&mut session, e, e_owner.clone());
-            let (td, kd, _placement_d) =
+            let (td, _kd, _placement_d) =
                 install_runtime_fixture_in(&mut session, d, targets, "dFirst");
-            let (te, ke, _placement_e) =
-                install_runtime_fixture_in(&mut session, e, targets, "eFirst");
-            let support_a = selected_sources(&session, d)
-                .into_iter()
-                .find(|lease| lease.owner().module == "SourceDomainSupport")
-                .unwrap();
-            let support_b = selected_sources(&session, e)
-                .into_iter()
-                .find(|lease| lease.owner().module == "SourceDomainSupport")
-                .unwrap();
-            assert_ne!(support_a.instance(), support_b.instance());
-            let publications = if reversed {
-                vec![(e, &ke, &e_owner), (d, &kd, &d_owner)]
-            } else {
-                vec![(d, &kd, &d_owner), (e, &ke, &e_owner)]
-            };
-            for (scope, keys, owner) in publications {
-                let prepared = session
-                    .bindings
-                    .prepare_authored_source_publication_in(
-                        scope,
-                        public,
-                        &[],
-                        &keys.selected_keys(),
-                        &[owner.clone()],
-                    )
-                    .unwrap();
+            let support_a = fixture_support(&session, d, &[&d_owner]);
+            let mut publications = [
+                (d, WorldDeclarationChanges::Unchanged),
+                (
+                    e,
+                    WorldDeclarationChanges::Joined {
+                        owners: std::slice::from_ref(&e_owner),
+                        replaced: &[],
+                    },
+                ),
+            ];
+            if reversed {
+                publications.reverse();
+            }
+            for (scope, changes) in publications {
+                let prepared =
+                    prepare_fixture_publication(&mut session, &admitted, scope, &[], changes)
+                        .unwrap();
                 session
                     .bindings
                     .reserve_promotion(prepared)
                     .unwrap()
                     .commit();
             }
-            for target in [td, te] {
-                assert!(session.prepared_mut().unwrap().unpin(target));
-            }
+            assert!(session.prepared_mut().unwrap().unpin(td));
             session.retire_scope(d);
             session.retire_scope(e);
+
+            // E's captured D was still unmaterialized even when the outer D
+            // reached the public scope before the declaration join.
+            let joined = session.bindings.scope_snapshot(public).unwrap();
+            let force_e = session.fork_world_execution_scope(public, &joined).unwrap();
+            let (te, _, _placement_e) =
+                install_runtime_fixture_in(&mut session, force_e, targets, "eFirst");
+            let support_b = fixture_support(&session, force_e, &[&e_owner, &d_owner]);
+            assert_ne!(support_a.instance(), support_b.instance());
+            let materialized = prepare_fixture_publication(
+                &mut session,
+                &joined,
+                force_e,
+                &[],
+                WorldDeclarationChanges::Unchanged,
+            )
+            .unwrap();
+            session
+                .bindings
+                .reserve_promotion(materialized)
+                .unwrap()
+                .commit();
+            assert!(session.prepared_mut().unwrap().unpin(te));
+            session.retire_scope(force_e);
+            session
+                .prepared_mut()
+                .unwrap()
+                .quiesce_and_collect_now()
+                .unwrap();
             let later = session.fork_scope(public).unwrap();
             let (late_d, _, _placement_late_d) =
                 install_runtime_fixture_in(&mut session, later, targets, "dLater");
@@ -6403,8 +6538,10 @@ pub(super) mod checkpoint_scope_tests {
             let e_domain = selected
                 .domain_for_owner(selected.current(), &e_owner)
                 .unwrap();
-            assert_ne!(d_domain, e_domain);
-            for (domain, expected) in [(d_domain, &support_a), (e_domain, &support_b)] {
+            let inner_d = selected.domain_for_owner(e_domain, &d_owner).unwrap();
+            assert_ne!(inner_d, e_domain);
+            assert_ne!(inner_d, d_domain);
+            for (domain, expected) in [(d_domain, &support_a), (inner_d, &support_b)] {
                 assert!(selected
                     .roots()
                     .iter()
