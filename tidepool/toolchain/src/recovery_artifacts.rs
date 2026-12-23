@@ -1120,6 +1120,12 @@ impl VerifiedRecoveryArtifact {
         self.certification.bytes()
     }
 
+    pub(crate) fn execution_source(
+        &self,
+    ) -> Option<&Arc<crate::execution_source::CertifiedExecutionSourceGraph>> {
+        self.execution_source.as_ref()
+    }
+
     pub fn certification(&self) -> &crate::certified_products::VerifiedHomeCertification {
         &self.certification
     }

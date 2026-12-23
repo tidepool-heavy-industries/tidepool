@@ -81,7 +81,7 @@ use tidepool_repr::execution_schema::{
 use crate::cache::DependencyEvidence;
 #[cfg(test)]
 use crate::cache::ProductAvailability;
-use crate::certified_products::CurrentProducts;
+use crate::certified_products::{CurrentProducts, VerifiedCandidateProduct};
 use crate::recovery_artifacts::{
     CertifiedRecoveryProduct, PackageInterfaceValidation, RecoveryArtifactError,
     RecoveryArtifactRef,
@@ -279,7 +279,7 @@ fn group_inventory(group: &ProjectedGroup) -> Value {
 #[derive(Debug)]
 pub(crate) struct CandidateProduct {
     bytes: Arc<[u8]>,
-    decoded: Arc<RawModuleProduct>,
+    decoded: RawModuleProduct,
 }
 
 impl CandidateProduct {
@@ -310,15 +310,20 @@ impl CandidateProduct {
     #[cfg(test)]
     pub(crate) fn decode(bytes: Vec<u8>) -> Option<Self> {
         let requirements = crate::prepared_artifact::production_requirements().ok()?;
-        let decoded = Self::decode_product(&bytes, &requirements)?;
-        Some(Self {
-            bytes: bytes.into(),
-            decoded: Arc::new(decoded),
-        })
+        let operation =
+            tidepool_repr::execution_schema::InventoryOperation::new(product_decode_limits());
+        Self::decode_with_operation(bytes.into(), &requirements, &operation).ok()?
     }
 
-    pub(crate) fn into_parts(self) -> (Vec<u8>, Arc<RawModuleProduct>) {
-        (self.bytes.to_vec(), self.decoded)
+    pub(crate) fn decode_with_operation(
+        bytes: Arc<[u8]>,
+        requirements: &tidepool_repr::execution_schema::ProgramRequirements,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<Option<Self>, tidepool_repr::execution_schema::ParseError> {
+        Ok(
+            Self::decode_product_with_operation(&bytes, requirements, operation)?
+                .map(|decoded| Self { bytes, decoded }),
+        )
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -337,16 +342,9 @@ impl std::ops::Deref for CandidateProduct {
 }
 
 #[derive(Debug)]
-pub(crate) struct CandidateNativeCensus {
-    pub(crate) bytes: Arc<[u8]>,
-    pub(crate) package_interfaces: crate::certified_products::PackageInterfaceCustody,
-}
-
-#[derive(Debug)]
 pub(crate) struct CandidateBundle {
     pub owner: CachedHomeOwner,
-    pub product: CandidateProduct,
-    pub(crate) native_census: CandidateNativeCensus,
+    pub product: VerifiedCandidateProduct,
     pub source: PathBuf,
     pub source_sha256: String,
     pub iface_path: PathBuf,
@@ -640,9 +638,7 @@ impl std::ops::DerefMut for Record {
 struct ValidatedCandidate {
     recipe: CandidateRecipe,
     evidence: shared_evidence::SharedEvidence,
-    owner: CachedHomeOwner,
-    product: CandidateProduct,
-    census: CandidateNativeCensus,
+    product: VerifiedCandidateProduct,
     canonical: crate::certified_products::CertifiedModuleInterface,
     execution_source: Option<Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
     packages: crate::recovery_artifacts::ValidatedPackageImports,
@@ -2027,44 +2023,26 @@ impl Record {
         verified
             .certification()
             .check_candidate_packages(&packages)?;
-        let (original, _, package_interfaces) = verified.into_original()?;
         if !self.matches(
-            original.owner(),
+            verified.certification().owner(),
             &canonical,
-            original.product_bytes(),
-            original.execution_source(),
+            verified.product_bytes(),
+            verified.execution_source(),
         ) {
             return Err(CacheOfferOmission::InvalidRecord);
         }
-        let decoded = CandidateProduct::decode_product_with_operation(
-            original.product_bytes(),
-            requirements,
-            &validation.captured.inventory,
-        )?
-        .ok_or(CacheOfferOmission::InvalidRecord)?;
-        if decoded.unit != self.unit
-            || decoded.module != self.module
-            || decoded.interface != canonical.interface_bytes()
-            || decoded.interface.is_empty()
-            || generation_dependent(&decoded)
-        {
+        let execution_source = verified.execution_source().cloned();
+        let product =
+            VerifiedCandidateProduct::admit(verified, requirements, &mut validation.current)?;
+        if generation_dependent(&product) {
             return Err(CacheOfferOmission::InvalidRecord);
         }
-        let [_, product, _, census] = original.original_byte_anchors();
         Ok(ValidatedCandidate {
             recipe: self.data.recipe,
             evidence: self.evidence,
-            owner: original.owner().clone(),
-            product: CandidateProduct {
-                bytes: Arc::clone(product),
-                decoded: Arc::new(decoded),
-            },
-            census: CandidateNativeCensus {
-                bytes: Arc::clone(census),
-                package_interfaces,
-            },
+            product,
             canonical,
-            execution_source: original.execution_source().cloned(),
+            execution_source,
             packages,
         })
     }
@@ -2173,7 +2151,7 @@ fn prepare_records(
                 ])
             })
             .collect();
-        let owner = record.owner;
+        let owner = record.product.owner().clone();
         let canonical = record.canonical;
         let reference = crate::recovery_artifacts::materialize_module_interface(
             &scratch, &canonical, &mut validation.captured,
@@ -2190,12 +2168,11 @@ fn prepare_records(
         // Only a standalone packet needs another physical copy of these bytes.
         #[cfg(test)]
         if matches!(transport, CandidateInputTransport::DurableFiles) {
-            tidepool_atomic_write::write_best_effort(&census_path, &record.census.bytes).ok()?;
+            tidepool_atomic_write::write_best_effort(&census_path, record.product.census_bytes()).ok()?;
             tidepool_atomic_write::write_best_effort(&product_path, record.product.bytes()).ok()?;
         }
-        let census_sha256 = Sha256::digest(&record.census.bytes).into();
+        let census_sha256 = Sha256::digest(record.product.census_bytes()).into();
         let bundle = CandidateBundle {
-            native_census: record.census,
             owner: owner.clone(),
             product: record.product,
             source: record.recipe.source,
@@ -2345,7 +2322,7 @@ fn candidate_owned_acquisition(
         let mut payloads = canonical.compiler_type_transport(u64::MAX)?;
         payloads.push((
             Kind::Census,
-            OwnedInputPayload::from_bytes(Arc::clone(&bundle.native_census.bytes))?,
+            OwnedInputPayload::from_bytes(Arc::clone(bundle.product.census_bytes()))?,
         ));
         payloads.push((
             Kind::Native,
@@ -2573,7 +2550,7 @@ fn retain_closed_candidates(
                     .values()
                     .map(|record| {
                         (
-                            record.owner.clone(),
+                            record.product.owner().clone(),
                             record.execution_source.clone(),
                             DependencyKind::Candidate,
                         )
@@ -2605,7 +2582,7 @@ fn retain_closed_candidates(
                     }
                 }
                 let (context, inventory) = context.zip(inventory.as_ref())?;
-                let owner = &record.owner;
+                let owner = record.product.owner();
                 let packages = &record.packages;
                 let originals = match &record.execution_source {
                     Some(graph) => match inventory.direct_originals(owner, graph) {
@@ -3053,11 +3030,12 @@ pub(crate) mod tests {
         let verified = record.verified();
         let make_bundle = |owner: CachedHomeOwner, proof: bool| CandidateBundle {
             owner,
-            product: CandidateProduct::decode(verified.product_bytes().to_vec()).unwrap(),
-            native_census: CandidateNativeCensus {
-                bytes: verified.certification_bytes().into(),
-                package_interfaces: verified.package_interfaces().clone(),
-            },
+            product: VerifiedCandidateProduct::admit(
+                record.verified(),
+                &crate::prepared_artifact::production_requirements().unwrap(),
+                &mut PackageInterfaceValidation::default(),
+            )
+            .unwrap(),
             source: record.source.clone(),
             source_sha256: record.source_sha256.clone(),
             iface_path: root.path().join("fixture.hi"),
@@ -3474,6 +3452,26 @@ pub(crate) mod tests {
             &interface,
             product_bytes("u", module, &interface),
         )
+    }
+
+    pub(crate) fn select_recovered_fixture(
+        root: &Path,
+        original: &CertifiedRecoveryProduct,
+        certificate: &[u8],
+    ) -> Option<CandidateBundle> {
+        let seed = candidate_fixture(root, &original.owner().module);
+        let mut record = seed.with_original_at(original.clone(), &seed.root);
+        record
+            .data
+            .original
+            .replace_certificate_fixture(&record.root, certificate);
+        // Both the leaf and envelope digests must agree. Only the binding to
+        // the actual TPMOD can distinguish the changed group metadata.
+        assert_eq!(record.verified().certification_bytes(), certificate);
+        let scratch = tempfile::tempdir().unwrap();
+        let selected =
+            select_records(&seed.endpoint, &seed.include, scratch.path(), vec![record]).unwrap();
+        selected.inventory.by_owner.into_values().next()
     }
 
     fn publication_fixture_report(
@@ -4044,7 +4042,7 @@ pub(crate) mod tests {
             .expect("hidden custody cannot hide an independently issued ordinary candidate");
         assert_eq!(&offered.owner, latest.owner());
         assert_eq!(
-            offered.native_census.bytes.as_ref(),
+            offered.product.census_bytes().as_ref(),
             latest.certification_bytes()
         );
         assert!(hidden.compiler_input_roles().is_empty());
@@ -5466,7 +5464,7 @@ pub(crate) mod tests {
         assert_eq!(verified.product_bytes(), current.product.bytes());
         assert_eq!(
             verified.certification_bytes(),
-            &current.native_census.bytes[..]
+            current.product.census_bytes().as_ref()
         );
         assert_eq!(
             verified.module_interface(),
@@ -5476,7 +5474,7 @@ pub(crate) mod tests {
         assert!(acquire().by_owner.is_empty());
         assert_eq!(
             verified.certification_bytes(),
-            &current.native_census.bytes[..]
+            current.product.census_bytes().as_ref()
         );
     }
 
