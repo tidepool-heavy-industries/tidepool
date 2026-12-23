@@ -46,13 +46,6 @@ use crate::render::EvalResult;
 use crate::timing;
 use crate::{RuntimeError, YieldSite, YieldSiteCollision, EVAL_STACK_SIZE};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HiddenHostBinding {
-    Generic,
-    /// Issued only while installing a globally fresh private host input ID.
-    PrivateInput,
-}
-
 enum ResidentResumeInput {
     Response(Response),
     Handle(ValueHandle),
@@ -1183,6 +1176,7 @@ use tidepool_repr::PrincipalId;
 
 use super::persistent::{PersistentSession, ScopeRetirement};
 use super::turn::{BoundBinder, HostBindingAuthority, ValueTier};
+use super::HostInputVisibility;
 use super::OutputSink;
 use super::{SessionError, SessionLib, SourceImports};
 
@@ -1335,7 +1329,13 @@ impl HostBindingReservation<'_> {
 struct HostBindingInstall<'a> {
     reservation: HostBindingReservation<'a>,
     interface: super::persistent::StagedCheckedValueInterface,
-    private_input: Option<PrivateHostBinding<'a>>,
+    target: HostBindingTarget<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum HostBindingTarget<'a> {
+    Public(HostInputVisibility),
+    Private(PrivateHostBinding<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -1343,7 +1343,7 @@ enum PrivateHostBinding<'a> {
     Carrier {
         execution: &'a Arc<super::PrivateExecutionAdmission>,
         before: &'a Arc<super::inspection::InspectionWorldAssociation>,
-        kind: super::admission::PendingHostKind,
+        kind: HostInputVisibility,
     },
     Activation(&'a Arc<super::PrivateExecutionAdmission>),
 }
@@ -1355,14 +1355,11 @@ impl<'a> PrivateHostBinding<'a> {
         }
     }
 
-    fn is_hidden(self) -> bool {
-        matches!(
-            self,
-            Self::Carrier {
-                kind: super::admission::PendingHostKind::Hidden,
-                ..
-            }
-        )
+    fn visibility(self) -> HostInputVisibility {
+        match self {
+            Self::Carrier { kind, .. } => kind,
+            Self::Activation(_) => HostInputVisibility::Visible,
+        }
     }
 }
 
@@ -4619,9 +4616,6 @@ pub struct ResidentSession<H, O> {
     continuation_observer: Option<Arc<dyn Fn(ResidentContinuationEvent) + Send + Sync>>,
     #[cfg(test)]
     terminal_retirement_observer: Option<Box<dyn FnOnce() + Send>>,
-    /// Private request carriers remain rooted for closures that captured them,
-    /// but never become ordinary unqualified workbench vocabulary.
-    hidden_host_bindings: HashMap<SessionVarId, HiddenHostBinding>,
     /// At most one exact source contract per fixed host kind. Outstanding
     /// instances retain their superseded prototype through their admission.
     host_binding_prototypes: Vec<Arc<HostBindingPrototype>>,
@@ -4865,7 +4859,6 @@ where
             terminal_retirement_observer: None,
             continuation_resource_owners: Vec::new(),
             continuation_observer: None,
-            hidden_host_bindings: HashMap::new(),
             host_binding_prototypes: Vec::new(),
             run_context: SessionRunContext::ROOT,
             custody_cleanup,
@@ -5178,9 +5171,7 @@ where
     ) -> Result<super::AdmittedInspectionWorld, SessionError> {
         let residency = self.acquire_session_residency();
         self.state
-            .capture_notebook_generation_world(prepared, source, residency, |id| {
-                self.hidden_host_bindings.contains_key(&id)
-            })
+            .capture_notebook_generation_world(prepared, source, residency)
     }
 
     pub fn commit_notebook_generation_with_world(
@@ -5870,13 +5861,7 @@ where
         scope: ScopeId,
         receipt: &super::DeclarationReceipt,
         imports: &super::SourceImports,
-    ) -> Result<
-        (
-            super::DeclarationCandidateRender,
-            Vec<(tidepool_repr::SessionVarId, String)>,
-        ),
-        SessionError,
-    > {
+    ) -> Result<super::DeclarationCandidateRender, SessionError> {
         self.state
             .render_declaration_candidate_in(scope, receipt, imports)
     }
@@ -6000,20 +5985,6 @@ where
         Ok(self.state.validate_initial_lexical_scope(lease, target)?)
     }
 
-    /// The materialized bindings visible while a compiled cell waits to run.
-    /// A later item in that same cell may still import one of these identities
-    /// after an earlier item shadows its public name, so preparation retains
-    /// this exact source environment through the cell's execution prefix.
-    #[must_use]
-    pub fn visible_binding_ids_in(&self, scope: ScopeId) -> Vec<tidepool_repr::VarId> {
-        self.state
-            .bindings()
-            .iter_current_in(self.state.scope_tree(), scope)
-            .into_iter()
-            .map(|(_, entry)| entry.id.var())
-            .collect()
-    }
-
     /// Publish a GHC-typed alias of an already captured value in this actor's
     /// lexical scope. The compiled alias interface supplies the new name,
     /// identity, module and type; this path shares the source's registered
@@ -6089,22 +6060,7 @@ where
             settlement,
         )?;
         self.state.set_val_gen(generation);
-        self.advance_public_visibility(scope);
-        self.prune_binding_metadata();
         Ok(committed)
-    }
-
-    fn prune_binding_metadata(&mut self) {
-        self.state.prune_binding_provenance();
-        let mut removed_generic = false;
-        self.hidden_host_bindings.retain(|id, kind| {
-            let live = self.state.bindings().get(*id).is_some();
-            removed_generic |= !live && *kind == HiddenHostBinding::Generic;
-            live
-        });
-        if removed_generic {
-            self.state.advance_compiler_input_revision();
-        }
     }
 
     /// The live `Val.G<g>` module names to inject (`--inject-val`) so a turn can
@@ -6139,17 +6095,7 @@ where
     /// Immutable compile environment for `scope`, suitable for carrying out of
     /// a registry peek before a blocking GHC invocation.
     pub fn compile_view_in(&self, scope: ScopeId) -> Option<super::SessionCompileView> {
-        let hidden = self
-            .state
-            .bindings()
-            .iter_current_in(self.state.scope_tree(), scope)
-            .into_iter()
-            .filter(|(_, entry)| self.hidden_host_bindings.contains_key(&entry.id))
-            .map(|(name, _)| name.0.clone())
-            .collect::<Vec<_>>();
-        self.state
-            .compile_view_in(scope)
-            .map(|view| view.hide_value_names(&hidden))
+        self.state.compile_view_in(scope)
     }
 
     /// Capture the runtime's immutable scope snapshot. A cold cache builds it;
@@ -6183,9 +6129,7 @@ where
     ) -> Result<super::AdmittedInspectionWorld, SessionError> {
         let residency = self.acquire_session_residency();
         self.state
-            .capture_inspection_world_in(scope, source, original_source, residency, |id| {
-                self.hidden_host_bindings.contains_key(&id)
-            })
+            .capture_inspection_world_in(scope, source, original_source, residency)
     }
 
     pub fn capture_published_source_world(
@@ -6195,13 +6139,8 @@ where
         original_source: &Arc<super::RuntimeOriginalSource>,
     ) -> Result<super::AdmittedPublishedSourceWorld, SessionError> {
         let residency = self.acquire_session_residency();
-        self.state.capture_published_source_world(
-            pending,
-            source,
-            original_source,
-            residency,
-            |id| self.hidden_host_bindings.contains_key(&id),
-        )
+        self.state
+            .capture_published_source_world(pending, source, original_source, residency)
     }
 
     pub fn capture_published_source_bootstrap_world(
@@ -6220,7 +6159,6 @@ where
             source,
             original_source,
             residency,
-            |id| self.hidden_host_bindings.contains_key(&id),
         )
     }
 
@@ -7655,7 +7593,7 @@ where
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-        private_input: Option<PrivateHostBinding<'_>>,
+        target: HostBindingTarget<'_>,
     ) -> Result<(super::PendingHostValueWrite, HostBindingCapture), ResidentError> {
         let HostCarrierOrigin::Interface {
             admission,
@@ -7694,7 +7632,7 @@ where
                 HostBindingInstall {
                     reservation: HostBindingReservation::Interface(consumed),
                     interface: staged,
-                    private_input,
+                    target,
                 },
                 &carrier.images.0,
             )),
@@ -7723,68 +7661,48 @@ where
     /// Mount a checked host value through its original native/interface owner.
     pub fn mount_checked_host_input(
         &mut self,
+        visibility: HostInputVisibility,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<super::PendingHostValueWrite, ResidentError> {
         self.settle_dropped_custody();
-        let (write, capture) =
-            self.mount_checked_host_input_settled(carrier, payload, settlement, None)?;
+        let (write, capture) = self.mount_checked_host_input_settled(
+            carrier,
+            payload,
+            settlement,
+            HostBindingTarget::Public(visibility),
+        )?;
         capture.require_ordinary()?;
         Ok(write)
     }
 
-    /// Install an explicit input atomically as a never-visible private carrier.
-    /// The original pending write carries the actual World/key transition.
-    pub fn mount_private_hidden_host_input(
+    /// Mount a pending value and its source visibility in one checkout.
+    /// The returned lease owns the exact private write through retirement.
+    pub fn mount_private_host_input(
         &mut self,
+        visibility: HostInputVisibility,
         execution: &Arc<super::PrivateExecutionAdmission>,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<PrivateHostBindingLease, ResidentError> {
-        let write = self.mount_private_host_input(
-            execution,
-            carrier,
-            payload,
-            settlement,
-            super::admission::PendingHostKind::Hidden,
-        )?;
+        let write =
+            self.install_private_host_input(execution, carrier, payload, settlement, visibility)?;
         Ok(self.retain_private_host_binding(write))
     }
 
-    /// Install an accepted visible host value through the original private
-    /// execution. Its compiler row remains separate until acceptance and final
-    /// publication projects it into the public World.
-    pub fn mount_private_visible_host_input(
+    fn install_private_host_input(
         &mut self,
         execution: &Arc<super::PrivateExecutionAdmission>,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<PrivateHostBindingLease, ResidentError> {
-        let write = self.mount_private_host_input(
-            execution,
-            carrier,
-            payload,
-            settlement,
-            super::admission::PendingHostKind::Visible,
-        )?;
-        Ok(self.retain_private_host_binding(write))
-    }
-
-    fn mount_private_host_input(
-        &mut self,
-        execution: &Arc<super::PrivateExecutionAdmission>,
-        carrier: &PreparedHostCarrier,
-        payload: HostPayload<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-        kind: super::admission::PendingHostKind,
+        kind: HostInputVisibility,
     ) -> Result<super::PendingHostValueWrite, ResidentError> {
-        let hidden = kind == super::admission::PendingHostKind::Hidden;
+        let hidden = kind == HostInputVisibility::Hidden;
         self.settle_dropped_custody();
         execution.ensure_open()?;
-        self.prune_binding_metadata();
         if !self.state.has_lib() {
             return Err(SessionError::MissingDeclarationLibrary.into());
         }
@@ -7818,7 +7736,7 @@ where
             Some("binding id")
         } else if self.state.resolve_in(scope, &binder.name).is_some() {
             Some("binding name")
-        } else if self.hidden_host_bindings.contains_key(&id) {
+        } else if self.state.is_hidden_host_binding(id) {
             Some("hidden binding")
         } else if !Arc::ptr_eq(&before.base.source, &facts.source) {
             Some("source")
@@ -7826,11 +7744,11 @@ where
             Some("original source")
         } else if !before.base.target.matches(&target) {
             Some("target")
-        } else if !self.state.retained_world_base_is_current(
+        } else if !self.state.inspection_world_base_is_current(
             &before.base,
             &facts.source,
             &facts.original_source,
-        )? {
+        ) {
             Some("inspection world")
         } else {
             None
@@ -7845,12 +7763,19 @@ where
             );
             return Err(SessionError::WorldCellPublicationBaseStale.into());
         }
-        execution.register_pending_host(id, kind)?;
+        // The source gate admits the pending slot. Once admitted the transaction
+        // owns completion, including the World transition for a successful bind.
+        // Refusing at that later point would invalidate earlier pending writes.
+        self.admit_original_source_work_in(&facts.original_source, scope)?;
+        facts
+            .original_source
+            .with_open_target(&target, || execution.register_pending_host(id, kind))
+            .map_err(SessionError::SourceAdmission)??;
         let (write, binding_capture) = match self.mount_checked_host_input_settled(
             carrier,
             payload,
             settlement,
-            Some(PrivateHostBinding::Carrier {
+            HostBindingTarget::Private(PrivateHostBinding::Carrier {
                 execution,
                 before: &before,
                 kind,
@@ -7876,88 +7801,75 @@ where
         };
         let rollback = binding_commit.rollback;
         let binding_snapshot = binding_commit.snapshot;
-        let result = facts
-            .original_source
-            .with_open_target(&target, || {
-                let hidden_classification = self.hidden_host_bindings.get(&id);
-                let stale_reason =
-                    if hidden && hidden_classification != Some(&HiddenHostBinding::PrivateInput) {
-                        Some("hidden classification")
-                    } else if !hidden && hidden_classification.is_some() {
-                        Some("visible classification")
-                    } else if !write.matches_private_mount(&self.state, execution) {
-                        Some("private mount identity")
-                    } else if !self
-                        .state
-                        .source_lease_in(scope)
-                        .is_ok_and(|live| Arc::ptr_eq(&live, &target))
-                    {
-                        Some("source lease")
-                    } else if self
-                        .state
-                        .lib()
-                        .tips
-                        .get(&scope)
-                        .and_then(|tip| tip.inspection_world.live())
-                        .is_none_or(|live| !Arc::ptr_eq(live, &before))
-                    {
-                        Some("inspection world")
-                    } else {
-                        None
-                    };
-                if let Some(reason) = stale_reason {
-                    tracing::debug!(
-                        target: "tidepool::session::private_host_mount",
-                        %reason,
-                        hidden,
-                        binding = %binder.name,
-                        "private host mount transition refused"
-                    );
-                    return Err(SessionError::StaleStagedDeclaration);
-                }
-                let key = self
-                    .state
-                    .compile_view_key_in(scope)
-                    .ok_or(SessionError::StaleStagedDeclaration)?;
-                let mut base = before.base.clone();
-                base.key = key;
-                base.binding_snapshot = binding_snapshot;
-                let after = Arc::new(super::inspection::InspectionWorldAssociation {
-                    base,
-                    world: before.world.clone(),
-                });
-                // The bind owner already classified this fresh input;
-                // publish its matching runtime association in this checkout.
-                self.state
-                    .lib_mut()
-                    .tips
-                    .get_mut(&scope)
-                    .expect("validated private association")
-                    .inspection_world
-                    .install(after.clone());
-                let retained = if hidden {
-                    write.retain_private_hidden_mount(&self.state, execution.clone(), before, after)
-                } else {
-                    write.retain_private_visible_mount(
-                        &self.state,
-                        execution.clone(),
-                        before,
-                        after,
-                    )
-                };
-                if let Err(error) = &retained {
-                    tracing::debug!(
-                        target: "tidepool::session::private_host_mount",
-                        hidden,
-                        binding = %binder.name,
-                        %error,
-                        "private host mount retention refused"
-                    );
-                }
-                retained
-            })
-            .map_err(SessionError::from)
-            .and_then(|result| result);
+        let result = (|| {
+            let stale_reason = if self.state.is_hidden_host_binding(id) != hidden {
+                Some("host input visibility")
+            } else if !write.matches_private_mount(&self.state, execution) {
+                Some("private mount identity")
+            } else if !self
+                .state
+                .source_lease_in(scope)
+                .is_ok_and(|live| Arc::ptr_eq(&live, &target))
+            {
+                Some("source lease")
+            } else if self
+                .state
+                .lib()
+                .tips
+                .get(&scope)
+                .and_then(|tip| tip.inspection_world.live())
+                .is_none_or(|live| !Arc::ptr_eq(live, &before))
+            {
+                Some("inspection world")
+            } else {
+                None
+            };
+            if let Some(reason) = stale_reason {
+                tracing::debug!(
+                    target: "tidepool::session::private_host_mount",
+                    %reason,
+                    hidden,
+                    binding = %binder.name,
+                    "private host mount transition refused"
+                );
+                return Err(SessionError::StaleStagedDeclaration);
+            }
+            let key = self
+                .state
+                .compile_view_key_in(scope)
+                .ok_or(SessionError::StaleStagedDeclaration)?;
+            let mut base = before.base.clone();
+            base.key = key;
+            base.binding_snapshot = binding_snapshot;
+            let after = Arc::new(super::inspection::InspectionWorldAssociation {
+                base,
+                world: before.world.clone(),
+            });
+            // The bind owner already classified this fresh input;
+            // publish its matching runtime association in this checkout.
+            self.state
+                .lib_mut()
+                .tips
+                .get_mut(&scope)
+                .expect("validated private association")
+                .inspection_world
+                .install(after.clone());
+            let retained = if hidden {
+                write.retain_private_hidden_mount(&self.state, execution.clone(), before, after)
+            } else {
+                write.retain_private_visible_mount(&self.state, execution.clone(), before, after)
+            };
+            if let Err(error) = &retained {
+                tracing::debug!(
+                    target: "tidepool::session::private_host_mount",
+                    hidden,
+                    binding = %binder.name,
+                    %error,
+                    "private host mount retention refused"
+                );
+            }
+            retained
+        })();
         match result {
             Ok(write) => Ok(write),
             Err(error) => {
@@ -7974,10 +7886,10 @@ where
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-        private_input: Option<PrivateHostBinding<'_>>,
+        target: HostBindingTarget<'_>,
     ) -> Result<(super::PendingHostValueWrite, HostBindingCapture), ResidentError> {
         if matches!(&carrier.origin, HostCarrierOrigin::Interface { .. }) {
-            return self.mount_host_interface_input(carrier, payload, settlement, private_input);
+            return self.mount_host_interface_input(carrier, payload, settlement, target);
         }
         let (admission, binder) = carrier.checked_binding()?;
         if !carrier.representation.matches_payload(&payload) {
@@ -8022,7 +7934,7 @@ where
                 HostBindingInstall {
                     reservation: HostBindingReservation::Carrier(admission),
                     interface: staged,
-                    private_input,
+                    target,
                 },
                 &carrier.images.0,
             )),
@@ -8055,7 +7967,7 @@ where
     /// validates the fresh binding slot and payload kind.
     ///
     /// `gen`'s module is recorded as a stub generation
-    /// ([`super::persistent::PersistentSession::mark_stub_generation`]) so
+    /// ([`super::persistent::PersistentSession::commit_stub_module`]) so
     /// `compile_view_in` and [`Self::inject_val_modules`] never name it as
     /// `--inject-val`.
     pub fn mount_carrier_in(
@@ -8095,6 +8007,7 @@ where
             .state
             .admit_source_work_in(scope)
             .map_err(SessionError::from)?;
+        let fresh = self.state.fresh_stub_module(gen)?;
         let stub_source = carrier.stub_source(&module, name);
         let stub_path = session_root.join(SessionModule::val(gen).relative_hs_path());
         if let Some(parent) = stub_path.parent() {
@@ -8131,7 +8044,7 @@ where
             std::fs::remove_file(&stub_path).ok();
             return Err(error);
         }
-        self.state.mark_stub_generation(gen);
+        self.state.commit_stub_module(fresh);
         Ok(binder)
     }
 
@@ -8151,44 +8064,6 @@ where
         for gen in self.state.take_retired_stub_sources() {
             let path = session_root.join(SessionModule::val(gen).relative_hs_path());
             std::fs::remove_file(path).ok();
-        }
-    }
-
-    /// Make a freshly mounted request carrier private to the source preamble
-    /// that aliases it. It remains injected and rooted for closures compiled
-    /// during that request, but ordinary future cells cannot name it.
-    pub fn hide_host_binding_in(
-        &mut self,
-        scope: ScopeId,
-        binder: &BoundBinder,
-    ) -> Result<(), ResidentError> {
-        let id = SessionVarId::from_extract(binder.var_id);
-        let current = self
-            .state
-            .resolve_in(scope, &binder.name)
-            .filter(|entry| entry.scope == scope && entry.id == id)
-            .ok_or_else(|| {
-                ResidentError::Run(RuntimeError::Jit(EffectError::Handler(format!(
-                    "host binding `{}` is not current in its lexical scope",
-                    binder.name
-                ))))
-            })?;
-        if current.id != id {
-            return Err(ResidentError::Run(RuntimeError::Jit(EffectError::Handler(
-                "host binding identity changed before hiding".into(),
-            ))));
-        }
-        self.hide_current_host_binding(scope, id);
-        Ok(())
-    }
-
-    fn hide_current_host_binding(&mut self, scope: ScopeId, id: SessionVarId) {
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.hidden_host_bindings.entry(id)
-        {
-            entry.insert(HiddenHostBinding::Generic);
-            self.state.advance_compiler_input_revision();
-            self.advance_public_visibility(scope);
         }
     }
 
@@ -8240,20 +8115,13 @@ where
     ) -> Result<(), ResidentError> {
         self.settle_dropped_custody();
         execution.admit_pending_host_retirement()?;
-        self.prune_binding_metadata();
         if !self.state.has_lib() {
             return Err(SessionError::MissingDeclarationLibrary.into());
         }
         let target = execution.retained_lexical_scope();
         let facts = execution.world_execution_facts();
         let id = SessionVarId::from_extract(binder.var_id);
-        let hidden = write.matches_private_hidden_mount(&self.state, execution, id);
-        let visible = write.matches_private_visible_mount(&self.state, execution, id);
-        let kind = match (hidden, visible) {
-            (true, false) => super::admission::PendingHostKind::Hidden,
-            (false, true) => super::admission::PendingHostKind::Visible,
-            _ => return Err(SessionError::StaleStagedDeclaration.into()),
-        };
+        let kind = write.private_mount_visibility(&self.state, execution, id)?;
         execution.commit_pending_retirement(id, kind, || {
             super::RuntimeOriginalSource::with_sources_and_targets(
                 [facts.original_source.clone()],
@@ -8261,12 +8129,10 @@ where
                 |_, _| {
                     Ok((|| {
                         let scope = execution.private_scope();
-                        if (hidden
-                            && self.hidden_host_bindings.get(&id)
-                                != Some(&HiddenHostBinding::PrivateInput))
-                            || (visible
-                                && (execution.completed_values.lock().contains_key(&id)
-                                    || self.hidden_host_bindings.contains_key(&id)))
+                        if self.state.is_hidden_host_binding(id)
+                            != (kind == HostInputVisibility::Hidden)
+                            || (kind == HostInputVisibility::Visible
+                                && execution.completed_values.lock().contains_key(&id))
                             || self.state.bindings().get(id).is_none_or(|entry| {
                                 entry.scope != scope
                                     || entry.name.0 != binder.name
@@ -8288,18 +8154,17 @@ where
                             .matches(&facts.original_source)
                             || !association.base.target.matches(&target)
                             || !Arc::ptr_eq(&association.base.source, &facts.source)
-                            || !self.state.retained_world_base_is_current(
+                            || !self.state.inspection_world_base_is_current(
                                 &association.base,
                                 &facts.source,
                                 &facts.original_source,
-                            )?
+                            )
                         {
                             return Err(SessionError::WorldCellPublicationBaseStale);
                         }
                         let binding_snapshot = self
                             .state
                             .retire_binding_owner_with_scope_snapshot(scope, id)?;
-                        self.finish_retired_binding_metadata(id);
                         let after = self
                             .state
                             .compile_view_key_in(scope)
@@ -8349,16 +8214,9 @@ where
     }
 
     fn retire_binding_owner_settled(&mut self, id: SessionVarId) {
-        let scope = self.state.bindings().get(id).map(|entry| entry.scope);
-        self.state.retire_binding_owner(id);
-        self.finish_binding_owner_retirement(id, scope);
-    }
-
-    fn finish_binding_owner_retirement(&mut self, id: SessionVarId, scope: Option<ScopeId>) {
-        if let Some(scope) = scope {
+        if let Some(scope) = self.state.retire_binding_owner(id) {
             self.advance_public_visibility(scope);
         }
-        self.finish_retired_binding_metadata(id);
     }
 
     fn retire_failed_host_capture(
@@ -8401,18 +8259,11 @@ where
         {
             return Err(ResidentError::ForeignCustody);
         }
-        self.state.retire_binding_owner(binding);
-        self.state.commit_public_visibility_advance(scope, epoch);
-        self.finish_retired_binding_metadata(binding);
-        Ok(())
-    }
-
-    fn finish_retired_binding_metadata(&mut self, id: SessionVarId) {
-        if self.hidden_host_bindings.get(&id) == Some(&HiddenHostBinding::Generic) {
-            self.hidden_host_bindings.remove(&id);
-            self.state.advance_compiler_input_revision();
+        if self.state.retire_binding_owner(binding) != Some(scope) {
+            return Err(ResidentError::ForeignCustody);
         }
-        self.prune_binding_metadata();
+        self.state.commit_public_visibility_advance(scope, epoch);
+        Ok(())
     }
 
     fn validate_host_mount_geometry(
@@ -8489,7 +8340,7 @@ where
         if matches!(
             &install,
             Some(HostBindingInstall {
-                private_input: Some(_),
+                target: HostBindingTarget::Private(_),
                 ..
             })
         ) {
@@ -8522,8 +8373,11 @@ where
         )?;
         let program = installed.program;
         let mut source_keys = installed.source_keys;
-        if let (Some(PrivateHostBinding::Carrier { before, .. }), Some(registration)) = (
-            install.as_ref().and_then(|host| host.private_input),
+        if let (
+            Some(HostBindingTarget::Private(PrivateHostBinding::Carrier { before, .. })),
+            Some(registration),
+        ) = (
+            install.as_ref().map(|host| host.target),
             source_keys.as_mut(),
         ) {
             registration.stage_private_host(&self.state, before);
@@ -8605,9 +8459,14 @@ where
             PreparedBindingInstall::Host(HostBindingInstall {
                 reservation: HostBindingReservation::Interface(consumed),
                 interface: staged_interface,
-                private_input: reservation
-                    .activation_snapshot()
-                    .map(|snapshot| PrivateHostBinding::Activation(snapshot.execution())),
+                target: reservation.activation_snapshot().map_or(
+                    HostBindingTarget::Public(HostInputVisibility::Visible),
+                    |snapshot| {
+                        HostBindingTarget::Private(PrivateHostBinding::Activation(
+                            snapshot.execution(),
+                        ))
+                    },
+                ),
             }),
             &provenance,
             settlement,
@@ -8765,14 +8624,9 @@ where
         self.state.heap_stats()
     }
 
-    /// The CURRENT persistent binding names (newest gen per name) — what a
-    /// machine rotation would lose (enumerated, legible loss, never silent).
+    /// The unqualified names in the root namespace.
     pub fn binding_names(&self) -> Vec<String> {
-        self.state
-            .bindings()
-            .iter_current()
-            .map(|(name, _)| name.0.clone())
-            .collect()
+        self.binding_names_in(ScopeId::ROOT)
     }
 
     // -- scopes --------------------------------------------------------------
@@ -8868,10 +8722,7 @@ where
     /// `binding_names_in(ScopeId::ROOT)` is [`Self::binding_names`]'s set.
     pub fn binding_names_in(&self, scope: ScopeId) -> Vec<String> {
         self.state
-            .bindings()
-            .iter_current_in(self.state.scope_tree(), scope)
-            .into_iter()
-            .filter(|(_, entry)| !self.hidden_host_bindings.contains_key(&entry.id))
+            .compiler_visible_bindings_in(scope)
             .map(|(name, _)| name.0.clone())
             .collect()
     }
@@ -9005,12 +8856,8 @@ where
         execution: &super::PrivateExecutionAdmission,
         proof: &super::RuntimeSourceRetirementProof,
     ) -> Result<super::SupersededPrivateExecution, SessionError> {
-        let settled = self
-            .state
-            .settle_superseded_private_execution(execution, proof)?;
-        self.prune_binding_metadata();
-        self.advance_public_visibility(execution.private_scope());
-        Ok(settled)
+        self.state
+            .settle_superseded_private_execution(execution, proof)
     }
 
     /// Retire `scope` and its subtree: drop their binding-store frames and
@@ -9019,10 +8866,7 @@ where
     /// deregistered-is-not-reclaimed bound; retiring ROOT or an already-retired
     /// scope is a no-op returning an all-zero receipt.
     pub fn retire_scope(&mut self, scope: ScopeId) -> ScopeRetirement {
-        let retirement = self.state.retire_scope(scope);
-        self.prune_binding_metadata();
-        self.advance_public_visibility(scope);
-        retirement
+        self.state.retire_scope(scope)
     }
 
     fn validate_activation_preview_code(
@@ -10398,7 +10242,7 @@ where
         }
         let mut host_capture = HostBindingCapture::Ordinary;
         if let PreparedBindingInstall::Host(HostBindingInstall {
-            private_input: Some(private_input),
+            target: HostBindingTarget::Private(private_input),
             reservation,
             ..
         }) = &install
@@ -10420,31 +10264,34 @@ where
             }
             // Explicit input is never a logical declaration/value head. It
             // must not retract a declaration with the same spelling.
-            let id = entries[0].id;
             let entry = entries.pop().expect("one private host entry");
             let handle = entry.value.handle;
-            let snapshot =
-                match self
-                    .state
-                    .bind_in_with_scope_snapshot(scope, entry, &execution.owner_stamp())
-                {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        if let Some(engine) = self.state.prepared_mut() {
-                            engine.release(handle);
-                        }
-                        return Err(error.into());
+            let snapshot = match self.state.bind_in_with_scope_snapshot(
+                scope,
+                entry,
+                &execution.owner_stamp(),
+                private_input.visibility(),
+            ) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    if let Some(engine) = self.state.prepared_mut() {
+                        engine.release(handle);
                     }
-                };
+                    return Err(error.into());
+                }
+            };
             host_capture = HostBindingCapture::Private(snapshot);
-            if private_input.is_hidden() {
-                self.hidden_host_bindings
-                    .insert(id, HiddenHostBinding::PrivateInput);
-            }
-        } else if matches!(&install, PreparedBindingInstall::Host(_)) {
+        } else if let PreparedBindingInstall::Host(HostBindingInstall {
+            target: HostBindingTarget::Public(visibility),
+            ..
+        }) = &install
+        {
             let entry = entries.pop().expect("one reserved host binding");
             let handle = entry.value.handle;
-            if let Err(error) = self.state.bind_in(scope, entry) {
+            if let Err(error) = self
+                .state
+                .bind_with_visibility_in(scope, entry, *visibility)
+            {
                 if let Some(engine) = self.state.prepared_mut() {
                     engine.release(handle);
                 }
@@ -11366,7 +11213,6 @@ where
             .private_host_bindings
             .lock()
             .extend(unresolved);
-        let bindings_before = self.state.bindings().mutation_revision();
         self.state.reap_admission_leases();
         let startup_entries = std::mem::take(&mut *self.custody_cleanup.startup_entries.lock());
         let startup_count = startup_entries.len();
@@ -11379,22 +11225,9 @@ where
             }
         }
         let leases = std::mem::take(&mut *self.custody_cleanup.binding_leases.lock());
-        let mut released = Vec::new();
-        for retained in leases {
-            released.extend(self.state.release_binding_leases(retained));
-        }
-        released.extend(self.state.collect_binding_observations());
-        let changed_scopes: HashSet<_> = released.iter().map(|entry| entry.scope).collect();
-        let binding_count = self.state.release_binding_roots(released);
-        for scope in changed_scopes {
-            self.advance_public_visibility(scope);
-        }
-        // Last leases can remove entries after their scopes were retired.
-        // Exhausted revision witnesses require pruning on every owner entry.
-        if bindings_before.is_none() || self.state.bindings().mutation_revision() != bindings_before
-        {
-            self.prune_binding_metadata();
-        }
+        let binding_count = self
+            .state
+            .settle_binding_leases(leases.into_iter().flatten());
         let handles = self.custody_cleanup.take_all();
         let count = handles.len();
         if let Some(engine) = self.state.prepared_mut() {
@@ -12149,16 +11982,17 @@ mod custody_release_tests {
         assert_live_binding(&mut session, scope, id);
     }
 
-    #[test]
-    fn exact_reserved_binding_lease_survives_alias_shadowing_then_releases() {
-        let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
-        let scope = session.mint_scope(ScopeId::ROOT).unwrap();
-        let source = session.adopt_initial_notebook_scope(scope).unwrap();
-        let original = bind_fixture(&mut session, &source, scope, 599);
-        let dependency = SessionVarId::from_extract(600);
+    fn bind_alias_fixture(
+        session: &mut TestSession,
+        owner: &Arc<super::super::RuntimeLexicalScopeLease>,
+        original: SessionVarId,
+        generation: u64,
+    ) -> SessionVarId {
+        let scope = owner.scope();
+        let id = SessionVarId::from_extract(generation);
         session
             .with_source_compiler_transaction(
-                source.original_source().clone(),
+                owner.original_source().clone(),
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
                 crate::CompilerTransactionCancellation::new(),
                 None,
@@ -12167,15 +12001,13 @@ mod custody_release_tests {
                     let source_entry = session.state.bindings().get(original).unwrap();
                     let mut alias = tidepool_codegen::binding_table::BindingEntry {
                         name: source_entry.name.clone(),
-                        id: source_entry.id,
-                        module: source_entry.module,
+                        id,
+                        module: SessionModule::val(Generation(generation)),
                         value: source_entry.value.clone(),
                         type_display: source_entry.type_display.clone(),
                         defining_expr: None,
                         scope: source_entry.scope,
                     };
-                    alias.id = dependency;
-                    alias.module = SessionModule::val(Generation(600));
                     alias.value.identity.module = alias.module.module_name();
                     session
                         .state
@@ -12184,40 +12016,61 @@ mod custody_release_tests {
                 },
             )
             .unwrap();
+        id
+    }
+
+    #[test]
+    fn retiring_an_absent_scope_does_not_collect_sibling_observations() {
+        let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let scope = source.scope();
+        let dead = session.mint_isolated_scope();
+        assert_eq!(session.retire_scope(dead).scopes_retired, 1);
+        let original = bind_fixture(&mut session, &source, scope, 590);
+        let alias = bind_alias_fixture(&mut session, &source, original, 591);
+        bind_fixture(&mut session, &source, scope, 592);
+        let before = session
+            .state
+            .prepare_public_visibility_advance(scope)
+            .unwrap();
+        assert!(session.state.bindings().get(alias).is_some());
+        for absent in [ScopeId::ROOT, dead] {
+            assert_eq!(session.retire_scope(absent), ScopeRetirement::default());
+            assert!(session.state.bindings().get(alias).is_some());
+            assert_eq!(
+                session
+                    .state
+                    .prepare_public_visibility_advance(scope)
+                    .unwrap(),
+                before
+            );
+        }
+        session.state.settle_binding_leases([]);
+        assert!(session.state.bindings().get(alias).is_none());
+        assert!(session.state.bindings().get(original).is_some());
+        assert_eq!(
+            session
+                .state
+                .prepare_public_visibility_advance(scope)
+                .unwrap(),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn exact_reserved_binding_lease_survives_alias_shadowing_then_releases() {
+        let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
+        let scope = session.mint_scope(ScopeId::ROOT).unwrap();
+        let source = session.adopt_initial_notebook_scope(scope).unwrap();
+        let original = bind_fixture(&mut session, &source, scope, 599);
+        let dependency = bind_alias_fixture(&mut session, &source, original, 600);
         // Reserve the future alias before publication; its source alias is retained transitively.
         let reserved = SessionVarId::from_extract(601);
         assert!(session.state.bindings().get(reserved).is_none());
         let lease = Arc::new(session.state.lease_binding_ids([reserved]));
         let shared = Arc::clone(&lease);
-        let actual = reserved;
-        session
-            .with_source_compiler_transaction(
-                source.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                crate::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, settlement| {
-                    let source_entry = session.state.bindings().get(dependency).unwrap();
-                    let mut alias = tidepool_codegen::binding_table::BindingEntry {
-                        name: source_entry.name.clone(),
-                        id: source_entry.id,
-                        module: source_entry.module,
-                        value: source_entry.value.clone(),
-                        type_display: source_entry.type_display.clone(),
-                        defining_expr: None,
-                        scope: source_entry.scope,
-                    };
-                    alias.id = actual;
-                    alias.module = SessionModule::val(Generation(601));
-                    alias.value.identity.module = alias.module.module_name();
-                    session
-                        .state
-                        .publish_alias_in(scope, alias, dependency, settlement)
-                        .unwrap();
-                },
-            )
-            .unwrap();
+        let actual = bind_alias_fixture(&mut session, &source, dependency, 601);
+        assert_eq!(actual, reserved);
         bind_fixture(&mut session, &source, scope, 602);
         major_collect(&mut session);
         for id in [actual, dependency] {
@@ -13722,87 +13575,64 @@ mod authored_publication_tests {
     }
 
     #[test]
-    fn inspection_key_invalidates_hidden_inherited_binding_projection() {
-        let bind = |session: &mut TestSession, scope: ScopeId, generation| {
-            let entry = crate::session::prepared::tests::evaluated_publication_fixture(
-                &mut session.state,
-                "x",
-                generation,
-            );
-            let id = entry.id;
-            session.state.bind_in(scope, entry).unwrap();
-            id
-        };
+    fn frozen_child_retains_hidden_presentation_after_parent_retirement() {
         let (_root, mut session) = startup_session();
-        let original = session.state.mint_notebook_scope_with_lease(None).unwrap();
         let parent = session.mint_isolated_scope();
         let _parent = session.adopt_initial_notebook_scope(parent).unwrap();
-        let id = source_action(&mut session, &original, |session, _| {
-            bind(session, parent, 701)
-        });
+        let id = fixture_value_in(&mut session, parent, "x", 701, HostInputVisibility::Hidden);
         let child = session.mint_scope(parent).unwrap();
         let before = session.state.compile_view_key_in(child).unwrap();
-        let visible = session.compile_view_in(child).unwrap();
-        let witness = session
-            .state
-            .bindings()
-            .scope_witness(session.state.scope_tree(), child);
-        let binder = BoundBinder {
-            name: "x".into(),
-            var_id: id.raw(),
-            module: SessionModule::val(Generation(701)).module_name(),
-            tier: ValueTier::ForceData,
-            type_display: "Int".into(),
-            root_head: None,
-            host_authority: None,
-        };
-        session.hide_host_binding_in(parent, &binder).unwrap();
-        assert_eq!(
-            session
-                .state
-                .bindings()
-                .scope_witness(session.state.scope_tree(), child),
-            witness
-        );
-        let hidden_key = session.state.compile_view_key_in(child).unwrap();
-        assert!(hidden_key != before);
         let hidden = session.compile_view_in(child).unwrap();
-        assert!(!hidden.is_current_for(&visible));
-        session.hide_host_binding_in(parent, &binder).unwrap();
-        assert!(session.state.compile_view_key_in(child).as_ref() == Some(&hidden_key));
-        session.retire_binding_owner(id);
-        assert!(
-            session.state.resolve_in(child, "x").is_some(),
-            "frozen child retains exact binding"
+        assert!(session.binding_names_in(child).is_empty());
+        assert!(session.state.resolve_in(child, "x").is_some());
+        assert!(hidden
+            .reachable_values()
+            .contains(&SessionModule::val(Generation(701))));
+        assert_eq!(
+            session.state.compile_view_digest_in(child),
+            Some(hidden.admission_digest())
         );
-        assert!(session.state.compile_view_key_in(child).as_ref() != Some(&hidden_key));
-        assert!(!session
+
+        session.retire_binding_owner(id);
+        assert!(session.state.resolve_in(parent, "x").is_none());
+        assert_eq!(session.state.resolve_in(child, "x").unwrap().id, id);
+        assert!(session.binding_names_in(child).is_empty());
+        assert_eq!(
+            session.state.compile_view_key_in(child),
+            Some(before.clone())
+        );
+        assert!(session
             .compile_view_in(child)
             .unwrap()
             .is_current_for(&hidden));
 
         let orphan_owner = session.mint_isolated_scope();
         let _orphan = session.adopt_initial_notebook_scope(orphan_owner).unwrap();
-        let orphan = source_action(&mut session, &original, |session, _| {
-            bind(session, orphan_owner, 702)
-        });
-        let orphan_binder = BoundBinder {
-            var_id: orphan.raw(),
-            module: SessionModule::val(Generation(702)).module_name(),
-            ..binder
-        };
-        session
-            .hide_host_binding_in(orphan_owner, &orphan_binder)
-            .unwrap();
+        let fresh = session.state.fresh_stub_module(Generation(702)).unwrap();
+        let orphan = fixture_value_in(
+            &mut session,
+            orphan_owner,
+            "x",
+            702,
+            HostInputVisibility::Visible,
+        );
+        session.state.commit_stub_module(fresh);
+        let lease = session.lease_bindings(&[orphan.var()]);
         session.state.retire_scope(orphan_owner);
-        assert!(session.hidden_host_bindings.contains_key(&orphan));
-        let before_prune = session.state.compile_view_key_in(child).unwrap();
-        session.prune_binding_metadata();
-        assert!(!session.hidden_host_bindings.contains_key(&orphan));
-        let after_prune = session.state.compile_view_key_in(child).unwrap();
-        assert!(after_prune != before_prune);
-        session.prune_binding_metadata();
-        assert!(session.state.compile_view_key_in(child).as_ref() == Some(&after_prune));
+        assert!(session.state.bindings().get(orphan).is_some());
+        assert_eq!(
+            session.state.compile_view_key_in(child),
+            Some(before.clone())
+        );
+        drop(lease);
+        session.settle_dropped_custody();
+        assert!(session.state.bindings().get(orphan).is_none());
+        assert_eq!(session.state.take_retired_stub_sources(), [Generation(702)]);
+        assert_eq!(
+            session.retire_scope(orphan_owner),
+            ScopeRetirement::default()
+        );
+        assert_eq!(session.state.compile_view_key_in(child), Some(before));
     }
 
     #[test]
@@ -13818,33 +13648,179 @@ mod authored_publication_tests {
                 703,
             );
             let id = entry.id;
-            session.state.bind_in(private, entry).unwrap();
+            session
+                .state
+                .bind_with_visibility_in(private, entry, HostInputVisibility::Hidden)
+                .unwrap();
             id
         });
-        // Component state-machine fixture: production classification is issued
-        // solely by the atomic private mount, whose native receipt is separate.
-        session
-            .hidden_host_bindings
-            .insert(id, HiddenHostBinding::PrivateInput);
-        let leases = session.state.acquire_binding_leases([id]);
-        assert_eq!(leases.len(), 1);
+        let lease = session.lease_bindings(&[id.var()]);
         let public_key = session.state.compile_view_key_in(ScopeId::ROOT).unwrap();
         session.retire_binding_owner(id);
         assert!(session.state.bindings().get(id).is_some());
+        assert!(session.state.is_hidden_host_binding(id));
+        let private_key = session.state.compile_view_key_in(private).unwrap();
+        session.retire_binding_owner(id);
         assert_eq!(
-            session.hidden_host_bindings.get(&id),
-            Some(&HiddenHostBinding::PrivateInput)
+            session.state.compile_view_key_in(private).as_ref(),
+            Some(&private_key)
         );
-        session.prune_binding_metadata();
-        assert!(session.hidden_host_bindings.contains_key(&id));
-        assert!(session.state.compile_view_key_in(ScopeId::ROOT).as_ref() == Some(&public_key));
-        let expired = session.state.release_binding_leases(leases);
-        assert_eq!(expired.len(), 1);
-        session.state.release_binding_roots(expired);
+        assert_eq!(
+            session.state.compile_view_key_in(ScopeId::ROOT).as_ref(),
+            Some(&public_key)
+        );
+        drop(lease);
+        session.settle_dropped_custody();
         assert!(session.state.bindings().get(id).is_none());
-        session.prune_binding_metadata();
-        assert!(!session.hidden_host_bindings.contains_key(&id));
-        assert!(session.state.compile_view_key_in(ScopeId::ROOT).as_ref() == Some(&public_key));
+        assert!(!session.state.is_hidden_host_binding(id));
+        assert_eq!(
+            session.state.compile_view_key_in(private),
+            Some(private_key)
+        );
+        assert_eq!(
+            session.state.compile_view_key_in(ScopeId::ROOT).as_ref(),
+            Some(&public_key)
+        );
+        assert_eq!(
+            session.retire_scope(ScopeId::ROOT),
+            ScopeRetirement::default()
+        );
+        assert_eq!(
+            session.state.compile_view_key_in(ScopeId::ROOT),
+            Some(public_key)
+        );
+    }
+
+    fn fixture_value_in(
+        session: &mut TestSession,
+        scope: ScopeId,
+        name: &str,
+        generation: u64,
+        visibility: HostInputVisibility,
+    ) -> SessionVarId {
+        let original = session.state.mint_notebook_scope_with_lease(None).unwrap();
+        source_action(session, &original, |session, _| {
+            let mut value = crate::session::prepared::tests::rooted_publication_fixture(
+                &mut session.state,
+                name,
+                generation,
+            );
+            value.value.identity.module = value.module.module_name();
+            value.scope = scope;
+            let id = value.id;
+            session
+                .state
+                .bind_with_visibility_in(scope, value, visibility)
+                .unwrap();
+            id
+        })
+    }
+
+    #[test]
+    fn hidden_input_does_not_shadow_an_external_import() {
+        let (_root, mut session) = startup_session();
+        let id = fixture_value_in(
+            &mut session,
+            ScopeId::ROOT,
+            "sort",
+            919,
+            HostInputVisibility::Visible,
+        );
+        let external = crate::session::SourceImports::from_specs(["Data.List (sort)"]);
+        let module = SessionModule::val(Generation(919));
+        let visible = session.compile_view_in(ScopeId::ROOT).unwrap();
+        assert!(visible
+            .turn_imports(&external)
+            .contains(&format!("{} (sort)", module.module_name())));
+        session.retire_binding_owner(id);
+        fixture_value_in(
+            &mut session,
+            ScopeId::ROOT,
+            "sort",
+            920,
+            HostInputVisibility::Hidden,
+        );
+        let module = SessionModule::val(Generation(920));
+        let hidden = session.compile_view_in(ScopeId::ROOT).unwrap();
+        assert!(hidden
+            .injected_module_names()
+            .contains(&module.module_name()));
+        assert!(hidden.reachable_values().contains(&module));
+        assert_eq!(hidden.turn_imports(&external), "Data.List (sort)");
+    }
+
+    #[test]
+    fn declarations_can_only_import_visible_value_names() {
+        let (_root, mut session) = startup_session();
+        let id = fixture_value_in(
+            &mut session,
+            ScopeId::ROOT,
+            "sort",
+            919,
+            HostInputVisibility::Visible,
+        );
+        let receipt = crate::session::DeclarationReceipt {
+            source: crate::session::DeclarationSource::default(),
+            items: vec![],
+            binders: vec![],
+        };
+        let external = crate::session::SourceImports::default();
+        let original = session.state.mint_notebook_scope_with_lease(None).unwrap();
+        let observe = |session: &mut TestSession| {
+            source_action(session, &original, |session, _| {
+                session
+                    .render_declaration_candidate_in(ScopeId::ROOT, &receipt, &external)
+                    .unwrap()
+            })
+        };
+        let visible = observe(&mut session);
+        assert!(visible
+            .rendered
+            .source
+            .contains("Tidepool.Session.Val.G919 (sort)"));
+        session.retire_binding_owner(id);
+        fixture_value_in(
+            &mut session,
+            ScopeId::ROOT,
+            "sort",
+            920,
+            HostInputVisibility::Hidden,
+        );
+        let hidden = observe(&mut session);
+        assert!(!hidden.rendered.source.contains("Tidepool.Session.Val.G"));
+        assert_ne!(visible.visible_values, hidden.visible_values);
+        assert!(hidden.visible_values.is_empty());
+    }
+
+    #[test]
+    fn inspection_rejects_withdrawn_modules_still_leased_by_other_work() {
+        let (_root, mut session) = startup_session();
+        let old = fixture_value_in(
+            &mut session,
+            ScopeId::ROOT,
+            "version",
+            919,
+            HostInputVisibility::Visible,
+        );
+        let _lease = session.lease_bindings(&[old.var()]);
+        fixture_value_in(
+            &mut session,
+            ScopeId::ROOT,
+            "version",
+            920,
+            HostInputVisibility::Visible,
+        );
+        let module = SessionModule::val(Generation(919));
+        let compiled = session.compile_view_in(ScopeId::ROOT).unwrap();
+        assert!(compiled.reachable_values().contains(&module));
+        session.retire_binding_owner(old);
+        let now = session.compile_view_in(ScopeId::ROOT).unwrap();
+        assert!(now.injected_module_names().contains(&module.module_name()));
+        assert!(!now.reachable_values().contains(&module));
+        assert!(matches!(
+            session.capture_inspection_inputs(&compiled),
+            Err(SessionError::StaleStagedDeclaration)
+        ));
     }
 
     #[test]
@@ -13871,41 +13847,45 @@ mod authored_publication_tests {
             Err(SessionError::StaleStagedDeclaration)
         ));
         let sibling = session.mint_isolated_scope();
-        let mut value = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session.state,
+        let _sibling = session.adopt_initial_notebook_scope(sibling).unwrap();
+        fixture_value_in(
+            &mut session,
+            sibling,
             "sibling",
             917,
+            HostInputVisibility::Visible,
         );
-        value.value.identity.module = value.module.module_name();
-        value.scope = sibling;
-        session.state.bind_in(sibling, value).unwrap();
         assert!(session
             .capture_inspection_inputs(&view)
             .unwrap()
             .view()
             .reachable_values()
             .is_empty());
-        let mut value = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session.state,
+        let visible_id = fixture_value_in(
+            &mut session,
+            ScopeId::ROOT,
             "visible",
             918,
+            HostInputVisibility::Visible,
         );
-        value.value.identity.module = value.module.module_name();
-        let hidden_id = value.id;
-        session.state.bind(value).unwrap();
         assert!(matches!(
             session.capture_inspection_inputs(&view),
             Err(SessionError::StaleStagedDeclaration)
         ));
-        session
-            .hidden_host_bindings
-            .insert(hidden_id, HiddenHostBinding::Generic);
+        let unhidden = session.compile_view_in(ScopeId::ROOT).unwrap();
+        session.retire_binding_owner(visible_id);
+        fixture_value_in(
+            &mut session,
+            ScopeId::ROOT,
+            "visible",
+            919,
+            HostInputVisibility::Hidden,
+        );
         let normalized = session.compile_view_in(ScopeId::ROOT).unwrap();
         assert!(matches!(
             session.capture_inspection_inputs(&normalized),
             Err(SessionError::MissingRetainedValueInterface(_))
         ));
-        let unhidden = session.state.compile_view_in(ScopeId::ROOT).unwrap();
         assert!(matches!(
             session.capture_inspection_inputs(&unhidden),
             Err(SessionError::StaleStagedDeclaration)
@@ -16455,13 +16435,15 @@ mod authored_publication_tests {
     fn resident_with_replaced_binding(lib: SessionLib) -> TestSession {
         let mut session =
             ResidentSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, Some(lib));
-        let binding = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session.state,
+        let fresh = session.state.fresh_stub_module(Generation(71)).unwrap();
+        fixture_value_in(
+            &mut session,
+            ScopeId::ROOT,
             "answer",
             71,
+            HostInputVisibility::Visible,
         );
-        session.state.bind(binding).unwrap();
-        session.state.mark_stub_generation(Generation(71));
+        session.state.commit_stub_module(fresh);
         session
     }
 
@@ -16996,7 +16978,8 @@ mod authored_publication_tests {
         })
         .unwrap()
         .unwrap();
-        let staged = tidepool_testing::with_settlement(|settlement| {
+        let source = session.state.mint_notebook_scope_with_lease(None).unwrap();
+        let staged = source_action(&mut session, &source, |session, settlement| {
             session.stage_declarations_in(
                 ScopeId::ROOT,
                 &receipt,
@@ -17020,7 +17003,12 @@ mod authored_publication_tests {
             .store
             .clone();
         store.inject_fault(crate::session::recovery_store::StoreFault::BeforeCommit);
-        assert!(session.adopt_staged_declaration_in(staged.clone()).is_err());
+        let adopt = |session: &mut TestSession| {
+            source_action(session, &source, |session, _| {
+                session.adopt_staged_declaration_in(staged.clone())
+            })
+        };
+        assert!(adopt(&mut session).is_err());
         assert_eq!(
             session.public_visibility_snapshot_in(ScopeId::ROOT),
             Some(before)
@@ -17031,7 +17019,7 @@ mod authored_publication_tests {
             durable_before
         );
         assert!(store.ensure_ready().is_ok());
-        let commit = session.adopt_staged_declaration_in(staged.clone()).unwrap();
+        let commit = adopt(&mut session).unwrap();
         assert_eq!(commit.generation, Generation(1));
         assert_eq!(commit.evicted_values, ["answer"]);
         assert!(session.state.resolve_in(ScopeId::ROOT, "answer").is_none());
@@ -17041,10 +17029,16 @@ mod authored_publication_tests {
         assert_eq!(published.epoch, 1);
         assert_eq!(published.declaration_tip, Generation(1));
         assert!(published.bindings.is_empty());
-        assert!(matches!(
-            session.adopt_staged_declaration_in(staged.clone()),
-            Err(SessionError::StaleStagedDeclaration)
-        ));
+        let replay = adopt(&mut session);
+        assert!(
+            matches!(
+                replay,
+                Err(SessionError::TransitionRefused(
+                    crate::session::SessionTransitionReason::PublicBaselineChanged
+                ))
+            ),
+            "{replay:?}"
+        );
         session.discard_staged_declaration(&staged);
         assert!(root
             .path()
@@ -17057,6 +17051,7 @@ mod authored_publication_tests {
         let root = tempfile::tempdir().unwrap();
         let lib = authored_lib(root.path());
         let mut session = resident_with_replaced_binding(lib);
+        let source = session.state.mint_notebook_scope_with_lease(None).unwrap();
         let before = session
             .public_visibility_snapshot_in(ScopeId::ROOT)
             .unwrap();
@@ -17076,7 +17071,7 @@ mod authored_publication_tests {
             .store
             .clone();
         store.inject_fault(crate::session::recovery_store::StoreFault::BeforeCommit);
-        let refused = tidepool_testing::with_settlement(|settlement| {
+        let refused = source_action(&mut session, &source, |session, settlement| {
             session.define_scoped_with_imports_in(
                 ScopeId::ROOT,
                 &["answer :: Int\nanswer = 42"],
@@ -17104,7 +17099,7 @@ mod authored_publication_tests {
             durable_before
         );
         assert!(store.ensure_ready().is_ok());
-        let committed = tidepool_testing::with_settlement(|settlement| {
+        let committed = source_action(&mut session, &source, |session, settlement| {
             session.define_scoped_with_imports_in(
                 ScopeId::ROOT,
                 &["answer :: Int\nanswer = 42"],

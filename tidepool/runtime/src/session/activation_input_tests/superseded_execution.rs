@@ -390,7 +390,8 @@ fn retired_source_refuses_pending_hosts_and_discards_accepted_hosts_without_reco
         let carrier =
             checked_text_host_carrier(&mut resident, &recipe, &execution, "discardedHost");
         let mut pending = source_action(&mut resident, |resident, settlement| {
-            resident.mount_private_visible_host_input(
+            resident.mount_private_host_input(
+                crate::session::HostInputVisibility::Visible,
                 &execution,
                 &carrier,
                 HostPayload::Text("value"),
@@ -2125,7 +2126,8 @@ fn retired_source_host_cleanup_requires_exact_execution_and_reaps_unwind_drops()
         let carrier = checked_text_host_carrier(&mut resident, &recipe, execution, name);
         let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
         let lease = source_action(&mut resident, |resident, settlement| {
-            resident.mount_private_visible_host_input(
+            resident.mount_private_host_input(
+                crate::session::HostInputVisibility::Visible,
                 execution,
                 &carrier,
                 HostPayload::Text("retained cleanup"),
@@ -2228,7 +2230,8 @@ fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
         let selected_before = selected(&resident);
         let handles = resident.value_handle_count();
         let result = source_action(&mut resident, |resident, settlement| {
-            resident.mount_private_visible_host_input(
+            resident.mount_private_host_input(
+                crate::session::HostInputVisibility::Visible,
                 &execution,
                 &carrier,
                 HostPayload::Text("epoch-boundary input"),
@@ -2289,16 +2292,24 @@ fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
                 mounted_handles > handles,
                 "native installation must own fresh roots"
             );
+            // Retirement can spend the last epoch while a prepared operand
+            // still holds the value. Releasing it must need no further epoch.
+            let retained = resident.lease_bindings(&[binding.var()]);
             resident
                 .retire_private_host_binding_lease(&mut lease)
                 .unwrap();
             assert!(lease.write().is_none());
-            assert!(resident.state.bindings().get(binding).is_none());
+            assert!(resident.state.bindings().get(binding).is_some());
             assert_eq!(execution.pending_host_count(), 0);
             let retired = resident.public_visibility_snapshot_in(scope).unwrap();
             assert_eq!(retired.epoch, u64::MAX);
             assert_eq!(retired.source_instances, installed.source_instances);
             assert_eq!(selected(&resident), selected_installed);
+            assert_eq!(resident.value_handle_count(), mounted_handles);
+            drop(retained);
+            resident.settle_dropped_custody();
+            assert_eq!(resident.public_visibility_snapshot_in(scope), Some(retired));
+            assert!(resident.state.bindings().get(binding).is_none());
             assert_eq!(resident.value_handle_count(), mounted_handles - 1);
         }
     }

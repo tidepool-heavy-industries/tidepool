@@ -21,7 +21,7 @@ fn alias_chain_capture_cost_preserves_frozen_readers() {
                     super::promotion_tests::entry(&format!("alias{index}"), 2 + index as u64);
                 entry.value.handle = table.get(predecessor).unwrap().value.handle;
                 let (alias, released) = table.bind_alias_in(owner, entry, predecessor).unwrap();
-                assert!(released.is_empty());
+                assert!(released.evicted.is_empty());
                 predecessor = alias;
             }
             black_box(predecessor);

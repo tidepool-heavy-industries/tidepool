@@ -282,7 +282,13 @@ impl CheckedExecution {
             tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations();
         let before = tidepool_extract_cmd::extract_spawn_count();
         let mut lease = source_action(session, &self.source, |session, report| {
-            session.mount_private_visible_host_input(&self.execution, carrier, payload, report)
+            session.mount_private_host_input(
+                tidepool_runtime::session::HostInputVisibility::Visible,
+                &self.execution,
+                carrier,
+                payload,
+                report,
+            )
         })
         .unwrap();
         lease.accept().unwrap();
@@ -1135,7 +1141,8 @@ fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
         .public_visibility_snapshot_in(checked.execution.private_scope())
         .unwrap();
     let refused = source_action(&mut notebook.session, &checked.source, |session, report| {
-        session.mount_private_visible_host_input(
+        session.mount_private_host_input(
+            tidepool_runtime::session::HostInputVisibility::Visible,
             &checked.execution,
             &carrier_a,
             HostPayload::Text("wrong nominal payload"),
@@ -1260,6 +1267,41 @@ fn retired_carrier_binding_captured_by_declaration_fails_to_compile_not_hang() {
         .path()
         .join(tidepool_repr::SessionModule::val(gen).relative_hs_path());
     assert!(stub_path.exists(), "mount must write its stub source");
+
+    // A different binder still targets the same source file and module.
+    let installed = std::fs::read(&stub_path).unwrap();
+    let before = notebook
+        .session
+        .public_visibility_snapshot_in(ScopeId::ROOT)
+        .unwrap();
+    let duplicate = source_action(
+        &mut notebook.session,
+        &notebook.source,
+        |session, settlement| {
+            session.mount_carrier_in(
+                notebook.root.path(),
+                ScopeId::ROOT,
+                "differentCarrier",
+                gen,
+                &carrier,
+                HostPayload::Json(&serde_json::json!({"tag": "replacement"})),
+                settlement,
+            )
+        },
+    );
+    assert!(matches!(duplicate,
+        Err(tidepool_runtime::session::ResidentError::Session(
+            tidepool_runtime::session::SessionError::HostModuleCollision { module }
+        )) if module == tidepool_repr::SessionModule::val(gen)
+    ));
+    assert_eq!(std::fs::read(&stub_path).unwrap(), installed);
+    assert_eq!(
+        notebook
+            .session
+            .public_visibility_snapshot_in(ScopeId::ROOT)
+            .unwrap(),
+        before
+    );
 
     // A declaration captures the carrier binding by name -- `define_scoped`
     // auto-imports every currently-visible value's exact `Val.G<g>` module,

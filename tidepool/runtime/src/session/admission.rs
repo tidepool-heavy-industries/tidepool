@@ -233,7 +233,7 @@ struct PrivateExecutionState {
     applied_visible_revision: u64,
     unapplied_visible_hosts: std::collections::HashSet<tidepool_repr::SessionVarId>,
     accepted_host_progress: Option<Arc<PrivateHostBindingProgress>>,
-    pending_hosts: std::collections::HashMap<tidepool_repr::SessionVarId, PendingHostKind>,
+    pending_hosts: std::collections::HashMap<tidepool_repr::SessionVarId, HostInputVisibility>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,8 +348,10 @@ impl std::fmt::Debug for PrivateAuthoredProgram {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PendingHostKind {
+pub enum HostInputVisibility {
+    /// Only the request's qualified preamble imports this input by name.
     Hidden,
+    /// Available in the ordinary unqualified notebook namespace.
     Visible,
 }
 
@@ -616,7 +618,7 @@ fn private_pending_is_ready(
     match selected {
         Some(id) => {
             state.pending_hosts.len() == 1
-                && state.pending_hosts.get(&id) == Some(&PendingHostKind::Hidden)
+                && state.pending_hosts.get(&id) == Some(&HostInputVisibility::Hidden)
         }
         None => state.pending_hosts.is_empty(),
     }
@@ -1159,7 +1161,7 @@ impl PreparedActivationMountWrite {
     pub(super) fn abandon(self) -> Result<(), SessionError> {
         self.execution.settle_pending_host(
             tidepool_repr::SessionVarId::from_extract(self.binder.var_id),
-            PendingHostKind::Visible,
+            HostInputVisibility::Visible,
         )
     }
 
@@ -1192,7 +1194,7 @@ impl PreparedActivationMountWrite {
                 execution: self.execution,
                 before: self.before,
                 after,
-                kind: PendingHostKind::Visible,
+                kind: HostInputVisibility::Visible,
             }),
         }
     }
@@ -1203,7 +1205,7 @@ struct PrivateHostMount {
     execution: Arc<PrivateExecutionAdmission>,
     before: Arc<super::inspection::InspectionWorldAssociation>,
     after: Arc<super::inspection::InspectionWorldAssociation>,
-    kind: PendingHostKind,
+    kind: HostInputVisibility,
 }
 
 #[derive(Clone)]
@@ -1326,7 +1328,7 @@ impl PendingHostValueWrite {
         };
         execution.register_pending_host(
             tidepool_repr::SessionVarId::from_extract(binder.var_id),
-            PendingHostKind::Visible,
+            HostInputVisibility::Visible,
         )?;
         Ok(PendingActivationMount(Some(write)))
     }
@@ -1474,7 +1476,7 @@ impl PendingHostValueWrite {
             execution,
             before,
             after,
-            kind: PendingHostKind::Hidden,
+            kind: HostInputVisibility::Hidden,
         });
         Ok(self)
     }
@@ -1512,7 +1514,7 @@ impl PendingHostValueWrite {
             execution,
             before,
             after,
-            kind: PendingHostKind::Visible,
+            kind: HostInputVisibility::Visible,
         });
         Ok(self)
     }
@@ -1537,32 +1539,19 @@ impl PendingHostValueWrite {
                 .is_none_or(|mount| std::ptr::eq(mount.execution.as_ref(), execution))
     }
 
-    pub(super) fn matches_private_hidden_mount(
+    pub(super) fn private_mount_visibility(
         &self,
         session: &PersistentSession,
         execution: &PrivateExecutionAdmission,
         id: tidepool_repr::SessionVarId,
-    ) -> bool {
-        self.id == id
-            && self.matches_private_mount(session, execution)
-            && self
-                .private_mount
-                .as_ref()
-                .is_some_and(|mount| mount.kind == PendingHostKind::Hidden)
-    }
-
-    pub(super) fn matches_private_visible_mount(
-        &self,
-        session: &PersistentSession,
-        execution: &PrivateExecutionAdmission,
-        id: tidepool_repr::SessionVarId,
-    ) -> bool {
-        self.id == id
-            && self.matches_private_mount(session, execution)
-            && self
-                .private_mount
-                .as_ref()
-                .is_some_and(|mount| mount.kind == PendingHostKind::Visible)
+    ) -> Result<HostInputVisibility, SessionError> {
+        if self.id != id || !self.matches_private_mount(session, execution) {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        self.private_mount
+            .as_ref()
+            .map(|mount| mount.kind)
+            .ok_or(SessionError::StaleStagedDeclaration)
     }
 
     pub(super) fn private_hidden_mount_key(
@@ -1573,7 +1562,7 @@ impl PendingHostValueWrite {
         let mount = self
             .private_mount
             .as_ref()
-            .filter(|mount| mount.kind == PendingHostKind::Hidden)
+            .filter(|mount| mount.kind == HostInputVisibility::Hidden)
             .ok_or(SessionError::StaleStagedDeclaration)?;
         let original_source = execution.original_source()?;
         if !Arc::ptr_eq(&mount.execution, execution)
@@ -1601,7 +1590,7 @@ impl PendingHostValueWrite {
     pub(super) fn has_private_visible_mount(&self) -> bool {
         self.private_mount
             .as_ref()
-            .is_some_and(|mount| mount.kind == PendingHostKind::Visible)
+            .is_some_and(|mount| mount.kind == HostInputVisibility::Visible)
     }
 
     /// Transfer an accepted effect's exact write to its existing private owner.
@@ -1610,7 +1599,7 @@ impl PendingHostValueWrite {
         let mount = self
             .private_mount
             .as_ref()
-            .filter(|mount| mount.kind == PendingHostKind::Visible)
+            .filter(|mount| mount.kind == HostInputVisibility::Visible)
             .ok_or(SessionError::StaleStagedDeclaration)?;
         if !Arc::ptr_eq(&self.owner, &admission.owner)
             || self.owner_epoch != admission.owner_epoch
@@ -1623,7 +1612,7 @@ impl PendingHostValueWrite {
 
         let mut state = admission.state.lock();
         if state.phase != PrivateExecutionPhase::Open
-            || state.pending_hosts.get(&self.id) != Some(&PendingHostKind::Visible)
+            || state.pending_hosts.get(&self.id) != Some(&HostInputVisibility::Visible)
             || admission.frozen_intent().is_some()
         {
             return Err(SessionError::StaleStagedDeclaration);
@@ -1849,7 +1838,7 @@ impl PrivateExecutionAdmission {
     pub(super) fn register_pending_host(
         &self,
         id: tidepool_repr::SessionVarId,
-        kind: PendingHostKind,
+        kind: HostInputVisibility,
     ) -> Result<(), SessionError> {
         let mut state = self.state.lock();
         if state.phase != PrivateExecutionPhase::Open || state.pending_hosts.contains_key(&id) {
@@ -1862,7 +1851,7 @@ impl PrivateExecutionAdmission {
     pub(super) fn settle_pending_host(
         &self,
         id: tidepool_repr::SessionVarId,
-        kind: PendingHostKind,
+        kind: HostInputVisibility,
     ) -> Result<(), SessionError> {
         let mut state = self.state.lock();
         if state.pending_hosts.get(&id) == Some(&kind) {
@@ -1879,7 +1868,7 @@ impl PrivateExecutionAdmission {
     pub(super) fn commit_pending_retirement(
         &self,
         id: tidepool_repr::SessionVarId,
-        kind: PendingHostKind,
+        kind: HostInputVisibility,
         commit: impl FnOnce() -> Result<(), SessionError>,
     ) -> Result<(), SessionError> {
         let mut state = self.state.lock();
@@ -3319,26 +3308,16 @@ impl RuntimeCheckedPrefixSnapshot {
     pub fn session_root(&self) -> &std::path::Path {
         &self.session_root
     }
-    fn is_current(
-        &self,
-        session: &PersistentSession,
-        scope: ScopeId,
-    ) -> Result<bool, SessionError> {
-        Ok(
-            session.public_visibility_snapshot_in(scope).as_ref() == Some(&self.visibility)
-                && session.retained_world_key_is_current(
-                    scope,
-                    &self.key,
-                    &self.visibility.source_selection,
-                )?,
-        )
+    fn is_current(&self, session: &PersistentSession, scope: ScopeId) -> bool {
+        session.public_visibility_snapshot_in(scope).as_ref() == Some(&self.visibility)
+            && session.compile_view_key_in(scope).as_ref() == Some(&self.key)
     }
     fn is_current_predecessor(
         &self,
         admission: &RuntimeCellAdmission,
         session: &PersistentSession,
         scope: ScopeId,
-    ) -> Result<bool, SessionError> {
+    ) -> bool {
         let private = admission
             .private_execution()
             .map(|private| private.state.lock());
@@ -3351,7 +3330,7 @@ impl RuntimeCheckedPrefixSnapshot {
         session: &PersistentSession,
         scope: ScopeId,
         private: Option<&PrivateExecutionState>,
-    ) -> Result<bool, SessionError> {
+    ) -> bool {
         let continuing = private.is_some_and(|state| {
             state.phase == PrivateExecutionPhase::Open
                 && matches!(&state.authored, PrivateAuthoredProgram::Active { admission_digest, .. }
@@ -3364,7 +3343,7 @@ impl RuntimeCheckedPrefixSnapshot {
             admission.original_source(),
             admission.world_source_reference(),
         ) else {
-            return Ok(false);
+            return false;
         };
         let Some(association) = session
             .lib()
@@ -3372,11 +3351,11 @@ impl RuntimeCheckedPrefixSnapshot {
             .get(&scope)
             .and_then(|tip| tip.inspection_world.live())
         else {
-            return Ok(false);
+            return false;
         };
-        Ok(Arc::ptr_eq(&association.world, &self.world)
-            && session.retained_world_base_is_current(&association.base, source, &original)?
-            && association.base.target.matches(&admission._retained_scope))
+        Arc::ptr_eq(&association.world, &self.world)
+            && session.inspection_world_base_is_current(&association.base, source, &original)
+            && association.base.target.matches(&admission._retained_scope)
     }
 
     pub fn interfaces(&self) -> impl Iterator<Item = &AdmittedValueInterface> {
@@ -3515,7 +3494,7 @@ impl RuntimeCheckedPrefix {
             session,
             scope,
             private_state.as_deref(),
-        )? {
+        ) {
             Some(super::SessionTransitionReason::PublicBaselineChanged)
         } else {
             None
@@ -3590,7 +3569,7 @@ impl RuntimeCheckedPrefix {
                 session,
                 scope,
                 private_state.as_deref(),
-            )? {
+            ) {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             state.begin_running(execution)
@@ -3814,7 +3793,7 @@ impl PrivateExecutionAdmission {
             session,
             self.private_scope(),
             Some(&private_state),
-        )? {
+        ) {
             return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
         }
         state
@@ -3932,7 +3911,7 @@ impl CheckedItemBorrow {
             session,
             scope,
             private_state.as_deref(),
-        )? {
+        ) {
             return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
         }
         state
@@ -4102,7 +4081,7 @@ impl CheckedTurnCompletion {
             session,
             private.private_scope(),
             Some(&lifecycle),
-        )? {
+        ) {
             return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
         }
         state
@@ -4246,7 +4225,7 @@ impl CheckedTurnCompletion {
             session,
             scope,
             private_state.as_deref(),
-        )? {
+        ) {
             return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
         }
         state
@@ -4354,11 +4333,9 @@ impl CheckedTurnCompletion {
                     .running()
                     .map(|ticket| &ticket.execution)
                     .is_none_or(|execution| !Arc::ptr_eq(execution, &self.running.execution))
-                || !state.snapshot().is_current_predecessor(
-                    &self.prefix.admission,
-                    session,
-                    scope,
-                )?
+                || !state
+                    .snapshot()
+                    .is_current_predecessor(&self.prefix.admission, session, scope)
             {
                 return Err(SessionError::StaleStagedDeclaration.into());
             }
@@ -4373,11 +4350,11 @@ impl CheckedTurnCompletion {
                 let source = self.prefix.admission.world_source_reference()?;
                 let original = self.prefix.admission.original_source()?;
                 if !Arc::ptr_eq(&association.world, predecessor)
-                    || !session.retained_world_base_is_current(
+                    || !session.inspection_world_base_is_current(
                         &association.base,
                         source,
                         &original,
-                    )?
+                    )
                 {
                     return Err(SessionError::StaleStagedDeclaration.into());
                 }
@@ -5121,7 +5098,7 @@ impl PersistentSession {
         let base = &association.base;
         let custody = base.acquire_custody(residency)?;
         if base.scope != scope
-            || !self.retained_world_base_is_current(base, &base.source, &custody.original_source)?
+            || !self.inspection_world_base_is_current(base, &base.source, &custody.original_source)
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
@@ -5216,11 +5193,11 @@ impl PersistentSession {
     ) -> Result<(), SessionError> {
         let current = self.current_private_world_association(&preparation.execution)?;
         if preparation.association.base.scope != preparation.execution.private_scope()
-            || !self.retained_world_base_is_current(
+            || !self.inspection_world_base_is_current(
                 &preparation.association.base,
                 &preparation.execution.compiler_basis.source,
                 &preparation.execution.original_source()?,
-            )?
+            )
             || !preparation
                 .association
                 .base
@@ -5289,7 +5266,7 @@ impl PersistentSession {
                 .is_none_or(|original| !Arc::ptr_eq(original, execution))
             || !state
                 .snapshot()
-                .is_current_predecessor(&prefix.admission, self, scope)?
+                .is_current_predecessor(&prefix.admission, self, scope)
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
@@ -5380,7 +5357,7 @@ impl PersistentSession {
                 self,
                 scope,
                 private_state.as_deref(),
-            )?
+            )
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
@@ -5443,7 +5420,7 @@ impl PersistentSession {
                 self,
                 scope,
                 private_state.as_deref(),
-            )? {
+            ) {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             if let Some(execution) = prefix.admission.private_execution() {
@@ -5506,7 +5483,7 @@ impl PersistentSession {
             prepare_checked_snapshot(self, &state, owner, compiler_prefix, None, successor)?;
         owner.with_open_sources(|| {
             prefix.started.checkpoint()?;
-            if !prior.is_current_predecessor_locked(owner, self, owner.scope, Some(&lifecycle))? {
+            if !prior.is_current_predecessor_locked(owner, self, owner.scope, Some(&lifecycle)) {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             prepared.commit(self, &mut state, owner, &prefix.program);
@@ -5542,7 +5519,7 @@ impl PersistentSession {
                 })
                 || !state
                     .snapshot()
-                    .is_current_predecessor(&prefix.admission, self, scope)?
+                    .is_current_predecessor(&prefix.admission, self, scope)
             {
                 return Err(SessionError::StaleStagedDeclaration);
             }
@@ -5598,9 +5575,8 @@ impl PersistentSession {
                 items: observation.verdict.items.clone(),
             };
             timing.advance("stage_declaration");
-            let external = self.lib().workbench_imports_in(scope);
-            let (external_imports, _, visible_values) =
-                self.declaration_staging_context_in(scope, &receipt, &external)?;
+            let external_imports = self.lib().workbench_imports_in(scope);
+            let visible_values = self.declaration_values_in(scope);
             let base_tip = self.lib().scope_tip(scope);
             let turn = super::render::DeclTurn {
                 normalized: receipt.source.clone(),
@@ -6475,7 +6451,7 @@ impl PersistentSession {
             || !Arc::ptr_eq(checked.reservation(), reservation)
             || program.admission_digest() != admission.digest()
             || association.base.scope != scope
-            || !self.retained_world_base_is_current(&association.base, source, original_source)?
+            || !self.inspection_world_base_is_current(&association.base, source, original_source)
             || !association.base.target.matches(&admission._retained_scope)
             || preparation.is_some_and(|preparation| {
                 self.lib()
@@ -6536,7 +6512,7 @@ impl PersistentSession {
             scoped_inputs.clone(),
         ));
         admission.with_open_sources(|| {
-            if !snapshot.is_current(self, scope)? {
+            if !snapshot.is_current(self, scope) {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             admission
@@ -6643,11 +6619,11 @@ impl PersistentSession {
         execution: &PrivateExecutionAdmission,
     ) -> Result<Arc<super::inspection::InspectionWorldAssociation>, SessionError> {
         let association = self.retained_private_world_association(execution)?;
-        if !self.retained_world_base_is_current(
+        if !self.inspection_world_base_is_current(
             &association.base,
             &execution.compiler_basis.source,
             &execution.original_source()?,
-        )? {
+        ) {
             return Err(SessionError::WorldCellPublicationBaseStale);
         }
         Ok(association)
@@ -7622,7 +7598,7 @@ impl PersistentSession {
 
         self.validate_lexical_scope_lease(scope, &retained_scope)?;
         if association.base.scope != scope
-            || !self.retained_world_base_is_current(&association.base, &source, &original_source)?
+            || !self.inspection_world_base_is_current(&association.base, &source, &original_source)
             || !association.base.target.matches(&retained_scope)
         {
             return Err(SessionError::StaleStagedDeclaration);

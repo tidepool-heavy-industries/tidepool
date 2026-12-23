@@ -616,10 +616,7 @@ impl FrozenWorldExecution {
     pub(super) fn private_view(&self) -> &super::PublicationViewWitness {
         &self.private_view
     }
-    pub(super) fn private_view_is_current(
-        &self,
-        session: &PersistentSession,
-    ) -> Result<bool, SessionError> {
+    pub(super) fn private_view_is_current(&self, session: &PersistentSession) -> bool {
         self.private_view.is_current(session, self.private.scope)
     }
     pub(super) fn library(&self) -> uuid::Uuid {
@@ -724,11 +721,11 @@ impl PersistentSession {
             .get(&private_scope)
             .and_then(|tip| tip.inspection_world.live().cloned())
             .ok_or(SessionError::WorldCellPublicationBaseStale)?;
-        if !self.retained_world_base_is_current(
+        if !self.inspection_world_base_is_current(
             &private_world.base,
             &facts.source,
             &facts.original_source,
-        )? || !private_world.base.target.matches(&private_scope_lease)
+        ) || !private_world.base.target.matches(&private_scope_lease)
         {
             return Err(SessionError::WorldCellPublicationBaseStale);
         }
@@ -772,7 +769,7 @@ impl PersistentSession {
         write_ids.dedup();
         if let Some(intent) = admission.frozen_intent() {
             if intent.private != private_visibility
-                || !intent.private_view_is_current(self)?
+                || !intent.private_view_is_current(self)
                 || !Arc::ptr_eq(&intent.world.private, &private_world)
                 || intent.binding_policy != binding_policy
                 || intent.write_ids != write_ids
@@ -952,7 +949,6 @@ impl PersistentSession {
             library: lib.compile_view_identity,
             private_view: super::PublicationViewWitness::World {
                 key: world.private.base.key.clone(),
-                binding_snapshot: world.private.base.binding_snapshot.clone(),
                 logical: *world.private.world.logical_id(),
             },
             durable_owner,
@@ -1126,7 +1122,7 @@ impl PersistentSession {
             || !base
                 .semantic
                 .private_view()
-                .is_current(self, base.private_scope)?
+                .is_current(self, base.private_scope)
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
@@ -1137,7 +1133,7 @@ impl PersistentSession {
             && base
                 .semantic
                 .public_view
-                .is_current(self, base.public_scope)?)
+                .is_current(self, base.public_scope))
     }
 }
 

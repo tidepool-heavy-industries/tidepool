@@ -64,7 +64,9 @@ use tidepool_runtime::session::{
 };
 #[cfg(test)]
 use tidepool_runtime::session::{resident_workbench_templates, run_turn, TurnRequest};
-use tidepool_runtime::session::{HostBindingPrototype, HostCarrier, PreparedHostCarrier};
+use tidepool_runtime::session::{
+    HostBindingPrototype, HostCarrier, HostInputVisibility, PreparedHostCarrier,
+};
 use tidepool_runtime::{classify_compile, spawn_blocking_in_span, CompileError, FailureClass};
 use tracing::Instrument;
 
@@ -11416,7 +11418,12 @@ where
             .prepare_json_input(context.clone(), JsonCarrierRequest::Observed(prototype))
             .await?;
         let input = self
-            .mount_prepared_json_input(context.clone(), carrier, input.clone(), true)
+            .mount_prepared_json_input(
+                context.clone(),
+                carrier,
+                input.clone(),
+                HostInputVisibility::Hidden,
+            )
             .await?;
         drop(dependencies);
         Ok(Some(input))
@@ -11427,10 +11434,10 @@ where
         context: crate::ActorSessionContext,
         carrier: HostCarrier,
         payload: serde_json::Value,
-        hidden: bool,
+        visibility: HostInputVisibility,
     ) -> Result<HostInputRetirement, ResidentActorWorkbenchError> {
         let carrier = Self::prepare_host_images(carrier).await?;
-        self.mount_json_payload(context, carrier, payload, hidden)
+        self.mount_json_payload(context, carrier, payload, visibility)
             .await
     }
 
@@ -11449,7 +11456,7 @@ where
         context: crate::ActorSessionContext,
         carrier: PreparedHostCarrier,
         payload: serde_json::Value,
-        hidden: bool,
+        visibility: HostInputVisibility,
     ) -> Result<HostInputRetirement, ResidentActorWorkbenchError> {
         let mount_access = self.access.sharing();
         let guard_context = context.clone();
@@ -11458,34 +11465,18 @@ where
             .as_ref()
             .map(|scope| scope.admission.clone());
         self.access
-            .with_compiler_machine(context.clone(), move |session, context, _, settlement| {
+            .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
                 let binder = carrier
                     .binding()
                     .map_err(ResidentActorWorkbenchError::Resident)?
                     .clone();
-                let session_root = carrier
-                    .session_root()
-                    .map_err(ResidentActorWorkbenchError::Resident)?
-                    .to_path_buf();
                 let host_payload = HostPayload::Json(&payload);
                 let mount = match private.as_ref() {
-                    Some(execution) if hidden => {
-                        HostInputMount::Private(PrivateHostInputCustody::new(
-                            execution.clone(),
-                            session
-                                .mount_private_hidden_host_input(
-                                    execution,
-                                    &carrier,
-                                    host_payload,
-                                    settlement,
-                                )
-                                .map_err(ResidentActorWorkbenchError::Resident)?,
-                        ))
-                    }
                     Some(execution) => HostInputMount::Private(PrivateHostInputCustody::new(
                         execution.clone(),
                         session
-                            .mount_private_visible_host_input(
+                            .mount_private_host_input(
+                                visibility,
                                 execution,
                                 &carrier,
                                 host_payload,
@@ -11495,24 +11486,15 @@ where
                     )),
                     None => HostInputMount::Public(
                         session
-                            .mount_checked_host_input(&carrier, host_payload, settlement)
+                            .mount_checked_host_input(
+                                visibility,
+                                &carrier,
+                                host_payload,
+                                settlement,
+                            )
                             .map_err(ResidentActorWorkbenchError::Resident)?,
                     ),
                 };
-                let scope = context.placement.lexical_scope;
-                let presentation = if hidden && private.is_none() {
-                    session.hide_host_binding_in(scope, &binder)
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = presentation {
-                    if let HostInputMount::Public(_) = &mount {
-                        session.retire_host_binding_owner(&session_root, &binder);
-                    }
-                    // A private receipt transfers exact cleanup to the resident
-                    // queue when this refused preparation drops its typed lease.
-                    return Err(ResidentActorWorkbenchError::Resident(error));
-                }
                 let lease = session.lease_bindings(&[tidepool_repr::VarId(binder.var_id)]);
                 Ok(HostInputRetirement::new(
                     &mount_access,
@@ -19243,7 +19225,7 @@ pub(crate) mod request_tests {
                         context.clone(),
                         carrier,
                         serde_json::json!("text payload"),
-                        false,
+                        HostInputVisibility::Visible,
                     ),
                 );
                 tokio::pin!(mount);
@@ -19357,7 +19339,7 @@ pub(crate) mod request_tests {
                     context.clone(),
                     retry,
                     serde_json::json!("retry text payload"),
-                    false,
+                    HostInputVisibility::Visible,
                 )
                 .await
                 .expect("fresh checked carrier installs");
@@ -19975,7 +19957,7 @@ pub(crate) mod request_tests {
                 context.clone(),
                 carrier,
                 serde_json::json!("job two"),
-                false,
+                HostInputVisibility::Visible,
             )
             .await
             .unwrap();
@@ -20354,7 +20336,7 @@ pub(crate) mod request_tests {
                     private.clone(),
                     carrier,
                     serde_json::json!({"hidden": true}),
-                    true,
+                    HostInputVisibility::Hidden,
                 )
                 .await
                 .expect("mount the hidden private input");
@@ -20528,7 +20510,7 @@ pub(crate) mod request_tests {
                 private.clone(),
                 carrier,
                 serde_json::json!({"hidden": reverse}),
-                true,
+                HostInputVisibility::Hidden,
             )
             .await
             .expect("mount the hidden operand");
@@ -22185,7 +22167,7 @@ pub(crate) mod request_tests {
             ), "an unannotated admission cannot borrow a later JSON prototype");
             assert_eq!(before, tidepool_toolchain::artifacts::host_binding_interface_request_count());
             let input = frontend
-                .mount_prepared_json_input(context.clone(), carrier, payload, true)
+                .mount_prepared_json_input(context.clone(), carrier, payload, HostInputVisibility::Hidden)
                 .await
                 .unwrap();
             drop(dependencies);
@@ -22356,6 +22338,91 @@ pub(crate) mod request_tests {
             );
             drop(lease);
             drop(input);
+            fixture.assert_public_unchanged().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the dedicated rooted compiler-world service execution group"]
+    async fn prepared_input_release_preserves_later_private_cleanup() {
+        async fn observe(
+            frontend: &ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
+            context: &crate::ActorSessionContext,
+            name: &str,
+        ) -> (tidepool_runtime::session::PublicVisibilitySnapshot, usize) {
+            let name = name.to_owned();
+            frontend
+                .access
+                .with_machine(context.clone(), move |session, context, _| {
+                    let scope = context.placement.lexical_scope;
+                    let visibility = session.public_visibility_snapshot_in(scope).unwrap();
+                    assert!(session.current_binding_in(scope, &name).is_none());
+                    Ok((visibility, session.persistent_roots_count()))
+                })
+                .await
+                .unwrap()
+        }
+        with_test_compiler_owner(|client| async move {
+            let fixture = RootedWorldInputTest::new(client, 18).await;
+            let (frontend, context, _frontend_cleanup) = fixture.private().await;
+            let execution = frontend
+                .private_execution
+                .as_ref()
+                .unwrap()
+                .admission
+                .clone();
+            let input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
+            let name = input.mounted_input().name.clone();
+            let id = tidepool_repr::SessionVarId::from_extract(input.mounted_input().var_id);
+            let closes = crate::RetainedActorExit::new();
+            let scope = crate::capabilities::WorkbenchServices::new()
+                .with_compiler_owner(CompilerCloseOwner::ActorLifecycle(closes.clone()))
+                .for_preparation();
+            let (checked, mut prepared) = scope
+                .scope(frontend.prepare_checked_cell(
+                    context.clone(),
+                    "seen <- pure input".into(),
+                    frontend.compilation_authority.clone().unwrap(),
+                    frontend.private_execution.clone().unwrap(),
+                    Some(input),
+                ))
+                .await
+                .unwrap();
+            assert!(prepared
+                .dependencies
+                ._bindings
+                .retained_bindings()
+                .contains(&id));
+            assert_eq!(checked.items.len(), 1);
+            prepared
+                .dependencies
+                .retire_input_for_publication()
+                .await
+                .unwrap();
+            drop(prepared.dependencies);
+            assert_eq!(execution.pending_host_count(), 0);
+            // The checked item still holds its actual operand after both the
+            // actor input guard and the general dependency lease have gone.
+            observe(&frontend, &context, &name).await;
+            let mut second = frontend.lease_cell_input(&context).await.unwrap().unwrap();
+            assert_eq!(execution.pending_host_count(), 1);
+            drop(prepared.items);
+            let (before, roots_before) = observe(&frontend, &context, &name).await;
+            drop(checked);
+            let (after, roots_after) = observe(&frontend, &context, &name).await;
+            assert_eq!(
+                roots_after + 1,
+                roots_before,
+                "the checked operand released its root"
+            );
+            assert_eq!(before, after);
+            assert_eq!(execution.pending_host_count(), 1);
+            second
+                .retire_for_publication()
+                .await
+                .expect("a subsequent private input retires on its own exact owner");
+            assert_eq!(execution.pending_host_count(), 0);
             fixture.assert_public_unchanged().await;
         })
         .await;
@@ -24975,7 +25042,7 @@ pub(crate) mod request_tests {
                 .prepare_json_input(context.clone(), JsonCarrierRequest::Discover(binding))
                 .await?;
             let mounted = self
-                .mount_prepared_json_input(context, carrier, value, false)
+                .mount_prepared_json_input(context, carrier, value, HostInputVisibility::Visible)
                 .await?;
             drop(dependencies);
             Ok(mounted)
@@ -25071,7 +25138,12 @@ pub(crate) mod request_tests {
                         };
                         assert!(matches!(
                             tidepool_testing::with_settlement(|settlement| session
-                                .mount_checked_host_input(&carrier, wrong, settlement)),
+                                .mount_checked_host_input(
+                                    HostInputVisibility::Visible,
+                                    &carrier,
+                                    wrong,
+                                    settlement
+                                )),
                             Err(ResidentError::UnsupportedCheckedTurn)
                         ));
                         assert!(tidepool_testing::with_settlement(|settlement| session
@@ -25139,7 +25211,12 @@ pub(crate) mod request_tests {
                     };
                     assert!(matches!(
                         tidepool_testing::with_settlement(|settlement| session
-                            .mount_checked_host_input(&carrier, wrong, settlement)),
+                            .mount_checked_host_input(
+                                HostInputVisibility::Visible,
+                                &carrier,
+                                wrong,
+                                settlement
+                            )),
                         Err(ResidentError::UnsupportedCheckedTurn)
                     ));
                     assert!(tidepool_testing::with_settlement(|settlement| session
@@ -35326,7 +35403,7 @@ pub(crate) mod request_tests {
                 context.clone(),
                 carrier,
                 serde_json::json!({"greeting": "hi"}),
-                true,
+                HostInputVisibility::Hidden,
             )
             .await
             .unwrap();
@@ -35505,7 +35582,7 @@ pub(crate) mod request_tests {
                 context.clone(),
                 carrier,
                 serde_json::json!({"greeting": "again", "count": 42}),
-                true,
+                HostInputVisibility::Hidden,
             )
             .await
             .unwrap();

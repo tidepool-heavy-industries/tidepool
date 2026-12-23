@@ -352,7 +352,7 @@ impl Scenario {
             .table
             .bind_alias_in(parent, alias, scenario.old)
             .unwrap();
-        assert!(expired.is_empty());
+        assert!(expired.evicted.is_empty());
         scenario.shadow = scenario.bind(parent, "value_000".into());
         for index in 0..baseline {
             scenario.bind(unrelated, format!("other_{index:03}"));
@@ -682,7 +682,12 @@ fn growing_prefix_captures_measure_physical_lease_work_and_independent_readers()
             let mut allocations = AllocationCounts::default();
             for index in 0..n {
                 scenario.bind(scenario.child, format!("step_{index:03}"));
-                let binding_before = scenario.table.leases.values().sum::<usize>();
+                let binding_before = scenario
+                    .table
+                    .leases
+                    .values()
+                    .map(|count| count.get())
+                    .sum::<usize>();
                 let source_before = scenario
                     .table
                     .source_instances
@@ -697,7 +702,13 @@ fn growing_prefix_captures_measure_physical_lease_work_and_independent_readers()
                 });
                 // Read actual owner counters before releasing the preceding
                 // capture; these differences count production acquisitions.
-                physical_bindings += scenario.table.leases.values().sum::<usize>() - binding_before;
+                physical_bindings += scenario
+                    .table
+                    .leases
+                    .values()
+                    .map(|count| count.get())
+                    .sum::<usize>()
+                    - binding_before;
                 physical_sources += scenario
                     .table
                     .source_instances
@@ -854,7 +865,7 @@ fn publication_checks_one_head_without_materializing_its_dependency_history() {
         let mut alias = scenario.entry(format!("alias_{index}"));
         alias.value = scenario.table.get(head).unwrap().value.clone();
         let (next, expired) = scenario.table.bind_alias_in(source, alias, head).unwrap();
-        assert!(expired.is_empty());
+        assert!(expired.evicted.is_empty());
         head = next;
         history.push(head);
     }

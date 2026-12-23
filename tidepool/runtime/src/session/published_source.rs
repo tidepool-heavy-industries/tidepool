@@ -223,7 +223,6 @@ impl PersistentSession {
         source: &super::GenerationArtifactReference,
         original_source: &Arc<super::RuntimeOriginalSource>,
         residency: super::ResidentSessionResidency,
-        hidden: impl Fn(tidepool_repr::SessionVarId) -> bool,
     ) -> Result<AdmittedPublishedSourceWorld, SessionError> {
         let scope = pending.admitted.scope;
         let owner = self.source_publication_owner(scope)?;
@@ -236,7 +235,6 @@ impl PersistentSession {
             source,
             original_source,
             residency,
-            hidden,
         )
     }
 
@@ -265,7 +263,6 @@ impl PersistentSession {
         source: &super::GenerationArtifactReference,
         original_source: &Arc<super::RuntimeOriginalSource>,
         residency: super::ResidentSessionResidency,
-        hidden: impl Fn(tidepool_repr::SessionVarId) -> bool,
     ) -> Result<AdmittedPublishedSourceWorld, SessionError> {
         match &bootstrap {
             Some(bootstrap)
@@ -280,7 +277,6 @@ impl PersistentSession {
             source,
             original_source,
             residency,
-            hidden,
         )
     }
 
@@ -291,7 +287,6 @@ impl PersistentSession {
         source: &super::GenerationArtifactReference,
         original_source: &Arc<super::RuntimeOriginalSource>,
         residency: super::ResidentSessionResidency,
-        hidden: impl Fn(tidepool_repr::SessionVarId) -> bool,
     ) -> Result<AdmittedPublishedSourceWorld, SessionError> {
         self.validate_source_proposal(&pending)?;
         let scope = pending.admitted.scope;
@@ -305,7 +300,6 @@ impl PersistentSession {
             source,
             original_source,
             residency,
-            hidden,
             key,
             Some(pending.context.clone()),
         )?;

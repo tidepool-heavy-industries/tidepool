@@ -1108,7 +1108,8 @@ fn notebook_private_close_blocks_host_acceptance_before_draining_pending_mount()
     let carrier = checked_text_host_carrier(&mut resident, &recipe, &execution, "closingInput");
     let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
     let mut lease = source_action(&mut resident, |resident, settlement| {
-        resident.mount_private_visible_host_input(
+        resident.mount_private_host_input(
+            crate::session::HostInputVisibility::Visible,
             &execution,
             &carrier,
             HostPayload::Text("pending close"),
@@ -7874,7 +7875,8 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     assert_eq!(resident.state.val_gen(), generation);
     let before_ready = world(&resident);
     let mut accepted = source_action(&mut resident, |resident, settlement| {
-        resident.mount_private_visible_host_input(
+        resident.mount_private_host_input(
+            crate::session::HostInputVisibility::Visible,
             &execution,
             &carrier,
             HostPayload::Text("visible"),
@@ -7975,7 +7977,8 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             |resident| {
                 source_action_with_original(resident, original, |resident, settlement| {
-                    resident.mount_private_hidden_host_input(
+                    resident.mount_private_host_input(
+                        crate::session::HostInputVisibility::Hidden,
                         &execution,
                         &hidden,
                         HostPayload::Text("hidden"),
@@ -8003,7 +8006,8 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
         .is_none());
 
     let mut mounted = source_action(&mut resident, |resident, settlement| {
-        resident.mount_private_hidden_host_input(
+        resident.mount_private_host_input(
+            crate::session::HostInputVisibility::Hidden,
             &execution,
             &hidden,
             HostPayload::Text("hidden"),
@@ -8101,7 +8105,8 @@ fn abandoned_private_mount_after_epoch_change_settles_only_after_scope_retiremen
     ));
     let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
     let lease = source_action(&mut resident, |resident, settlement| {
-        resident.mount_private_visible_host_input(
+        resident.mount_private_host_input(
+            crate::session::HostInputVisibility::Visible,
             &execution,
             &carrier,
             HostPayload::Text("retained cleanup"),
@@ -10291,31 +10296,18 @@ mod admission_pair_tests {
         let visibility = resident.public_visibility_snapshot_in(private).unwrap();
         let private_key = resident.state.compile_view_key_in(private).unwrap();
         source_action(resident, |resident, _| {
-            // Discarding an expression leaves no private observation. Only a
-            // live alias owner must revalidate after an unrelated alias changes.
             let observed = alias_observer(resident, ordinal * 2);
             let scope = observed.scope();
             let key = resident.state.compile_view_key_in(scope).unwrap();
-            let issued = resident
-                .state
-                .bindings()
-                .scope_snapshot(resident.state.scope_tree(), scope)
-                .unwrap();
             let sibling = alias_observer(resident, ordinal * 2 + 1);
-            let foreign = resident
-                .state
-                .bindings()
-                .scope_snapshot(resident.state.scope_tree(), sibling.scope())
-                .unwrap();
-            assert_ne!(resident.state.compile_view_key_in(scope).unwrap(), key);
-            assert!(resident
-                .state
-                .retained_world_key_is_current(scope, &key, &issued)
-                .unwrap());
-            assert!(!resident
-                .state
-                .retained_world_key_is_current(scope, &key, &foreign)
-                .unwrap());
+            assert_eq!(
+                resident.state.compile_view_key_in(scope).as_ref(),
+                Some(&key)
+            );
+            assert_ne!(
+                resident.state.compile_view_key_in(sibling.scope()).as_ref(),
+                Some(&key)
+            );
             assert_eq!(
                 resident.state.compile_view_key_in(private).unwrap(),
                 private_key
@@ -10325,6 +10317,7 @@ mod admission_pair_tests {
                 visibility
             );
             resident.retire_scope(sibling.scope());
+            assert_eq!(resident.state.compile_view_key_in(scope), Some(key));
             resident.retire_scope(scope);
         });
         assert_eq!(
@@ -10348,6 +10341,208 @@ mod admission_pair_tests {
             )
             .unwrap();
         turn::finish_cell_program_admitted(settled).unwrap()
+    }
+
+    enum LaterInputBase {
+        Current,
+        VisibilityAdvanced,
+    }
+
+    fn private_input_fixture() -> (
+        TestSession,
+        InputRecipe,
+        Arc<crate::session::PrivateExecutionAdmission>,
+        tempfile::TempDir,
+    ) {
+        let (mut resident, recipe, root) = fixture();
+        let execution = begin_fixture_execution(&mut resident);
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: execution.private_scope(),
+                ..resident.public_context()
+            })
+            .unwrap();
+        (resident, recipe, execution, root)
+    }
+
+    fn mount_hidden_input(
+        resident: &mut TestSession,
+        recipe: &InputRecipe,
+        execution: &Arc<crate::session::PrivateExecutionAdmission>,
+        name: &str,
+    ) -> (
+        tidepool_repr::SessionVarId,
+        crate::session::resident::PrivateHostBindingLease,
+    ) {
+        let carrier = checked_text_host_carrier(resident, recipe, execution, name);
+        let id = tidepool_repr::SessionVarId::from_extract(carrier.binding().unwrap().var_id);
+        let lease = source_action(resident, |resident, settlement| {
+            resident.mount_private_host_input(
+                crate::session::HostInputVisibility::Hidden,
+                execution,
+                &carrier,
+                HostPayload::Text(name),
+                settlement,
+            )
+        })
+        .unwrap();
+        (id, lease)
+    }
+
+    #[test]
+    fn private_host_fence_refuses_before_mount_and_preserves_prior_cleanup() {
+        let (mut resident, recipe, execution, _root) = private_input_fixture();
+        let scope = execution.private_scope();
+        let (earlier, mut first) =
+            mount_hidden_input(&mut resident, &recipe, &execution, "firstInput");
+        let carrier = checked_text_host_carrier(&mut resident, &recipe, &execution, "secondInput");
+        let second = tidepool_repr::SessionVarId::from_extract(carrier.binding().unwrap().var_id);
+        let original = execution.original_source().unwrap();
+        let before = resident.public_visibility_snapshot_in(scope).unwrap();
+        let handles = resident.value_handle_count();
+        let (fence, result) = source_action(&mut resident, |resident, settlement| {
+            // A generation can close while the compiler transaction is admitted.
+            resident.admit_source_mutation(scope).unwrap();
+            let fence = original.source_admission().fence().unwrap();
+            assert!(fence.pending_claims() > 0);
+            let result = resident.mount_private_host_input(
+                crate::session::HostInputVisibility::Hidden,
+                &execution,
+                &carrier,
+                HostPayload::Text("two"),
+                settlement,
+            );
+            (fence, result)
+        });
+        assert!(matches!(
+            result,
+            Err(ResidentError::Session(SessionError::SourceAdmission(
+                crate::session::SourceAdmissionError::Closed {
+                    phase: crate::session::SourceAdmissionPhase::Fenced { .. },
+                    ..
+                }
+            )))
+        ));
+        assert!(resident.state.bindings().get(second).is_none());
+        assert!(resident.state.bindings().get(earlier).is_some());
+        assert_eq!(execution.pending_host_count(), 1);
+        assert_eq!(resident.value_handle_count(), handles);
+        let after = resident.public_visibility_snapshot_in(scope).unwrap();
+        resident
+            .retire_private_host_binding_lease(&mut first)
+            .unwrap();
+        assert_eq!(before, after);
+        assert!(resident.state.bindings().get(earlier).is_none());
+        assert_eq!(execution.pending_host_count(), 0);
+        fence.reopen(&original).unwrap();
+        let (_, mut next) = mount_hidden_input(&mut resident, &recipe, &execution, "freshInput");
+        resident
+            .retire_private_host_binding_lease(&mut next)
+            .unwrap();
+        assert_eq!(execution.pending_host_count(), 0);
+    }
+
+    fn release_earlier_input(base: LaterInputBase) {
+        let (mut resident, recipe, execution, _root) = private_input_fixture();
+        let scope = execution.private_scope();
+        let (earlier, mut first) =
+            mount_hidden_input(&mut resident, &recipe, &execution, "retireFirst");
+        let preparation = source_action(&mut resident, |owner, _| {
+            owner.prepare_private_execution(execution.clone(), first.write())
+        })
+        .unwrap();
+        assert_eq!(resident.state.bindings().lease_count(earlier), 1);
+        let (later, mut second) =
+            mount_hidden_input(&mut resident, &recipe, &execution, "retireSecond");
+        assert_eq!(execution.pending_host_count(), 2);
+        resident
+            .retire_private_host_binding_lease(&mut first)
+            .unwrap();
+        assert!(first.write().is_none());
+        drop(first);
+        resident.settle_dropped_custody();
+        assert_eq!(execution.pending_host_count(), 1);
+        let bindings = resident.state.bindings();
+        assert!(resident.current_binding_in(scope, "retireFirst").is_none());
+        assert!(bindings.get(earlier).is_some());
+        assert!(resident.state.is_hidden_host_binding(earlier));
+        let reachable = bindings.scope_reachable_binding_ids(resident.state.scope_tree(), scope);
+        assert!(reachable.contains(&later));
+        assert!(!reachable.contains(&earlier));
+        let association = resident.state.lib().tips[&scope]
+            .inspection_world
+            .live()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            resident.state.compile_view_key_in(scope).as_ref(),
+            Some(&association.base.key)
+        );
+        assert_eq!(
+            resident
+                .public_visibility_snapshot_in(scope)
+                .unwrap()
+                .source_selection,
+            association.base.binding_snapshot
+        );
+
+        if matches!(base, LaterInputBase::VisibilityAdvanced) {
+            resident.advance_public_visibility(scope);
+        }
+        let before = resident.public_visibility_snapshot_in(scope).unwrap();
+        let key = resident.state.compile_view_key_in(scope).unwrap();
+        let roots = resident.persistent_roots_count();
+        drop(preparation);
+        resident.settle_dropped_custody();
+        assert_eq!(resident.persistent_roots_count() + 1, roots);
+        assert!(resident.state.bindings().get(earlier).is_none());
+        assert!(!resident.state.is_hidden_host_binding(earlier));
+        assert_eq!(resident.public_visibility_snapshot_in(scope), Some(before));
+        assert_eq!(resident.state.compile_view_key_in(scope), Some(key));
+        assert!(Arc::ptr_eq(
+            &association,
+            resident.state.lib().tips[&scope]
+                .inspection_world
+                .live()
+                .unwrap()
+        ));
+        assert_eq!(execution.pending_host_count(), 1);
+
+        let result = resident.retire_private_host_binding_lease(&mut second);
+        match base {
+            LaterInputBase::Current => {
+                result.unwrap();
+                assert!(second.write().is_none());
+                assert_eq!(execution.pending_host_count(), 0);
+                assert!(resident.state.bindings().get(later).is_none());
+            }
+            LaterInputBase::VisibilityAdvanced => {
+                assert!(matches!(
+                    result,
+                    Err(ResidentError::Session(
+                        SessionError::WorldCellPublicationBaseStale
+                    ))
+                ));
+                assert!(second.write().is_some());
+                assert_eq!(execution.pending_host_count(), 1);
+                assert!(resident.state.bindings().get(later).is_some());
+                drop(second);
+                resident.retire_scope(scope);
+                resident.settle_dropped_custody();
+                assert_eq!(execution.pending_host_count(), 0);
+                assert!(resident.state.bindings().get(later).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn held_input_release_keeps_the_later_cleanup_base() {
+        release_earlier_input(LaterInputBase::Current);
+    }
+
+    #[test]
+    fn held_input_release_preserves_genuine_visibility_drift() {
+        release_earlier_input(LaterInputBase::VisibilityAdvanced);
     }
 
     #[test]
@@ -10632,7 +10827,8 @@ mod admission_pair_tests {
         let carrier = carrier.with_images(images).unwrap();
         unrelated_observation(&mut resident, private, 7);
         let mounted = source_action(&mut resident, |resident, report| {
-            resident.mount_private_visible_host_input(
+            resident.mount_private_host_input(
+                crate::session::HostInputVisibility::Visible,
                 &execution,
                 &carrier,
                 HostPayload::Text("exact-pair"),
@@ -10688,7 +10884,8 @@ mod admission_pair_tests {
             .world
             .clone();
         let mut mounted = source_action(&mut resident, |resident, report| {
-            resident.mount_private_visible_host_input(
+            resident.mount_private_host_input(
+                crate::session::HostInputVisibility::Visible,
                 &execution,
                 &carrier,
                 HostPayload::Text("refresh"),

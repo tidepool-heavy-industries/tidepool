@@ -48,8 +48,17 @@ fn world_binding_capture_refuses_visible_stubs_before_missing_rows() {
                 let identity = stub.value.identity.clone();
                 let id = stub.id;
                 let module = stub.module;
+                let fresh = session.fresh_stub_module(module.gen())?;
                 session.bind_in(scope, stub)?;
-                session.mark_stub_generation(module.gen());
+                session.commit_stub_module(fresh);
+                let hidden = crate::session::prepared::tests::rooted_publication_fixture(
+                    session, "hidden", 1302,
+                );
+                session.bind_with_visibility_in(
+                    scope,
+                    hidden,
+                    crate::session::HostInputVisibility::Hidden,
+                )?;
                 Ok::<_, SessionError>((legacy_module, identity, id, module))
             },
         )
@@ -67,7 +76,6 @@ fn world_binding_capture_refuses_visible_stubs_before_missing_rows() {
             &source,
             original_source.original_source(),
             residency.clone(),
-            |_| false,
         )
     });
     match refused {
@@ -101,17 +109,20 @@ fn world_binding_capture_refuses_visible_stubs_before_missing_rows() {
             );
         }
     }
+    assert_eq!(session.retire_binding_owner(stub_id), Some(scope));
     assert!(matches!(
-        session.capture_inspection_world_in(scope, &source, original_source.original_source(), residency.clone(), |id| id == stub_id),
+        session.capture_inspection_world_in(scope, &source, original_source.original_source(), residency.clone()),
         Err(SessionError::MissingRetainedValueInterface(module)) if module == legacy_module
     ));
+    let legacy_id = session.resolve_in(scope, "aLegacy").unwrap().id;
+    assert_eq!(session.retire_binding_owner(legacy_id), Some(scope));
+    assert!(session.resolve_in(scope, "hidden").is_some());
     let hidden = session
         .capture_inspection_world_in(
             scope,
             &source,
             original_source.original_source(),
             residency.clone(),
-            |_| true,
         )
         .unwrap();
     assert!(
@@ -145,7 +156,6 @@ fn cold_world_acquisition_checks_original_before_capturing_source() {
             &source,
             original.original_source(),
             residency.clone(),
-            |_| false,
         )
         .unwrap();
     let captured = std::cell::Cell::new(false);
@@ -181,7 +191,6 @@ fn cold_world_acquisition_checks_original_before_capturing_source() {
             &source,
             original.original_source(),
             residency.clone(),
-            |_| false,
         )
         .unwrap();
     let settled = original
@@ -274,7 +283,6 @@ fn completed_world_holds_exact_source_custody_until_install_and_abandonment() {
             &reference,
             original.original_source(),
             residency.clone(),
-            |_| false,
         )
         .unwrap();
     let settled = original
@@ -390,7 +398,6 @@ fn world_observation_refuses_changed_or_foreign_base() {
             &source,
             original_source.original_source(),
             residency.clone(),
-            |_| false,
         )
         .unwrap();
     assert!(admitted.needs_source_capture());
@@ -423,7 +430,11 @@ fn world_observation_refuses_changed_or_foreign_base() {
                 let entry = crate::session::prepared::tests::rooted_publication_fixture(
                     session, "changed", 999,
                 );
-                session.bind_in(scope, entry)
+                session.bind_with_visibility_in(
+                    scope,
+                    entry,
+                    crate::session::HostInputVisibility::Hidden,
+                )
             },
         )
         .unwrap();
@@ -444,7 +455,6 @@ fn world_observation_refuses_changed_or_foreign_base() {
             &source,
             original_source.original_source(),
             residency.clone(),
-            |_| true,
         )
         .unwrap();
     assert!(session.inspection_world_base_is_current(
@@ -515,7 +525,6 @@ fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
             &recipe.reference,
             scope.original_source(),
             token,
-            |_| false
         ),
         Err(SessionError::ForeignSessionResidency)
     ));

@@ -105,7 +105,7 @@ pub fn classify_session(err: &SessionError) -> FailureEnvelope {
         | SessionError::InvalidHostCarrierAdmission { .. }
         | SessionError::UnsupportedPrivateValueReplacement
         | SessionError::InvalidPublicBindingPromotion(_)
-        | SessionError::CompilerInputWitnessExhausted { .. }
+        | SessionError::HostModuleCollision { .. }
         | SessionError::InvalidBindingIdentity(_)
         | SessionError::StaleStagedDeclaration
         | SessionError::TransitionRefused(_)

@@ -347,16 +347,6 @@ impl SessionCompileView {
         }
     }
 
-    /// Keep selected live values injected for already-compiled references,
-    /// while withholding their unqualified exports from a new source turn.
-    #[must_use]
-    pub fn hide_value_names(mut self, names: &[String]) -> Self {
-        for (_, published) in &mut Arc::make_mut(&mut self.projection).visible_value_names {
-            published.retain(|name| !names.contains(name));
-        }
-        self
-    }
-
     /// Current scope bindings take precedence over implicit vocabulary imports,
     /// just as they do in persisted declaration modules.
     #[must_use]
@@ -503,13 +493,10 @@ impl SessionCompileView {
     /// Whether a turn compiled against `compiled_against` may still be
     /// installed now that the session presents `self` for the same scope.
     ///
-    /// Everything the turn imported must be identical: session identity,
-    /// scope, lexical root, imports, the declaration module, the visible
-    /// value modules and names, and shadowing. Of the injected value
-    /// modules, only the ones the turn could reach
-    /// (`compiled_against.reachable_values()`) must still be live; the rest of
-    /// the session's live set is injected for findability alone, so another
-    /// actor binding or releasing its own values cannot invalidate this turn.
+    /// The same source environment and exact reachable modules must remain
+    /// available in this scope. A lease elsewhere can keep a withdrawn
+    /// module injected without making it reachable here. Modules injected
+    /// solely for findability in other scopes may come and go independently.
     /// A newly injected module the turn did not import is likewise harmless.
     ///
     /// `next_value_generation` is excluded: compiler admission reserves the
@@ -542,6 +529,7 @@ impl SessionCompileView {
                 (None, None) => true,
                 _ => false,
             }
+            && self.projection.reachable_values == compiled_against.projection.reachable_values
             && compiled_against
                 .projection
                 .reachable_values

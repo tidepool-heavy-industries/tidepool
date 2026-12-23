@@ -22,7 +22,8 @@
 //! right alongside the underlying `BindingTable` call, so a turn's cost here
 //! is O(this turn's bindings), not O(session length).
 
-use std::collections::{BTreeMap, HashMap};
+use super::HostInputVisibility;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use tidepool_codegen::binding_table::{BindingEntry, BoundValue};
@@ -62,6 +63,9 @@ pub(crate) struct BindingIndex {
     /// than a set. Removing one name must not make the shared interface vanish
     /// from later compiler injection while another name still imports it.
     live_modules: BTreeMap<String, usize>,
+    /// The name projection is fixed at installation. Frozen readers can
+    /// still hold the same row after its original scope drops the binding.
+    hidden_inputs: HashSet<SessionVarId>,
     /// Compiler-owned thin interfaces share the exact live binding lifetime.
     /// They carry type evidence only; native imports still resolve live roots.
     value_interfaces: BTreeMap<String, RetainedValueInterface>,
@@ -208,6 +212,21 @@ impl BindingIndex {
     /// alias bind whose `BindingTable` call takes the entry by value and can
     /// fail, in which case indexing must not happen at all).
     pub(super) fn on_bind_record(&mut self, record: &BindRecord) {
+        self.on_bind_with_visibility(record, HostInputVisibility::Visible);
+    }
+
+    pub(super) fn is_hidden(&self, id: SessionVarId) -> bool {
+        self.hidden_inputs.contains(&id)
+    }
+
+    pub(super) fn on_bind_with_visibility(
+        &mut self,
+        record: &BindRecord,
+        visibility: HostInputVisibility,
+    ) {
+        if visibility == HostInputVisibility::Hidden {
+            self.hidden_inputs.insert(record.id);
+        }
         *self
             .live_modules
             .entry(record.module.module_name())
@@ -225,6 +244,7 @@ impl BindingIndex {
     /// [`Self::on_evict`] for a pre-built [`BindRecord`] (see
     /// [`Self::on_bind_record`]'s rationale).
     pub(super) fn on_evict_record(&mut self, record: &BindRecord) -> bool {
+        self.hidden_inputs.remove(&record.id);
         let module = record.module.module_name();
         if let Some(count) = self.live_modules.get_mut(&module) {
             *count = count.saturating_sub(1);

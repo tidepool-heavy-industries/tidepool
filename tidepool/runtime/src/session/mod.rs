@@ -159,7 +159,7 @@ pub use persistent::{
 
 pub use admission::{
     CapturedCheckpointScope, CellAdmissionWork, DiscardedPrivateBinding, DiscardedPrivateWrites,
-    HostCarrierAdmissionFailure, HostCellPreparation, PendingHostValueWrite,
+    HostCarrierAdmissionFailure, HostCellPreparation, HostInputVisibility, PendingHostValueWrite,
     PrivateCellPreparation, PrivateExecutionAdmission, PrivateExecutionCleanup,
     PrivateExecutionCleanupProgress, PrivateHostCarrierPreparation, PrivatePreparationSnapshot,
     PrivatePreparationWork, ReservedNotebookScope, ResidentSessionWork, RuntimeCellAdmission,
@@ -618,11 +618,8 @@ pub enum SessionError {
     UnsupportedPrivateValueReplacement,
     #[error("public binding promotion failed preflight: {0:?}")]
     InvalidPublicBindingPromotion(tidepool_codegen::binding_table::BindingPromotionError),
-    #[error("compiler input witness {revision} cannot retain up to {possible_retirements} pending stub retirements")]
-    CompilerInputWitnessExhausted {
-        revision: u64,
-        possible_retirements: usize,
-    },
+    #[error("a live value already occupies host module {module:?}")]
+    HostModuleCollision { module: SessionModule },
     #[error(
         "staged declaration no longer matches this session's live declaration or value environment"
     )]
@@ -744,67 +741,29 @@ impl PublicationSemanticBase {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum PublicationViewWitness {
     Finite([u8; 32]),
     World {
         key: persistent::CompileViewKey,
-        binding_snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
         logical: [u8; 32],
     },
 }
 
-impl PartialEq for PublicationViewWitness {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Finite(a), Self::Finite(b)) => a == b,
-            (
-                Self::World {
-                    key: a,
-                    binding_snapshot: issued,
-                    logical: x,
-                },
-                Self::World {
-                    key: b,
-                    binding_snapshot: observed,
-                    logical: y,
-                },
-            ) => {
-                x == y
-                    && (a == b
-                        || a.matches_revalidated_bindings(b, issued, || {
-                            Ok::<_, std::convert::Infallible>(observed.as_ref())
-                        })
-                        .unwrap_or_else(|never| match never {}))
-            }
-            _ => false,
-        }
-    }
-}
-impl Eq for PublicationViewWitness {}
-
 impl PublicationViewWitness {
-    fn is_current(
-        &self,
-        session: &PersistentSession,
-        scope: ScopeId,
-    ) -> Result<bool, SessionError> {
+    fn is_current(&self, session: &PersistentSession, scope: ScopeId) -> bool {
         match self {
-            Self::Finite(digest) => Ok(session.compile_view_digest_in(scope) == Some(*digest)),
-            Self::World {
-                key,
-                binding_snapshot,
-                logical,
-            } => Ok(
-                session.retained_world_key_is_current(scope, key, binding_snapshot)?
+            Self::Finite(digest) => session.compile_view_digest_in(scope) == Some(*digest),
+            Self::World { key, logical } => {
+                session.compile_view_key_in(scope).as_ref() == Some(key)
                     && session.has_lib()
                     && session
                         .lib()
                         .tips
                         .get(&scope)
                         .and_then(|tip| tip.inspection_world.live())
-                        .is_some_and(|association| association.world.logical_id() == logical),
-            ),
+                        .is_some_and(|association| association.world.logical_id() == logical)
+            }
         }
     }
 
@@ -1310,7 +1269,7 @@ pub struct StagedDeclaration {
     base_generation: Generation,
     base_tip: Generation,
     turn: DeclTurn,
-    visible_values: Vec<(SessionVarId, String)>,
+    visible_values: Vec<persistent::DeclarationValue>,
     /// The exact bytes GHC validated. Installing this candidate ([`SessionLib::
     /// adopt_staged_batch_with_receipt_and_vals_in`]) writes precisely these
     /// bytes into the shared session root — never a re-render — so what lands
@@ -1326,6 +1285,20 @@ pub struct StagedDeclaration {
 enum DeclarationPersistence {
     Durable,
     Ephemeral,
+}
+
+impl DeclarationReceipt {
+    fn replaced_value_names(&self) -> Vec<String> {
+        let mut names = self
+            .items
+            .iter()
+            .flat_map(ExportItem::value_names)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        names
+    }
 }
 
 impl StagedDeclaration {
@@ -1347,12 +1320,7 @@ impl StagedDeclaration {
                 })
                 .map(|identity| identity.occurrence.clone())
                 .collect::<Vec<_>>(),
-            None => self
-                .items()
-                .iter()
-                .flat_map(ExportItem::value_names)
-                .map(str::to_owned)
-                .collect(),
+            None => return self.receipt.replaced_value_names(),
         };
         names.sort();
         names.dedup();
@@ -1379,17 +1347,6 @@ impl StagedDeclaration {
     pub fn items(&self) -> &[ExportItem] {
         &self.turn.items
     }
-    /// Attach the live-value environment a candidate was rendered against, so
-    /// [`SessionLib::adopt_staged_batch_with_receipt_and_vals_in`] can detect
-    /// a binding change since. A split cell preparation calls this itself,
-    /// off-checkout, after [`validate_declaration_candidate`] returns —
-    /// [`PersistentSession::stage_declarations_in`] does the equivalent for
-    /// the single-checkout path.
-    #[must_use]
-    pub fn with_visible_values(mut self, values: Vec<(SessionVarId, String)>) -> Self {
-        self.visible_values = values;
-        self
-    }
 }
 
 /// A pure render of the next declaration candidate for `scope`: the exact
@@ -1403,6 +1360,9 @@ impl StagedDeclaration {
 /// checkout that is released immediately after.
 #[derive(Clone, Debug)]
 pub struct DeclarationCandidateRender {
+    /// The same lexical input must still be visible at adoption, even when
+    /// validation took place between two separate checkouts.
+    visible_values: Vec<persistent::DeclarationValue>,
     projection_basis: Option<lexical_projection::CapturedDeclarationBasis>,
     exact_context:
         Option<std::sync::Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
@@ -2780,6 +2740,7 @@ impl SessionLib {
         let generation = log.push(turn.clone());
         let rendered = render::render_module_with_vals(&log, generation, &self.env, import_modules);
         DeclarationCandidateRender {
+            visible_values: Vec::new(),
             projection_basis: None,
             exact_context: self.current_exact_context_in(scope),
             session_id: self.id,
@@ -2823,10 +2784,10 @@ impl SessionLib {
         Ok(candidate)
     }
 
-    pub(crate) fn adopt_staged_batch_with_receipt_and_vals_in(
+    fn adopt_staged_batch_with_receipt_and_vals_in(
         &mut self,
         staged: StagedDeclaration,
-        visible_values: &[(SessionVarId, String)],
+        visible_values: &[persistent::DeclarationValue],
     ) -> Result<Generation, SessionError> {
         self.admit_staged_declaration_in(staged, visible_values, |_, generation| generation)
     }
@@ -2834,7 +2795,7 @@ impl SessionLib {
     fn admit_staged_declaration_in<T>(
         &mut self,
         staged: StagedDeclaration,
-        visible_values: &[(SessionVarId, String)],
+        visible_values: &[persistent::DeclarationValue],
         activate: impl FnOnce(&mut Self, Generation) -> T,
     ) -> Result<T, SessionError> {
         let mut timing = tidepool_toolchain::timing::InvocationTiming::start_scoped(
@@ -3647,7 +3608,7 @@ pub fn validate_declaration_candidate(
         base_generation: candidate.base_generation,
         base_tip: candidate.base_tip,
         turn,
-        visible_values: Vec::new(),
+        visible_values: candidate.visible_values,
         rendered: candidate.rendered,
         certified_authored,
     })

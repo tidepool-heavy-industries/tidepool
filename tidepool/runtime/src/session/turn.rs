@@ -7303,6 +7303,7 @@ prepare_cell_program_admitted(owner, admission, report)
         cancellation.cancel();
         let failure = tidepool_testing::with_settlement(|settlement| {
             resident.mount_checked_host_input(
+                crate::session::HostInputVisibility::Visible,
                 &carrier,
                 HostPayload::Text("never mounted"),
                 settlement,
