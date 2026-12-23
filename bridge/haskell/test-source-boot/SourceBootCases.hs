@@ -3965,10 +3965,10 @@ originalNativeCensusRoundTripChecks environment scope owner available = do
   nativeBytes <- BS.readFile descriptorPath
   nativeTerm <- decode nativeBytes
   case nativeTerm of
-    TList [TString "TPHOMEOWNERS",TInt 8,TBytes _,TList _] -> pure ()
-    _ -> fail "native census control lacks an actual HOME v8 certificate"
+    TList [TString "TPHOMEOWNERS",TInt 9,TBytes _,TList _] -> pure ()
+    _ -> fail "native census control lacks an actual HOME v9 certificate"
   unless (digest nativeBytes == descriptorSha && encode nativeTerm == nativeBytes) $
-    fail "actual HOME v8 bytes did not retain their canonical roundtrip and SHA"
+    fail "actual HOME v9 bytes did not retain their canonical roundtrip and SHA"
   indexed <- readOriginalNativeCensus descriptorPath descriptorSha
   let groups = nativeCensusExactGroups indexed
       ordinals = map originalOrdinal groups
@@ -4050,6 +4050,84 @@ originalNativeCensusRoundTripChecks environment scope owner available = do
   unless (scopeAvailableOriginalProducts restored == available && scopeProducts restored == scopeProducts scope) $
     fail "restored native certificate changed the retained census or selected roots"
 
+-- A durable package row names a defining interface. Its acquisition
+-- path belongs only to the receiving request's package witness.
+nativePackageCensusDecoding :: IO ()
+nativePackageCensusDecoding = do
+  let encode = toStrictByteString . encodeTerm
+      seal c = TString (T.replicate 64 c)
+      sha = seal "1"
+      unit = TString "base"
+      name = TString "Data.List"
+      row = TList [unit,name,sha]
+      other = TList [unit,TString "Data.Maybe",seal "2"]
+      symbol k n value = TList [k,n,TString "value",TString value,TNull]
+      slot identity = TList [identity,TList [TString "lifted",TInt 0],TNull,TBool False]
+      binder = symbol (TString "main") (TString "Decl.K") "k"
+      ident = symbol unit name "sort"
+      second = symbol unit (TString "Data.Maybe") "maybe"
+      package n s identity = TList [TString "package",unit,n,s,identity]
+      imports recorded = [package name recorded ident,package (TString "Data.Maybe") (seal "2") second]
+      certificate version changeHeader changeLeaf rows recorded =
+        let header = TList [TList [TString "main",TString "Decl.K",sha,sha,sha],TString "selected"
+              ,TList [],TList rows,TNull,TList [],TNull,TList [TList [TInt 0,TList (imports recorded)]]]
+            group = TList [TInt 0,TBytes (BS.replicate 32 7),TList [binder],TList (map slot [ident,second]),TNull]
+        in encode (TList [TString "TPHOMEOWNERS",TInt version,TBytes (changeHeader (encode header)),TList [TBytes (changeLeaf (encode group))]])
+      decode bytes = Native.decodeOriginalNativeCensusBody (digest bytes) (captureArtifactBytes bytes)
+      refused label bytes = (try (decode bytes) :: IO (Either IOException Native.OriginalNativeCensus)) >>= \case
+        Left _ -> pure ()
+        Right _ -> fail ("native package census accepted " ++ label)
+      valid = [row,other]
+      withPath = TList [unit,name,TString "/tmp/issue-1/List.hi",sha]
+      current rows = certificate 9 id id rows sha
+      -- Mutate a single token inside its owning frame. Rebuild every outer
+      -- length and file seal so malformed inner bytes reach their own decoder.
+      alter from to bytes = case BS.breakSubstring (BS.pack from) bytes of
+        (_,suffix) | BS.null suffix -> error "native census test token disappeared"
+        (prefix,suffix) -> prefix <> BS.pack to <> BS.drop (length from) suffix
+      badHeader change = certificate 9 change id valid sha
+      badLeaf change = certificate 9 id change valid sha
+  census <- decode (current valid)
+  unless ([Native.nativeGlobalImport global | group <- Native.nativeCensusGroupObservations census
+      ,global <- Native.nativeGroupGlobals group] ==
+      [Native.NativePackageImport "base" "Data.List" (replicate 64 '1') (SymbolIdentity "base" "Data.List" "value" "sort" Nothing)
+      ,Native.NativePackageImport "base" "Data.Maybe" (replicate 64 '2') (SymbolIdentity "base" "Data.Maybe" "value" "maybe" Nothing)])
+    (fail "durable package row lost its defining owner, seal or binder")
+  refused "v8" (certificate 8 id id [withPath,TList [unit,TString "Data.Maybe",TString "/tmp/issue-1/Maybe.hi",seal "2"]] sha)
+  refused "noncanonical envelope arity" (alter [0x84] [0x98,4] (current valid))
+  refused "noncanonical envelope version" (alter [9] [0x18,9] (current valid))
+  refused "noncanonical header arity" (badHeader (alter [0x88] [0x98,8]))
+  refused "noncanonical text length" (badHeader (alter [0x64,0x62] [0x78,4,0x62]))
+  refused "noncanonical leaf arity" (badLeaf (alter [0x85] [0x98,5]))
+  refused "noncanonical binder count" (badLeaf (alter [0x81] [0x98,1]))
+  refused "invalid binder UTF-8" (badLeaf (alter [0x61,0x6b] [0x61,0xff]))
+  refused "short body digest" (badLeaf (alter [0x58,32,7] [0x58,31]))
+  let edgeBytes = BS.unpack . encode . TList
+  refused "reordered edges" (badHeader (alter (edgeBytes (imports sha)) (edgeBytes (reverse (imports sha)))))
+  refused "noncanonical ordinal" (badLeaf (alter [0] [0x18,0]))
+  refused "noncanonical body digest length" (badLeaf (alter [0x58,32] [0x59,0,32]))
+  refused "noncanonical boolean" (badLeaf (alter [0xf4] [0xf8,20]))
+  refused "noncanonical null" (badLeaf (alter [0xf6] [0xf8,22]))
+  refused "ordinal differs from header" (badLeaf (alter [0] [1]))
+  refused "truncated envelope" (BS.init (current valid))
+  refused "truncated header" (badHeader BS.init)
+  refused "truncated leaf" (badLeaf BS.init)
+  refused "trailing envelope bytes" (BS.snoc (current valid) 0)
+  refused "trailing header bytes" (badHeader (`BS.snoc` 0))
+  refused "trailing leaf bytes" (badLeaf (`BS.snoc` 0))
+  refused "absent package" (current [other])
+  refused "duplicate package" (current (row:valid))
+  refused "unordered packages" (current (reverse valid))
+  refused "unused package" (current (valid ++ [TList [unit,TString "Data.Set",sha]]))
+  refused "absent package seal" (current [TList [unit,name],other])
+  refused "acquisition path" (current [withPath,other])
+  forM_ [("unit",TList [TString "bad",name,sha]),("module",TList [unit,TString "Bad",sha])
+      ,("empty unit",TList [TString "",name,sha]),("empty module",TList [unit,TString "",sha])
+      ,("wrong digest",TList [unit,name,seal "3"])] $ \(label,bad) ->
+    refused label (current [bad,other])
+  forM_ [TNull,seal "0",seal "A",TString "abcd"] $ \bad ->
+    refused "invalid matching digests" (certificate 9 id id [TList [unit,name,bad],other] bad)
+
 -- Decoder-only DATA exercises the complete pair, without issuing scope authority.
 nativeOriginalBindingCensusDecoding :: IO ()
 nativeOriginalBindingCensusDecoding = do
@@ -4066,7 +4144,7 @@ nativeOriginalBindingCensusDecoding = do
       certificate magic version fields groups = toStrictByteString $ encodeTerm $ TList
         [TString magic,TInt version,frame (header fields),TList (map frame groups)]
       decodeBytes' bytes = Native.decodeOriginalNativeCensusBody (digest bytes) (captureArtifactBytes bytes)
-      decode fields = decodeBytes' (certificate "TPHOMEOWNERS" 8 fields [group])
+      decode fields = decodeBytes' (certificate "TPHOMEOWNERS" 9 fields [group])
       observed census = [Native.nativeGlobalImport global
         | group <- Native.nativeCensusGroupObservations census, global <- Native.nativeGroupGlobals group]
       refused fields = do
@@ -4077,11 +4155,12 @@ nativeOriginalBindingCensusDecoding = do
   census <- decode owner
   when (Native.nativeCensusIsComplete census)
     (fail "selected groups gave complete native coverage")
-  forM_ [ certificate "NOT_HOME_OWNERS" 8 owner [group]
+  forM_ [ certificate "NOT_HOME_OWNERS" 9 owner [group]
+        , certificate "TPHOMEOWNERS" 8 owner [group]
         , certificate "TPHOMEOWNERS" 7 owner [group]
         , certificate "TPHOMEOWNERS" 6 owner [group]
-        , certificate "TPHOMEOWNERS" 8 owner []
-        , certificate "TPHOMEOWNERS" 8 owner [group,group]
+        , certificate "TPHOMEOWNERS" 9 owner []
+        , certificate "TPHOMEOWNERS" 9 owner [group,group]
         ] $ \bytes -> do
     result <- try (decodeBytes' bytes) :: IO (Either IOException Native.OriginalNativeCensus)
     case result of
@@ -5725,7 +5804,7 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
   certify "accepted" prepared
   nativeTerm <- readCodecTerm (candidateNativeCensusPath descriptor)
   (header,leaves) <- case nativeTerm of
-    TList [TString "TPHOMEOWNERS",TInt 8,TBytes bytes,fragments] ->
+    TList [TString "TPHOMEOWNERS",TInt 9,TBytes bytes,fragments] ->
       case deserialiseFromBytes decodeTerm (BSL.fromStrict bytes) of
         Right (remaining,TList fields@(_:TString "complete":_))
           | BSL.null remaining, length fields == 8 -> pure (fields,fragments)
@@ -5754,7 +5833,7 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
         alteredManifest label 16 (TList [TString "native-census",TString (T.pack path),TString (T.pack (digest bytes))])
       -- Change the issued coverage or the edge roster while preserving
       -- every fragment, including its ordered global slots and body digest.
-      changeHeader f = TList [TString "TPHOMEOWNERS",TInt 8,
+      changeHeader f = TList [TString "TPHOMEOWNERS",TInt 9,
         TBytes (toStrictByteString (encodeTerm (TList (f header)))),leaves]
       edit index f fields = putField index (f (fields !! index)) fields
       changeRows f (TList rows) = TList (map f rows)
@@ -5806,7 +5885,7 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
       | "native source global disagrees with its owner" `isInfixOf` reason -> pure ()
     other -> fail ("inconsistent child binder escaped its actual census ingress: " ++ show other)
   let packageSeals = edit 3 (changeRows (\case
-        TList [unit,name,path,seal] -> TList [unit,name,path,flipSeal seal]
+        TList [unit,name,seal] -> TList [unit,name,flipSeal seal]
         _ -> error "genuine package owner changed its shape"))
       packageEdges = editGlobalOwners (\case
         TList [TString "package",unit,name,seal,binder] ->
