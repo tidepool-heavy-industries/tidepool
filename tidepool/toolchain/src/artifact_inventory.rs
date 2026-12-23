@@ -14485,12 +14485,10 @@ mod tests {
             )
             .unwrap();
             let current = issued.source_selection();
-            let unselected = CompilerSourceSupport::close_complete_output(issued.compiler_inputs())
-                .unwrap()
-                .close_request(None, &ProtectedScaffoldRequirements::default())
-                .unwrap();
-            assert!(!unselected.native_offers().is_empty());
-            assert!(unselected
+            let completed =
+                CompilerSourceSupport::close_complete_output(issued.compiler_inputs()).unwrap();
+            assert!(!completed.native_offers().is_empty());
+            assert!(completed
                 .native_offers()
                 .iter()
                 .all(|offer| offer.is_full()));
@@ -14503,11 +14501,7 @@ mod tests {
             assert_eq!(expected.len(), 1);
             assert_eq!(expected[0].binding.artifact(), key.artifact);
             assert_eq!(expected[0].original_ordinal, key.original_ordinal);
-            let output = &issued;
-            let selected = CompilerSourceSupport::close_complete_output(output.compiler_inputs())
-                .unwrap()
-                .certify_original_closure(&closure)
-                .unwrap();
+            let selected = completed.certify_original_closure(&closure).unwrap();
             let context = ExactDeclarationContext::new(&[], &[], vec![])
                 .unwrap()
                 .extend_issued_compiler_support(&selected)
@@ -14563,6 +14557,46 @@ mod tests {
                     Some(NativeAdmissionRefusal::RootChoiceMissing { owner }) if owner == &native.descriptor.owner))
             );
 
+            // The completed product selects its own groups. Reopen the
+            // historical input's exact decision beside that Full availability
+            // to exercise an empty choice and a different, unavailable issuer.
+            let carriers = physical
+                .select_acquired_compiler_bindings(
+                    &physical.namespace(),
+                    std::iter::empty(),
+                    &operation.inventory,
+                )
+                .unwrap();
+            let historical = inventory
+                .admit_shared_with_demand(
+                    &carriers,
+                    vec![native.clone(), Arc::new(entry("InheritedRight", &[]))],
+                    if physical_choice {
+                        NativeArtifactDemand::AllGroups
+                    } else {
+                        NativeArtifactDemand::ScopeInterfaces
+                    },
+                )
+                .unwrap();
+            let previous = crate::declaration_context::issue_fixture_compiler_support(
+                projection,
+                historical.clone(),
+                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+            )
+            .unwrap();
+            let facts = completed.native_fact_owner();
+            let unselected = CompilerSourceSupport::authenticate_recorded_rows(
+                historical
+                    .retain_issued_offer_custody(completed.native_offers().iter().cloned())
+                    .unwrap(),
+                previous.recorded_rows(),
+                &facts.offers,
+                &facts.native_availability,
+                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+            )
+            .unwrap()
+            .close_request(None, &ProtectedScaffoldRequirements::default())
+            .unwrap();
             let context = ExactDeclarationContext::new(&[], &[], vec![])
                 .unwrap()
                 .extend_issued_compiler_support(&unselected)
@@ -14586,13 +14620,23 @@ mod tests {
             let chosen = choices.binding(key.original_ordinal);
             if physical_choice {
                 assert!(chosen.is_some());
-                assert!(matches!(
-                    receipt.native_group_candidates(key, product.owner()),
-                    Err(CertificationError::InputDecision {
-                        reason: InputDecisionRefusal::UnavailableChosenBinding,
-                        ..
-                    })
-                ));
+                assert_ne!(
+                    chosen,
+                    Some(expected[0]),
+                    "the historical group must have its own issuer"
+                );
+                let candidates = receipt.native_group_candidates(key, product.owner());
+                assert!(
+                    matches!(
+                        &candidates,
+                        Err(CertificationError::InputDecision {
+                            reason: InputDecisionRefusal::UnavailableChosenBinding,
+                            ..
+                        })
+                    ),
+                    "the old group's issuer is absent from current offers: {:?}",
+                    candidates.as_ref().map(|row| row.bindings())
+                );
             } else {
                 assert!(choices.recorded().is_empty());
             }
