@@ -19493,7 +19493,7 @@ pub(crate) mod tests {
         let rows = resolve(&cold, bytes, true).unwrap();
         let cache = ModuleProductBodyCache::default();
         cache.publish(&rows).unwrap();
-        let offer = cache.offer(&requirements, limits, 1).unwrap();
+        let offer = cache.offer(&requirements, limits, 3).unwrap();
         let held = resolve(&offer, bytes, false).unwrap();
         assert_eq!(held.reused_groups(), 2);
         let row = &held.products()[0];
@@ -19505,7 +19505,20 @@ pub(crate) mod tests {
         assert!(ParsedModuleInventory::World(held.clone())
             .into_products(held.operation())
             .is_err());
-        assert!(resolve(&offer, complete.product_bytes(), false).is_err());
+        // The same raw TPGRP bytes can satisfy a separately issued complete
+        // manifest. The earlier partial receipt cannot certify that issuance.
+        let reissued = resolve(&offer, complete.product_bytes(), false).unwrap();
+        let complete_row = &reissued.products()[0];
+        assert_eq!(complete_row.coverage(), ModuleProductCoverage::Complete);
+        assert_eq!(reissued.received_fragments(), 0);
+        assert_eq!(
+            *complete_row.framing_sha256(),
+            complete.owner().product_sha256
+        );
+        let mut stale = slice.owner().clone();
+        stale.product_sha256 = *complete_row.framing_sha256();
+        verify_home_witness(slice.certification_bytes(), slice.owner()).unwrap();
+        assert!(verify_home_witness(slice.certification_bytes(), &stale).is_err());
         let root = tempfile::tempdir().unwrap();
         let references = crate::recovery_artifacts::materialize_certified_products(
             root.path(),
@@ -35364,26 +35377,69 @@ pub(crate) mod tests {
         }])
     }
 
+    fn world_fixture_fragments(bytes: &[u8]) -> (Value, Vec<Vec<u8>>) {
+        let value: Value = ciborium::de::from_reader(bytes).unwrap();
+        let fields = value.as_array().unwrap();
+        let coverage = match fields[0].as_text().unwrap() {
+            "TPMOD" => "complete",
+            "TPSLICE" => "selected",
+            _ => panic!("expected fixture singleton"),
+        };
+        let rows = fields[2].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = rows[0].as_array().unwrap();
+        let iface = row[2].as_bytes().unwrap();
+        let mut bodies = vec![iface.clone()];
+        let groups = value_array(row[3].as_array().unwrap().iter().map(|group| {
+            let body = group.as_bytes().unwrap();
+            let packet: Value = ciborium::de::from_reader(body.as_slice()).unwrap();
+            let ordinal = packet.as_array().unwrap()[2].clone();
+            bodies.push(body.clone());
+            value_array([
+                ordinal,
+                Value::Integer((body.len() as u64).into()),
+                Value::Bytes(sha(body).to_vec()),
+            ])
+        }));
+        let descriptor = value_array([
+            row[0].clone(),
+            row[1].clone(),
+            value_text(coverage),
+            value_array([
+                Value::Integer((iface.len() as u64).into()),
+                Value::Bytes(sha(iface).to_vec()),
+            ]),
+            groups,
+        ]);
+        (descriptor, bodies)
+    }
+
     pub(crate) fn world_module_manifest(rows: &[(&str, &str, &[u8])]) -> Vec<u8> {
         receipt_bytes(&value_array([
-            value_text("TPMODMAN"),
+            value_text("TPFRAGMAN"),
             Value::Integer(1.into()),
             value_array(rows.iter().map(|(unit, module, bytes)| {
-                value_array([
-                    value_text(*unit),
-                    value_text(*module),
-                    Value::Integer((bytes.len() as u64).into()),
-                    Value::Bytes(sha(bytes).to_vec()),
-                ])
+                let (entry, _) = world_fixture_fragments(bytes);
+                let fields = entry.as_array().unwrap();
+                assert_eq!(fields[0].as_text(), Some(*unit));
+                assert_eq!(fields[1].as_text(), Some(*module));
+                entry
             })),
         ]))
     }
 
     pub(crate) fn world_module_pack(singletons: &[&[u8]]) -> Vec<u8> {
+        let mut seen = std::collections::BTreeSet::new();
         receipt_bytes(&value_array([
-            value_text("TPMODPACK"),
+            value_text("TPFRAGPACK"),
             Value::Integer(1.into()),
-            value_array(singletons.iter().map(|bytes| Value::Bytes(bytes.to_vec()))),
+            value_array(
+                singletons
+                    .iter()
+                    .flat_map(|bytes| world_fixture_fragments(bytes).1)
+                    .filter(|bytes| seen.insert(sha(bytes)))
+                    .map(Value::Bytes),
+            ),
         ]))
     }
 
@@ -37238,7 +37294,7 @@ pub(crate) mod tests {
         let requirements = crate::prepared_artifact::production_requirements().unwrap();
         let decode = |packages: &[u8], held: bool| {
             let operation = Arc::new(InventoryOperation::new(Default::default()));
-            let offer = cache.offer(&requirements, operation.limits(), 1).unwrap();
+            let offer = cache.offer(&requirements, operation.limits(), 3).unwrap();
             let pack = if held {
                 world_module_pack(&[])
             } else {
