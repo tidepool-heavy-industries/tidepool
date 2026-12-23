@@ -4216,6 +4216,89 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_fragment_receipts_survive_cold_context_recovery_in_either_order() {
+        use crate::artifact_inventory::ArtifactDescriptor;
+        use crate::declaration_context::{ExactDeclarationContext, RecoveredArtifactAcquisition};
+        use crate::exact_context::{hydrate_contexts, Materializer};
+        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let references = [vec![17], vec![17, 29]].map(|ordinals| {
+            let product = crate::certified_products::tests::fixture_slice_product(
+                "Overlapping",
+                &ordinals,
+                [7; 32],
+            );
+            materialize_certified_products(dir.path(), [7; 32], &[product])
+                .unwrap()
+                .remove(0)
+        });
+        let contexts = references.each_ref().map(|reference| {
+            ExactDeclarationContext::capture_recovery(
+                dir.path(),
+                std::slice::from_ref(reference),
+                &[],
+                &[],
+                vec![],
+            )
+            .unwrap()
+        });
+        let original_ids = references
+            .each_ref()
+            .map(|reference| ArtifactDescriptor::from_recovery_product(reference).id);
+        let snapshots = contexts.each_ref().map(ExactDeclarationContext::snapshot);
+        let introduced = snapshots[1]
+            .selection()
+            .artifact_ids_introduced(Some(snapshots[0].selection()))
+            .unwrap();
+        assert!(introduced.contains(&original_ids[1]));
+        assert!(!introduced.contains(&original_ids[0]));
+        let store = MemoryBlockstore::new();
+        let mut writer = Materializer::new(&store);
+        let first = writer.materialize_context(None, &snapshots[0]).unwrap();
+        let second = writer
+            .materialize_context(Some(&first), &snapshots[1])
+            .unwrap();
+        let roots = [first.root().clone(), second.root().clone()];
+        assert_ne!(roots[0], roots[1]);
+        for (cid, bytes) in writer.finish().unwrap().into_blocks() {
+            store.put_keyed(&cid, &bytes).unwrap();
+        }
+        let decoded = hydrate_contexts(&store, &roots).unwrap();
+        for order in [[0, 1], [1, 0]] {
+            let mut acquisition = RecoveredArtifactAcquisition::new(dir.path());
+            for index in order {
+                let snapshot = decoded[index].snapshot();
+                let graph = snapshot.graph_selection().unwrap();
+                let restored = acquisition
+                    .capture_bound(
+                        std::slice::from_ref(&references[index]),
+                        &[],
+                        &[],
+                        &[],
+                        &contexts[index].artifact_view().descriptors(),
+                        &graph.bindings,
+                        &snapshot.binding_dependencies().unwrap(),
+                    )
+                    .unwrap()
+                    .context_for_expected_snapshot(&roots[index], &decoded[index])
+                    .unwrap();
+                assert_eq!(restored.artifact_view().capture_graph_selection(), graph);
+                let products = restored.recovery_products();
+                assert_eq!(products.len(), 1);
+                assert_eq!(
+                    products[0].owner().product_sha256,
+                    references[index].product_sha256
+                );
+                assert_eq!(
+                    products[0].original_native().group(29).is_some(),
+                    index == 1
+                );
+            }
+        }
+    }
+
+    #[test]
     fn extending_selection_preserves_earlier_fragment_and_exact_receipts() {
         use crate::certified_products::tests::fixture_slice_product;
         let run = tempfile::tempdir().unwrap();
