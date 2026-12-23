@@ -6266,7 +6266,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                     _ -> False
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
                 [(hits,stageCount),(rows,stageCount),(projected,4),(roster,stageCount),(prior,1),(committed,stageCount)
-                ,(prepared,4),(selected,4),(available,1)
+                ,(prepared,4),(selected,4),(available,stageCount)
                 ,(encodings,4*stageCount),(captures,4*stageCount),(preparedHits,stageCount)
                 ,(direct,stageCount),(extended,stageCount),(digests,stageCount)
                 ,(resolutions,stageCount),(rebindings,2*stageCount)]
@@ -6312,9 +6312,10 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
               -- separately from retained projection and artifact coverage.
               let ((coverage,_,groups),_) = result
                   size name = sum <$> capturedDiagnosticCounterValues counts name
-                  checkWork = case coverage of
-                    CompleteWorldModule -> totals selected == Just [] && totals prepared == Just []
-                    SelectedWorldGroups -> size selected == Just (fromIntegral (length groups))
+                  -- Each trailing stage here is a declaration reaching laterOnly.
+                  trailingGroups = stageCount - executableOffset - 1
+                  checkWork = coverage == SelectedWorldGroups
+                      && size selected == Just (fromIntegral (length groups + trailingGroups))
                       && size prepared == Just (sum newGroups)
                       && size available > size selected
               unless (checkWork && stageCounter executableOffset hits == Just expectedHits
@@ -6395,7 +6396,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 (ordinal,binders,_) <- readGroup body
                 pure (coverage,ordinal,binders)
         _ <- issue False 0 label [entry,marker,another] 3 0
-        history <- traverse groups [0..2 :: Int]
+        history@(initial:_) <- traverse groups [0..2 :: Int]
         let demand = map (sort . concatMap (\(_,_,names) -> names)) history
             ordinals = [ordinal | (_,ordinal,_) <- concat history]
         unless (demand == [["supportEntry","supportLeaf"],[],["independent"]]
@@ -6407,10 +6408,10 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         observed <- readCertificateCodecFacts receipts (work </> label </> "stage-2" </> "certified-products.cbor")
         unless (or [symbolOccurrence binder == "supportEntry" && fromIntegral ordinal == previous
           | CodecSourceOwner "main" "Selection" _ ordinal binder <- codecCertificateOwners observed
-          , (_,previous,["supportEntry"]) <- head history]) $
+          , (_,previous,["supportEntry"]) <- initial]) $
             fail "second stage did not retain the preceding group coordinate"
   [] <- runHistoryChecking (const False) checkStaged []
-  [complete] <- runHistory [("oracle",[entry,sibling,later],0,[],0)]
+  [beforeLater] <- runHistory [("trailing",[entry,sibling,later],0,[4],0)]
   [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3],0)]
   -- The import stage checks Selection. Its consumer uses the prior source
   -- capture. A later direct demand must promote and retain that checked body.
@@ -6420,21 +6421,21 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
     ,("direct-demand",[("let late = Selection.laterOnly True False",PlannedBind 41)],0,[1],0)
     ,("repeat-demand",[("let again = Selection.laterOnly False True",PlannedBind 41)],1,[0],1)]
   unless (demanded == again) (fail "promoted HOME support changed between direct demands")
-  [afterDeclaration] <- runHistory [("declared-items",[earlier,entry,sibling],0,[],0)]
-  unless (afterDeclaration == complete)
-    (fail "an earlier declaration was treated as an import prologue")
-  [first,replayed,repeated,joint,otherOnly,expanded,rechecked,afterComplete] <- runHistoryChecking (const False) checkDiagnostics
+  [afterDeclaration] <- runHistory [("declared-items",[earlier,entry,sibling],0,[3],0)]
+  unless (afterDeclaration == separate && beforeLater == separate)
+    (fail "declaration stages changed an unrelated executable demand")
+  [first,replayed,repeated,joint,otherOnly,expanded,rechecked,afterExpansion] <- runHistoryChecking (const False) checkDiagnostics
     [("first",[entry],0,[2],0),("direct-replay",[entry],1,[0],2),("repeat",[repeatEntry],1,[0],1)
     ,("grow",[both],0,[1],0),("later",[sibling],1,[0],0)
-    ,("complete",[entry,sibling,later],0,[],0),("repeat-complete",[entry,sibling,later],1,[],0)
-    ,("after-complete",[entry],1,[0],1)]
+    ,("expanded",[entry,sibling,later],1,[1],0),("repeat-expanded",[entry,sibling,later],1,[0],0)
+    ,("after-expansion",[entry],1,[0],1)]
   [reverseFirst,reverseJoint,reverseOther] <- runHistoryWith (== 1)
     [("reverse",[sibling],0,[1],0),("reverse-grow",[both],0,[2],0),("reverse-later",[entry],1,[0],0)]
   coldProducts <- readUnofferedWorldProducts (work </> "first" </> "stage-0")
   warmProducts <- readUnofferedWorldProducts (work </> "direct-replay" </> "stage-0")
-  -- Full declaration coverage and earlier partial selections have separate
-  -- owners. A subsequent narrow request can still reuse the exact units.
-  afterProducts <- readUnofferedWorldProducts (work </> "after-complete" </> "stage-0")
+  -- Extending a later declaration must leave the early executable support
+  -- unchanged and reusable by a subsequent narrow request.
+  afterProducts <- readUnofferedWorldProducts (work </> "after-expansion" </> "stage-0")
   unless (coldProducts == afterProducts) (fail "narrowing HOME demand changed an earlier cell's rows")
   let dependencies label = BS.readFile (work </> label </> "stage-0" </> "dependencies.cbor")
   coldDependencies <- dependencies "first"
@@ -6443,14 +6444,13 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
     fail "extended World driver changed the dependency base, insertion order or target evidence"
   unless (coldProducts == warmProducts && first == replayed) $
     fail "the direct driver changed a module payload relative to cold Make"
-  unless (complete == expanded && complete == rechecked && first == repeated && first == afterComplete && first == reverseOther
+  unless (beforeLater == expanded && beforeLater == rechecked && first == repeated && first == afterExpansion && first == reverseOther
       && otherOnly == reverseFirst && joint == reverseJoint && joint == separate && joint == afterImport && first == afterPrologue)
     (fail "HOME selection changed with demand order or worker history")
-  let (whole,_,_) = complete
-      (_,_,reached) = first
+  let (_,_,reached) = first
       (_,_,paired) = joint
       (_,_,other) = otherOnly
-  unless (whole == CompleteWorldModule && any (\(_,names,_) -> "laterOnly" `elem` names) allRows
+  unless (any (\(_,names,_) -> "laterOnly" `elem` names) allRows
       && all (\(coverage,iface,_) -> coverage == SelectedWorldGroups && iface == wholeIface)
         [first,joint,otherOnly,separate])
     (fail "single-stage and multi-stage World products lost their coverage or defining interface")
@@ -6471,6 +6471,14 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   check ["supportEntry","supportLeaf","independent"] paired
   let (_,_,promoted) = demanded
   check ["laterOnly"] promoted
+  forM_ ["trailing","expanded","repeat-expanded"] $ \label -> do
+    -- Stage directories use the input statement offset. The two leading
+    -- bindings share one executable stage before this declaration.
+    issued <- readUnofferedWorldProducts (work </> label </> "stage-2")
+    case [(coverage,iface,rows) | (coverage,_,TList [TString "main",TString "Selection",TBytes iface,TList rows]) <- issued] of
+      [(SelectedWorldGroups,iface,rows)] | iface == wholeIface ->
+        traverse readGroup rows >>= check ["laterOnly"]
+      _ -> fail ("trailing declaration lost its distinct HOME group for " ++ label)
   privateWorldDrivers facts directory packet [body | (_,_,body) <- reached]
   where
     readGroup (TBytes bytes) = case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
