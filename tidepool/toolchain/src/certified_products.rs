@@ -29295,7 +29295,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn current_dependency_without_root_choice_refuses_two_issued_scopes() {
+    fn current_dependency_requires_one_issuer_under_the_selected_interface() {
+        for history in [HelperInterfaces::Independent, HelperInterfaces::Shared] {
+            check_current_dependency(history, [0, 1]);
+            check_current_dependency(history, [1, 0]);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum HelperInterfaces {
+        Independent,
+        Shared,
+    }
+
+    fn check_current_dependency(history: HelperInterfaces, [earlier, current]: [usize; 2]) {
         let offer_operation = std::sync::Arc::new(
             tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
         );
@@ -29306,7 +29319,10 @@ pub(crate) mod tests {
             ArtifactInventoryFailure, ArtifactPayload, CanonicalProducerIdentity,
             CompilerInputProjection, NativeArtifactDemand, NativeOriginalRequirement,
         };
-        use crate::declaration_context::{ExactCompileContext, ExactDeclarationContext};
+        use crate::declaration_context::{
+            certified_product_artifact_view_with_validation, ExactCompileContext,
+            ExactDeclarationContext,
+        };
         let bytes = b"ambiguous-current-dependency";
         let producer = CanonicalProducerIdentity::from_producer_bytes(bytes);
         let helper_raw = fixture_finalized_product(
@@ -29358,17 +29374,51 @@ pub(crate) mod tests {
                     .unwrap(),
             )
         });
-        let sources = originals.each_ref().map(|original| {
-            let inventory = ArtifactInventory::default();
-            inventory
+        let inventory = ArtifactInventory::default();
+        let parent = match history {
+            HelperInterfaces::Independent => inventory.empty_view(),
+            HelperInterfaces::Shared => inventory
                 .admit_shared(
                     &inventory.empty_view(),
-                    vec![helper.clone(), original.clone()],
+                    vec![Arc::new(ArtifactEntry::canonical(
+                        products[0].product.module_interface().clone(),
+                    ))],
                 )
+                .unwrap(),
+        };
+        let sources = originals.each_ref().map(|original| {
+            inventory
+                .admit_shared(&parent, vec![helper.clone(), original.clone()])
                 .unwrap()
                 .select_roots(vec![original.descriptor.id])
                 .unwrap()
         });
+        let canonical =
+            ArtifactEntry::canonical_artifact_id(products[0].product.module_interface());
+        let interface_bindings = sources.each_ref().map(|source| {
+            source
+                .capture_graph_selection()
+                .namespace
+                .into_iter()
+                .find(|binding| binding.artifact == canonical)
+                .unwrap()
+        });
+        assert_eq!(
+            interface_bindings[0] == interface_bindings[1],
+            matches!(history, HelperInterfaces::Shared)
+        );
+        // Read the helper destinations from the independently issued parent
+        // graphs, without using the consumer's carrier filter as the oracle.
+        let destinations = sources.each_ref().map(|source| {
+            let graph = source.capture_graph_selection();
+            let mut helper_groups = graph.native_groups.iter().filter(|group| {
+                group.binding.artifact() == helper.descriptor.id && group.original_ordinal == 7
+            });
+            let binding = *helper_groups.next().unwrap();
+            assert!(helper_groups.next().is_none());
+            binding
+        });
+        assert_ne!(destinations[0], destinations[1]);
         let interfaces = CompilerInputProjection::from_issued_entries(&[
             helper.clone(),
             originals[0].clone(),
@@ -29386,8 +29436,8 @@ pub(crate) mod tests {
                         .unwrap()
                         .unwrap()
                 });
-        let joined = sources[0]
-            .merge_fixture_selected(&sources[1], &interfaces)
+        let joined = sources[earlier]
+            .merge_fixture_selected(&sources[current], &interfaces)
             .unwrap();
         let mut issued_selection = CertifiedSourceSelection::from_compiler_projection(
             &projection,
@@ -29425,6 +29475,12 @@ pub(crate) mod tests {
         let request = ExactCompileContext::new(context)
             .prepare_compilation(scratch.path(), bytes)
             .unwrap();
+        assert!(request
+            .compiler_inputs()
+            .artifacts()
+            .capture_graph_selection()
+            .namespace
+            .contains(&interface_bindings[current]));
         // The real request carries two distinct, permitted exact issuances of
         // the same payload/ordinal, and no selected execution root for either.
         let availability = request
@@ -29499,7 +29555,7 @@ pub(crate) mod tests {
                 b"new parent".to_vec(),
             ),
             producer.sha256(),
-            Some(requirements),
+            Some(requirements.clone()),
         );
         let product = recovered_witness_fixtures(&[product]).remove(0).product;
         let entry = Arc::new(ArtifactEntry::original(producer.sha256(), product).unwrap());
@@ -29507,50 +29563,92 @@ pub(crate) mod tests {
             unreachable!()
         };
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let mut selection = CertifiedSourceSelection::from_compiler_inputs(
+        let finite = CertifiedSourceSelection::from_product_compiler_inputs(
+            &crate::declaration_context::ProductCompilerInputs::from_launch(&request),
+            &validation.inventory,
+        )
+        .unwrap();
+        let replay = CertifiedSourceSelection::from_compiler_inputs(
             request.compiler_inputs(),
             &validation.inventory,
         )
         .unwrap();
-        selection
-            .admit_fixture_product(
-                &product,
-                ProductOrigin::Cached,
-                product.module_interface(),
-                &validation.inventory,
+        for mut selection in [finite, replay] {
+            selection
+                .admit_fixture_product(
+                    &product,
+                    ProductOrigin::Cached,
+                    product.module_interface(),
+                    &validation.inventory,
+                )
+                .unwrap();
+            selection
+                .bind_produced_originals(
+                    &IssuedGroupCandidates::bind(Arc::from([]), &[product.clone()]).unwrap(),
+                )
+                .unwrap();
+            let output = certified_product_artifact_view_with_validation(
+                producer.sha256(),
+                &[product.clone()],
+                &[],
+                &[],
+                Some(request.compiler_inputs().artifacts()),
+                NativeArtifactDemand::ScopeInterfaces,
+                &mut validation,
             )
             .unwrap();
-        selection
-            .bind_produced_originals(
-                &IssuedGroupCandidates::bind(Arc::from([]), &[product.clone()]).unwrap(),
-            )
-            .unwrap();
-        let output = crate::declaration_context::certified_product_artifact_view_with_validation(
-            producer.sha256(),
-            &[product.clone()],
-            &[],
-            &[],
-            Some(request.compiler_inputs().artifacts()),
-            NativeArtifactDemand::ScopeInterfaces,
-            &mut validation,
-        )
-        .unwrap();
-        let inventory = output.inventory();
-        let before = output.capture_graph_selection();
-        let bound_error = inventory
-            .bind_segment(
+            let inventory = output.inventory();
+            let before = output.capture_graph_selection();
+            let bound = inventory.bind_segment(
                 &output,
                 vec![entry.clone()],
                 &selection,
                 &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-            )
-            .err()
-            .expect("product completion must consume the same unresolved input choice");
-        assert!(
-            matches!(&bound_error, crate::CompileError::ArtifactInventory(error) if error.failure == ArtifactInventoryFailure::BindingAmbiguity { artifact: helper.descriptor.id }),
-            "unexpected refusal: {bound_error:?}",
-        );
-        assert_eq!(output.capture_graph_selection(), before);
+            );
+            match history {
+                HelperInterfaces::Independent => {
+                    let segment = bound.unwrap();
+                    let receipt = segment
+                        .source_selection()
+                        .produced_source_receipt(
+                            &entry.descriptor.owner,
+                            segment.captured_stage().issued_artifacts(),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let parent = receipt
+                        .choose_own_group(
+                            crate::artifact_inventory::NativeGroupKey {
+                                artifact: entry.descriptor.id,
+                                original_ordinal: 5,
+                            },
+                            &validation.inventory,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let [SelectedNativeImport::Source { binding, .. }] =
+                        parent.issued_group().unwrap().imports()
+                    else {
+                        panic!("the output must import exactly one helper");
+                    };
+                    assert_eq!(*binding, destinations[current]);
+                }
+                HelperInterfaces::Shared => {
+                    let error = bound
+                        .err()
+                        .expect("both helper issuers match the same interface");
+                    assert!(
+                        matches!(
+                            &error,
+                            crate::CompileError::ArtifactInventory(error)
+                                if error.failure == ArtifactInventoryFailure::BindingAmbiguity { artifact: helper.descriptor.id }
+                        ),
+                        "unexpected refusal: {error:?}"
+                    );
+                }
+            }
+            assert_eq!(output.capture_graph_selection(), before);
+        }
     }
 
     #[test]

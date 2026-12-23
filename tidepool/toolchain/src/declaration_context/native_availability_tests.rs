@@ -5255,6 +5255,14 @@ fn one_package_annotation_covers_only_the_reached_issuers_of_a_private_group() {
         binding
     });
     assert_eq!(BTreeSet::from(grants).len(), 3);
+    assert_eq!(
+        launched_private_target(&request, &child, 7),
+        Some(grants[0])
+    );
+    let [dependency] = request.selected_native.reached_dependencies(key) else {
+        panic!("only the reached parent imports this helper");
+    };
+    assert_eq!(dependency.binding(), grants[1]);
     let held = request
         .compiler_inputs()
         .native_availability(key.artifact)
