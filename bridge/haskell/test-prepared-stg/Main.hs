@@ -664,8 +664,8 @@ verifyProjectionInterning dir = do
   verifyGeneratedComponents context strictPlainResult
   putStrLn "projection interning: deterministic bytes and 16 constructor-conflict paths passed"
 
--- Reuse the library fixture, including a complete lowering where available.
--- A projected view cannot substitute for the eager oracle.
+-- Use the same finalized Core for a separate whole-module CorePrep pass.
+-- A complete HOME roster already uses the partition under test.
 data FixturePreparation = FixturePreparation
   Prepared.HomePlan (Prepared.HomeUnit -> IO PreparedModule) PreparedModule
 
@@ -676,11 +676,7 @@ prepareFixture result sites owner = do
       original = finalizedFixtureOwner owner result
       plan = Prepared.homePlan original
       lower unit = Prepared.acquireHomeUnit sites env location Map.empty unit >>= Prepared.runPreparedModuleTask
-  eager <- case [m | m <- pprModules result, pmModule m == Prepared.homePlanOwner plan
-                    , pmCoverage m == CompleteSourceModule, Prepared.pmHasOriginalRoster m] of
-    [m] -> pure m
-    [] -> Prepared.prepareModuleWithSiteEnvironment sites env location Map.empty original
-    _ -> fail ("multiple complete preparations of " ++ owner)
+  eager <- Prepared.prepareModuleWithSiteEnvironment sites env location Map.empty original
   pure (FixturePreparation plan lower eager)
 
 verifyGeneratedComponents :: Projection.ProjectionContext -> PreparedPipelineResult -> IO ()
@@ -1213,9 +1209,8 @@ verifyRepeatedConstructorEvidence result = do
             ownsSelected (binding, _) = any
               ((`elementOfUniqSet` Projection.reachedUniques reach) . varUnique)
               (Projection.topBinders binding)
-        in (replaceNominal "NoUnpack" replacement target)
-          { preparedBindings = filter ownsSelected (pmBindings target)
-          , preparedPreparedSites = rooted
+        in (filterPreparedBindings ownsSelected (replaceNominal "NoUnpack" replacement target))
+          { preparedPreparedSites = rooted
           , preparedSiteRejections = []
           }
       graphRoots = [varUnique (psOwner site) | site <- pmPreparedSites target
