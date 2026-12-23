@@ -3720,10 +3720,20 @@ originalNativeAvailabilityChecks environment scope emitted = do
   unless (normalizedGroups full == normalizedGroups (originalGroups snapshot)
       && length full > 1) $
     fail "full native availability differs from the actual emitted original groups"
-  selected <- case filter (\group -> not (null (originalGlobals group))
-      && not (null (originalBinders group))) full of
-    group : _ -> pure group
-    [] -> fail "native selection fixture needs a genuine native reference"
+  -- A bounded availability grant includes dependencies of its issued
+  -- groups. Pick a genuine two-node closure from the Rust-issued census.
+  let dependencies = Map.fromList
+        [(Native.nativeGroupOrdinal group, Set.fromList
+          [ordinal | global <- Native.nativeGroupGlobals group
+            , Native.NativeSourceImport unit name _ ordinal _ <- [Native.nativeGlobalImport global]
+            , (unit,name) == owner])
+          | (carrier,groups) <- fullObservations, productOwner carrier == owner, group <- groups]
+      localTargets group = Set.toList <$> Map.lookup (originalOrdinal group) dependencies
+  (selected,leaf) <- case [(source,target) | source <- full, target <- full
+        , localTargets source == Just [originalOrdinal target], localTargets target == Just []] of
+    pair:_ -> pure pair
+    [] -> fail "native selection fixture needs a genuine Source edge to a leaf"
+  let closure = sortOn originalOrdinal [selected,leaf]
   selectedScope <- replaceOwner (snapshot {originalGroups=[selected]}) >>= either fail pure
   zeroScope <- replaceOwner (snapshot {originalGroups=[]}) >>= either fail pure
   let row groups = [(fst owner,snd owner,groups)]
@@ -3774,7 +3784,8 @@ originalNativeAvailabilityChecks environment scope emitted = do
   let issued groups = TList [text "issued-groups",TList
         (map (TInteger . fromIntegral . originalOrdinal) groups)]
       absentOrdinal = 1 + maximum (map originalOrdinal full)
-  forM_ [([],[]),([],[selected]),([selected],[selected])] $ \(selection,availability) -> do
+  requireInvalid (replaceAvailability (snapshot {originalGroups=[]}) (Just (issued [selected])))
+  forM_ [([],[]),([],[leaf]),([],closure),([selected],closure)] $ \(selection,availability) -> do
     let boundedAvailable = [if productOwner value == owner
           then value {originalGroups=availability} else value | value <- available]
         fullSelection = if null selection then zeroScope else selectedScope
@@ -3807,11 +3818,11 @@ originalNativeAvailabilityChecks environment scope emitted = do
           && unrecoveredExactProducts reconciled == boundedAvailable
           && [originalGroups value | value <- scopeProducts retained, productOwner value == owner] == [selection]) $
         fail "issued native availability widened or changed executable selection during continuation"
-  outside <- case filter ((/= originalOrdinal selected) . originalOrdinal) full of
+  outside <- case filter ((`notElem` map originalOrdinal closure) . originalOrdinal) full of
     group:_ -> pure group
     [] -> fail "bounded native control has no unrelated genuine ordinal"
-  requireInvalid (replaceAvailability (snapshot {originalGroups=[outside]}) (Just (issued [selected])))
-  requireInvalid (replaceAvailability (snapshot {originalGroups=[]}) (Just (issued [selected,selected])))
+  requireInvalid (replaceAvailability (snapshot {originalGroups=[outside]}) (Just (issued closure)))
+  requireInvalid (replaceAvailability (snapshot {originalGroups=[]}) (Just (issued [leaf,leaf])))
   requireInvalid (replaceAvailability (snapshot {originalGroups=[]})
     (Just (TList [text "issued-groups",TList [TInteger (fromIntegral absentOrdinal)]])))
   forM_ [TList [text "unknown"],TList [text "full-carrier",TList []]
