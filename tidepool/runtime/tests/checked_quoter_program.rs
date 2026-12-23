@@ -203,12 +203,7 @@ fn fresh_checked_program_retains_reexported_quoter_across_slots_cold_and_warm(
             .collect::<BTreeSet<_>>();
         let companions = references
             .iter()
-            .map(|reference| {
-                reference
-                    .module_interface
-                    .clone()
-                    .expect("retained original owns its canonical companion")
-            })
+            .map(|reference| reference.module_interface.clone())
             .collect::<Vec<_>>();
         let actual_owners = companions
             .iter()
@@ -388,7 +383,7 @@ fn assert_original_durability(
     };
     let matching = references
         .iter()
-        .filter(|reference| is_owner(&reference.unit, &reference.module))
+        .filter(|reference| is_owner(&reference.interface().unit, &reference.interface().module))
         .collect::<Vec<_>>();
     assert_eq!(matching.len(), 1);
     let reference = matching[0];
@@ -466,7 +461,7 @@ fn assert_original_durability(
         .unwrap();
     let matching = recovered_references
         .iter()
-        .filter(|reference| is_owner(&reference.unit, &reference.module))
+        .filter(|reference| is_owner(&reference.interface().unit, &reference.interface().module))
         .collect::<Vec<_>>();
     assert_eq!(matching.len(), 1);
     let recovered_reference = matching[0];

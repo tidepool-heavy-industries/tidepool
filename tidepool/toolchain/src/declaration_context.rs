@@ -6928,7 +6928,7 @@ impl RecoveredArtifactAcquisition {
             .chain(
                 products
                     .iter()
-                    .filter_map(|product| product.module_interface.clone())
+                    .map(|product| product.module_interface.clone())
                     .map(RecoveryPayloadReference::Canonical),
             )
             .chain(joins.iter().cloned().map(RecoveryPayloadReference::Join))
@@ -7031,9 +7031,7 @@ impl RecoveredArtifactAcquisition {
             let RecoveryPayloadReference::Original(original) = reference else {
                 continue;
             };
-            let Some(interface) = &original.module_interface else {
-                continue;
-            };
+            let interface = &original.module_interface;
             let companion = RecoveryPayloadReference::Canonical(interface.clone());
             if indexed
                 .get(&companion.id())
@@ -7706,11 +7704,10 @@ impl RecoveredArtifactInventory {
         let mut selected_modules = BTreeSet::new();
         // Native references carry canonical evidence themselves. Explicit rows
         // add standalone type owners; both inputs cross the same admission.
-        for reference in module_interfaces.iter().chain(
-            products
-                .iter()
-                .filter_map(|product| product.module_interface.as_ref()),
-        ) {
+        for reference in module_interfaces
+            .iter()
+            .chain(products.iter().map(|product| &product.module_interface))
+        {
             if !selected_modules.insert(reference) {
                 continue;
             }
@@ -7731,11 +7728,9 @@ impl RecoveredArtifactInventory {
         }
         let mut verified = Vec::new();
         for reference in products {
-            let captured = reference.module_interface.as_ref().and_then(|required| {
-                verified_modules
-                    .iter()
-                    .find(|(supplied, _)| *supplied == required)
-            });
+            let captured = verified_modules
+                .iter()
+                .find(|(supplied, _)| *supplied == &reference.module_interface);
             let result = match captured {
                 Some((_, interface)) => {
                     recovery_artifacts::verify_materialized_ref_with_module_interface(
@@ -17799,7 +17794,7 @@ impl ExactDeclarationContext {
         };
         let emitted = products
             .iter()
-            .filter_map(|product| product.module_interface.as_ref())
+            .map(|product| &product.module_interface)
             .map(|reference| {
                 (
                     crate::artifact_inventory::ArtifactDescriptor::from_recovery_module_interface(
@@ -19141,20 +19136,20 @@ impl ExactDeclarationContext {
         let mut artifacts = Vec::new();
         for reference in &references {
             crate::host_work::checkpoint()?;
-            let owner = identity(&reference.unit, &reference.module);
+            let owner = identity(&reference.interface().unit, &reference.interface().module);
             artifacts.push(DeclarationArtifact {
                 interface: ExactIfaceArtifact {
-                    unit: reference.unit.clone(),
-                    module: reference.module.clone(),
-                    path: root.join(&reference.interface_path),
-                    sha256: hex(&reference.skinny_iface_sha256),
+                    unit: reference.interface().unit.clone(),
+                    module: reference.interface().module.clone(),
+                    path: root.join(&reference.interface().interface_path),
+                    sha256: hex(&reference.interface().skinny_iface_sha256),
                     requirements: requirements[&owner]
                         .iter()
                         .map(|owner| (owner.unit.clone(), owner.module.clone()))
                         .collect(),
                 },
                 product: Some(ModuleSnapshot {
-                    module: reference.module.clone(),
+                    module: reference.interface().module.clone(),
                     path: root.join(&reference.product_path),
                     sha256: hex(&reference.product_sha256),
                 }),
@@ -19430,7 +19425,12 @@ impl ExactDeclarationContext {
         )?;
         let references = references
             .iter()
-            .map(|reference| (identity(&reference.unit, &reference.module), reference))
+            .map(|reference| {
+                (
+                    identity(&reference.interface().unit, &reference.interface().module),
+                    reference,
+                )
+            })
             .collect::<BTreeMap<_, _>>();
         for artifact in materialized.artifacts {
             crate::host_work::checkpoint()?;
@@ -21678,7 +21678,7 @@ mod tests {
             .collect::<Vec<_>>();
         let interfaces = references
             .iter()
-            .map(|reference| reference.module_interface.clone().unwrap())
+            .map(|reference| reference.module_interface.clone())
             .collect::<Vec<_>>();
         let combined = RecoveredArtifactInventory::capture_bound(
             directory.path(),
@@ -21880,7 +21880,7 @@ mod tests {
                 let mut indices = (0..2).filter(|index| mask & (1 << index) != 0).collect::<Vec<_>>();
                 if reversed { indices.reverse(); }
                 let products = indices.iter().map(|index| references[*index].clone()).collect::<Vec<_>>();
-                let interfaces = products.iter().map(|reference| reference.module_interface.clone().unwrap())
+                let interfaces = products.iter().map(|reference| reference.module_interface.clone())
                     .collect::<Vec<_>>();
                 let descriptors = indices.iter().flat_map(|index| views[*index].descriptors())
                     .map(|descriptor| (descriptor.id, descriptor)).collect::<BTreeMap<_, _>>()
@@ -22343,7 +22343,7 @@ mod tests {
         .unwrap();
         let interfaces = products
             .iter()
-            .map(|product| product.module_interface.clone().unwrap())
+            .map(|product| product.module_interface.clone())
             .collect::<Vec<_>>();
         let descriptors = later.descriptors();
         let encoded = serde_json::to_vec(&(selection, edges)).unwrap();
@@ -22379,7 +22379,7 @@ mod tests {
             .admit_shared(&canonical_issuer.empty_view(), vec![canonical])
             .unwrap();
         let canonical_selection = canonical_view.capture_graph_selection();
-        let canonical_reference = products[0].module_interface.as_ref().unwrap();
+        let canonical_reference = &products[0].module_interface;
         let mut acquisition = RecoveredArtifactAcquisition::new(directory.path());
         acquisition
             .capture_bound(
@@ -24366,10 +24366,13 @@ mod tests {
         let RecoveryPayloadReference::Original(product) = &new_payloads[0] else {
             panic!("original payload")
         };
-        assert_eq!(product.module, fixture.helper.descriptor.owner.module);
+        assert_eq!(
+            product.interface().module,
+            fixture.helper.descriptor.owner.module
+        );
         assert_eq!(
             new_payloads[1],
-            RecoveryPayloadReference::Canonical(product.module_interface.clone().unwrap())
+            RecoveryPayloadReference::Canonical(product.module_interface.clone())
         );
         assert_eq!(
             std::fs::read(&retained_path).unwrap(),
@@ -26982,7 +26985,7 @@ mod tests {
             std::slice::from_ref(&product),
         )
         .unwrap();
-        let embedded = references[0].module_interface.as_ref().unwrap();
+        let embedded = &references[0].module_interface;
         let captured =
             ExactDeclarationContext::capture_recovery(root.path(), &references, &[], &[], vec![])
                 .unwrap();
@@ -27015,18 +27018,11 @@ mod tests {
                 if unit == "external" && module == "External"
         ));
 
-        let mut missing = references.clone();
-        missing[0].module_interface = None;
-        assert!(
-            ExactDeclarationContext::capture_recovery(root.path(), &missing, &[], &[], vec![])
-                .is_err()
-        );
+        let mut missing = serde_json::to_value(&references[0]).unwrap();
+        missing.as_object_mut().unwrap().remove("module_interface");
+        assert!(serde_json::from_value::<RecoveryArtifactRef>(missing).is_err());
         let mut changed = references.clone();
-        changed[0]
-            .module_interface
-            .as_mut()
-            .unwrap()
-            .certificate_sha256 = [99; 32];
+        changed[0].module_interface.certificate_sha256 = [99; 32];
         assert!(
             ExactDeclarationContext::capture_recovery(root.path(), &changed, &[], &[], vec![])
                 .is_err()

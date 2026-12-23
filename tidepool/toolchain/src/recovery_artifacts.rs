@@ -21,24 +21,25 @@ pub(crate) enum MaterializationMode {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoveryArtifactRef {
-    pub toolchain_identity_sha256: [u8; 32],
-    pub unit: String,
-    pub module: String,
+    pub module_interface: RecoveryModuleInterfaceRef,
     pub module_version: [u8; 32],
-    pub skinny_iface_sha256: [u8; 32],
     pub product_sha256: [u8; 32],
-    pub interface_path: PathBuf,
-    pub package_imports_path: PathBuf,
-    pub package_imports_sha256: [u8; 32],
+    pub product_path: PathBuf,
+    pub product_bytes: u64,
     pub certification_path: PathBuf,
     pub certification_sha256: [u8; 32],
-    pub product_path: PathBuf,
+    pub certification_bytes: u64,
     pub package_interfaces: Vec<crate::certified_products::RecoveryPackageInterfaceRef>,
-    pub module_interface: Option<RecoveryModuleInterfaceRef>,
-    /// Legacy originals retain native/interface authority without GHC execution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_source: Option<RecoveryExecutionSourceRef>,
+}
+
+impl RecoveryArtifactRef {
+    pub fn interface(&self) -> &RecoveryJoinRef {
+        &self.module_interface.interface
+    }
 }
 
 /// Captured canonical interface and separately sealed compiler Core companion.
@@ -63,6 +64,7 @@ pub struct RecoveryCoreRef {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryExecutionSourceRef {
+    pub bytes: u64,
     pub path: PathBuf,
     pub sha256: [u8; 32],
 }
@@ -71,6 +73,8 @@ pub struct RecoveryExecutionSourceRef {
 /// modules remain independent `RecoveryArtifactRef` product pairs.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct RecoveryJoinRef {
+    pub interface_bytes: u64,
+    pub package_imports_bytes: u64,
     pub toolchain_identity_sha256: [u8; 32],
     pub unit: String,
     pub module: String,
@@ -820,8 +824,6 @@ pub struct VerifiedRecoveryArtifact {
     interface_path: PathBuf,
     package_imports_path: PathBuf,
     product_path: PathBuf,
-    interface_bytes: Vec<u8>,
-    package_imports_bytes: Vec<u8>,
     certification_path: PathBuf,
     certification: crate::certified_products::VerifiedHomeCertification,
     product_bytes: Vec<u8>,
@@ -858,11 +860,11 @@ impl VerifiedRecoveryArtifact {
     }
 
     pub fn interface_bytes(&self) -> &[u8] {
-        &self.interface_bytes
+        self.module_interface.interface_bytes()
     }
 
     pub fn package_imports_bytes(&self) -> &[u8] {
-        &self.package_imports_bytes
+        self.module_interface.package_imports_bytes()
     }
 
     pub fn product_bytes(&self) -> &[u8] {
@@ -886,8 +888,8 @@ impl VerifiedRecoveryArtifact {
         let owner = self.certification.owner().clone();
         let binding = self.certification.bind_module(
             &self.module_interface,
-            &self.interface_bytes,
-            &self.package_imports_bytes,
+            self.interface_bytes(),
+            self.package_imports_bytes(),
         )?;
         if let Some(graph) = &self.execution_source {
             if !graph.eligible_source_replay_root(&owner)
@@ -1730,7 +1732,7 @@ fn certified_owners_path(digest: &[u8; 32]) -> PathBuf {
     PathBuf::from("artifacts").join(format!("{}.owners", hex(digest)))
 }
 
-fn execution_source_path(digest: &[u8; 32]) -> PathBuf {
+pub(crate) fn execution_source_path(digest: &[u8; 32]) -> PathBuf {
     PathBuf::from("artifacts").join(format!("execution-{}.cbor", hex(digest)))
 }
 
@@ -1746,24 +1748,24 @@ fn verify_execution_source(
     }
     let path = resolve_owned(root, &reference.path)?;
     let graph = if let Some(graph) = validation.execution_sources.get(&path) {
-        if graph.digest() != reference.sha256 {
+        if graph.digest() != reference.sha256 || graph.bytes().len() as u64 != reference.bytes {
             return Err(RecoveryArtifactError::DigestMismatch(path));
         }
         graph.clone()
     } else {
         let file = File::open(&path)?;
         let metadata = file.metadata()?;
+        if metadata.len() != reference.bytes {
+            return Err(RecoveryArtifactError::DigestMismatch(path));
+        }
         if !metadata.is_file() || metadata.len() > crate::execution_source::GRAPH_BYTES_LIMIT as u64
         {
             return Err(RecoveryArtifactError::InvalidReference);
         }
         let mut bytes = Vec::new();
-        crate::host_work::read_to_end(
-            &mut file.take(crate::execution_source::GRAPH_BYTES_LIMIT as u64 + 1),
-            &mut bytes,
-        )?;
+        crate::host_work::read_to_end(&mut file.take(reference.bytes + 1), &mut bytes)?;
         validation.read_bytes += bytes.len() as u64;
-        if bytes.len() > crate::execution_source::GRAPH_BYTES_LIMIT {
+        if bytes.len() as u64 != reference.bytes {
             return Err(RecoveryArtifactError::InvalidReference);
         }
         let digest = validation.digest(&bytes);
@@ -1797,17 +1799,8 @@ fn verify_execution_source(
     Ok(graph)
 }
 
-fn home_interface_path(owner: &CachedHomeOwner) -> PathBuf {
-    let mut hasher = Sha256::new();
-    hasher.update((owner.unit.len() as u64).to_be_bytes());
-    hasher.update(owner.unit.as_bytes());
-    hasher.update((owner.module.len() as u64).to_be_bytes());
-    hasher.update(owner.module.as_bytes());
-    hasher.update(owner.module_version.0);
-    hasher.update(owner.skinny_iface_sha256);
-    hasher.update(owner.product_sha256);
-    let identity: [u8; 32] = hasher.finalize().into();
-    PathBuf::from("artifacts").join(format!("{}.hi", hex(&identity)))
+fn canonical_interface_path(skinny_iface_sha256: &[u8; 32]) -> PathBuf {
+    PathBuf::from("artifacts").join(format!("{}.joined.hi", hex(skinny_iface_sha256)))
 }
 
 fn home_product_path(owner: &CachedHomeOwner) -> PathBuf {
@@ -1816,10 +1809,10 @@ fn home_product_path(owner: &CachedHomeOwner) -> PathBuf {
 
 fn ref_owner(reference: &RecoveryArtifactRef) -> CachedHomeOwner {
     CachedHomeOwner {
-        unit: reference.unit.clone(),
-        module: reference.module.clone(),
+        unit: reference.interface().unit.clone(),
+        module: reference.interface().module.clone(),
         module_version: tidepool_repr::execution_schema::ModuleVersion(reference.module_version),
-        skinny_iface_sha256: reference.skinny_iface_sha256,
+        skinny_iface_sha256: reference.interface().skinny_iface_sha256,
         product_sha256: reference.product_sha256,
     }
 }
@@ -2627,6 +2620,8 @@ fn materialize_owned_join(
         mode,
     )?;
     Ok(RecoveryJoinRef {
+        interface_bytes: bytes.len() as u64,
+        package_imports_bytes: package_imports.len() as u64,
         toolchain_identity_sha256,
         unit: unit.to_owned(),
         module: module.to_owned(),
@@ -2684,8 +2679,7 @@ impl<'a> ValidatedInterfaceBytes<'a> {
         let skinny_iface_sha256 = self.skinny_iface_sha256;
         let package_imports_sha256 = validation.digest(package_imports);
         let owned = prepare_owned_directory(recovery_root, mode)?;
-        let interface_path =
-            PathBuf::from("artifacts").join(format!("{}.joined.hi", hex(&skinny_iface_sha256)));
+        let interface_path = canonical_interface_path(&skinny_iface_sha256);
         let package_imports_path = package_sidecar_path(&interface_path);
         materialize_copy_with_validation(
             &owned.join(
@@ -2773,6 +2767,8 @@ impl<'a> ValidatedModuleInterface<'a> {
         let interface = self.interface;
         let files = self.bytes.materialize(root, validation, mode)?;
         let anchor = RecoveryJoinRef {
+            interface_bytes: interface.interface_bytes().len() as u64,
+            package_imports_bytes: interface.package_imports_bytes().len() as u64,
             toolchain_identity_sha256: interface.producer_sha256(),
             unit: interface.unit().to_owned(),
             module: interface.module().to_owned(),
@@ -2897,7 +2893,7 @@ pub(crate) fn recover_module_interface(
         root,
         &anchor.interface_path,
         &anchor.skinny_iface_sha256,
-        None,
+        Some(anchor.interface_bytes),
         PACKAGE_INTERFACE_LIMIT,
         validation,
     )?;
@@ -2905,7 +2901,7 @@ pub(crate) fn recover_module_interface(
         root,
         &anchor.package_imports_path,
         &anchor.package_imports_sha256,
-        None,
+        Some(anchor.package_imports_bytes),
         PACKAGE_IMPORTS_LIMIT,
         validation,
     )?;
@@ -3044,7 +3040,6 @@ fn record_native_materialization(hashed: usize, copied: usize) {
 /// Shared semantic admission over actual immutable product owners. No output
 /// directory, recovery references or writer-only naming hashes are constructed.
 pub(crate) struct ValidatedCertifiedProducts<'a, 'validation> {
-    producer: [u8; 32],
     products: &'a [CertifiedRecoveryProduct],
     source_graphs:
         BTreeMap<[u8; 32], &'a Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
@@ -3106,11 +3101,11 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
             }
                 != owner.product_sha256
             {
-                return Err(RecoveryArtifactError::DigestMismatch(home_interface_path(
-                    owner,
-                )));
+                return Err(RecoveryArtifactError::DigestMismatch(
+                    canonical_interface_path(&owner.skinny_iface_sha256),
+                ));
             }
-            let interface_path = home_interface_path(owner);
+            let interface_path = canonical_interface_path(&owner.skinny_iface_sha256);
             let package_imports_path = package_sidecar_path(&interface_path);
             product
                 .module_interface()
@@ -3162,11 +3157,18 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
                 ));
             }
             let interface = product.module_interface();
+            if interface.producer_sha256() != toolchain_identity_sha256
+                || interface.unit() != owner.unit
+                || interface.module() != owner.module
+                || interface.interface_bytes() != product.interface_bytes()
+                || interface.package_imports_bytes() != product.package_imports_bytes()
+            {
+                return Err(RecoveryArtifactError::InvalidReference);
+            }
             interfaces.push(ValidatedModuleInterface::admit(interface, validation)?);
             crate::host_work::checkpoint()?;
         }
         Ok(Self {
-            producer: toolchain_identity_sha256,
             products,
             source_graphs,
             interfaces,
@@ -3214,7 +3216,6 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
         mode: MaterializationMode,
     ) -> Result<MaterializedCertifiedProducts, RecoveryArtifactError> {
         let validation = self.validation;
-        let toolchain_identity_sha256 = self.producer;
         let owned = prepare_owned_directory(recovery_root, mode)?;
         for (digest, graph) in &self.source_graphs {
             let path = execution_source_path(digest);
@@ -3232,32 +3233,17 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
         let mut refs = Vec::with_capacity(self.products.len());
         for (product, interface) in self.products.iter().zip(&self.interfaces) {
             let owner = &product.owner;
-            let interface_path = home_interface_path(owner);
-            let package_imports_path = package_sidecar_path(&interface_path);
             let product_path = home_product_path(owner);
             let certification_sha256 = validation.digest(&product.certification_bytes);
             let certification_path = certified_owners_path(&certification_sha256);
             let execution_source =
                 product
                     .execution_source()
-                    .map(|graph| graph.digest())
-                    .map(|sha256| RecoveryExecutionSourceRef {
-                        path: execution_source_path(&sha256),
-                        sha256,
+                    .map(|graph| RecoveryExecutionSourceRef {
+                        path: execution_source_path(&graph.digest()),
+                        sha256: graph.digest(),
+                        bytes: graph.bytes().len() as u64,
                     });
-            let package_imports_sha256: [u8; 32] =
-                validation.digest(&product.package_imports_bytes);
-            materialize_copy_with_validation(
-                &owned.join(
-                    interface_path
-                        .file_name()
-                        .ok_or(RecoveryArtifactError::InvalidReference)?,
-                ),
-                &product.interface_bytes,
-                &owner.skinny_iface_sha256,
-                mode,
-                validation,
-            )?;
             #[cfg(test)]
             let native_written_before = validation.written_bytes;
             materialize_copy_with_validation(
@@ -3278,17 +3264,6 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
             );
             materialize_copy_with_validation(
                 &owned.join(
-                    package_imports_path
-                        .file_name()
-                        .ok_or(RecoveryArtifactError::InvalidReference)?,
-                ),
-                &product.package_imports_bytes,
-                &package_imports_sha256,
-                mode,
-                validation,
-            )?;
-            materialize_copy_with_validation(
-                &owned.join(
                     certification_path
                         .file_name()
                         .ok_or(RecoveryArtifactError::InvalidReference)?,
@@ -3299,15 +3274,10 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
                 validation,
             )?;
             refs.push(RecoveryArtifactRef {
-                toolchain_identity_sha256,
-                unit: owner.unit.clone(),
-                module: owner.module.clone(),
                 module_version: owner.module_version.0,
-                skinny_iface_sha256: owner.skinny_iface_sha256,
                 product_sha256: owner.product_sha256,
-                interface_path,
-                package_imports_path,
-                package_imports_sha256,
+                product_bytes: product.product_bytes().len() as u64,
+                certification_bytes: product.certification_bytes().len() as u64,
                 certification_path,
                 certification_sha256,
                 product_path,
@@ -3318,7 +3288,7 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
                     .map_err(|error| {
                         recovery_validation_error(error, RecoveryArtifactError::InvalidReference)
                     })?,
-                module_interface: Some(interface.materialize(recovery_root, validation, mode)?),
+                module_interface: interface.materialize(recovery_root, validation, mode)?,
                 execution_source,
             });
         }
@@ -3383,14 +3353,8 @@ pub(crate) fn verify_materialized_ref_with_validation(
     reference: &RecoveryArtifactRef,
     validation: &mut PackageInterfaceValidation,
 ) -> Result<VerifiedRecoveryArtifact, RecoveryArtifactError> {
-    let interface = recover_module_interface(
-        recovery_root,
-        reference
-            .module_interface
-            .as_ref()
-            .ok_or(RecoveryArtifactError::InvalidReference)?,
-        validation,
-    )?;
+    let interface =
+        recover_module_interface(recovery_root, &reference.module_interface, validation)?;
     verify_materialized_ref_with_module_interface(recovery_root, reference, &interface, validation)
 }
 
@@ -3400,49 +3364,37 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
     canonical: &crate::certified_products::CertifiedModuleInterface,
     validation: &mut PackageInterfaceValidation,
 ) -> Result<VerifiedRecoveryArtifact, RecoveryArtifactError> {
-    if reference.toolchain_identity_sha256 == [0; 32]
-        || reference.unit.is_empty()
-        || reference.module.is_empty()
-        || !checked_relative(&reference.interface_path)
-        || !checked_relative(&reference.package_imports_path)
-        || !checked_relative(&reference.certification_path)
-        || !checked_relative(&reference.product_path)
-        || reference.package_imports_path != package_sidecar_path(&reference.interface_path)
-        || reference.certification_path != certified_owners_path(&reference.certification_sha256)
-    {
-        return Err(RecoveryArtifactError::InvalidReference);
-    }
+    let anchor = reference.interface();
     let owner = ref_owner(reference);
-    if reference.interface_path != home_interface_path(&owner)
+    if anchor.toolchain_identity_sha256 == [0; 32]
+        || anchor.unit.is_empty()
+        || anchor.module.is_empty()
+        || anchor.interface_path != canonical_interface_path(&anchor.skinny_iface_sha256)
+        || anchor.package_imports_path != package_sidecar_path(&anchor.interface_path)
+        || reference.certification_path != certified_owners_path(&reference.certification_sha256)
         || reference.product_path != home_product_path(&owner)
     {
         return Err(RecoveryArtifactError::InvalidReference);
     }
-    let interface_path = resolve_owned(recovery_root, &reference.interface_path)?;
+    if !canonical.matches_recovery_reference(&reference.module_interface) {
+        return Err(RecoveryArtifactError::InvalidModuleCertificate(
+            recovery_root.join(&reference.module_interface.certificate_path),
+        ));
+    }
+    let interface_path = recovery_root.join(&anchor.interface_path);
+    let package_imports_path = recovery_root.join(&anchor.package_imports_path);
     let product_path = resolve_owned(recovery_root, &reference.product_path)?;
-    let interface_bytes = read_checked(
-        &interface_path,
-        &reference.skinny_iface_sha256,
-        PACKAGE_INTERFACE_LIMIT,
-        validation,
-    )?;
-    let package_imports_path = resolve_owned(recovery_root, &reference.package_imports_path)?;
-    let package_imports_bytes = read_package_imports(
-        &package_imports_path,
-        Some(&reference.package_imports_sha256),
-        &reference.unit,
-        &reference.module,
-        &reference.skinny_iface_sha256,
-        validation,
-    )?;
     let certification_path = resolve_owned(recovery_root, &reference.certification_path)
         .map_err(classify_certification_path_error)?;
     let certification_bytes = read_checked(
         &certification_path,
         &reference.certification_sha256,
-        CERTIFICATION_LIMIT,
+        CERTIFICATION_LIMIT.min(reference.certification_bytes),
         validation,
     )?;
+    if certification_bytes.len() as u64 != reference.certification_bytes {
+        return Err(RecoveryArtifactError::InvalidReference);
+    }
     let parsed = crate::certified_products::ParsedHomeCertification::parse(
         certification_bytes,
         &owner,
@@ -3479,10 +3431,7 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
             )
         })?;
     if certification.module_certificate_digest()
-        != reference
-            .module_interface
-            .as_ref()
-            .map(|reference| reference.certificate_sha256)
+        != Some(reference.module_interface.certificate_sha256)
     {
         return Err(RecoveryArtifactError::InvalidCertifiedOwners(
             certification_path,
@@ -3505,7 +3454,7 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
             verify_execution_source(
                 recovery_root,
                 source,
-                reference.toolchain_identity_sha256,
+                anchor.toolchain_identity_sha256,
                 &owner,
                 validation,
             )
@@ -3514,35 +3463,18 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
     let product_bytes = read_checked(
         &product_path,
         &reference.product_sha256,
-        validation.inventory.limits().max_module_bytes as u64,
+        (validation.inventory.limits().max_module_bytes as u64).min(reference.product_bytes),
         validation,
     )?;
-    let module_interface = canonical.clone();
-    let canonical_ref = reference
-        .module_interface
-        .as_ref()
-        .ok_or(RecoveryArtifactError::InvalidReference)?;
-    if validation.digest(module_interface.certificate_bytes()) != canonical_ref.certificate_sha256 {
-        return Err(RecoveryArtifactError::InvalidModuleCertificate(
-            recovery_root.join(&canonical_ref.certificate_path),
-        ));
-    }
-    if module_interface.producer_sha256() != reference.toolchain_identity_sha256
-        || module_interface.unit() != reference.unit
-        || module_interface.module() != reference.module
-        || module_interface.interface_bytes() != interface_bytes
-        || module_interface.package_imports_bytes() != package_imports_bytes
-    {
+    if product_bytes.len() as u64 != reference.product_bytes {
         return Err(RecoveryArtifactError::InvalidReference);
     }
     Ok(VerifiedRecoveryArtifact {
-        module_interface,
+        module_interface: canonical.clone(),
         reference: reference.clone(),
         interface_path,
         package_imports_path,
         product_path,
-        interface_bytes,
-        package_imports_bytes,
         certification_path,
         certification,
         product_bytes,
@@ -3604,6 +3536,11 @@ pub(crate) fn verify_materialized_join_with_validation(
         &reference.skinny_iface_sha256,
         validation,
     )?;
+    if interface_bytes.len() as u64 != reference.interface_bytes
+        || package_imports_bytes.len() as u64 != reference.package_imports_bytes
+    {
+        return Err(RecoveryArtifactError::InvalidReference);
+    }
     Ok(VerifiedRecoveryJoin {
         reference: reference.clone(),
         interface_path,
@@ -4183,7 +4120,10 @@ mod tests {
                 .unwrap()
                 .remove(0)
         });
-        assert_eq!(references[0].interface_path, references[1].interface_path);
+        assert_eq!(
+            references[0].interface().interface_path,
+            references[1].interface().interface_path
+        );
         assert_eq!(references[0].product_path, references[1].product_path);
         assert_ne!(
             references[0].certification_path,
@@ -4336,6 +4276,7 @@ mod tests {
         let owned = prepare_owned_directory(run.path(), MaterializationMode::Scratch).unwrap();
         let reference = RecoveryExecutionSourceRef {
             path: execution_source_path(&graph.digest()),
+            bytes: graph.bytes().len() as u64,
             sha256: graph.digest(),
         };
         fs::write(
@@ -4364,6 +4305,7 @@ mod tests {
         let digest = Sha256::digest(b"malformed").into();
         let malformed = RecoveryExecutionSourceRef {
             path: execution_source_path(&digest),
+            bytes: b"malformed".len() as u64,
             sha256: digest,
         };
         fs::write(
@@ -5243,8 +5185,8 @@ mod tests {
         let product = materialization_product("A", 3, b"iface", b"product");
         let refs = materialize_certified_products(run.path(), [1; 32], &[product]).unwrap();
         let verified = verify_materialized_ref(run.path(), &refs[0]).unwrap();
-        assert_eq!(verified.interface_bytes, b"iface");
-        assert!(!verified.package_imports_bytes.is_empty());
+        assert_eq!(verified.interface_bytes(), b"iface");
+        assert!(!verified.package_imports_bytes().is_empty());
         assert!(!verified.certification_bytes().is_empty());
         assert_eq!(
             verified.reference.certification_path,
@@ -5252,6 +5194,7 @@ mod tests {
         );
         assert!(verified
             .reference
+            .interface()
             .package_imports_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -5274,7 +5217,8 @@ mod tests {
             verify_materialized_ref(run.path(), &misplaced),
             Err(RecoveryArtifactError::InvalidReference)
         ));
-        misplaced.certification_path = certification_sidecar_path(&misplaced.interface_path);
+        misplaced.certification_path =
+            certification_sidecar_path(&misplaced.interface().interface_path);
         assert!(matches!(
             verify_materialized_ref(run.path(), &misplaced),
             Err(RecoveryArtifactError::InvalidReference)
@@ -5291,7 +5235,7 @@ mod tests {
         ));
         fs::write(
             &verified.package_imports_path,
-            &verified.package_imports_bytes,
+            verified.package_imports_bytes(),
         )
         .unwrap();
         fs::write(&verified.product_path, &verified.product_bytes).unwrap();
@@ -5321,21 +5265,6 @@ mod tests {
             materialization_product("A", 4, b"same iface", b"first product"),
             materialization_product("A", 3, b"same iface", b"second product"),
         ];
-        let first = products[0].owner();
-        assert_ne!(
-            home_interface_path(first),
-            home_interface_path(&CachedHomeOwner {
-                unit: "other-home".into(),
-                ..first.clone()
-            })
-        );
-        assert_ne!(
-            home_interface_path(first),
-            home_interface_path(&CachedHomeOwner {
-                module: "Other".into(),
-                ..first.clone()
-            })
-        );
         assert_eq!(products[0].product_bytes(), products[1].product_bytes());
         assert_ne!(products[0].product_bytes(), products[2].product_bytes());
         let references = products.each_ref().map(|product| {
@@ -5343,12 +5272,18 @@ mod tests {
                 .unwrap()
                 .remove(0)
         });
-        assert_ne!(references[0].interface_path, references[1].interface_path);
+        assert_eq!(
+            references[0].interface().interface_path,
+            references[1].interface().interface_path
+        );
         assert_ne!(
             references[0].certification_path,
             references[1].certification_path
         );
-        assert_ne!(references[0].interface_path, references[2].interface_path);
+        assert_eq!(
+            references[0].interface().interface_path,
+            references[2].interface().interface_path
+        );
         for (reference, product) in references.iter().zip(&products) {
             let verified = verify_materialized_ref(run.path(), reference).unwrap();
             assert_eq!(
@@ -5529,12 +5464,7 @@ mod tests {
                 .remove(0),
             reference
         );
-        let copied = &reference
-            .module_interface
-            .as_ref()
-            .unwrap()
-            .package_interfaces[0]
-            .path;
+        let copied = &reference.module_interface.package_interfaces[0].path;
         fs::write(
             run.path().join(copied),
             b"changed retained package interface",
@@ -5554,15 +5484,10 @@ mod tests {
             materialize_certified_products(run.path(), [1; 32], std::slice::from_ref(&product))
                 .unwrap()
                 .remove(0);
-        let sidecar = run.path().join(&reference.package_imports_path);
+        let sidecar = run.path().join(&reference.interface().package_imports_path);
         fs::remove_file(&sidecar).unwrap();
         assert!(matches!(
-            verify_materialized_ref_with_module_interface(
-                run.path(),
-                &reference,
-                product.module_interface(),
-                &mut PackageInterfaceValidation::default()
-            ),
+            verify_materialized_ref(run.path(), &reference),
             Err(RecoveryArtifactError::Unavailable(_))
         ));
         let wrong = package_witness(
@@ -5573,14 +5498,10 @@ mod tests {
         );
         fs::write(&sidecar, &wrong).unwrap();
         let mut changed = reference.clone();
-        changed.package_imports_sha256 = Sha256::digest(&wrong).into();
+        changed.module_interface.interface.package_imports_sha256 = Sha256::digest(&wrong).into();
+        changed.module_interface.interface.package_imports_bytes = wrong.len() as u64;
         assert!(matches!(
-            verify_materialized_ref_with_module_interface(
-                run.path(),
-                &changed,
-                product.module_interface(),
-                &mut PackageInterfaceValidation::default()
-            ),
+            verify_materialized_ref(run.path(), &changed),
             Err(RecoveryArtifactError::InvalidPackageImports(_))
         ));
     }

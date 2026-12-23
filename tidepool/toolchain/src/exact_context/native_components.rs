@@ -626,10 +626,7 @@ pub(super) mod tests {
             .iter()
             .find_map(|reference| match reference {
                 crate::declaration_context::RecoveryPayloadReference::Original(original) => {
-                    original
-                        .module_interface
-                        .as_ref()
-                        .map(|canonical| (original, canonical))
+                    Some((original, &original.module_interface))
                 }
                 _ => None,
             })

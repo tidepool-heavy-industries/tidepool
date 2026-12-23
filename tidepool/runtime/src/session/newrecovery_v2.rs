@@ -184,7 +184,10 @@ impl RecoveryArtifactClosure {
     fn paths(&self) -> (&Path, Option<&Path>) {
         match self {
             Self::PackageCode(reference) => (&reference.envelope_path, None),
-            Self::Home(reference) => (&reference.interface_path, Some(&reference.product_path)),
+            Self::Home(reference) => (
+                &reference.interface().interface_path,
+                Some(&reference.product_path),
+            ),
             Self::Join(reference) => (&reference.interface_path, None),
             Self::ModuleInterface(reference) => (&reference.interface.interface_path, None),
             Self::ValueInterface(reference) => (&reference.interface.interface_path, None),
@@ -212,15 +215,11 @@ impl RecoveryArtifactClosure {
         let mut paths = Vec::new();
         match self {
             Self::Home(reference) => {
-                paths.push((C::Interface, reference.interface_path.as_path()));
+                module_paths(&reference.module_interface, &mut paths);
                 paths.push((C::Product, reference.product_path.as_path()));
-                paths.push((C::PackageImports, reference.package_imports_path.as_path()));
                 paths.push((C::Certificate, reference.certification_path.as_path()));
                 if let Some(source) = &reference.execution_source {
                     paths.push((C::ExecutionSource, source.path.as_path()));
-                }
-                if let Some(interface) = &reference.module_interface {
-                    module_paths(interface, &mut paths);
                 }
             }
             Self::PackageCode(reference) => {

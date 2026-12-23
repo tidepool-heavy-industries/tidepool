@@ -3701,7 +3701,7 @@ fn hydrate_publication_native<BS: Blockstore>(
     Ok(facts)
 }
 
-const CONTEXT_ENCODING_VERSION: u32 = 10;
+const CONTEXT_ENCODING_VERSION: u32 = 11;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

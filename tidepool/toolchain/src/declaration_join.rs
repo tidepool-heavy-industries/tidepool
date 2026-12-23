@@ -4015,7 +4015,7 @@ mod authored_tests {
         for module in [first, second] {
             assert!(references
                 .iter()
-                .any(|reference| reference.module == module.module_name()));
+                .any(|reference| reference.interface().module == module.module_name()));
         }
     }
 

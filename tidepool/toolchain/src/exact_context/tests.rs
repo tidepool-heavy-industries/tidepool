@@ -987,7 +987,7 @@ fn old_selection_and_context_versions_are_rejected() {
         .materialize_map::<String, u64>(None, &OrdMap::new())
         .unwrap();
     install(&store, materializer.finish().unwrap());
-    for version in [2, 3, 4, 5, 6, 7, 8, 9] {
+    for version in 2..CONTEXT_ENCODING_VERSION {
         let mut materializer = Materializer::new(&store);
         let descriptor = ContextDescriptor {
             version,
@@ -1951,7 +1951,7 @@ fn normalized_availability_hydration_refuses_broken_structural_references() {
 }
 
 #[test]
-fn context_v10_requires_normalized_availability_root() {
+fn context_requires_normalized_availability_root() {
     #[derive(Serialize)]
     struct MissingAvailability {
         version: u32,
@@ -2711,7 +2711,7 @@ proptest! {
 }
 
 #[test]
-fn context_v10_requires_linked_and_source_roots_and_distinguishes_missing_storage() {
+fn context_requires_linked_and_source_roots_and_distinguishes_missing_storage() {
     let store = MemoryBlockstore::new();
     let mut writer = Materializer::new(&store);
     let valid = writer
@@ -2719,7 +2719,7 @@ fn context_v10_requires_linked_and_source_roots_and_distinguishes_missing_storag
         .unwrap();
     install(&store, writer.finish().unwrap());
     let descriptor: ContextDescriptor = read_value(&store, valid.root().cid()).unwrap();
-    assert_eq!(descriptor.version, 10);
+    assert_eq!(descriptor.version, CONTEXT_ENCODING_VERSION);
     let bytes = store.get(valid.root().cid()).unwrap().unwrap();
     let value: ciborium::Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
     let encode = |value: &ciborium::Value| {

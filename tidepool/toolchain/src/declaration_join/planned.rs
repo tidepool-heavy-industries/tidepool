@@ -244,7 +244,7 @@ impl<'a, 'validation> ValidatedAuthoredClosure<'a, 'validation> {
                 interface: ExactIfaceArtifact {
                     unit: interface.owner.unit.clone(),
                     module: interface.owner.module.clone(),
-                    path: directory.path().join(reference.interface_path),
+                    path: directory.path().join(&reference.interface().interface_path),
                     sha256: hex(&product.owner().skinny_iface_sha256),
                     requirements: interface
                         .requirements

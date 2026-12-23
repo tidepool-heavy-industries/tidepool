@@ -12494,7 +12494,7 @@ pub(crate) fn certify_inherited_products_with_validation(
     let mut modules = BTreeSet::new();
     let mut parsed = Vec::new();
     for input in inputs {
-        let reference = input.artifact.reference();
+        let reference = input.artifact.reference().interface();
         if !modules.insert((reference.unit.clone(), reference.module.clone())) {
             return Err(CertificationError::Mismatch("duplicate inherited module"));
         }
@@ -13811,7 +13811,7 @@ pub(crate) fn certify_recovery_products_with_validation(
         .zip(raw_products)
         .zip(resolved)
         .map(|((artifact, (raw, coverage)), imports)| {
-            let producer_sha256 = artifact.reference().toolchain_identity_sha256;
+            let producer_sha256 = artifact.reference().interface().toolchain_identity_sha256;
             let custody = artifact.package_interfaces().clone();
             let (product, witness) = artifact.into_original()?;
             let requirements = RecoveryOriginalRequirements {
@@ -17576,7 +17576,7 @@ pub(crate) mod tests {
             crate::recovery_artifacts::RecoveryValueInterfaceRef,
         )>(&serde_json::to_vec(&(original, value)).unwrap())
         .unwrap();
-        let canonical = original.module_interface.clone().unwrap();
+        let canonical = original.module_interface.clone();
         let descriptors = [
             ArtifactDescriptor::from_recovery_product(&original),
             ArtifactDescriptor::from_recovery_value_interface(&value),
@@ -17660,7 +17660,7 @@ pub(crate) mod tests {
         use crate::declaration_join::RecoveredArtifactInventory;
         let root = tempfile::tempdir().unwrap();
         let (original, value) = recovery_native_fixture(root.path());
-        let canonical = original.module_interface.clone().unwrap();
+        let canonical = original.module_interface.clone();
         let descriptors = [
             ArtifactDescriptor::from_recovery_product(&original),
             ArtifactDescriptor::from_recovery_value_interface(&value),
@@ -32562,7 +32562,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let reference = &references[0];
-        let canonical = reference.module_interface.as_ref().unwrap();
+        let canonical = &reference.module_interface;
         let paths = [
             &canonical.certificate_path,
             &canonical.core.as_ref().unwrap().path,
@@ -32832,8 +32832,8 @@ pub(crate) mod tests {
             ).is_ok(), "retained package tokens survive selected-origin removal");
             assert_eq!(reference.package_interfaces.len(), 1);
             let paths = [root.path().join(&reference.certification_path),
-                root.path().join(&reference.interface_path), root.path().join(&reference.product_path),
-                root.path().join(&reference.package_imports_path),
+                root.path().join(&reference.interface().interface_path), root.path().join(&reference.product_path),
+                root.path().join(&reference.interface().package_imports_path),
                 root.path().join(&reference.package_interfaces[0].path)];
             let originals = paths.iter().map(|path| std::fs::read(path).unwrap()).collect::<Vec<_>>();
             let controls = [(0, 1), (4, 2), (4, 0), (0, 0)];
@@ -39251,7 +39251,7 @@ pub(crate) mod tests {
                 &references,
                 &references
                     .iter()
-                    .map(|reference| reference.module_interface.clone().unwrap())
+                    .map(|reference| reference.module_interface.clone())
                     .collect::<Vec<_>>(),
                 &[],
                 vec![],

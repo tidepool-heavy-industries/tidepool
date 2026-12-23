@@ -809,6 +809,8 @@ impl CertifiedModuleInterface {
             && interface.unit == self.receipt.unit
             && interface.module == self.receipt.module
             && interface.skinny_iface_sha256 == self.receipt.interface.sha256
+            && interface.interface_bytes == self.receipt.interface.bytes
+            && interface.package_imports_bytes == self.receipt.package_imports.bytes
             && interface.package_imports_sha256 == self.receipt.package_imports.sha256
             && reference.certificate_sha256 == self.certificate_sha256()
             && core_matches

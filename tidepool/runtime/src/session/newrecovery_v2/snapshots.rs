@@ -74,7 +74,7 @@ pub(crate) fn observe_context_materialization<T>(
     (value, work)
 }
 
-const DOMAIN_SNAPSHOT_VERSION: u32 = 2;
+const DOMAIN_SNAPSHOT_VERSION: u32 = 3;
 const SURFACE_SNAPSHOT_VERSION: u32 = 4;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1435,8 +1435,8 @@ mod tests {
             .unwrap();
         let mut snapshot: DomainSnapshot =
             read_value(&staged.graph, staged.prepared.snapshot_root.cid()).unwrap();
-        assert_eq!(snapshot.version, 2);
-        snapshot.version = 1;
+        assert_eq!(snapshot.version, DOMAIN_SNAPSHOT_VERSION);
+        snapshot.version -= 1;
         let mut writer = Materializer::new(&staged.graph);
         let legacy = DomainSnapshotRoot::new(writer.materialize_value(&snapshot).unwrap());
         let packet = writer.finish().unwrap();
@@ -2130,6 +2130,8 @@ mod tests {
             module: "Example".into(),
             skinny_iface_sha256: [2; 32],
             interface_path: "Example.hi".into(),
+            interface_bytes: 1,
+            package_imports_bytes: 1,
             package_imports_path: "Example.imports".into(),
             package_imports_sha256: [3; 32],
         });

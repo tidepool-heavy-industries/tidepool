@@ -2584,13 +2584,13 @@ impl ArtifactDescriptor {
         descriptor(
             ArtifactKind::OriginalModule,
             ExactModuleIdentity {
-                unit: reference.unit.clone(),
-                module: reference.module.clone(),
+                unit: reference.interface().unit.clone(),
+                module: reference.interface().module.clone(),
             },
-            reference.toolchain_identity_sha256,
-            reference.skinny_iface_sha256,
+            reference.interface().toolchain_identity_sha256,
+            reference.interface().skinny_iface_sha256,
             Some(reference.product_sha256),
-            reference.package_imports_sha256,
+            reference.interface().package_imports_sha256,
             Some(reference.certification_sha256),
         )
     }
