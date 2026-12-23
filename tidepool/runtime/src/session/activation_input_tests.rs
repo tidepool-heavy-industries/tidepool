@@ -10240,45 +10240,82 @@ mod admission_pair_tests {
         (resident, recipe, root)
     }
 
+    fn alias_observer(
+        resident: &mut RuntimeTestSession,
+        ordinal: u64,
+    ) -> Arc<crate::session::RuntimeLexicalScopeLease> {
+        let owner = resident.state.mint_isolated_scope_with_lease().unwrap();
+        let entry = crate::session::prepared::tests::rooted_publication_fixture(
+            &mut resident.state,
+            "unrelatedObservation",
+            9500 + ordinal,
+        );
+        let id = entry.id;
+        resident.state.bind_in(owner.scope(), entry).unwrap();
+        let source = resident.state.bindings().get(id).unwrap();
+        let generation = 19500 + ordinal;
+        let name = tidepool_repr::BindingName("unrelatedAlias".into());
+        let module = tidepool_repr::SessionModule::val(Generation(generation));
+        let mut value = source.value.clone();
+        value.identity.module = module.module_name();
+        value.identity.occurrence = name.0.clone();
+        let alias = tidepool_codegen::binding_table::BindingEntry {
+            name,
+            id: tidepool_repr::SessionVarId::from_extract(generation),
+            module,
+            value,
+            type_display: source.type_display.clone(),
+            defining_expr: None,
+            scope: owner.scope(),
+        };
+        tidepool_testing::with_settlement(|settlement| {
+            resident
+                .state
+                .publish_alias_in(owner.scope(), alias, id, settlement)
+        })
+        .unwrap();
+        owner
+    }
+
     fn unrelated_observation(resident: &mut TestSession, private: ScopeId, ordinal: u64) {
         let visibility = resident.public_visibility_snapshot_in(private).unwrap();
-        let key = resident.state.compile_view_key_in(private).unwrap();
+        let private_key = resident.state.compile_view_key_in(private).unwrap();
         source_action(resident, |resident, _| {
-            let sibling = resident.state.mint_isolated_scope_with_lease().unwrap();
-            let entry = crate::session::prepared::tests::rooted_publication_fixture(
-                &mut resident.state,
-                "unrelatedObservation",
-                9500 + ordinal,
+            // Discarding an expression leaves no private observation. Only a
+            // live alias owner must revalidate after an unrelated alias changes.
+            let observed = alias_observer(resident, ordinal * 2);
+            let scope = observed.scope();
+            let key = resident.state.compile_view_key_in(scope).unwrap();
+            let issued = resident
+                .state
+                .bindings()
+                .scope_snapshot(resident.state.scope_tree(), scope)
+                .unwrap();
+            let sibling = alias_observer(resident, ordinal * 2 + 1);
+            let foreign = resident
+                .state
+                .bindings()
+                .scope_snapshot(resident.state.scope_tree(), sibling.scope())
+                .unwrap();
+            assert_ne!(resident.state.compile_view_key_in(scope).unwrap(), key);
+            assert!(resident
+                .state
+                .retained_world_key_is_current(scope, &key, &issued)
+                .unwrap());
+            assert!(!resident
+                .state
+                .retained_world_key_is_current(scope, &key, &foreign)
+                .unwrap());
+            assert_eq!(
+                resident.state.compile_view_key_in(private).unwrap(),
+                private_key
             );
-            let id = entry.id;
-            resident.state.bind_in(sibling.scope(), entry).unwrap();
-            let source_entry = resident.state.bindings().get(id).unwrap();
-            let mut alias = tidepool_codegen::binding_table::BindingEntry {
-                name: source_entry.name.clone(),
-                id: source_entry.id,
-                module: source_entry.module,
-                value: source_entry.value.clone(),
-                type_display: source_entry.type_display.clone(),
-                defining_expr: None,
-                scope: source_entry.scope,
-            };
-            alias.id = tidepool_repr::SessionVarId::from_extract(19500 + ordinal);
-            alias.name = tidepool_repr::BindingName("unrelatedAlias".into());
-            alias.module = tidepool_repr::SessionModule::val(Generation(19500 + ordinal));
-            alias.value.identity.module = alias.module.module_name();
-            alias.value.identity.occurrence = alias.name.0.clone();
-            tidepool_testing::with_settlement(|settlement| {
-                resident
-                    .state
-                    .publish_alias_in(sibling.scope(), alias, id, settlement)
-            })
-            .unwrap();
             assert_eq!(
                 resident.public_visibility_snapshot_in(private).unwrap(),
                 visibility
             );
-            assert_ne!(resident.state.compile_view_key_in(private).unwrap(), key);
             resident.retire_scope(sibling.scope());
+            resident.retire_scope(scope);
         });
         assert_eq!(
             resident.public_visibility_snapshot_in(private).unwrap(),
