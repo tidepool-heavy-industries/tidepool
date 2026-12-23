@@ -170,7 +170,7 @@ import Tidepool.FinalizedModuleArtifacts
   ( captureFinalizedModuleArtifacts, emptyFinalizedModuleArtifacts, finalizedLocalAdmissions, localFinalizedInterface
   , localFinalizedCore, localFinalizedSourceSha256, revalidateLocalFinalizedAdmissionWith, encodeFinalizedModuleArtifacts )
 import Tidepool.BoundedRead (withFileObservations, observeFile)
-import Tidepool.FinalizedModule (finalizedHomeModInfo, homeInterfaceUsageOwners)
+import Tidepool.FinalizedModule (finalizedHomeModInfo, homeInterfaceUsageOwners, finalizedInterfaceNameCache, sameFinalizedInterfaceOwner)
 import Tidepool.ExecutionEncode (encodeModuleProducts, encodeProjectedGroup, moduleProductInput, moduleProductBytes, moduleProductDigest, projectedGroupEncodingInput, projectedGroupEncodingBytes)
 
 import Tidepool.ExecutionProjection
@@ -178,17 +178,18 @@ import Tidepool.ExecutionProjection
   , projectPreparedModuleProducts, projectOriginalHomeModuleProducts, preparedModuleProductOutcomes, preparedModuleProductConstructors, preparedModuleProductYieldSites, settleOriginalHomeModuleProductsWithoutOwners, closeUnavailableOriginalGroups, closeUnavailableOriginalModules, preparedTopIdentities, topBinders
   , ReferenceFact(..), preparedModuleReferenceFacts, preparedRootIdentity, projectPrepared, projectPreparedTarget
   , projectRawOriginalHomeModuleProducts, projectSelectedOriginalHomeGroups, projectedGroupWire
-  , rawOriginalProductBinders, rawOriginalProductDemands )
+  , rawOriginalProductBinders, rawOriginalProductDemands, indexedOriginalRaw
+  , beginSupportSelection, extendSupportSelection, finishSupportSelection, mergeOriginalProjectionSnapshots )
 import Tidepool.ExecutionProjection (packageTargetGroups, packageTargetLocalHomeBindings, projectedPackageModule, projectedPackageInterfaceBody)
 import Tidepool.ExecutionProjection (newOriginalProjectionCacheWithRowOwner, freezeOriginalProjectionCache, thawOriginalProjectionCache, originalProjectionRowRetention, settledModuleProductRows, encodeSettledModuleProduct)
 import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, inheritOriginalProjectionSnapshot, lookupCachedOriginalHomeModuleProducts, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
 import Tidepool.PreparedStg
   ( capturePreparedPackageInterfaces, filterPreparedBindings, newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
   , acquirePreparedModuleWithSiteEnvironment, resolvePreparedSiteEnvironment
-  , runPreparedModuleTask, thawPreparedBodyCache, restrictPreparedBodySnapshot
+  , runPreparedModuleTask, thawPreparedBodyCache, restrictPreparedBodySnapshot, mergePreparedBodySnapshots
   , OriginalLowering(IndependentOriginal), newActiveOriginals, shareOriginalLowering
   , newPreparedCanonicalHome, newPreparedExactHome, HomeSharing(..), HomeOffer(..), HomeWork(..), homeWorkFor
-  , freezePreparedBodyCache, OriginalInheritance(..), inheritOriginalVersion, newPreparedCanonicalModuleTaskPreparer
+  , freezePreparedBodyCache, pmHomeUnit, OriginalInheritance(..), inheritOriginalVersion, newPreparedCanonicalModuleTaskPreparer
   , preparedSiteDependenciesEquivalent )
 import Tidepool.GhcPipeline
   ( PreparedModuleObserver(..), PreparedModuleCompletionInputs(..) )
@@ -248,7 +249,7 @@ import Tidepool.ExactHydration (captureGeneratedScaffoldSource, parseCapturedGen
 import Tidepool.ImportSyntax (captureImportSyntax, matchDriverImports, beginImportRefinement)
 import Tidepool.ExactHydration (newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, serializeOriginalInterface, ExactContextForkFailure(..))
 import Tidepool.ExtractUtil (getLibdir)
-import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProof, admittedOriginalInterface, lookupCanonicalOriginalInput, captureCanonicalOriginalInputs)
+import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProof, admittedOriginalInterface, admittedOriginalModule, lookupCanonicalOriginalInput, captureCanonicalOriginalInputs)
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
@@ -270,7 +271,7 @@ import Tidepool.PackageWitness (observationPackageSource, PackageImportEvidence(
   , packageImportRoot, validatePackageImportRoot, withPackageRootObservations
   , packageImportRootWithin, validatePackageImportRootWithin)
 import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
-import Tidepool.FatIface (ExactInterfaceFailure(..), readCapturedDefiningInterface, readPackageInterface, newOwnerInterfaceCache, lookupOwnerPackageCatalog)
+import Tidepool.FatIface (ExactInterfaceFailure(..), readCapturedDefiningInterface, readPackageInterface, newOwnerInterfaceCache, freezeOwnerInterfaceCache, lookupOwnerPackageCatalog)
 import Tidepool.Session (SessionScope(..), emptySessionScope, capturedSessionCompilerProduct, injectSessionScopeWithCaptures, renderSessionModule
   , preparedResumeTargetName, preparedApplyEntryTargetName, preparedApplyValueTargetName)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
@@ -5244,6 +5245,59 @@ candidateRequestSitedSiblingsAt work = do
   (restoredRawHit,_) <- rawFor cold
   unless (not coldRawHit && not changedRawHit && restoredRawHit) $
     fail "canonical original A/B/A views lost their completed raw projection handles"
+  -- Concurrent lanes decode the same canonical owner independently and
+  -- finish disjoint components. A retains its plan, so the first B request
+  -- must rebind. A second commit must retain that allocation and its rows.
+  ownersSnapshot <- newOwnerInterfaceCache >>= freezeOwnerInterfaceCache
+  let mergeBodies = mergePreparedBodySnapshots ownersSnapshot ownersSnapshot
+      requests = "Tidepool.Actors.Internal.Agent"
+      requestOwner = mkModule (stringToUnit "main") (mkModuleName requests)
+      requestSymbol occurrence = SymbolIdentity "main" (T.pack requests) "value" occurrence Nothing
+      symbolB = requestSymbol "keepResponseResultAuthority"
+      acquire cache symbol expected = do
+        prepare <- newPreparedExactHome fullEnv cache (share domain []) fullScope
+        Just (admitted,support) <- prepare siblingsA requestOwner
+        HomeWork _ _ get <- maybe (fail "missing merge control component") pure (homeWorkFor support symbol)
+        (reuse,task) <- get
+        unless (reuse == expected) (fail ("unexpected component cache result " ++ show (reuse,expected)))
+        prepared <- runPreparedModuleTask task >>= evaluate
+        pure (admittedOriginalModule admitted,prepared)
+      projectB cache prepared = do
+        selection <- beginSupportSelection (pprNativeInputBasis original) cache fullEnv
+          (pprProductInterfaces original) fullContext prepared >>= maybe (fail "missing support roster") pure
+        let (selected,_) = extendSupportSelection (Set.singleton symbolB) selection
+        (hit,indexed) <- finishSupportSelection selected
+        unless (symbolB `Set.member` rawOriginalProductBinders (indexedOriginalRaw indexed))
+          (fail "merged support omitted the requested binder")
+        pure hit
+  bodiesA <- newPreparedBodyCache
+  bodiesB <- newPreparedBodyCache
+  (planA,componentA) <- acquire bodiesA (requestSymbol "requestAlternativeSited") PreparedBodyMiss
+  (planB,componentB) <- acquire bodiesB symbolB PreparedBodyMiss
+  unless (pmHomeUnit componentA /= pmHomeUnit componentB && not (sameFinalizedInterfaceOwner planA planB)
+      && finalizedInterfaceNameCache planA == finalizedInterfaceNameCache planB)
+    (fail "merge control needs disjoint units from independent decodes in one NameCache")
+  combined <- mergeBodies <$> freezePreparedBodyCache bodiesA <*> freezePreparedBodyCache bodiesB
+  receiving <- thawPreparedBodyCache combined
+  (issuer,transferred) <- acquire receiving symbolB PreparedBodyReused
+  originalB <- makeStableName componentB
+  firstB <- makeStableName transferred
+  unless (sameFinalizedInterfaceOwner issuer planA && firstB /= originalB)
+    (fail "B did not rebind to A's retained plan")
+  rawBefore <- newOriginalProjectionCollector >>= freezeOriginalProjectionCache
+  rawReceiving <- thawOriginalProjectionCache rawBefore
+  firstHit <- projectB rawReceiving transferred
+  retained <- mergeBodies combined <$> freezePreparedBodyCache receiving
+  rawRetained <- mergeOriginalProjectionSnapshots retained rawBefore <$> freezeOriginalProjectionCache rawReceiving
+  next <- thawPreparedBodyCache retained
+  (nextIssuer,repeated) <- acquire next symbolB PreparedBodyReused
+  secondB <- makeStableName repeated
+  secondHit <- thawOriginalProjectionCache rawRetained >>= \cache -> projectB cache repeated
+  unless (sameFinalizedInterfaceOwner nextIssuer planA && not firstHit)
+    (fail "support projection control lost A's plan or skipped its cold projection")
+  unless (firstB == secondB && secondHit)
+    (fail ("merged HOME component B lost its transfer: same allocation = " ++ show (firstB == secondB)
+      ++ ", projection hit = " ++ show secondHit))
   completedBodies <- freezePreparedBodyCache fullBodies
   selectedBodies <- thawPreparedBodyCache (restrictPreparedBodySnapshot (Set.singleton fullOwner) completedBodies)
   (selectedHit,selectedIdentity,_) <- acquireFull selectedBodies siblingsA

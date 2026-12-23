@@ -47,7 +47,7 @@ import Control.Exception
   , throwIO, try, evaluate )
 import Control.Monad (unless, when, forM, forM_, foldM)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
-import Data.List (foldl', sortOn)
+import Data.List (foldl', partition, sortOn)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Maybe (fromMaybe, listToMaybe, isJust)
 import Data.IntMap.Strict qualified as IntMap
@@ -947,7 +947,10 @@ originalAlternative value = Sites.singletonOrderedAlternative (originalAlternati
 
 mergeOriginalAlternatives :: PreparedOriginalAlternatives -> PreparedOriginalAlternatives
   -> PreparedOriginalAlternatives
-mergeOriginalAlternatives earlier later = foldl' add earlier (Sites.orderedAlternatives later)
+mergeOriginalAlternatives earlier later = appendOriginals earlier (Sites.orderedAlternatives later)
+
+appendOriginals :: PreparedOriginalAlternatives -> [PreparedOriginalAlternative] -> PreparedOriginalAlternatives
+appendOriginals = foldl' add
   where
     reusable (PreparedOriginalAlternative _ prepared _) = preparedSiteDependenciesEquivalent prepared prepared
     equivalent (PreparedOriginalAlternative _ incoming _) (PreparedOriginalAlternative _ old _) =
@@ -996,7 +999,19 @@ data HomePreparation = HomePreparation !HomePlan !(Map FatPreparationUnit Prepar
 
 mergeHomePreparation :: HomePreparation -> HomePreparation -> HomePreparation
 mergeHomePreparation (HomePreparation first previous) (HomePreparation _ incoming) =
-  HomePreparation first (Map.unionWith mergeOriginalAlternatives previous incoming)
+  HomePreparation first (Map.unionWith preferLocal previous incoming)
+  where
+    -- Independent decodes of one certified version can contribute disjoint
+    -- components. Once a component has been rebound to the retained plan,
+    -- prefer its local allocation and projection over the donor on later
+    -- commits. Preserve completion order among equivalent local views.
+    local (PreparedOriginalAlternative issued _ _) =
+      sameFinalizedInterfaceOwner (homePlanOriginal first) issued
+    preferLocal earlier later
+      | all local prior = mergeOriginalAlternatives earlier later
+      | otherwise = let (here,foreignViews) = partition local (prior ++ Sites.orderedAlternatives later)
+                    in appendOriginals Sites.emptyOrderedAlternatives (here ++ foreignViews)
+      where prior = Sites.orderedAlternatives earlier
 
 -- Live units obtain a portable original identity only from the writer that
 -- matched this exact finalization. Keep the same allocation for source hits.
