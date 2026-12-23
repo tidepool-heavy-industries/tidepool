@@ -9,7 +9,7 @@ module CodecFixtureSupport
   , ScopeCodecFixture, ScopeCodecField(..), ScopeCodecAcquisition(..), readScopeCodecFixture
   , scopeCodecField, replaceScopeCodecField, scopeCodecAcquisition
   , replaceScopeCodecAcquisition, scopeCodecTerm
-  , readCodecTerm, readFragmentBodies, readUnofferedModuleProducts, WorldProductCoverage(..), readUnofferedWorldProducts
+  , readCodecTerm, readFragmentBodies, readPortableRows, readUnofferedModuleProducts, WorldProductCoverage(..), readUnofferedWorldProducts
   ) where
 
 import Codec.CBOR.Read (deserialiseFromBytes)
@@ -264,12 +264,32 @@ readUnofferedModuleProducts directory = readUnofferedWorldProducts directory >>=
     complete (CompleteWorldModule,body,row) = pure (body,row)
     complete (SelectedWorldGroups,_,_) = fail "selected World groups cannot stand in for a complete module"
 
--- Independent observer of the sparse manifest. Rebuild the old canonical
+-- Independent observer of the sparse manifest. Rebuild the canonical
 -- singleton only where a test compares compiler-issued product seals.
 readUnofferedWorldProducts :: FilePath -> IO [(WorldProductCoverage, BS.ByteString, Term)]
 readUnofferedWorldProducts directory = do
   manifest <- readCodecTerm (directory </> "module-product-manifest.cbor")
   bodies <- readFragmentBodies directory
+  readFragmentInventory manifest bodies
+
+readPortableRows :: FilePath -> IO [Term]
+readPortableRows path = do
+  archive <- readCodecTerm path
+  case archive of
+    TList [TString "TPFRAGARCH",TInt 1,TList [TString "portable",TBytes manifest,TBytes pack]] -> do
+      entries <- unpack manifest
+      bodies <- unpack pack >>= fragmentBodies
+      readFragmentInventory entries bodies >>= mapM complete
+    _ -> fail "expected a portable fragment archive"
+  where
+    unpack bytes = case deserialiseFromBytes decodeTerm (BSL.fromStrict bytes) of
+      Right (remaining,term) | BSL.null remaining -> pure term
+      _ -> fail "malformed archive member"
+    complete (CompleteWorldModule,_,row) = pure row
+    complete _ = fail "portable archive included selected support"
+
+readFragmentInventory :: Term -> [BS.ByteString] -> IO [(WorldProductCoverage,BS.ByteString,Term)]
+readFragmentInventory manifest bodies = do
   let index = Map.fromList [(SHA.hash body,body) | body <- bodies]
   unless (Map.size index == length bodies) (fail "duplicate fragment pack body")
   case manifest of
@@ -307,9 +327,10 @@ readUnofferedWorldProducts directory = do
       _ -> fail "missing fragment or wrong body length"
 
 readFragmentBodies :: FilePath -> IO [BS.ByteString]
-readFragmentBodies directory = do
-  pack <- readCodecTerm (directory </> "module-product-pack.cbor")
-  case pack of
+readFragmentBodies directory = readCodecTerm (directory </> "module-product-pack.cbor") >>= fragmentBodies
+
+fragmentBodies :: Term -> IO [BS.ByteString]
+fragmentBodies pack = case pack of
     TList [TString "TPFRAGPACK",TInt 1,TList bodies] -> mapM body bodies
     _ -> fail "expected fragment pack"
   where

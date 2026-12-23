@@ -1048,3 +1048,100 @@ fn selected_groups_move_between_inventories_without_reframing_or_reissuing_cover
         )
         .is_ok());
 }
+
+#[test]
+fn shared_fragment_bytes_never_supply_implicit_group_authority() {
+    let req = requirements();
+    let group = testing::projected_group(testing::wire_program(), 7).unwrap();
+    let canonical = tidepool_test_data::prepared_encode::encode_projected_group(&group);
+    let mut widened = vec![0x98, 19];
+    widened.extend_from_slice(&canonical[1..]);
+    let policy = InventoryDecodeLimits::default();
+    let cache = ModuleProductBodyCache::default();
+    let offer = || cache.offer(&req, policy, 8).unwrap();
+    // An interface can contain arbitrary bytes. Offering them must not skip
+    // the first TPGRP validation, even when a digest and length match.
+    for bytes in [&canonical, &vec![0xff]] {
+        let as_interface = ManifestRow::new("unit", "Other", bytes, &[]);
+        let seed = ModuleProductOffer::default()
+            .resolve(
+                &manifest(&[&as_interface]),
+                &pack(&[&as_interface]),
+                &req,
+                operation(policy),
+                FinalStage,
+            )
+            .unwrap();
+        cache.publish(&seed).unwrap();
+        let as_group = ManifestRow::new("fixture", "Fixture", &[1], std::slice::from_ref(bytes));
+        let inline = packet("TPFRAGPACK", vec![Value::Bytes(vec![1])]);
+        let restored = offer().resolve(
+            &manifest(&[&as_group]),
+            &inline,
+            &req,
+            operation(policy),
+            FinalStage,
+        );
+        if bytes == &canonical {
+            let product = restored.unwrap();
+            assert_eq!(product.reused_groups(), 0);
+            cache.publish(&product).unwrap();
+            let different =
+                ManifestRow::new("fixture", "Fixture", &[1], std::slice::from_ref(&widened));
+            let manifest = manifest(&[&different]);
+            assert!(offer()
+                .resolve(&manifest, &pack(&[]), &req, operation(policy), FinalStage)
+                .is_err());
+            let fresh = offer()
+                .resolve(
+                    &manifest,
+                    &packet("TPFRAGPACK", vec![Value::Bytes(widened.clone())]),
+                    &req,
+                    operation(policy),
+                    FinalStage,
+                )
+                .unwrap();
+            assert_eq!(fresh.reused_groups(), 0);
+            assert_eq!(fresh.products()[0].framing(), different.body);
+            assert_eq!(
+                *fresh.products()[0].group_fragment(0).unwrap().2,
+                key(&widened).0
+            );
+        } else {
+            assert!(restored.is_err());
+        }
+    }
+}
+
+#[test]
+fn physical_deduplication_cannot_hide_a_logical_inventory_overrun() {
+    let first = ManifestRow::new("unit", "A", &[1; 512], &[]);
+    let second = ManifestRow::new("unit", "B", &first.interface, &[]);
+    let rows = [&first, &second];
+    let body = pack(&rows);
+    let manifest = manifest(&rows);
+    let expanded = first.body.len() + second.body.len();
+    let logical =
+        manifest.len() + packet("TPFRAGPACK", vec![Value::Bytes(first.interface.clone()); 2]).len();
+    assert!(manifest.len() + body.len() < expanded && expanded < logical);
+    let req = requirements();
+    let resolve = |limit| {
+        ModuleProductOffer::default().resolve(
+            &manifest,
+            &body,
+            &req,
+            operation(limits(limit, first.body.len())),
+            FinalStage,
+        )
+    };
+    assert!(
+        matches!(resolve(expanded-1),Err(ParseError::InventoryByteLimit{actual,..}) if actual==expanded)
+    );
+    assert!(
+        matches!(resolve(logical-1),Err(ParseError::InventoryByteLimit{actual,..}) if actual==logical)
+    );
+    let result = resolve(logical).unwrap();
+    assert_eq!(result.expanded_len(), expanded);
+    assert_eq!(result.received_fragments(), 1);
+    assert_eq!(result.full_pack_len(), body.len());
+}

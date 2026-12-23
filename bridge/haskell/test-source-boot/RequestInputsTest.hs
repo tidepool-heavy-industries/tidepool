@@ -5205,12 +5205,11 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             _ -> False) binders
         _ -> False
     defines _ _ _ = False
-    nativeRows names path = do
-      bytes <- BS.readFile path
-      case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-        Right (remaining,TList [TString "TPMOD",TInt 1,TList products])
-          | BL.null remaining -> selectedRows names products
-        _ -> fail "canonical original fixture lost its actual native product inventory"
+    -- An exact scope retains the admitted complete singleton for each
+    -- original. A worker's portable delivery archive cannot be used here.
+    nativeRows names path = readCodecTerm path >>= \case
+      TList [TString "TPMOD",TInt 1,TList [productRow]] -> selectedRows names [productRow]
+      _ -> fail "canonical original fixture lost its complete native singleton"
     selectedRows names products = do
       rows <- forM products $ \row -> case row of
         TList [TString "main",TString name,TBytes _,TList groups]

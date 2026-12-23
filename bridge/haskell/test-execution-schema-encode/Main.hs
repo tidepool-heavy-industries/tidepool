@@ -18,7 +18,7 @@ import Data.Word (Word32)
 import Tidepool.ExecutionEncode
   ( encodeConstructorIdentity, encodeWireProgram, encodeProjectedGroup, encodeModuleProducts
   , prepareModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductSize
-  , encodeModuleProductInventory, moduleProductDigest, prepareProjectedGroupEncoding
+  , encodeModuleProductInventory, moduleProductArchive, moduleProductDigest, prepareProjectedGroupEncoding
   , moduleFragments, fragmentManifest, fragmentPack, fragmentBodyCount
   , logicalFragmentSizes, fragmentEnvelopeSizes, projectedGroupEncodingDigest
   , ModuleProductGroups(..), prepareModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor )
@@ -193,7 +193,7 @@ moduleProductEncodingChecks = do
       secondGroup = projectedGroup 2 evidenceRepresentative
       inputs =
         [ ("m3-fixture", "Fixture", BS.pack [0, 255, 1], [firstGroup, secondGroup])
-        , ("m3-fixture", "Empty", BS.empty, [])
+        , ("m3-fixture", "Empty", BS.singleton 6, [])
         , ("other-unit", "Fixture", BS.pack [2, 3], [secondGroup])
         ]
       firstProduct = prepareModuleProductEncoding ("m3-fixture", "Fixture", BS.pack [0, 255, 1], [firstGroup, secondGroup])
@@ -209,20 +209,20 @@ moduleProductEncodingChecks = do
         encoding = prepareModuleProductEncoding input
     assert (moduleProductSize encoding == toInteger (BS.length (legacyModuleProducts [input])))
       "singleton size differed at a CBOR group-count boundary"
-  assert (aggregate == legacyModuleProducts inputs
-      && aggregate == encodeModuleProducts inputs)
-    "retained module inventory changed canonical aggregate bytes"
+  assert (aggregate == encodeModuleProducts inputs
+      && fst (moduleProductArchive products) == toInteger (BS.length aggregate))
+    "portable inventory differs from measured archive"
   forM_ (zip inputs products) $ \(input, encodedProduct) -> do
     assert (moduleProductInput encodedProduct == input)
       "retained encoding changed original product evidence"
     assert (moduleProductBytes encodedProduct == legacyModuleProducts [input])
       "retained singleton changed canonical module bytes and hash input"
-  let modules = termList (termList (decode aggregate) !! 2)
-      groupBytes = case modules of
-        firstModule : _ -> termList (termList firstModule !! 3)
-        [] -> []
-  assert (groupBytes == map (TBytes . encodeProjectedGroup) [firstGroup, secondGroup])
-    "retained inventory changed original group order or payload bytes"
+  let (manifest,pack) = archiveParts "portable" aggregate
+      modules = termList (termList manifest !! 2)
+      bodies = termList (termList pack !! 2)
+  assert (length modules == 3 && take 2 (drop 1 bodies)
+      == map (TBytes . encodeProjectedGroup) [firstGroup,secondGroup] && length bodies == 5)
+    "retained inventory changed original group order, physical sharing or payload bytes"
   assert (aggregate /= moduleProductBytes firstProduct)
     "aggregate module framing was replaced by a singleton document"
   let changedInterface = prepareModuleProductEncoding
@@ -244,7 +244,8 @@ moduleProductEncodingChecks = do
   assert (fmap moduleProductBytes matching == Just (legacyModuleProducts [("u","M",iface,[firstGroup,secondGroup])])
       && isNothing reversed && isNothing narrowed)
     "a row donor ignored a change in the current ordered group selection"
-  assert (encodeModuleProductInventory [] == legacyModuleProducts [])
+  assert (archiveParts "portable" (encodeModuleProductInventory []) ==
+     (TList [TString "TPFRAGMAN",TInt 1,TList []],TList [TString "TPFRAGPACK",TInt 1,TList []]))
     "empty retained inventory changed its canonical envelope"
   let lazyProduct = prepareModuleProductEncoding
         ("m3-fixture", "Lazy", BS.singleton 42,
@@ -305,7 +306,7 @@ selectedModuleProductEncodingChecks = do
       (_,_,saveSelected) = retainModuleProductDonor "ü" "λ" iface (slice leaves)
   assert (decode (moduleProductBytes selected) == expected
       && moduleProductInput selected == ("ü","λ",iface,groups)
-      && encodeModuleProductInventory [selected] == moduleProductBytes selected)
+      && decode (fragmentManifest (moduleFragments Set.empty [selected])) == fst (archiveParts "preview" (encodeModuleProductInventory [selected])))
     "selected singleton changed framing, owner, interface or ordered original groups"
   assert (all ((/= moduleProductDigest selected) . moduleProductDigest)
       [complete, make "ü" "λ" (BS.reverse iface) leaves, make "ü" "λ" iface (reverse leaves)])
@@ -356,12 +357,20 @@ selectedModuleProductEncodingChecks = do
         , reuseModuleProductDonor partial "u" "λ" iface (slice leaves)
         , reuseModuleProductDonor partial "ü" "M" iface (slice leaves) ]
   assert (all isNothing misses) "donor crossed coverage, ordered selection or interface identity"
-  -- An executable carries the original singleton framing for each owner.
-  -- In particular a selection containing every group stays a selection.
-  forM_ [[seed,selected],[selected,seed]] $ \rows ->
-    assert (decode (encodeModuleProductInventory rows) ==
-      TList [TString "TPEXECMOD", TInt 1, TList (map (TBytes . moduleProductBytes) rows)])
-      "executable inventory lost coverage, singleton bytes or owner order"
+  -- A selection containing every group still requires preview coverage.
+  forM_ [[seed,selected],[selected,seed]] $ \rows -> do
+    let (size,bytes) = moduleProductArchive rows
+        full = moduleFragments Set.empty rows
+    assert (size == toInteger (BS.length bytes)
+        && archiveParts "preview" bytes ==
+           (decode (fragmentManifest full),decode (toStrictByteString (snd (fragmentPack full)))))
+      "preview archive changed owner order or fragment coverage"
+
+archiveParts :: T.Text -> BS.ByteString -> (Term,Term)
+archiveParts mode bytes = case decode bytes of
+  TList [TString "TPFRAGARCH",TInt 1,TList [TString actual,TBytes manifest,TBytes pack]]
+    | actual == mode -> (decode manifest,decode pack)
+  _ -> error "invalid archive mode or framing"
 
 -- The pre-retention TPMOD framing is an independent byte-equivalence oracle.
 legacyModuleProducts :: [(T.Text, T.Text, BS.ByteString, [ProjectedGroup])] -> BS.ByteString

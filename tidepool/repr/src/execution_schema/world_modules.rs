@@ -544,6 +544,53 @@ fn decode_inventory(
     })
 }
 
+/// A portable product may enter ordinary admission. Preview support can
+/// describe a selection, and still needs a separately certified driver.
+pub(super) fn decode_archive(
+    mut bytes: &[u8],
+    requirements: &ProgramRequirements,
+    limits: InventoryDecodeLimits,
+    budget: &mut OperationBudget,
+) -> Result<super::ActivationPreviewProducts, ParseError> {
+    use super::ActivationPreviewProducts::{CompleteInventory, ExecutionArchive};
+    if wire::take_head(&mut bytes, 4)? != 3
+        || wire::take_payload(&mut bytes, 3)? != b"TPFRAGARCH"
+        || wire::take_head(&mut bytes, 0)? != 1
+        || wire::take_head(&mut bytes, 4)? != 3
+    {
+        return Err(malformed("invalid fragment archive header"));
+    }
+    enum Mode {
+        Portable,
+        Preview,
+    }
+    let mode = match wire::take_payload(&mut bytes, 3)? {
+        b"portable" => Mode::Portable,
+        b"preview" => Mode::Preview,
+        _ => return Err(malformed("unknown fragment archive mode")),
+    };
+    let manifest = wire::take_payload(&mut bytes, 2)?;
+    let pack = wire::take_payload(&mut bytes, 2)?;
+    if !bytes.is_empty() {
+        return Err(ParseError::TrailingBytes);
+    }
+    let products =
+        decode_inventory(manifest, pack, requirements, limits, budget, None, None)?.products;
+    let has = |coverage| products.iter().any(|p| p.coverage() == coverage);
+    match mode {
+        Mode::Portable if !has(ModuleProductCoverage::Selected) => Ok(CompleteInventory(products)),
+        Mode::Preview
+            if has(ModuleProductCoverage::Selected) && has(ModuleProductCoverage::Complete) =>
+        {
+            Ok(ExecutionArchive(products))
+        }
+        Mode::Portable => Err(malformed("portable archive includes selected groups")),
+        Mode::Preview => Err(malformed(
+            "preview archive requires complete and selected modules",
+        )),
+    }
+}
+
 fn retention_policy_bytes(req: &ProgramRequirements) -> usize {
     req.target.features.iter().fold(
         std::mem::size_of::<(Generation, [usize; 2])>()
@@ -775,6 +822,10 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
             ModuleOfferEligibility::IntermediateStage,
         )
         .unwrap();
+    let reused = &intermediate.products()[0];
+    assert_eq!(reused.framing_len(), both.products()[0].framing_len());
+    assert_eq!(reused.framing_sha256(), both.products()[0].framing_sha256());
+    assert!(reused.0.framing.get().is_none());
     assert_eq!(
         intermediate.products()[0].framing(),
         both.products()[0].framing()

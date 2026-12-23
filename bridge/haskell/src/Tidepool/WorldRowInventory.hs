@@ -2,7 +2,8 @@
 
 -- The manifest identifies an ordered inventory. Only missing interfaces and
 -- projected groups cross the World boundary, each at most once.
-module Tidepool.WorldRowInventory (validateWorldRowSizes, writeWorldRowInventory) where
+module Tidepool.WorldRowInventory
+  (validateWorldRowSizes, encodeValidatedArchive, writeWorldRowInventory) where
 
 import Codec.CBOR.Write (toLazyByteString)
 import Control.Monad (foldM, forM_, when)
@@ -15,7 +16,7 @@ import System.FilePath ((</>))
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, captureArtifactBytes)
 import Tidepool.ExactScope (FreshOutputSeals, writeFreshOutputStream)
 import Tidepool.ExecutionEncode
-  ( ModuleProductEncoding, moduleProductInput, moduleProductSize, moduleFragments
+  ( ModuleProductEncoding, moduleProductInput, moduleProductSize, moduleFragments, moduleProductArchive
   , logicalFragmentSizes, fragmentEnvelopeSizes, fragmentManifest, fragmentPack, fragmentBodyCount )
 import Tidepool.ExecutionSchema (projectedOriginalOrdinal)
 import Tidepool.Timing (emitCount)
@@ -50,13 +51,33 @@ validateWorldRowSizes = go 0 0 0 0
       checkWorldRowLimit "manifest and complete pack bytes" full worldInventoryLimit
       go n slots next content rest
 
+validateInventory :: [ModuleProductEncoding] -> IO ()
+validateInventory encodings = do
+  validateWorldRowSizes encodings
+  _ <- foldM uniqueOwner Set.empty encodings
+  pure ()
+  where
+    uniqueOwner owners row = do
+      let (unit,name,_,groups) = moduleProductInput row
+          owner = (unit,name)
+      when (Set.member owner owners) (fail "World module manifest repeats an owner")
+      when (length groups /= Set.size (Set.fromList (map projectedOriginalOrdinal groups)))
+        (fail "World module manifest repeats a group ordinal")
+      pure (Set.insert owner owners)
+
+encodeValidatedArchive :: [ModuleProductEncoding] -> IO ArtifactBytes
+encodeValidatedArchive encodings = do
+  validateInventory encodings
+  let (size,archive) = moduleProductArchive encodings
+  checkWorldRowLimit "archive bytes" size worldInventoryLimit
+  pure (captureArtifactBytes archive)
+
 writeWorldRowInventory :: Bool -> FilePath -> Set.Set (BS.ByteString,Word64) -> [ModuleProductEncoding]
   -> IO (FilePath,ArtifactBytes,Integer,(FreshOutputSeals,(FilePath,BS.ByteString)))
 writeWorldRowInventory timing directory offered encodings = do
   -- A caller can stage a previously admitted ordinary product. Confirm the
   -- same limits before that route can request a manifest or a pack.
-  validateWorldRowSizes encodings
-  _ <- foldM uniqueOwner Set.empty encodings
+  validateInventory encodings
   let plan = moduleFragments offered encodings
       manifestPath = directory </> "module-product-manifest.cbor"
       packPath = directory </> "module-product-pack.cbor"
@@ -69,11 +90,3 @@ writeWorldRowInventory timing directory offered encodings = do
   emitCount timing "original_pack_written_bytes" (fromInteger packSize)
   emitCount timing "original_pack_fragments" (fromIntegral (fragmentBodyCount plan))
   pure (manifestPath,manifest,manifestSize + packSize,(packSeal,(packPath,packDigest)))
-  where
-    uniqueOwner owners row = do
-      let (unit,name,_,groups) = moduleProductInput row
-          owner = (unit,name)
-      when (Set.member owner owners) (fail "World module manifest repeats an owner")
-      when (length groups /= Set.size (Set.fromList (map projectedOriginalOrdinal groups)))
-        (fail "World module manifest repeats a group ordinal")
-      pure (Set.insert owner owners)

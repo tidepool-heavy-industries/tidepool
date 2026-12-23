@@ -256,12 +256,13 @@ manifest binds each item by digest.
 Each stage carries its exact compiler
 input references separately from its selected runtime references and names its
 sealed source, ordered module manifest and certificate under
-`stage-<firstOrdinal>/`. A manifest row binds the unit, module, length and
-SHA-256 of its canonical singleton TPMOD product. Field 60 can offer bodies
-held by the host for this preparation. The stage writes the other bodies in
-manifest order into a separately sealed pack. Both endpoints verify the
-physical transfer. The logical stage certificate binds the ordered manifest,
-so the host obtains the same stage identity with a full or empty offer.
+`stage-<firstOrdinal>/`. Each `TPFRAGMAN` v1 row binds the unit,
+module, issued coverage, interface reference and ordered original ordinals
+with their exact TPGRP references. Field 60 offers pinned interfaces and
+projected groups by SHA-256 and length. `TPFRAGPACK` v1 carries the remaining
+bytes once per distinct reference, in first-use order. Both endpoints
+validate the complete logical inventory as well as the physical transfer.
+The manifest commitment stays the same for full, partial and empty offers.
 Field 60 also carries a separate sorted offer for finalized payloads,
 package interfaces, package products and World support, dependency and selection
 tables. A two-element common file reference
@@ -849,10 +850,10 @@ include every executable item root in the worklist. The reader checks
 the prologue identity and all stage reservations and item proofs.
 Prefixes containing declarations, multiple executable stages and prior-stage
 recovery require whole products. Exact-input recovery requires whole products
-except for retained support of a pure activation renderer. Only such a mixed
-activation inventory uses `["TPEXECMOD", 1, rows]`. Each row is a CBOR byte
-string containing the original `TPMOD` or `TPSLICE` singleton, preserving the
-complete or selected coverage of that owner. All-complete archives use `TPMOD`.
+except for retained support of a pure activation renderer. The ordinary and activation
+archive format `TPFRAGARCH` v1 contains the same manifest and one full
+pack. Portable archives require all rows to be complete. A preview archive
+with selected support also requires a complete generated driver.
 The retained owner keeps its original certificate, source identity, package
 imports and dependency seals. It grants neither current source selection nor
 a source execution recipe.
