@@ -316,6 +316,20 @@ pub struct RecoveryJoinRef {
     pub package_imports_sha256: [u8; 32],
 }
 
+impl RecoveryJoinRef {
+    fn validate_paths(&self) -> Result<(), RecoveryArtifactError> {
+        if self.toolchain_identity_sha256 == [0; 32]
+            || self.unit.is_empty()
+            || self.module.is_empty()
+            || self.interface_path != canonical_interface_path(&self.skinny_iface_sha256)
+            || self.package_imports_path != package_reference_path(&self.package_imports_sha256)
+        {
+            return Err(RecoveryArtifactError::InvalidReference);
+        }
+        Ok(())
+    }
+}
+
 /// A complete authenticated original. Pending bytes remain in `OriginalDraft`.
 #[derive(Clone, Debug)]
 pub struct CertifiedRecoveryProduct {
@@ -2025,6 +2039,16 @@ fn canonical_interface_path(skinny_iface_sha256: &[u8; 32]) -> PathBuf {
     PathBuf::from("artifacts").join(format!("{}.joined.hi", hex(skinny_iface_sha256)))
 }
 
+// A checked TPPKGROOTS witness names the .hi digest. Its own digest therefore
+// identifies the exact pair when the compiler requires adjacent files.
+fn compiler_interface_path(package_sha256: &[u8; 32]) -> PathBuf {
+    PathBuf::from("artifacts").join(format!("{}.hi", hex(package_sha256)))
+}
+
+fn package_reference_path(package_sha256: &[u8; 32]) -> PathBuf {
+    package_sidecar_path(&compiler_interface_path(package_sha256))
+}
+
 fn home_product_path(owner: &CachedHomeOwner) -> PathBuf {
     PathBuf::from("artifacts").join(format!("{}.products.cbor", hex(&owner.product_sha256)))
 }
@@ -2706,44 +2730,32 @@ fn admit_certified_interface<'a>(
     validation: &mut PackageInterfaceValidation,
 ) -> Result<ValidatedInterfaceBytes<'a>, RecoveryArtifactError> {
     use crate::artifact_inventory::ArtifactPayload;
-    let (unit, module, bytes, packages) = match payload {
+    let canonical = match payload {
         ArtifactPayload::PackageCode(_) => return Err(RecoveryArtifactError::InvalidReference),
-        ArtifactPayload::Original(product) => (
-            product.owner().unit.as_str(),
-            product.owner().module.as_str(),
-            product.interface_bytes(),
-            product.package_imports_bytes(),
-        ),
-        ArtifactPayload::Canonical(interface) => {
-            if interface.producer_sha256() != producer {
-                return Err(RecoveryArtifactError::InvalidReference);
-            }
-            interface.validate_package_interfaces(validation)?;
-            (
-                interface.unit(),
-                interface.module(),
-                interface.interface_bytes(),
-                interface.package_imports_bytes(),
-            )
-        }
+        ArtifactPayload::Original(product) => product.module_interface(),
+        ArtifactPayload::Canonical(interface) => interface,
         ArtifactPayload::Interface(interface, _) => {
             if interface.toolchain_identity_sha256() != producer {
                 return Err(RecoveryArtifactError::InvalidReference);
             }
-            (
+            return ValidatedInterfaceBytes::admit(
+                producer,
                 interface.unit(),
                 interface.module(),
                 interface.interface_bytes(),
                 interface.package_imports_bytes(),
-            )
+                validation,
+            );
         }
     };
-    ValidatedInterfaceBytes::admit(producer, unit, module, bytes, packages, validation)
+    if canonical.producer_sha256() != producer {
+        return Err(RecoveryArtifactError::InvalidReference);
+    }
+    ValidatedInterfaceBytes::from_module(canonical, validation)
 }
 
 struct ValidatedInterfaceInput {
     entry: Arc<crate::artifact_inventory::ArtifactEntry>,
-    skinny_iface_sha256: [u8; 32],
 }
 
 impl ValidatedInterfaceInput {
@@ -2760,14 +2772,12 @@ impl ValidatedInterfaceInput {
             return Err(RecoveryArtifactError::InvalidReference);
         }
         let checked = admit_certified_interface(&entry.payload, producer, validation)?;
-        if checked.skinny_iface_sha256 != entry.descriptor.interface_sha256 {
+        if checked.skinny_iface_sha256 != entry.descriptor.interface_sha256
+            || checked.package_imports_sha256 != entry.descriptor.package_imports_sha256
+        {
             return Err(RecoveryArtifactError::InvalidReference);
         }
-        let skinny_iface_sha256 = checked.skinny_iface_sha256;
-        Ok(Self {
-            entry,
-            skinny_iface_sha256,
-        })
+        Ok(Self { entry })
     }
 
     fn materialize(
@@ -2795,9 +2805,10 @@ impl ValidatedInterfaceInput {
         let checked = ValidatedInterfaceBytes {
             bytes,
             packages,
-            skinny_iface_sha256: self.skinny_iface_sha256,
+            skinny_iface_sha256: self.entry.descriptor.interface_sha256,
+            package_imports_sha256: self.entry.descriptor.package_imports_sha256,
         };
-        let files = checked.materialize(root, validation, mode)?;
+        let files = checked.materialize(root, validation, mode, InterfaceLayout::Compiler)?;
         Ok(MaterializedInterfaceInput {
             entry: self.entry,
             files,
@@ -2834,16 +2845,15 @@ fn materialize_owned_join(
     validation: &mut PackageInterfaceValidation,
     mode: MaterializationMode,
 ) -> Result<RecoveryJoinRef, RecoveryArtifactError> {
-    let files = materialize_owned_interface(
-        recovery_root,
+    let files = ValidatedInterfaceBytes::admit(
         toolchain_identity_sha256,
         unit,
         module,
         bytes,
         package_imports,
         validation,
-        mode,
-    )?;
+    )?
+    .materialize(recovery_root, validation, mode, InterfaceLayout::Recovery)?;
     Ok(RecoveryJoinRef {
         interface_bytes: bytes.len() as u64,
         package_imports_bytes: package_imports.len() as u64,
@@ -2857,15 +2867,42 @@ fn materialize_owned_join(
     })
 }
 
+/// Compiler file inputs discover the package witness beside the interface.
+/// Recovery stores each immutable fact once, even if two witnesses share a .hi.
+enum InterfaceLayout {
+    Compiler,
+    Recovery,
+}
+
 /// Checked interface/package bytes. This borrows the issuing payload and
 /// carries no filesystem, lexical or native authority.
 struct ValidatedInterfaceBytes<'a> {
     bytes: &'a [u8],
     packages: &'a [u8],
     skinny_iface_sha256: [u8; 32],
+    package_imports_sha256: [u8; 32],
 }
 
 impl<'a> ValidatedInterfaceBytes<'a> {
+    fn from_module(
+        interface: &'a crate::certified_products::CertifiedModuleInterface,
+        validation: &mut PackageInterfaceValidation,
+    ) -> Result<Self, RecoveryArtifactError> {
+        if interface.producer_sha256() == [0; 32]
+            || interface.unit().is_empty()
+            || interface.module().is_empty()
+        {
+            return Err(RecoveryArtifactError::InvalidReference);
+        }
+        interface.validate_package_interfaces(validation)?;
+        Ok(Self {
+            bytes: interface.interface_bytes(),
+            packages: interface.package_imports_bytes(),
+            skinny_iface_sha256: interface.interface_sha256(),
+            package_imports_sha256: interface.package_imports_sha256(),
+        })
+    }
+
     fn admit(
         toolchain_identity_sha256: [u8; 32],
         unit: &'a str,
@@ -2890,6 +2927,7 @@ impl<'a> ValidatedInterfaceBytes<'a> {
             bytes,
             packages: package_imports,
             skinny_iface_sha256,
+            package_imports_sha256: validation.digest(package_imports),
         })
     }
 
@@ -2898,14 +2936,18 @@ impl<'a> ValidatedInterfaceBytes<'a> {
         recovery_root: &Path,
         validation: &mut PackageInterfaceValidation,
         mode: MaterializationMode,
+        layout: InterfaceLayout,
     ) -> Result<MaterializedInterfaceFiles, RecoveryArtifactError> {
         let bytes = self.bytes;
         let package_imports = self.packages;
         let skinny_iface_sha256 = self.skinny_iface_sha256;
-        let package_imports_sha256 = validation.digest(package_imports);
+        let package_imports_sha256 = self.package_imports_sha256;
         let owned = prepare_owned_directory(recovery_root, mode)?;
-        let interface_path = canonical_interface_path(&skinny_iface_sha256);
-        let package_imports_path = package_sidecar_path(&interface_path);
+        let interface_path = match layout {
+            InterfaceLayout::Compiler => compiler_interface_path(&package_imports_sha256),
+            InterfaceLayout::Recovery => canonical_interface_path(&skinny_iface_sha256),
+        };
+        let package_imports_path = package_reference_path(&package_imports_sha256);
         materialize_copy_with_validation(
             &owned.join(
                 interface_path
@@ -2940,27 +2982,6 @@ impl<'a> ValidatedInterfaceBytes<'a> {
     }
 }
 
-fn materialize_owned_interface(
-    recovery_root: &Path,
-    toolchain_identity_sha256: [u8; 32],
-    unit: &str,
-    module: &str,
-    bytes: &[u8],
-    package_imports: &[u8],
-    validation: &mut PackageInterfaceValidation,
-    mode: MaterializationMode,
-) -> Result<MaterializedInterfaceFiles, RecoveryArtifactError> {
-    ValidatedInterfaceBytes::admit(
-        toolchain_identity_sha256,
-        unit,
-        module,
-        bytes,
-        package_imports,
-        validation,
-    )?
-    .materialize(recovery_root, validation, mode)
-}
-
 struct ValidatedModuleInterface<'a> {
     interface: &'a crate::certified_products::CertifiedModuleInterface,
     bytes: ValidatedInterfaceBytes<'a>,
@@ -2971,15 +2992,7 @@ impl<'a> ValidatedModuleInterface<'a> {
         interface: &'a crate::certified_products::CertifiedModuleInterface,
         validation: &mut PackageInterfaceValidation,
     ) -> Result<Self, RecoveryArtifactError> {
-        interface.validate_package_interfaces(validation)?;
-        let bytes = ValidatedInterfaceBytes::admit(
-            interface.producer_sha256(),
-            interface.unit(),
-            interface.module(),
-            interface.interface_bytes(),
-            interface.package_imports_bytes(),
-            validation,
-        )?;
+        let bytes = ValidatedInterfaceBytes::from_module(interface, validation)?;
         Ok(Self { interface, bytes })
     }
 
@@ -2990,7 +3003,9 @@ impl<'a> ValidatedModuleInterface<'a> {
         mode: MaterializationMode,
     ) -> Result<RecoveryModuleInterfaceRef, RecoveryArtifactError> {
         let interface = self.interface;
-        let files = self.bytes.materialize(root, validation, mode)?;
+        let files = self
+            .bytes
+            .materialize(root, validation, mode, InterfaceLayout::Recovery)?;
         let anchor = RecoveryJoinRef {
             interface_bytes: interface.interface_bytes().len() as u64,
             package_imports_bytes: interface.package_imports_bytes().len() as u64,
@@ -3002,45 +3017,12 @@ impl<'a> ValidatedModuleInterface<'a> {
             package_imports_path: files.package_imports_path,
             package_imports_sha256: files.package_imports_sha256,
         };
-        let certificate_sha256 = validation.digest(interface.certificate_bytes());
-        let certificate_path =
-            PathBuf::from("artifacts").join(format!("{}.finalized.cbor", hex(&certificate_sha256)));
-        let owned = prepare_owned_directory(root, mode)?;
-        materialize_copy_with_validation(
-            &root.join(&certificate_path),
-            interface.certificate_bytes(),
-            &certificate_sha256,
-            mode,
-            validation,
-        )?;
-        let core = interface
-            .core_bytes()
-            .map(|bytes| {
-                let sha256 = validation.digest(bytes);
-                let path =
-                    PathBuf::from("artifacts").join(format!("{}.finalized.core", hex(&sha256)));
-                materialize_copy_with_validation(
-                    &root.join(&path),
-                    bytes,
-                    &sha256,
-                    mode,
-                    validation,
-                )?;
-                Ok::<_, RecoveryArtifactError>(RecoveryCoreRef {
-                    path,
-                    sha256,
-                    bytes: bytes.len() as u64,
-                })
-            })
-            .transpose()?;
-        if mode == MaterializationMode::Durable {
-            File::open(&owned)?.sync_all()?;
-        }
+        let evidence = materialize_module_evidence(root, interface, validation, mode)?;
         Ok(RecoveryModuleInterfaceRef {
             interface: anchor,
-            certificate_path,
-            certificate_sha256,
-            core,
+            certificate_path: evidence.certificate_path,
+            certificate_sha256: interface.certificate_sha256(),
+            core: evidence.core,
             package_interfaces: interface
                 .package_interfaces()
                 .materialize(root, mode, validation)
@@ -3049,6 +3031,55 @@ impl<'a> ValidatedModuleInterface<'a> {
                 })?,
         })
     }
+}
+
+pub(crate) struct MaterializedModuleEvidence {
+    pub certificate_path: PathBuf,
+    pub core: Option<RecoveryCoreRef>,
+}
+
+/// Compiler inputs already own the interface and its adjacent package witness.
+/// Their scope rows require only the immutable module certificate and Core.
+pub(crate) fn materialize_module_evidence(
+    root: &Path,
+    interface: &crate::certified_products::CertifiedModuleInterface,
+    validation: &mut PackageInterfaceValidation,
+    mode: MaterializationMode,
+) -> Result<MaterializedModuleEvidence, RecoveryArtifactError> {
+    let certificate_sha256 = interface.certificate_sha256();
+    let certificate_path =
+        PathBuf::from("artifacts").join(format!("{}.finalized.cbor", hex(&certificate_sha256)));
+    let owned = prepare_owned_directory(root, mode)?;
+    materialize_copy_with_validation(
+        &root.join(&certificate_path),
+        interface.certificate_bytes(),
+        &certificate_sha256,
+        mode,
+        validation,
+    )?;
+    let core = interface
+        .core_bytes()
+        .map(|bytes| {
+            let sha256 = interface
+                .core_descriptor()
+                .ok_or(RecoveryArtifactError::InvalidReference)?
+                .sha256;
+            let path = PathBuf::from("artifacts").join(format!("{}.finalized.core", hex(&sha256)));
+            materialize_copy_with_validation(&root.join(&path), bytes, &sha256, mode, validation)?;
+            Ok::<_, RecoveryArtifactError>(RecoveryCoreRef {
+                path,
+                sha256,
+                bytes: bytes.len() as u64,
+            })
+        })
+        .transpose()?;
+    if mode == MaterializationMode::Durable {
+        File::open(&owned)?.sync_all()?;
+    }
+    Ok(MaterializedModuleEvidence {
+        certificate_path,
+        core,
+    })
 }
 
 pub(crate) fn materialize_module_interface(
@@ -3113,6 +3144,7 @@ pub(crate) fn recover_module_interface(
     validation: &mut PackageInterfaceValidation,
 ) -> Result<crate::certified_products::CertifiedModuleInterface, RecoveryArtifactError> {
     let anchor = &reference.interface;
+    anchor.validate_paths()?;
     let interface_bytes = capture_module_payload(
         root,
         &anchor.interface_path,
@@ -3376,9 +3408,11 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
     pub(crate) fn include_interfaces(
         &mut self,
         producer: [u8; 32],
-        entries: BTreeMap<
-            crate::declaration_join::ExactModuleIdentity,
-            Arc<crate::artifact_inventory::ArtifactEntry>,
+        entries: impl IntoIterator<
+            Item = (
+                crate::declaration_join::ExactModuleIdentity,
+                Arc<crate::artifact_inventory::ArtifactEntry>,
+            ),
         >,
     ) -> Result<(), RecoveryArtifactError> {
         for (owner, entry) in entries {
@@ -3414,7 +3448,10 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
         for (product, interface) in self.products.iter().zip(&self.interfaces) {
             let owner = product.owner();
             let product_path = home_product_path(owner);
-            let files = interface.bytes.materialize(root, validation, mode)?;
+            let files =
+                interface
+                    .bytes
+                    .materialize(root, validation, mode, InterfaceLayout::Compiler)?;
             #[cfg(test)]
             let before = validation.work();
             materialize_copy_with_validation(
@@ -3601,14 +3638,7 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
 ) -> Result<VerifiedRecoveryArtifact, RecoveryArtifactError> {
     let anchor = reference.interface();
     let owner = ref_owner(reference);
-    if anchor.toolchain_identity_sha256 == [0; 32]
-        || anchor.unit.is_empty()
-        || anchor.module.is_empty()
-        || anchor.interface_path != canonical_interface_path(&anchor.skinny_iface_sha256)
-        || anchor.package_imports_path != package_sidecar_path(&anchor.interface_path)
-    {
-        return Err(RecoveryArtifactError::InvalidReference);
-    }
+    anchor.validate_paths()?;
     if !canonical.matches_recovery_reference(&reference.module_interface) {
         return Err(RecoveryArtifactError::InvalidModuleCertificate(
             recovery_root.join(&reference.module_interface.certificate_path),
@@ -3738,15 +3768,7 @@ pub(crate) fn verify_materialized_join_with_validation(
     reference: &RecoveryJoinRef,
     validation: &mut PackageInterfaceValidation,
 ) -> Result<VerifiedRecoveryJoin, RecoveryArtifactError> {
-    if reference.toolchain_identity_sha256 == [0; 32]
-        || reference.unit.is_empty()
-        || reference.module.is_empty()
-        || !checked_relative(&reference.interface_path)
-        || !checked_relative(&reference.package_imports_path)
-        || reference.package_imports_path != package_sidecar_path(&reference.interface_path)
-    {
-        return Err(RecoveryArtifactError::InvalidReference);
-    }
+    reference.validate_paths()?;
     let interface_path = resolve_owned(recovery_root, &reference.interface_path)?;
     let interface_bytes = read_checked(
         &interface_path,
@@ -5684,6 +5706,77 @@ mod tests {
     }
 
     #[test]
+    fn canonical_receipts_reuse_the_interface_across_distinct_package_witnesses() {
+        let source = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let products = ["one.hi", "two.hi"].map(|name| {
+            let package = source.path().join(name);
+            fs::write(&package, b"same package interface").unwrap();
+            package_materialization_product(&package)
+        });
+        assert_eq!(products[0].interface_bytes(), products[1].interface_bytes());
+        assert_ne!(
+            products[0].package_imports_bytes(),
+            products[1].package_imports_bytes()
+        );
+        let refs = products.each_ref().map(|product| {
+            materialize_certified_products(root.path(), [1; 32], std::slice::from_ref(product))
+                .unwrap()
+                .remove(0)
+        });
+        assert_eq!(
+            refs[0].interface().interface_path,
+            refs[1].interface().interface_path
+        );
+        assert_ne!(
+            refs[0].interface().package_imports_path,
+            refs[1].interface().package_imports_path
+        );
+        assert_ne!(
+            refs[0].module_interface.certificate_sha256,
+            refs[1].module_interface.certificate_sha256
+        );
+        drop(source);
+        let compiler_root = tempfile::tempdir().unwrap();
+        let compiler = products.each_ref().map(|product| {
+            let mut validation = PackageInterfaceValidation::default();
+            ValidatedCertifiedProducts::admit(
+                [1; 32],
+                std::slice::from_ref(product),
+                &mut validation,
+            )
+            .unwrap()
+            .materialize_compiler_inputs(compiler_root.path(), MaterializationMode::Scratch)
+            .unwrap()
+            .products
+            .remove(0)
+        });
+        assert_ne!(compiler[0].interface_path, compiler[1].interface_path);
+        for (files, expected) in compiler.iter().zip(&products) {
+            let interface_path = compiler_root.path().join(&files.interface_path);
+            assert_eq!(
+                fs::read(&interface_path).unwrap(),
+                expected.interface_bytes()
+            );
+            assert_eq!(
+                fs::read(package_sidecar_path(&interface_path)).unwrap(),
+                expected.package_imports_bytes()
+            );
+        }
+        for (reference, expected) in refs.iter().zip(&products) {
+            let verified = verify_materialized_ref(root.path(), reference).unwrap();
+            assert_eq!(
+                verified.package_imports_bytes(),
+                expected.package_imports_bytes()
+            );
+            assert_eq!(
+                verified.certification_bytes(),
+                expected.certification_bytes()
+            );
+        }
+    }
+
+    #[test]
     fn same_interface_bytes_keep_distinct_home_owner_certificates() {
         let run = tempfile::tempdir().unwrap();
         let products = [
@@ -5919,10 +6012,12 @@ mod tests {
             &product.owner().skinny_iface_sha256,
             vec![],
         );
-        fs::write(&sidecar, &wrong).unwrap();
         let mut changed = reference.clone();
-        changed.module_interface.interface.package_imports_sha256 = Sha256::digest(&wrong).into();
-        changed.module_interface.interface.package_imports_bytes = wrong.len() as u64;
+        let anchor = &mut changed.module_interface.interface;
+        anchor.package_imports_sha256 = Sha256::digest(&wrong).into();
+        anchor.package_imports_path = package_reference_path(&anchor.package_imports_sha256);
+        anchor.package_imports_bytes = wrong.len() as u64;
+        fs::write(run.path().join(&anchor.package_imports_path), &wrong).unwrap();
         assert!(matches!(
             verify_materialized_ref(run.path(), &changed),
             Err(RecoveryArtifactError::InvalidPackageImports(_))

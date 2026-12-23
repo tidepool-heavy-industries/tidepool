@@ -16687,7 +16687,7 @@ fn scope_interface_evidence(
         ArtifactPayload::Interface(_, role) => return Ok(joined_scope_evidence(*role)),
     };
     validate_canonical_entry(entry, interface)?;
-    let reference = recovery_artifacts::materialize_module_interface(
+    let reference = recovery_artifacts::materialize_module_evidence(
         root,
         interface,
         validation,
@@ -19088,46 +19088,38 @@ impl ExactDeclarationContext {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let references = if products.is_empty() {
-            Vec::new()
-        } else {
-            recovery_artifacts::ValidatedCertifiedProducts::admit(
-                self.owner.facts.producer,
-                &products,
-                validation,
-            )
-            .and_then(|products| products.materialize_compiler_inputs(root, mode))
-            .map_err(materialization_failure)?
-            .products
-        };
-        let native_owners = products
-            .iter()
-            .map(|product| identity(&product.owner().unit, &product.owner().module))
-            .collect::<BTreeSet<_>>();
-        let canonical = entries
-            .iter()
-            .filter_map(|entry| match &entry.payload {
-                ArtifactPayload::Canonical(interface)
-                    if !native_owners.contains(&entry.descriptor.owner) =>
-                {
-                    Some(interface)
-                }
-                _ => None,
-            })
-            .map(|interface| {
-                recovery_artifacts::materialize_module_interface(root, interface, validation, mode)
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(materialization_failure)?;
+        if entries.is_empty() {
+            return Ok((
+                MaterializedExactDeclarationContext {
+                    artifacts: Vec::new(),
+                    lexical: self.owner.facts.lexical.to_vec(),
+                },
+                Vec::new(),
+            ));
+        }
+        let producer = self.owner.facts.producer;
+        let mut checked =
+            recovery_artifacts::ValidatedCertifiedProducts::admit(producer, &products, validation)
+                .map_err(materialization_failure)?;
+        let canonical = entries.iter().filter(|entry| {
+            matches!(&entry.payload, ArtifactPayload::Canonical(_))
+                && !native_owners.contains_key(&entry.descriptor.owner)
+        });
         let joined = entries
             .iter()
-            .filter_map(|entry| match &entry.payload {
-                ArtifactPayload::Interface(interface, _) => Some(interface),
-                _ => None,
-            })
-            .map(|interface| interface.materialize_with_validation(root, validation, mode))
-            .collect::<Result<Vec<_>, _>>()
+            .filter(|entry| matches!(&entry.payload, ArtifactPayload::Interface(_, _)));
+        checked
+            .include_interfaces(
+                producer,
+                canonical
+                    .chain(joined)
+                    .map(|entry| (entry.descriptor.owner.clone(), Arc::clone(entry))),
+            )
             .map_err(materialization_failure)?;
+        let files = checked
+            .materialize_compiler_inputs(root, mode)
+            .map_err(materialization_failure)?;
+        let references = files.products;
         let requirements = entries
             .iter()
             .map(|entry| (&entry.descriptor.owner, &entry.requirements))
@@ -19154,19 +19146,17 @@ impl ExactDeclarationContext {
                 }),
             });
         }
-        for reference in canonical
-            .into_iter()
-            .map(|reference| reference.interface)
-            .chain(joined)
-        {
-            let owner = identity(&reference.unit, &reference.module);
+        for input in files.interfaces {
+            let owner = &input.entry.descriptor.owner;
             artifacts.push(DeclarationArtifact {
                 interface: ExactIfaceArtifact {
-                    unit: reference.unit,
-                    module: reference.module,
-                    path: root.join(reference.interface_path),
-                    sha256: hex(&reference.skinny_iface_sha256),
-                    requirements: requirements[&owner]
+                    unit: owner.unit.clone(),
+                    module: owner.module.clone(),
+                    path: root.join(input.files.interface_path),
+                    sha256: hex(&input.files.skinny_iface_sha256),
+                    requirements: input
+                        .entry
+                        .requirements
                         .iter()
                         .map(|owner| (owner.unit.clone(), owner.module.clone()))
                         .collect(),
