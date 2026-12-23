@@ -3595,7 +3595,7 @@ impl AdvertisedNativeOriginals {
 pub(crate) struct DemandNativeInputs {
     cold: Arc<RequestCompilerInputs>,
     demand: crate::artifact_inventory::DemandCompilerProjection,
-    native_selection: SelectedNativeInputs,
+    native_selection: NativeInputRows,
     permission_delta: IssuedNativePermissionDelta,
     work: DemandNativeInputsWork,
 }
@@ -3611,28 +3611,29 @@ enum NativeRootDemand<'a> {
     },
 }
 
-/// How an advertised private input can be used by a target. World roots
-/// have their own exact demand receipts. A replay of available candidates
-/// can resolve dependencies, but cannot stand in for a compiler launch.
-#[derive(Clone, Debug, Default)]
-enum PrivateTargetUse {
-    #[default]
-    DependenciesOnly,
-    Compilation,
-    ActivationPreview {
-        originals: Arc<BTreeSet<ArtifactId>>,
-    },
-}
-
-/// The input rows and their advertised subset travel together, independent
-/// of any availability the output subsequently adds.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SelectedNativeInputs {
-    private_targets: PrivateTargetUse,
+/// The rows and their advertised subset belong to the input, independent
+/// of the availability subsequently added by the output.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeInputRows {
     availability: RequestNativeAvailability,
     advertised: AdvertisedNativeOriginals,
-    /// The physical groups sent to GHC, including only reached dependencies.
-    census: Arc<NativeCensus>,
+}
+
+/// Inspection, compilation and activation preview all fix their direct group
+/// choices at launch. Each preview also owns the retained Original membership.
+#[derive(Debug)]
+pub(crate) struct NativeLaunch {
+    rows: NativeInputRows,
+    purpose: FiniteCompilerPurpose<Arc<BTreeSet<ArtifactId>>>,
+    census: NativeCensus,
+}
+
+/// World and semantic replay resolve exact demands without a finite launch.
+/// A launch with no visible groups is still a launch.
+#[derive(Clone, Debug)]
+pub(crate) enum SelectedNativeInputs {
+    OnDemand(NativeInputRows),
+    Launched(Arc<NativeLaunch>),
 }
 
 /// The exact rows one demand owner narrowed from its own acquired cold
@@ -5093,11 +5094,9 @@ impl RequestCompilerInputs {
         let inputs = DemandNativeInputs {
             cold: Arc::clone(self),
             demand,
-            native_selection: SelectedNativeInputs {
-                private_targets: PrivateTargetUse::DependenciesOnly,
+            native_selection: NativeInputRows {
                 availability,
                 advertised: AdvertisedNativeOriginals(Arc::new(advertised.into_iter().collect())),
-                census: Arc::default(),
             },
             permission_delta,
             work,
@@ -5113,25 +5112,7 @@ struct NativeInputSelection {
     candidates: NativeOwnerCandidates,
 }
 
-impl SelectedNativeInputs {
-    pub(crate) fn availability(&self) -> &RequestNativeAvailability {
-        &self.availability
-    }
-
-    pub(crate) fn historical_groups(
-        &self,
-        ordinal: u32,
-    ) -> impl Iterator<Item = &ChosenNativeGroupSupport> {
-        self.census
-            .0
-            .values()
-            .filter_map(move |row| {
-                let group = row.groups.get(&ordinal)?;
-                group.historical().then_some(&group.dependencies)
-            })
-            .flatten()
-    }
-
+impl NativeLaunch {
     /// The worker can observe a single physical package annotation for a
     /// directly visible group and its other, already-linked occurrences.
     pub(crate) fn reached_dependencies(&self, key: NativeGroupKey) -> &[ChosenNativeGroupSupport] {
@@ -5142,15 +5123,6 @@ impl SelectedNativeInputs {
             .map_or(&[], |group| group.dependencies.as_slice())
     }
 
-    pub(crate) fn selected_original(
-        &self,
-        unit: &str,
-        module: &str,
-    ) -> Result<Option<&NativeTransportAvailability>, CompileError> {
-        self.advertised
-            .selected_original(&self.availability, unit, module)
-    }
-
     fn launch_row(
         &self,
         row: &NativeTransportAvailability,
@@ -5159,7 +5131,62 @@ impl SelectedNativeInputs {
             .0
             .get(&row.original_artifact_id())
             .filter(|body| std::ptr::eq(body.input.as_ref(), row))
-            .ok_or_else(|| failure("native input differs from its compiler launch"))
+            .ok_or_else(|| {
+                compiler_evidence_failure(
+                    crate::certified_products::CertificationError::ForeignLaunchRow {
+                        original: row.original_artifact_id(),
+                    },
+                )
+            })
+    }
+}
+
+impl SelectedNativeInputs {
+    fn rows(&self) -> &NativeInputRows {
+        match self {
+            Self::OnDemand(rows) => rows,
+            Self::Launched(launch) => &launch.rows,
+        }
+    }
+
+    fn launch(&self) -> Option<&NativeLaunch> {
+        match self {
+            Self::OnDemand(_) => None,
+            Self::Launched(launch) => Some(launch),
+        }
+    }
+
+    pub(crate) fn availability(&self) -> &RequestNativeAvailability {
+        &self.rows().availability
+    }
+
+    pub(crate) fn historical_groups(
+        &self,
+        ordinal: u32,
+    ) -> impl Iterator<Item = &ChosenNativeGroupSupport> {
+        self.launch()
+            .into_iter()
+            .flat_map(|launch| launch.census.0.values())
+            .filter_map(move |row| {
+                let group = row.groups.get(&ordinal)?;
+                group.historical().then_some(&group.dependencies)
+            })
+            .flatten()
+    }
+
+    pub(crate) fn reached_dependencies(&self, key: NativeGroupKey) -> &[ChosenNativeGroupSupport] {
+        self.launch()
+            .map_or(&[], |launch| launch.reached_dependencies(key))
+    }
+
+    pub(crate) fn selected_original(
+        &self,
+        unit: &str,
+        module: &str,
+    ) -> Result<Option<&NativeTransportAvailability>, CompileError> {
+        let rows = self.rows();
+        rows.advertised
+            .selected_original(&rows.availability, unit, module)
     }
 
     /// Finite launches already chose the direct groups made visible to GHC.
@@ -5172,8 +5199,8 @@ impl SelectedNativeInputs {
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<Option<ChosenNativeGroupSupport>, CompileError> {
         let artifact = row.original_artifact_id();
-        match self.private_targets {
-            PrivateTargetUse::DependenciesOnly => row.choose_group(
+        match self {
+            Self::OnDemand(_) => row.choose_group(
                 source,
                 NativeGroupKey {
                     artifact,
@@ -5183,9 +5210,9 @@ impl SelectedNativeInputs {
                 row.original_owner(),
                 operation,
             ),
-            PrivateTargetUse::Compilation | PrivateTargetUse::ActivationPreview { .. } => {
+            Self::Launched(launch) => {
                 NativeDemandBudget(Some(operation)).checkpoint()?;
-                let Some(group) = self.launch_row(row)?.groups.get(&ordinal) else {
+                let Some(group) = launch.launch_row(row)?.groups.get(&ordinal) else {
                     return Ok(None);
                 };
                 Ok(group.direct.resolve(artifact)?.cloned())
@@ -5202,17 +5229,16 @@ impl SelectedNativeInputs {
         let Some(row) = self.selected_original(unit, module)? else {
             return Ok(None);
         };
-        let grant = match &self.private_targets {
-            PrivateTargetUse::DependenciesOnly if row.permits(ordinal) => {
-                AdvertisedGrant::Dependency
-            }
-            PrivateTargetUse::DependenciesOnly => AdvertisedGrant::Unavailable,
-            purpose => {
-                let body = self.launch_row(row)?;
+        let grant = match self {
+            Self::OnDemand(_) if row.permits(ordinal) => AdvertisedGrant::Dependency,
+            Self::OnDemand(_) => AdvertisedGrant::Unavailable,
+            Self::Launched(launch) => {
+                let body = launch.launch_row(row)?;
                 match body.groups.get(&ordinal) {
-                    Some(group) if !group.historical() => {
-                        AdvertisedGrant::Direct { purpose, group }
-                    }
+                    Some(group) if !group.historical() => AdvertisedGrant::Direct {
+                        purpose: &launch.purpose,
+                        group,
+                    },
                     _ => AdvertisedGrant::Unavailable,
                 }
             }
@@ -5232,7 +5258,7 @@ enum AdvertisedGrant<'a> {
     Unavailable,
     Dependency,
     Direct {
-        purpose: &'a PrivateTargetUse,
+        purpose: &'a FiniteCompilerPurpose<Arc<BTreeSet<ArtifactId>>>,
         group: &'a NativeCensusGroup,
     },
 }
@@ -5254,8 +5280,8 @@ impl<'a> AdvertisedGroup<'a> {
             return Ok(None);
         };
         let eligible = match (purpose, preview) {
-            (PrivateTargetUse::Compilation, None) => true,
-            (PrivateTargetUse::ActivationPreview { .. }, Some(display)) => display
+            (FiniteCompilerPurpose::Compilation, None) => true,
+            (FiniteCompilerPurpose::ActivationPreview(_), Some(display)) => display
                 .interfaces()
                 .get(&self.row.original.descriptor.owner)
                 .is_some_and(|node| {
@@ -6053,15 +6079,15 @@ impl NativeInputSelection {
 /// Physical launch lowering adds advertised originals without changing semantic roles.
 struct NativeCompilerTransport {
     inputs: Arc<ExactRequestInputs>,
-    selected_native: SelectedNativeInputs,
+    selected_native: Arc<NativeLaunch>,
     metadata: Arc<CompilerArtifactMetadata>,
 }
 
-#[derive(Clone, Copy)]
-enum FiniteCompilerPurpose {
+#[derive(Clone, Copy, Debug)]
+enum FiniteCompilerPurpose<Preview = ()> {
     Compilation,
     Inspection,
-    ActivationPreview,
+    ActivationPreview(Preview),
 }
 
 impl NativeCompilerTransport {
@@ -6078,7 +6104,7 @@ impl NativeCompilerTransport {
         let advertised = match purpose {
             FiniteCompilerPurpose::Inspection => AdvertisedNativeOriginals::default(),
             FiniteCompilerPurpose::Compilation => candidates.select_all()?,
-            FiniteCompilerPurpose::ActivationPreview => Self::preview_originals(&inputs)?,
+            FiniteCompilerPurpose::ActivationPreview(()) => Self::preview_originals(&inputs)?,
         };
         let metadata = Self::metadata_for(compiler, &advertised);
         let roots = metadata
@@ -6089,7 +6115,7 @@ impl NativeCompilerTransport {
             })
             .collect::<BTreeSet<_>>();
         let held = &compiler.native_selection.availability;
-        let preview = matches!(purpose, FiniteCompilerPurpose::ActivationPreview);
+        let preview = matches!(purpose, FiniteCompilerPurpose::ActivationPreview(()));
         // An activation may later carry only the support of its rendered roots.
         // An ordinary compiler retains its own permissions for future requests.
         let operation =
@@ -6113,11 +6139,11 @@ impl NativeCompilerTransport {
         )?;
         // A selected group can require its exact carrier without exposing
         // that carrier as a direct Original in the compiler namespace.
-        let private_targets = match purpose {
-            FiniteCompilerPurpose::Compilation => PrivateTargetUse::Compilation,
-            FiniteCompilerPurpose::Inspection => PrivateTargetUse::DependenciesOnly,
-            FiniteCompilerPurpose::ActivationPreview => PrivateTargetUse::ActivationPreview {
-                originals: Arc::new(
+        let purpose = match purpose {
+            FiniteCompilerPurpose::Compilation => FiniteCompilerPurpose::Compilation,
+            FiniteCompilerPurpose::Inspection => FiniteCompilerPurpose::Inspection,
+            FiniteCompilerPurpose::ActivationPreview(()) => {
+                FiniteCompilerPurpose::ActivationPreview(Arc::new(
                     availability
                         .0
                         .keys()
@@ -6131,17 +6157,19 @@ impl NativeCompilerTransport {
                                 .map(|key| key.artifact),
                         )
                         .collect(),
-                ),
-            },
+                ))
+            }
         };
         Ok(Self {
             inputs,
-            selected_native: SelectedNativeInputs {
-                private_targets,
-                availability,
-                advertised,
-                census: Arc::new(census),
-            },
+            selected_native: Arc::new(NativeLaunch {
+                rows: NativeInputRows {
+                    availability,
+                    advertised,
+                },
+                purpose,
+                census,
+            }),
             metadata,
         })
     }
@@ -6218,7 +6246,7 @@ struct PreparedNativeCompilerTransport {
     producer: CanonicalProducerIdentity,
     authorization: Option<Value>,
     inputs: Arc<ExactRequestInputs>,
-    selected_native: SelectedNativeInputs,
+    selected_native: Arc<NativeLaunch>,
     groups: Arc<CertifiedArtifactGroupBindings>,
     operation: Arc<tidepool_repr::execution_schema::InventoryOperation>,
     metadata: Arc<CompilerArtifactMetadata>,
@@ -7029,7 +7057,7 @@ impl ExactCompileContext {
             producer,
             Some(authorization),
             private,
-            FiniteCompilerPurpose::ActivationPreview,
+            FiniteCompilerPurpose::ActivationPreview(()),
         )
     }
 
@@ -10186,7 +10214,7 @@ pub(crate) enum RetainedGenerationPolicy {
 #[derive(Clone)]
 pub(crate) struct ExactRequestFacts {
     inputs: Arc<ExactRequestInputs>,
-    selected_native: SelectedNativeInputs,
+    selected_native: Arc<NativeLaunch>,
     transport_metadata: Arc<CompilerArtifactMetadata>,
     // Checked-prefix identity is the persistent declaration baseline. The
     // encoded manifest/request hash additionally binds protected native roles.
@@ -11601,10 +11629,8 @@ impl PriorNativeProducts {
     }
 }
 
-/// Borrowed issued facts needed by output certification. Finite inputs require
-/// unambiguous native selection when consumed; demanded inputs retain their
-/// already selected map. The owned source support lets a demanded World carry
-/// its projection without referring back to the cold issuer.
+/// Output certification borrows the launch or demand that issued its inputs.
+/// A semantic replay can still hold candidates until it needs a selection.
 #[derive(Clone)]
 pub(crate) struct ProductCompilerInputs<'a> {
     source_support: Arc<crate::artifact_inventory::CompilerSourceSupport>,
@@ -11618,14 +11644,16 @@ pub(crate) struct ProductCompilerInputs<'a> {
 #[derive(Clone, Copy)]
 enum ProductNativeInputs<'a> {
     Candidates(&'a NativeInputSelection),
-    Selected(&'a SelectedNativeInputs),
+    Demand(&'a NativeInputRows),
+    Launched(&'a Arc<NativeLaunch>),
 }
 
 impl ProductNativeInputs<'_> {
     fn availability(&self) -> &RequestNativeAvailability {
         match self {
             Self::Candidates(inputs) => &inputs.availability,
-            Self::Selected(inputs) => &inputs.availability,
+            Self::Demand(rows) => &rows.availability,
+            Self::Launched(launch) => &launch.rows.availability,
         }
     }
 }
@@ -11667,20 +11695,37 @@ impl<'a> ProductCompilerInputs<'a> {
         ExactOriginalMembership {
             metadata: self.metadata,
             preview: match self.native_selection {
-                ProductNativeInputs::Selected(SelectedNativeInputs {
-                    private_targets: PrivateTargetUse::ActivationPreview { originals },
-                    ..
-                }) => Some(originals),
+                ProductNativeInputs::Launched(launch) => match &launch.purpose {
+                    FiniteCompilerPurpose::ActivationPreview(originals) => Some(originals),
+                    _ => None,
+                },
                 _ => None,
             },
         }
     }
 
-    pub(crate) fn from_exact(inputs: &'a RequestCompilerInputs) -> Self {
+    pub(crate) fn from_launch(request: &'a ExactRequestFacts) -> Self {
+        Self::from_request(
+            request.compiler_inputs(),
+            ProductNativeInputs::Launched(&request.selected_native),
+        )
+    }
+
+    pub(crate) fn from_candidates(inputs: &'a RequestCompilerInputs) -> Self {
+        Self::from_request(
+            inputs,
+            ProductNativeInputs::Candidates(&inputs.native_selection),
+        )
+    }
+
+    fn from_request(
+        inputs: &'a RequestCompilerInputs,
+        native_selection: ProductNativeInputs<'a>,
+    ) -> Self {
         Self {
             source_support: Arc::clone(&inputs.source_support),
             metadata: &inputs.metadata,
-            native_selection: ProductNativeInputs::Candidates(&inputs.native_selection),
+            native_selection,
             original_sources: &inputs.original_sources,
             original_bindings: None,
             prior_native_products: None,
@@ -11747,7 +11792,7 @@ impl<'a> ProductCompilerInputs<'a> {
         Self {
             source_support: support,
             metadata: inputs.demand.metadata(),
-            native_selection: ProductNativeInputs::Selected(&inputs.native_selection),
+            native_selection: ProductNativeInputs::Demand(&inputs.native_selection),
             original_sources,
             original_bindings: Some(original_bindings),
             prior_native_products: None,
@@ -11835,12 +11880,16 @@ impl<'a> ProductCompilerInputs<'a> {
 
     pub(crate) fn native_inputs(&self) -> Result<SelectedNativeInputs, CompileError> {
         match self.native_selection {
-            ProductNativeInputs::Candidates(inputs) => Ok(SelectedNativeInputs {
-                availability: inputs.availability.clone(),
-                advertised: inputs.candidates.select_all()?,
-                ..Default::default()
-            }),
-            ProductNativeInputs::Selected(inputs) => Ok(inputs.clone()),
+            ProductNativeInputs::Candidates(inputs) => {
+                Ok(SelectedNativeInputs::OnDemand(NativeInputRows {
+                    availability: inputs.availability.clone(),
+                    advertised: inputs.candidates.select_all()?,
+                }))
+            }
+            ProductNativeInputs::Demand(rows) => Ok(SelectedNativeInputs::OnDemand(rows.clone())),
+            ProductNativeInputs::Launched(launch) => {
+                Ok(SelectedNativeInputs::Launched(Arc::clone(launch)))
+            }
         }
     }
 }
@@ -11902,10 +11951,11 @@ impl<'a> ProductInputFacts<'a> {
         program: &'a ProgramSourceSupportState,
         groups: &'a CertifiedArtifactGroupBindings,
     ) -> Self {
-        let mut compiler = ProductCompilerInputs::from_exact(inputs.compiler());
-        if std::ptr::eq(request.inputs.as_ref(), inputs) {
-            compiler.native_selection = ProductNativeInputs::Selected(&request.selected_native);
-        }
+        let compiler = if std::ptr::eq(request.inputs.as_ref(), inputs) {
+            ProductCompilerInputs::from_launch(request)
+        } else {
+            ProductCompilerInputs::from_candidates(inputs.compiler())
+        };
         Self {
             context: inputs.context(),
             compiler,
@@ -15010,7 +15060,8 @@ pub(crate) fn assert_completed_nominal_program_support(
     history
         .append(std::slice::from_ref(&expected), operation)
         .unwrap();
-    let inputs = ProductCompilerInputs::from_exact(receiving).with_prior_native_products(&history);
+    let inputs =
+        ProductCompilerInputs::from_candidates(receiving).with_prior_native_products(&history);
     let carried = inputs
         .prior_nominal_source_product(
             PriorNativeProductReference::Home {
@@ -15055,7 +15106,7 @@ pub(crate) fn assert_completed_nominal_program_support(
         );
     }
     assert!(
-        ProductCompilerInputs::from_exact(receiving)
+        ProductCompilerInputs::from_candidates(receiving)
             .prior_nominal_source_product(
                 PriorNativeProductReference::Home {
                     unit: &owner.unit,
@@ -19687,7 +19738,6 @@ impl ExactDeclarationContext {
         >,
     ) -> Result<RetainedArtifactMaterialization, CompileError> {
         crate::host_work::checkpoint()?;
-        let view = active.view();
         let directory = Arc::new(directory);
         let root = directory.path();
         let mut inherited_rows = BTreeMap::new();

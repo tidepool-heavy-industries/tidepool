@@ -1333,6 +1333,7 @@ fn recovery_validation_error(
         | CertificationError::OriginalClosure(_)
         | CertificationError::FinalizedInterfaceRequirement { .. }
         | CertificationError::OriginalInterfaceClosure { .. }
+        | CertificationError::ForeignLaunchRow { .. }
         | CertificationError::ChangedNativePermissionRequiresIssuance { .. }
         | CertificationError::StaleEvidence
         | CertificationError::CandidateEvidence { .. }

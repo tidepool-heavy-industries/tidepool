@@ -3068,6 +3068,11 @@ pub enum CertificationError {
         owner: crate::declaration_join::ExactModuleIdentity,
         reason: InputDecisionRefusal,
     },
+    /// Equal permission facts do not make another row part of a settled launch.
+    #[error("native input for {original:?} was not issued by this compiler launch")]
+    ForeignLaunchRow {
+        original: crate::artifact_inventory::ArtifactId,
+    },
     /// A demanded native permission row differs from the row this cold owner
     /// issued. Pointer-distinct equal rows are the same permission; a real
     /// narrowing or change needs its own bounded fact issuance. `old` and
@@ -7320,12 +7325,13 @@ impl CertifiedSourceSelection {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn from_compiler_inputs(
         inputs: &crate::declaration_context::RequestCompilerInputs,
         operation: &InventoryOperation,
     ) -> CertResult<Self> {
         Self::from_product_compiler_inputs(
-            &crate::declaration_context::ProductCompilerInputs::from_exact(inputs),
+            &crate::declaration_context::ProductCompilerInputs::from_candidates(inputs),
             operation,
         )
     }
@@ -19082,6 +19088,7 @@ pub(crate) mod tests {
     fn assert_input_home_contract_ingress_controls(
         receipt: &CertifiedReceipt,
         selection: &CertifiedSourceSelection,
+        candidates: &CertifiedSourceSelection,
         groups: &IssuedGroupCandidates,
         operation: &Arc<InventoryOperation>,
         physical: &crate::artifact_inventory::ArtifactView,
@@ -19216,26 +19223,36 @@ pub(crate) mod tests {
             .expect("derived partial permissions restore through the production reader");
             let omitted = partial.issued_row(binding.binding.artifact()).unwrap();
             assert!(!omitted.permits(key.original_ordinal));
-            let mut omitted_selection = selection.clone();
-            let ReceiptSourceSelection::Native { native, .. } =
-                Arc::make_mut(&mut omitted_selection.modules)
-                    .get_mut(&(key.unit.clone(), key.module.clone()))
-                    .unwrap()
-            else {
-                unreachable!()
-            };
-            native.state = ReceiptNativeState::Input(Arc::clone(omitted));
-            match issue(&receipt, &omitted_selection) {
-                Err(CertificationError::OriginalClosure(error)) => assert!(matches!(
-                    error.as_ref(), CompileError::CompilerEvidence(error)
-                        if matches!(error.as_ref(), CertificationError::InputDecision {
-                            reason: InputDecisionRefusal::UnavailableChosenBinding, ..
-                        })
-                )),
-                other => {
-                    panic!("partial input must preserve its unavailable recorded choice: {other:?}")
+            // A finite launch already chose its row. Replay still needs to
+            // resolve the recorded choice against the supplied permission.
+            let restricted_error = |input: &CertifiedSourceSelection| {
+                let mut omitted_selection = input.clone();
+                let ReceiptSourceSelection::Native { native, .. } =
+                    Arc::make_mut(&mut omitted_selection.modules)
+                        .get_mut(&(key.unit.clone(), key.module.clone()))
+                        .unwrap()
+                else {
+                    unreachable!()
+                };
+                native.state = ReceiptNativeState::Input(Arc::clone(omitted));
+                match issue(&receipt, &omitted_selection) {
+                    Err(CertificationError::OriginalClosure(error)) => match *error {
+                        CompileError::CompilerEvidence(error) => *error,
+                        other => panic!("unexpected input failure: {other:?}"),
+                    },
+                    other => panic!("expected a refusal for a narrower input: {other:?}"),
                 }
-            }
+            };
+            assert!(matches!(restricted_error(selection),
+                CertificationError::ForeignLaunchRow { original } if original == binding.binding.artifact()
+            ));
+            assert!(matches!(
+                restricted_error(candidates),
+                CertificationError::InputDecision {
+                    reason: InputDecisionRefusal::UnavailableChosenBinding,
+                    ..
+                }
+            ));
             let mut absent_ordinal = receipt.clone();
             let roots = Arc::make_mut(&mut absent_ordinal.package_links.home_roots);
             let original_links = roots.remove(key).unwrap();
@@ -19584,9 +19601,11 @@ pub(crate) mod tests {
         let request = ExactCompileContext::new(Arc::new(context.clone()))
             .prepare_compilation(&directory.path().join("request"), producer_bytes)
             .unwrap();
-        let selection =
-            CertifiedSourceSelection::from_compiler_inputs(request.compiler_inputs(), &operation)
-                .unwrap();
+        let selection = CertifiedSourceSelection::from_product_compiler_inputs(
+            &crate::declaration_context::ProductCompilerInputs::from_launch(&request),
+            &operation,
+        )
+        .unwrap();
         let key = PackageHomeRootKey {
             target: "target".into(),
             unit: "fixture".into(),
@@ -19611,10 +19630,14 @@ pub(crate) mod tests {
             finalization: fixture_finalization(None, &[]),
             source_recipe: WorkerExecutionSource::Ordinary,
         };
+        let candidates =
+            CertifiedSourceSelection::from_compiler_inputs(request.compiler_inputs(), &operation)
+                .unwrap();
         assert_eq!(
             assert_input_home_contract_ingress_controls(
                 &receipt,
                 &selection,
+                &candidates,
                 &IssuedGroupCandidates::empty(),
                 &operation,
                 stage.issued_artifacts(),
@@ -19632,11 +19655,12 @@ pub(crate) mod tests {
             .unwrap()
             .extend_issued_compiler_support(&private_support)
             .unwrap();
-        let private_request = ExactCompileContext::new(Arc::new(private_context))
+        let private = ExactCompileContext::new(Arc::new(private_context));
+        let private_request = private
             .prepare_compilation(&directory.path().join("private-request"), producer_bytes)
             .unwrap();
-        let private_selection = CertifiedSourceSelection::from_compiler_inputs(
-            private_request.compiler_inputs(),
+        let private_selection = CertifiedSourceSelection::from_product_compiler_inputs(
+            &crate::declaration_context::ProductCompilerInputs::from_launch(&private_request),
             &operation,
         )
         .unwrap();
@@ -19718,8 +19742,17 @@ pub(crate) mod tests {
                 "prior HOME lacks its exact program issuer"
             ))
         ));
-        let mut unchosen = private_selection.clone();
-        Arc::make_mut(unchosen.request.as_mut().unwrap()).native = Default::default();
+        let inspection = private
+            .prepare_inspection(&directory.path().join("inspection"), producer_bytes, None)
+            .unwrap();
+        let unchosen = CertifiedSourceSelection::from_product_compiler_inputs(
+            &crate::declaration_context::ProductCompilerInputs::from_launch(&inspection),
+            &operation,
+        )
+        .unwrap();
+        assert!(unchosen
+            .carried_native
+            .same_recorded_facts(&private_selection.carried_native));
         assert!(
             matches!(
                 issue_private(&receipt, &unchosen),
@@ -22624,7 +22657,7 @@ pub(crate) mod tests {
             Some(Arc::clone(&resolved)),
         )
         .is_err());
-        let foreign_inputs = crate::declaration_context::ProductCompilerInputs::from_exact(
+        let foreign_inputs = crate::declaration_context::ProductCompilerInputs::from_candidates(
             request.compiler_inputs(),
         );
         let foreign_bindings = OriginalBindingSelection::issue(
@@ -22637,7 +22670,7 @@ pub(crate) mod tests {
         assert!(foreign_inputs
             .with_original_bindings(foreign_bindings, &operation)
             .is_err());
-        let inputs = crate::declaration_context::ProductCompilerInputs::from_exact(
+        let inputs = crate::declaration_context::ProductCompilerInputs::from_candidates(
             request.compiler_inputs(),
         )
         .with_original_bindings(bindings, &operation)
@@ -41893,7 +41926,7 @@ pub(crate) mod tests {
             [&reference],
         )
         .unwrap();
-        let inputs = ProductCompilerInputs::from_exact(compiler_inputs)
+        let inputs = ProductCompilerInputs::from_candidates(compiler_inputs)
             .with_original_bindings(
                 OriginalBindingSelection::from_resolved(resolved),
                 &operation,

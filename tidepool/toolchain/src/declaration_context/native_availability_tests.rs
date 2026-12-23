@@ -271,6 +271,42 @@ fn compiler_materialization_observes_one_execution_selection_on_cold_and_cached_
 }
 
 #[test]
+fn inspection_resolves_direct_source_groups_only_from_its_own_launch() {
+    let context = ExactCompileContext::new(native_context(&product("InspectionLaunch", 35)));
+    let root = tempfile::tempdir().unwrap();
+    let request = context
+        .prepare_inspection(root.path(), PRODUCER, None)
+        .unwrap()
+        .materialize(&mut tidepool_extract_cmd::CompilerInputResources::default())
+        .unwrap();
+    let facts =
+        ProductInputFacts::from_exact(&request, &request.inputs, &request.program, &request.groups);
+    let native = facts.compiler.native_inputs().unwrap();
+    let row = native.availability().0.values().next().unwrap().as_ref();
+    let resolve = |row| {
+        native.source_dependency(
+            facts.compiler.compiler_source_support(),
+            row,
+            7,
+            &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
+        )
+    };
+    let group = resolve(row).unwrap().unwrap();
+    assert_eq!(
+        group.binding().binding.artifact(),
+        row.original_artifact_id()
+    );
+    let detached = row.clone();
+    assert!(
+        matches!(resolve(&detached), Err(CompileError::CompilerEvidence(error))
+            if matches!(error.as_ref(), crate::certified_products::CertificationError::ForeignLaunchRow {
+                original
+            } if *original == row.original_artifact_id())
+        )
+    );
+}
+
+#[test]
 fn census_transport_charges_projection_and_preflights_encoding() {
     use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation};
     let context = native_context(&product("CensusBudget", 35));
@@ -4110,7 +4146,7 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
     let bindings = crate::certified_products::OriginalBindingSelection::from_resolved(Arc::clone(
         acquired.groups().resolved_original_bindings().unwrap(),
     ));
-    let product_inputs = ProductCompilerInputs::from_exact(acquisition_inputs)
+    let product_inputs = ProductCompilerInputs::from_candidates(acquisition_inputs)
         .with_original_bindings(bindings, &validation.inventory)
         .unwrap();
     let acquired_selection =
@@ -4674,9 +4710,10 @@ fn private_source_direct_demand_keeps_the_issued_group_interface_binding() {
         let inputs = request.compiler_inputs();
         let row = request
             .selected_native
+            .rows
             .advertised
             .receipt_original(
-                &request.selected_native.availability,
+                &request.selected_native.rows.availability,
                 &owner.unit,
                 &owner.module,
                 &child.owner().module_version,
@@ -6623,6 +6660,7 @@ fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
         .contains_key(&historical_ids[1]));
     assert!(!request
         .selected_native
+        .rows
         .availability
         .0
         .contains_key(&historical_ids[1]));
@@ -6674,7 +6712,7 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
             None,
             compiler,
         );
-        NativeCompilerTransport::for_purpose(inputs, FiniteCompilerPurpose::ActivationPreview)
+        NativeCompilerTransport::for_purpose(inputs, FiniteCompilerPurpose::ActivationPreview(()))
             .unwrap()
     };
     let offer_operation = std::sync::Arc::new(
@@ -6832,7 +6870,12 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
             preview.metadata.entries[owner].descriptor.id,
             canonical.descriptor.id
         );
-        assert!(!preview.selected_native.advertised.0.contains_key(owner));
+        assert!(!preview
+            .selected_native
+            .rows
+            .advertised
+            .0
+            .contains_key(owner));
         for historical in &entries {
             assert!(preview
                 .inputs
@@ -7026,6 +7069,7 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
     );
     assert!(!changed_preview
         .selected_native
+        .rows
         .advertised
         .0
         .contains_key(&wrong.descriptor.owner));

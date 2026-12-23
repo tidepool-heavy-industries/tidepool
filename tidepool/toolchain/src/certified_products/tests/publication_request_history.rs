@@ -1118,7 +1118,7 @@ fn issue_branch_product(
     let resolved =
         ResolvedOriginalBindings::issue(source, Arc::clone(&operation), receipts.iter().flatten())
             .unwrap();
-    let inputs = ProductCompilerInputs::from_exact(&input)
+    let inputs = ProductCompilerInputs::from_candidates(&input)
         .with_original_bindings(
             OriginalBindingSelection::from_resolved(resolved),
             &operation,
