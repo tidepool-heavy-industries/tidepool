@@ -14638,8 +14638,8 @@ fn source_support_retains_every_original_in_a_shared_native_contribution() {
         .unwrap()
         .support_for_owners(vec![entries[3].descriptor.owner.clone()])
         .unwrap();
-    let narrowed = narrowed
-        .extend_interfaces(&root_type.selected_interfaces().unwrap())
+    let (narrowed, _) = narrowed
+        .with_type_interfaces(&[&root_type], producer)
         .unwrap();
     assert!(
         narrowed.projection().snapshot_roles()[&entries[3].descriptor.owner]

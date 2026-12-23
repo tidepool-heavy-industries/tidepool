@@ -1430,16 +1430,20 @@ fn assert_interface_extension_preserves_native_topology(
         recorded.native_choices().is_none(),
         "a TYPE row has no selected native decision"
     );
-    let addition = incoming
-        .selected_interfaces()
-        .unwrap()
-        .type_interfaces_for_owners(vec![added_owner.clone()])
-        .unwrap();
+    let expected_addition = incoming.selected[added_owner].interface().clone();
+    let producer = expected_addition.1.descriptor.producer_sha256;
+    let addition = crate::declaration_context::SelectedTypeInterfaces::from_type_roots(
+        incoming,
+        producer,
+        vec![added_owner.clone()],
+    )
+    .unwrap();
     assert!(receiver.compiler_roles().get(added_owner).is_none());
-    let expected_addition = addition.selected[added_owner].interface().clone();
-    let extended = receiver
-        .extend_interfaces(&addition.selected_interfaces().unwrap())
+    assert_ne!(incoming.selected[owner].interface().0, canonical.0);
+    let (extended, changed) = receiver
+        .import_type_interfaces(&[&addition], producer)
         .unwrap();
+    assert!(changed.contains(added_owner));
     assert!(
         extended.compiler_roles().get(added_owner).is_some(),
         "the actual TYPE loan is installed"
@@ -1458,8 +1462,17 @@ fn assert_interface_extension_preserves_native_topology(
         &extended.selected[owner].interface().1,
         &canonical.1
     ));
+    let local = extended.selected[added_owner].interface().0;
+    assert_ne!(local, expected_addition.0);
+    assert_eq!(local.artifact, expected_addition.0.artifact);
+    let edges = extended.artifacts().binding_dependencies();
+    assert!(edges.contains(&(
+        ArtifactBindingNode::Artifact(local),
+        ArtifactBindingNode::Artifact(canonical.0),
+        ArtifactDependency::Interface,
+    )));
     assert_eq!(
-        extended.selected[added_owner].interface().0,
+        incoming.selected[added_owner].interface().0,
         expected_addition.0
     );
     assert!(Arc::ptr_eq(

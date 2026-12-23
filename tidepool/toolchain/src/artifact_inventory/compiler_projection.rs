@@ -3165,6 +3165,147 @@ impl<'a> CompilerPrimaryInput<'a> {
     }
 }
 
+/// A plan for names introduced by this request. The receiver owns every
+/// existing binding. A new owner either borrows its exact issuing row or gets
+/// a local binding when any dependency must point into another scope.
+struct CheckedTypeImport<'a> {
+    receiver: &'a CompilerSourceSupport,
+    additions: BTreeMap<ExactModuleIdentity, (ArtifactView, ResolvedCompilerRole)>,
+    changes: BTreeMap<ArtifactId, InterfaceRow>,
+}
+
+impl<'a> CheckedTypeImport<'a> {
+    fn prepare(
+        receiver: &'a CompilerSourceSupport,
+        incoming: &[&crate::declaration_context::SelectedTypeInterfaces],
+        producer: [u8; 32],
+    ) -> Result<Self, CompileError> {
+        let mut additions =
+            BTreeMap::<ExactModuleIdentity, (ArtifactView, ResolvedCompilerRole)>::new();
+        let mut candidates = BTreeMap::new();
+        let mut anchors = BTreeSet::new();
+        let mut batch = CompilerInputProjection::default();
+        let mut entries = BTreeMap::new();
+        for types in incoming {
+            if producer == [0; 32] || types.toolchain_identity_sha256() != producer {
+                return Err(failure("TYPE import belongs to another compiler producer"));
+            }
+            let source = types.compiler_source_support();
+            for (owner, row) in source.selected.iter() {
+                crate::host_work::checkpoint()?;
+                let (binding, entry) = row.interface();
+                let role = &source.projection.roles[owner];
+                if row.original().is_some() || entry.descriptor.producer_sha256 != producer {
+                    return Err(failure(
+                        "TYPE import requires a selected interface-only row",
+                    ));
+                }
+                if let Some(held) = receiver.selected.get(owner) {
+                    CompilerInputProjection::choose_role(
+                        owner,
+                        &receiver.projection.roles[owner],
+                        role,
+                    )?;
+                    ArtifactEntry::retain_identical(&held.interface().1, entry)?;
+                    anchors.insert(held.interface().0);
+                } else if let Some((_, prior)) = additions.get(owner) {
+                    CompilerInputProjection::choose_role(owner, &batch.roles[owner], role)?;
+                    ArtifactEntry::retain_identical(&prior.interface().1, entry)?;
+                    // No receiver anchor picks between independent issuers.
+                    // Create a local row independently of argument order.
+                    if prior.interface().0 != *binding {
+                        candidates.remove(&binding.artifact);
+                    }
+                } else {
+                    batch.admit_role(owner.clone(), role.clone())?;
+                    additions.insert(owner.clone(), (source.artifacts.clone(), row.clone()));
+                    entries.insert(binding.artifact, Arc::clone(entry));
+                    candidates.insert(
+                        binding.artifact,
+                        ReusableInterface {
+                            binding: *binding,
+                            source: &source.artifacts,
+                        },
+                    );
+                }
+            }
+        }
+        // Each side is closed under its own exact edges. Agreement of every
+        // shared owner's facts (including its labelled requirements) therefore
+        // proves agreement of the complete graphs, also for recursive modules.
+        receiver
+            .selected_interfaces()?
+            .checked_type_rows(anchors.into_iter().collect())?;
+        let changes =
+            ArtifactInventory::resolve_interface_batch(receiver, &batch, &entries, candidates)?;
+        Ok(Self {
+            receiver,
+            additions,
+            changes,
+        })
+    }
+    fn install(self) -> Result<(CompilerSourceSupport, Vec<ExactModuleIdentity>), CompileError> {
+        let Self {
+            receiver,
+            additions,
+            changes,
+        } = self;
+        if additions.is_empty() {
+            return Ok((receiver.clone(), Vec::new()));
+        }
+        // Physical custody can be reused even if a logical edge changes.
+        let fixed = ArtifactView::type_custody(additions.values())?;
+        let borrowed = additions.values().filter_map(|(source, row)| {
+            let (binding, entry) = row.interface();
+            (!changes.contains_key(&binding.artifact)).then_some((
+                source.lease.as_ref(),
+                *binding,
+                entry,
+            ))
+        });
+        let parent = receiver
+            .artifacts
+            .append_admitted_custody(borrowed, &[], fixed)?;
+        let mut draft = receiver.reopen();
+        draft.artifacts = if changes.is_empty() {
+            parent
+        } else {
+            CheckedInterfaceAppend {
+                parent,
+                changes,
+                kind: scope_proof::ScopeKind::TypeImport,
+            }
+            .issue()?
+            .ok_or_else(|| failure("nonempty TYPE import issued no bindings"))?
+            .artifacts
+        };
+        let selected = Arc::make_mut(&mut draft.selected);
+        let mut owners = Vec::with_capacity(additions.len());
+        for (owner, (_, row)) in additions {
+            let id = row.interface().0.artifact;
+            let binding = draft
+                .artifacts
+                .lease
+                .selection
+                .namespace
+                .get(&id)
+                .ok_or_else(|| failure("TYPE import lacks its resolved binding"))?;
+            let entry = draft
+                .artifacts
+                .lease
+                .payloads
+                .get(&id)
+                .ok_or_else(|| failure("TYPE import lacks its acquired payload"))?;
+            selected.insert_incoming(
+                owner.clone(),
+                ResolvedCompilerRole::from_issued_bindings((*binding, Arc::clone(entry)), None),
+            );
+            owners.push(owner);
+        }
+        Ok((draft.close()?, owners))
+    }
+}
+
 /// Borrowed selected interface observations and the same issuing view that
 /// resolves their scoped bindings. Historical custody cannot choose a row.
 pub(crate) struct SelectedCompilerInterfaces<'a> {
@@ -3550,9 +3691,25 @@ impl ArtifactView {
         additions: impl IntoIterator<Item = &'a (ArtifactView, ResolvedCompilerRole)>,
     ) -> Result<Self, CompileError> {
         let additions = additions.into_iter().collect::<Vec<_>>();
+        let fixed = Self::type_custody(additions.iter().copied())?;
+        self.append_admitted_custody(
+            additions.into_iter().map(|(source, row)| {
+                (source.lease.as_ref(), row.interface().0, &row.interface().1)
+            }),
+            &[],
+            fixed,
+        )
+    }
+
+    fn type_custody<'a>(
+        additions: impl IntoIterator<Item = &'a (ArtifactView, ResolvedCompilerRole)>,
+    ) -> Result<
+        imbl::Vector<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
+        CompileError,
+    > {
         let mut sources = BTreeMap::new();
-        let mut accepted = Vec::with_capacity(additions.len());
-        for (source, row) in &additions {
+        let mut accepted = Vec::new();
+        for (source, row) in additions {
             sources
                 .entry(source.lease.materialization.id())
                 .or_insert(source);
@@ -3565,18 +3722,12 @@ impl ArtifactView {
                 .lease
                 .collect_materializations(&mut physical, &mut visited)?;
         }
-        let fixed =
+        Ok(
             crate::declaration_context::RetainedArtifactMaterialization::capture_type_custody(
                 &physical, &accepted,
             )?
             .into_iter()
-            .collect();
-        self.append_admitted_custody(
-            additions.into_iter().map(|(source, row)| {
-                (source.lease.as_ref(), row.interface().0, &row.interface().1)
-            }),
-            &[],
-            fixed,
+            .collect(),
         )
     }
 
@@ -5368,6 +5519,16 @@ impl CompilerSourceSupport {
         })
     }
 
+    /// A fresh signature may share equivalent dependencies with this compiler.
+    /// Stored values use the strict operation below and retain their own issuer.
+    pub(crate) fn import_type_interfaces(
+        &self,
+        incoming: &[&crate::declaration_context::SelectedTypeInterfaces],
+        producer: [u8; 32],
+    ) -> Result<(Self, Vec<ExactModuleIdentity>), CompileError> {
+        CheckedTypeImport::prepare(self, incoming, producer)?.install()
+    }
+
     /// Add only already-admitted type roles. Existing roles retain their exact
     /// canonical/native binding pairs and all executable choices remain shared.
     pub(crate) fn with_type_interfaces(
@@ -5375,6 +5536,10 @@ impl CompilerSourceSupport {
         incoming: &[&Self],
         producer: [u8; 32],
     ) -> Result<(Self, Vec<ExactModuleIdentity>), CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "exact.compiler_support.extend_interfaces",
+            "check_type_rows",
+        );
         let mut projection = self.projection.clone();
         let mut selected = self.selected.as_ref().clone();
         let mut home_units = self.selected.home_units.as_ref().clone();
@@ -5423,6 +5588,7 @@ impl CompilerSourceSupport {
             }
         }
         if additions.is_empty() {
+            timing.finish(true);
             return Ok((self.clone(), Vec::new()));
         }
         // Incoming contexts already own closed canonical selections. Check only
@@ -5437,6 +5603,7 @@ impl CompilerSourceSupport {
                 |owner| selected.get(owner).map(|row| row.interface().1.as_ref()),
             )?;
         }
+        timing.advance("assemble_support");
         selected.home_units = Arc::new(home_units);
         let artifacts = self.artifacts.append_type_interfaces(additions.values())?;
         let changed = additions.into_keys().collect();
@@ -5444,7 +5611,9 @@ impl CompilerSourceSupport {
         draft.projection = projection;
         draft.selected = Arc::new(selected);
         draft.artifacts = artifacts;
-        Ok((draft.close()?, changed))
+        let support = draft.close()?;
+        timing.finish(true);
+        Ok((support, changed))
     }
 
     pub(crate) fn same_interface_binding(
@@ -7298,32 +7467,6 @@ impl CompilerSourceSupport {
             input_decisions: decisions,
         }
         .retain_completion_custody()
-    }
-
-    /// Type evidence adds selected interfaces while the receiver continues to
-    /// own its exact execution demand independently of published source policy.
-    pub(crate) fn extend_interfaces(
-        &self,
-        interfaces: &SelectedCompilerInterfaces<'_>,
-    ) -> Result<Self, CompileError> {
-        let incoming = interfaces
-            .support_for_owners(interfaces.iter().map(|(owner, _)| owner.clone()).collect())?;
-        let inputs = ArtifactView::merge_admitted_compiler_interfaces(self, &incoming)?;
-        let mut timing = crate::timing::InvocationTiming::start_scoped(
-            "exact.compiler_support.extend_interfaces",
-            "retain_selected_rows",
-        );
-        let result = Self::complete_resolved(
-            inputs,
-            self.native_offers.iter().cloned(),
-            self.native_availability.clone(),
-            Some(&self.native_fact_owner),
-            self.native_closures.clone(),
-            &mut timing,
-        )
-        .and_then(SupportDraft::close);
-        timing.finish(result.is_ok());
-        result
     }
 
     #[tracing::instrument(
@@ -10020,9 +10163,7 @@ mod tests {
         let observation = crate::host_work::HostWorkObservation::new();
         observation.scope(|| {
             let narrowed = support.select_support_roots(vec![first]).unwrap();
-            narrowed
-                .extend_interfaces(&support.selected_interfaces().unwrap())
-                .unwrap();
+            narrowed.with_type_interfaces(&[&support], [2; 32]).unwrap();
         });
 
         let phases: Vec<serde_json::Value> =
@@ -11702,9 +11843,9 @@ mod tests {
                 complete.ambiguous_native_owners,
                 updated_metadata.retained.ambiguous_native_owners
             );
-            let oracle = source
-                .extend_interfaces(&incoming.selected_interfaces().unwrap())
-                .unwrap();
+            // Disjoint TYPE-only inputs have the same result as the general
+            // merge, which independently recomputes the selected namespace.
+            let oracle = source.merge(&incoming).unwrap();
             assert!(changed.selected.same_recorded_facts(&oracle.selected));
             assert_eq!(changed.projection, oracle.projection);
             assert_eq!(

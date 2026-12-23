@@ -257,12 +257,7 @@ impl SelectedTypeInterfaces {
                 module: name.module().to_owned(),
             };
             match selected.get(&owner) {
-                Some(entry) => {
-                    if entry.descriptor.producer_sha256 != producer {
-                        return Err(failure(
-                            "original type interface differs from its compiler producer",
-                        ));
-                    }
+                Some(_) => {
                     owners.insert(owner);
                 }
                 None if name.unit() == "main" || selected.is_home_unit(name.unit()) => {
@@ -273,8 +268,28 @@ impl SelectedTypeInterfaces {
                 None => {}
             }
         }
+        Self::from_type_roots(support, producer, owners.into_iter().collect())
+    }
+
+    pub(crate) fn from_type_roots(
+        support: &crate::artifact_inventory::CompilerSourceSupport,
+        producer: [u8; 32],
+        owners: Vec<ExactModuleIdentity>,
+    ) -> Result<Self, CompileError> {
+        let selected = support.selected_interfaces()?;
+        if producer == [0; 32]
+            || owners.iter().any(|owner| {
+                selected
+                    .get(owner)
+                    .is_none_or(|entry| entry.descriptor.producer_sha256 != producer)
+            })
+        {
+            return Err(failure(
+                "selected TYPE roots differ from their compiler producer",
+            ));
+        }
         Ok(Self {
-            support: selected.type_interfaces_for_owners(owners.into_iter().collect())?,
+            support: selected.type_interfaces_for_owners(owners)?,
             producer,
             identity: OnceLock::new(),
         })
@@ -6008,6 +6023,26 @@ impl WorldPrimaryInputs {
             .inputs
             .source_support
             .with_type_interfaces(&incoming, producer)?;
+        self.with_type_delta(support, changed_owners)
+    }
+
+    pub(crate) fn import_type_interfaces(
+        &self,
+        contexts: &[Arc<SelectedTypeInterfaces>],
+    ) -> Result<WorldPrimaryTypeInterfaces, CompileError> {
+        let incoming = contexts.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let (support, changed_owners) = self
+            .inputs
+            .source_support
+            .import_type_interfaces(&incoming, self.context.owner.facts.producer)?;
+        self.with_type_delta(support, changed_owners)
+    }
+
+    fn with_type_delta(
+        &self,
+        support: crate::artifact_inventory::CompilerSourceSupport,
+        changed_owners: Vec<ExactModuleIdentity>,
+    ) -> Result<WorldPrimaryTypeInterfaces, CompileError> {
         if changed_owners.is_empty() {
             return Ok(WorldPrimaryTypeInterfaces {
                 primary: self.clone(),
@@ -6015,7 +6050,7 @@ impl WorldPrimaryInputs {
             });
         }
         let metadata = support.type_interface_metadata(&self.inputs.metadata, &changed_owners)?;
-        let mut facts = primary.owner.facts.clone();
+        let mut facts = self.context.owner.facts.clone();
         facts.compiler_support = support.clone();
         let context = Arc::new(ExactDeclarationContext::from_facts(facts));
         let native_selection = self.inputs.native_selection.with_added_type_owners(
@@ -17422,9 +17457,25 @@ impl ExactDeclarationContext {
         )
     }
 
-    /// Merge original type-interface evidence without granting lexical imports.
-    /// Even an empty home closure must agree on its compiler producer.
+    /// Prepare newly introduced names against the receiving selection.
     pub fn extend_type_interfaces(
+        self,
+        context: &SelectedTypeInterfaces,
+    ) -> Result<Self, CompileError> {
+        let receiver = self.admit_producer(context.producer)?;
+        let (selected, changed) = receiver
+            .compiler_source_support()
+            .import_type_interfaces(&[context], context.producer)?;
+        if changed.is_empty() {
+            return Ok(receiver);
+        }
+        receiver
+            .rebuild(|facts| facts.compiler_support = selected)
+            .finish()
+    }
+
+    /// A captured environment can only be extended with the original bindings.
+    fn retain_exact_type_interfaces(
         mut self,
         context: &SelectedTypeInterfaces,
     ) -> Result<Self, CompileError> {
@@ -17484,7 +17535,7 @@ impl ExactDeclarationContext {
         original: &OriginalExecutionEvidence,
     ) -> Result<OriginalDisplayProjection, CompileError> {
         let graph = original.preview_graph(self)?;
-        let mut context = self.clone().extend_type_interfaces(input)?;
+        let mut context = self.clone().retain_exact_type_interfaces(input)?;
         let input_ids = input.support.artifacts().artifact_ids();
         let excluded_value_roots =
             context
@@ -21957,11 +22008,17 @@ mod tests {
                 assert!(!first.same_authenticated_interfaces(second));
                 assert!(!second.same_authenticated_interfaces(first));
                 for (a, b) in [(first, second), (second, first)] {
-                    assert!(matches!(extend(a, b),
-                        Err(CompileError::ArtifactInventory(error)) if matches!(
-                            error.failure, crate::artifact_inventory::ArtifactInventoryFailure::BindingAmbiguity { .. }
-                        )
-                    ), "an incoming signature cannot borrow the receiver's different TYPE bindings");
+                    let projected = extend(a, b).unwrap();
+                    assert!(projected.same_authenticated_interfaces(a));
+                    assert!(!projected.same_authenticated_interfaces(b));
+                    assert!(
+                        matches!(a.materialization_context().retain_exact_type_interfaces(b),
+                            Err(CompileError::ArtifactInventory(error)) if matches!(
+                                error.failure, crate::artifact_inventory::ArtifactInventoryFailure::BindingAmbiguity { .. }
+                            )
+                        ),
+                        "stored evidence must retain its exact TYPE bindings"
+                    );
                 }
             }
         }

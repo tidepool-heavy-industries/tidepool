@@ -3041,7 +3041,7 @@ impl CompilerWorld {
         lexical: Option<&CompilerWorldLexicalSurface>,
     ) -> Result<Arc<Self>, CompileError> {
         let prior = &self.restoration;
-        let advance = prior.primary_inputs.with_type_interfaces(contexts)?;
+        let advance = prior.primary_inputs.import_type_interfaces(contexts)?;
         let lexical_changed =
             lexical.is_some_and(|lexical| prior.inputs.lexical.observation != lexical.observation);
         if advance.changed_owners.is_empty() && !lexical_changed {
@@ -5447,7 +5447,7 @@ impl WorldInputResources {
         );
         let primary = Arc::new(context).capture_world_primary_inputs(producer)?;
         Ok(primary
-            .with_type_interfaces(self.lexical.observation_type_interfaces())?
+            .import_type_interfaces(self.lexical.observation_type_interfaces())?
             .primary)
     }
 

@@ -1638,7 +1638,6 @@ enum CompilerNativeDemand<'a> {
         left: Option<&'a compiler_projection::RecordedInputNativeDecisions>,
         right: Option<&'a compiler_projection::RecordedInputNativeDecisions>,
     },
-    ExtendInterfaces,
 }
 
 enum ArtifactRootIntent<'a> {
@@ -3615,6 +3614,11 @@ enum InterfaceTarget {
     Batch(ArtifactId),
 }
 
+struct ReusableInterface<'a> {
+    binding: ArtifactBinding,
+    source: &'a ArtifactView,
+}
+
 struct InterfaceRow {
     entry: Arc<ArtifactEntry>,
     dependencies: BTreeSet<InterfaceTarget>,
@@ -3624,6 +3628,7 @@ struct InterfaceRow {
 struct CheckedInterfaceAppend {
     parent: ArtifactView,
     changes: BTreeMap<ArtifactId, InterfaceRow>,
+    kind: scope_proof::ScopeKind,
 }
 
 struct AppendedInterfaces {
@@ -3632,48 +3637,86 @@ struct AppendedInterfaces {
 }
 
 impl CheckedInterfaceAppend {
+    /// Compiled declarations have a common issuer. Imported names can be
+    /// requested in unrelated combinations, so the scope of a new binding
+    /// must depend only on its dependencies, including its recursive group.
+    fn components(&self) -> Vec<Vec<ArtifactId>> {
+        if self.kind == scope_proof::ScopeKind::Issued || self.changes.len() <= 1 {
+            return vec![self.changes.keys().copied().collect()];
+        }
+        let mut graph = petgraph::graphmap::DiGraphMap::<ArtifactId, ()>::new();
+        for (&id, row) in &self.changes {
+            graph.add_node(id);
+            for target in &row.dependencies {
+                if let InterfaceTarget::Batch(child) = target {
+                    graph.add_edge(id, *child, ());
+                }
+            }
+        }
+        // User → dependency edges give dependencies first in reverse topological order.
+        petgraph::algo::kosaraju_scc(&graph)
+    }
+
     fn issue(self) -> Result<Option<AppendedInterfaces>, CompileError> {
         let inventory = self.parent.inventory().clone();
-        let provisional = ArtifactSelectionId([0; 32]);
-        let local = |artifact| {
-            InventoryNodeKey::Artifact(ArtifactBinding {
-                artifact,
-                selection: provisional,
-            })
-        };
-        let rows = self
-            .changes
-            .iter()
-            .map(|(id, row)| {
-                let dependencies = row
-                    .dependencies
-                    .iter()
-                    .map(|target| {
-                        let target = match target {
-                            InterfaceTarget::Selected(binding) => {
-                                InventoryNodeKey::Artifact(*binding)
-                            }
-                            InterfaceTarget::Batch(id) => local(*id),
-                        };
-                        (target, ArtifactDependency::Interface)
-                    })
-                    .collect();
-                (local(*id), dependencies)
-            })
-            .collect();
-        let Some(proof) = ScopeProofV3::issue(&rows, provisional) else {
+        if self.changes.is_empty() {
             return Ok(None);
-        };
-        let selection = proof.selection;
+        }
+        let provisional = ArtifactSelectionId([0; 32]);
+        let mut bindings = BTreeMap::new();
+        let mut proofs = Vec::new();
+        for component in self.components() {
+            crate::host_work::checkpoint()?;
+            let mut rows = ProvisionalRows::new();
+            for &id in &component {
+                bindings.insert(
+                    id,
+                    ArtifactBinding {
+                        artifact: id,
+                        selection: provisional,
+                    },
+                );
+            }
+            for id in &component {
+                let mut edges = BTreeSet::new();
+                for target in &self.changes[id].dependencies {
+                    let binding = match target {
+                        InterfaceTarget::Selected(binding) => *binding,
+                        InterfaceTarget::Batch(child) => *bindings.get(child).ok_or_else(|| {
+                            failure("interface component precedes a required binding")
+                        })?,
+                    };
+                    edges.insert((
+                        InventoryNodeKey::Artifact(binding),
+                        ArtifactDependency::Interface,
+                    ));
+                }
+                rows.insert(InventoryNodeKey::Artifact(bindings[id]), edges);
+            }
+            let proof = match self.kind {
+                scope_proof::ScopeKind::Issued => ScopeProofV3::issue(&rows, provisional),
+                scope_proof::ScopeKind::TypeImport => {
+                    ScopeProofV3::issue_type_import(&rows, provisional)
+                }
+            }
+            .ok_or_else(|| failure("empty interface component"))?;
+            for id in component {
+                bindings.insert(
+                    id,
+                    ArtifactBinding {
+                        artifact: id,
+                        selection: proof.selection,
+                    },
+                );
+            }
+            proofs.push(ImmutableScopeProofRef::from_issued(Arc::new(proof)));
+        }
         let mut state = inventory.0.lock().expect("inventory lock");
         let mut payloads = BTreeMap::new();
         let mut selected = BTreeMap::new();
         let mut roots = Vec::with_capacity(self.changes.len());
         for (id, row) in self.changes {
-            let binding = ArtifactBinding {
-                artifact: id,
-                selection,
-            };
+            let binding = bindings[&id];
             let entry = state.canonicalize(row.entry)?;
             selected.insert(
                 entry.descriptor.owner.clone(),
@@ -3682,10 +3725,7 @@ impl CheckedInterfaceAppend {
             payloads.insert(id, entry);
             roots.push(InventoryNodeKey::Artifact(binding));
         }
-        let prepared = scope_proof::prepare_issued_install(
-            &state,
-            [ImmutableScopeProofRef::from_issued(Arc::new(proof))],
-        )?;
+        let prepared = scope_proof::prepare_issued_install(&state, proofs)?;
         scope_proof::install(&mut state, prepared);
         let parents = vec![Arc::clone(&self.parent.lease)];
         let mut snapshot = extend_selection_snapshot(&state, &roots, &[], &parents);
@@ -4714,49 +4754,74 @@ impl ArtifactInventory {
             incoming.insert(id, entry);
         }
 
-        let selected =
-            |owner: &ExactModuleIdentity| -> Result<Option<ArtifactBinding>, CompileError> {
-                let Some(row) = source.world_primary_type_row(owner) else {
-                    return Ok(None);
-                };
-                let expected = *row.interface_binding;
-                let selected = parent
-                    .lease
-                    .selection
-                    .namespace
-                    .get(&expected.artifact)
-                    .copied();
-                if selected != Some(expected) {
-                    return Err(admission_failure(
-                        ArtifactInventoryFailure::SelectedTypeBindingMismatch {
-                            owner: owner.clone(),
-                            expected,
-                            selected,
-                        },
-                    ));
-                }
-                Ok(Some(expected))
-            };
-
         let mut reused = BTreeMap::new();
         for (owner, role) in batch.snapshot_roles() {
             if let Some(prior) = source.projection().snapshot_roles().get(owner) {
                 CompilerInputProjection::choose_role(owner, prior, role)?;
-                let binding = selected(owner)?
+                let binding = Self::selected_interface(source, owner)?
                     .ok_or_else(|| failure("selected interface lacks its TYPE binding"))?;
                 if binding.artifact != role.interface() || prior.original().is_some() {
                     return Err(failure(
                         "joined interface differs from its acquired TYPE role",
                     ));
                 }
-                reused.insert(binding.artifact, binding);
+                reused.insert(
+                    binding.artifact,
+                    ReusableInterface {
+                        binding,
+                        source: parent,
+                    },
+                );
             }
         }
+        let changes = Self::resolve_interface_batch(source, &batch, &incoming, reused)?;
+        Ok(CheckedInterfaceAppend {
+            parent: parent.clone(),
+            changes,
+            kind: scope_proof::ScopeKind::Issued,
+        })
+    }
 
+    fn selected_interface(
+        source: &CompilerSourceSupport,
+        owner: &ExactModuleIdentity,
+    ) -> Result<Option<ArtifactBinding>, CompileError> {
+        let parent = source.artifacts();
+        let Some(row) = source.world_primary_type_row(owner) else {
+            return Ok(None);
+        };
+        let expected = *row.interface_binding;
+        let selected = parent
+            .lease
+            .selection
+            .namespace
+            .get(&expected.artifact)
+            .copied();
+        if selected != Some(expected) {
+            return Err(admission_failure(
+                ArtifactInventoryFailure::SelectedTypeBindingMismatch {
+                    owner: owner.clone(),
+                    expected,
+                    selected,
+                },
+            ));
+        }
+        Ok(Some(expected))
+    }
+
+    /// A submitted row can keep a prior binding only if all its children can
+    /// keep theirs. Dependencies outside the batch are fixed in the receiver.
+    fn resolve_interface_batch(
+        source: &CompilerSourceSupport,
+        batch: &CompilerInputProjection,
+        incoming: &BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
+        mut reused: BTreeMap<ArtifactId, ReusableInterface<'_>>,
+    ) -> Result<BTreeMap<ArtifactId, InterfaceRow>, CompileError> {
+        let parent = source.artifacts();
         let mut rows = BTreeMap::new();
         let mut users = BTreeMap::<ArtifactId, Vec<ArtifactId>>::new();
         let mut changed = Vec::new();
-        for (id, entry) in &incoming {
+        for (id, entry) in incoming {
             crate::host_work::checkpoint()?;
             let mut dependencies = BTreeSet::new();
             for required in entry
@@ -4773,7 +4838,7 @@ impl ArtifactInventory {
                     }
                     (InterfaceTarget::Batch(child), &incoming[&child])
                 } else {
-                    let binding = selected(required)?.ok_or_else(|| {
+                    let binding = Self::selected_interface(source, required)?.ok_or_else(|| {
                         admission_failure(ArtifactInventoryFailure::MissingDependency {
                             artifact: *id,
                             dependent: entry.descriptor.owner.clone(),
@@ -4793,9 +4858,11 @@ impl ArtifactInventory {
                     dependencies.insert(target);
                 }
             }
-            if let Some(binding) = reused.get(id) {
-                let node = InventoryNodeKey::Artifact(*binding);
-                let proof = parent
+            if let Some(candidate) = reused.get(id) {
+                let binding = candidate.binding;
+                let node = InventoryNodeKey::Artifact(binding);
+                let proof = candidate
+                    .source
                     .lease
                     .selection
                     .scopes
@@ -4807,7 +4874,7 @@ impl ArtifactInventory {
                     .map(|target| {
                         let binding = match target {
                             InterfaceTarget::Selected(binding) => *binding,
-                            InterfaceTarget::Batch(id) => *reused.get(id)?,
+                            InterfaceTarget::Batch(id) => reused.get(id)?.binding,
                         };
                         Some((
                             InventoryNodeKey::Artifact(binding),
@@ -4845,17 +4912,14 @@ impl ArtifactInventory {
                     .into_iter()
                     .map(|target| match target {
                         InterfaceTarget::Batch(id) if reused.contains_key(&id) => {
-                            InterfaceTarget::Selected(reused[&id])
+                            InterfaceTarget::Selected(reused[&id].binding)
                         }
                         _ => target,
                     })
                     .collect();
             }
         }
-        Ok(CheckedInterfaceAppend {
-            parent: parent.clone(),
-            changes: rows,
-        })
+        Ok(rows)
     }
 
     /// The compiler-role owner supplies the exact namespace before adding
@@ -9987,18 +10051,6 @@ impl ArtifactView {
         )
     }
 
-    fn merge_admitted_compiler_interfaces(
-        left: &CompilerSourceSupport,
-        right: &CompilerSourceSupport,
-    ) -> Result<compiler_projection::ResolvedCompilerInputs, CompileError> {
-        Self::merge_acquired_compiler_rows(
-            left,
-            right,
-            CompilerInputValidation::Closed,
-            CompilerNativeDemand::ExtendInterfaces,
-        )
-    }
-
     fn merge_acquired_compiler_rows(
         left: &CompilerSourceSupport,
         right: &CompilerSourceSupport,
@@ -10167,9 +10219,6 @@ impl ArtifactView {
                 for id in std::iter::once(role.interface()).chain(role.original()) {
                     namespace.insert(id, source.resolve_binding(id, owned)?);
                 }
-            }
-            if matches!(demand, CompilerNativeDemand::ExtendInterfaces) {
-                continue;
             }
             let Some(original) = role.original() else {
                 continue;
@@ -10361,26 +10410,12 @@ impl ArtifactView {
         timing.advance("merge_namespace");
         let issuing_payloads = self.merge_payload_custody(other, &namespace)?;
         timing.advance("select_roots_and_custody");
-        let roots = if matches!(demand, CompilerNativeDemand::ExtendInterfaces) {
-            let previous = self.namespace();
-            self.roots()
-                .iter()
-                .copied()
-                .chain(
-                    namespace
-                        .iter()
-                        .filter(|(id, binding)| previous.get(id) != Some(binding))
-                        .map(|(_, binding)| InventoryNodeKey::Artifact(*binding)),
-                )
-                .collect::<BTreeSet<_>>()
-        } else {
-            namespace
-                .values()
-                .copied()
-                .map(InventoryNodeKey::Artifact)
-                .chain(groups.values().copied().map(InventoryNodeKey::Group))
-                .collect::<BTreeSet<_>>()
-        };
+        let roots = namespace
+            .values()
+            .copied()
+            .map(InventoryNodeKey::Artifact)
+            .chain(groups.values().copied().map(InventoryNodeKey::Group))
+            .collect::<BTreeSet<_>>();
         // Explicit custody seeds survive selection changes, including seeds
         // that are also selected roots. Only displaced execution roots need
         // conversion to custody; reclassifying existing seeds changes their
@@ -17200,7 +17235,6 @@ mod tests {
         count: usize,
         cross_inventory: bool,
         reverse: bool,
-        extend: bool,
         same_view: bool,
     ) {
         let first = ArtifactInventory::default();
@@ -17258,18 +17292,8 @@ mod tests {
         let before = inventory.metrics();
         let observation = crate::host_work::HostWorkObservation::new();
         let (actual, roles, _) = observation.scope(|| {
-            left.merge_compiler_inputs_with_demand(
-                &left_roles,
-                &right,
-                &right_roles,
-                if extend {
-                    CompilerNativeDemand::ExtendInterfaces
-                } else {
-                    CompilerNativeDemand::RoleIssuer
-                },
-                CompilerInputValidation::Closed,
-            )
-            .unwrap()
+            left.merge_compiler_inputs(&left_roles, &right, &right_roles)
+                .unwrap()
         });
         observation.scope(|| actual.capture_graph_selection());
         assert_eq!(
@@ -17315,19 +17339,12 @@ mod tests {
             actual_metadata.ambiguous_native_owners,
             expected_metadata.ambiguous_native_owners
         );
-        if extend {
-            assert!(left
-                .roots()
-                .iter()
-                .all(|root| actual.roots().contains(root)));
-        } else {
-            assert!(actual.roots().iter().all(|root| {
-                actual
-                    .namespace()
-                    .values()
-                    .any(|binding| *root == InventoryNodeKey::Artifact(*binding))
-            }));
-        }
+        assert!(actual.roots().iter().all(|root| {
+            actual
+                .namespace()
+                .values()
+                .any(|binding| *root == InventoryNodeKey::Artifact(*binding))
+        }));
         for id in actual.artifact_ids() {
             assert!(Arc::ptr_eq(
                 &actual.lease.payloads[&id],
@@ -17340,6 +17357,36 @@ mod tests {
             assert_eq!(selected, right.namespace()[&shared.descriptor.id]);
         } else {
             assert_ne!(selected, right.namespace()[&shared.descriptor.id]);
+        }
+        // A generic merge chooses the receiver on a tie. An already issued
+        // request must instead preserve each exact dependency of both sides.
+        let type_support = |view: &ArtifactView, roles: &CompilerInputProjection| {
+            crate::declaration_context::recover_fixture_compiler_support(
+                roles.clone(),
+                view.clone(),
+                [],
+                &mut Default::default(),
+            )
+            .unwrap()
+        };
+        {
+            let first = type_support(&left, &left_roles);
+            let second = type_support(&right, &right_roles);
+            let extended = first.with_type_interfaces(&[&second], [2; 32]);
+            if same_view {
+                let (same, additions) = extended.unwrap();
+                assert!(additions.is_empty());
+                assert!(Arc::ptr_eq(
+                    &first.artifacts().lease,
+                    &same.artifacts().lease
+                ));
+            } else {
+                assert!(
+                    matches!(extended, Err(CompileError::ArtifactInventory(error))
+                    if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }
+                        if artifact == shared.descriptor.id))
+                );
+            }
         }
         let packet = actual.capture_graph_selection();
         let edges = actual.binding_dependencies();
@@ -17365,22 +17412,12 @@ mod tests {
         for count in [1, 8, 64] {
             for cross_inventory in [false, true] {
                 for reverse in [false, true] {
-                    for extend in [false, true] {
-                        check_direct_compiler_selection(
-                            count,
-                            cross_inventory,
-                            reverse,
-                            extend,
-                            false,
-                        );
-                    }
+                    check_direct_compiler_selection(count, cross_inventory, reverse, false);
                 }
             }
         }
         for count in [1, 8, 64] {
-            for extend in [false, true] {
-                check_direct_compiler_selection(count, false, false, extend, true);
-            }
+            check_direct_compiler_selection(count, false, false, true);
         }
     }
 
@@ -17390,10 +17427,9 @@ mod tests {
             count in 1usize..12,
             cross_inventory in proptest::bool::ANY,
             reverse in proptest::bool::ANY,
-            extend in proptest::bool::ANY,
             same_view in proptest::bool::ANY,
         ) {
-            check_direct_compiler_selection(count, cross_inventory, reverse, extend, same_view);
+            check_direct_compiler_selection(count, cross_inventory, reverse, same_view);
         }
     }
 

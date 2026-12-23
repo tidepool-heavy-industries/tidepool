@@ -13,6 +13,7 @@ readme = "../../README.md"
 anyhow.workspace = true
 uuid.workspace = true
 imbl.workspace = true
+petgraph.workspace = true
 cid.workspace = true
 fvm_ipld_hamt.workspace = true
 fvm_ipld_blockstore.workspace = true
