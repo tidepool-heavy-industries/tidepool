@@ -22557,6 +22557,7 @@ pub(crate) mod tests {
         assert_eq!(held_groups.len(), 1);
         assert_eq!(held_groups[0].binding.artifact(), original.artifact);
         assert_eq!(held_groups[0].original_ordinal, 7);
+        let consumer = "LatentSiblingConsumer";
         let cohort = |local_owner: &CachedHomeOwner| {
             let external = |ordinal| PendingImportOwner::Source {
                 owner: product.owner().clone(),
@@ -22566,10 +22567,10 @@ pub(crate) mod tests {
             let local = |ordinal| PendingImportOwner::Source {
                 owner: local_owner.clone(),
                 original_ordinal: ordinal,
-                binder: testing::identity("LatentSiblingConsumer", &format!("entry_{ordinal}")),
+                binder: testing::identity(consumer, &format!("entry_{ordinal}")),
             };
             original_groups_fixture(
-                "LatentSiblingConsumer",
+                consumer,
                 vec![
                     (2, vec![external(7)]),
                     (3, vec![external(11)]),
@@ -22582,12 +22583,20 @@ pub(crate) mod tests {
                 &BTreeMap::new(),
             )
         };
-        // Native bytes determine the owner independently of the HOME import
-        // coordinates. Re-encode those untrusted coordinates with that actual
-        // owner before physical admission, including the local cycles.
-        let draft = cohort(product.owner());
+        // Global names determine the native bytes before HOME imports are
+        // resolved. Use a prior version of this same module for those names,
+        // then bind both local cycles to the owner of the resulting bytes.
+        let previous = original_groups_fixture(
+            consumer,
+            (2..=7).map(|ordinal| (ordinal, vec![])).collect(),
+            7,
+            &BTreeMap::new(),
+        );
+        let draft = cohort(previous.owner());
+        let current = cohort(draft.owner());
+        assert_eq!(current.owner(), draft.owner());
         let fresh = fixture_finalized_product_with_requirements(
-            cohort(draft.owner()),
+            current,
             producer,
             Some(BTreeMap::from([(
                 (owner.unit.clone(), owner.module.clone()),
