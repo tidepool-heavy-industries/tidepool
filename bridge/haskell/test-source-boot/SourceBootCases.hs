@@ -6689,7 +6689,7 @@ freshExecutionRecipeTest = withScratch $ \work -> do
          DependencySource supportPath (digest (BSC.pack supportSource))]
         [] [] [DependencyModule "main" "Expr" False "@generated-source" [] ProductReady,
                DependencyModule "main" "Support" False supportPath [] ProductReady]
-      recipe = ExecutionSourceRecipe sha (Just sha) [work] (work </> "Expr.hs",source)
+      recipe = ExecutionSourceRecipe sha (Just sha) [work] source
         evidence [ExecutionSourceOwner target True Nothing,ExecutionSourceOwner support True Nothing]
         [] []
       issue value = either (fail . show) (maybe (fail "supported recipe was withheld") pure)
@@ -6700,7 +6700,7 @@ freshExecutionRecipeTest = withScratch $ \work -> do
   -- The graph envelope is independent of both metadata and authored source.
   -- Reuse this fixed recipe and its compiler evidence; no extra GHC cycle.
   let sourceRecipe value = recipe
-        { recipeGeneratedOrigin=(fst (recipeGeneratedOrigin recipe),value)
+        { recipeGeneratedSource=value
         , recipeEvidence=evidence {dependencySources=
             [if dependencySourcePath row == "@generated-source"
               then row {dependencySourceSha256=digest (TE.encodeUtf8 (T.pack value))}
@@ -6717,7 +6717,7 @@ freshExecutionRecipeTest = withScratch $ \work -> do
     (deserialiseFromBytes decodeTerm (BSL.fromStrict (executionGraphBytes graph)))
   let oversizedSourceGraph = case graphTerm of
         TList fields -> TList [case (index,field) of
-          (6,TList [origin,_]) -> TList [origin,TString (T.pack excessiveSource)]
+          (6,TString _) -> TString (T.pack excessiveSource)
           _ -> field | (index,field) <- zip [0::Int ..] fields]
         other -> other
       oversizedSourceBytes = toStrictByteString (encodeTerm oversizedSourceGraph)

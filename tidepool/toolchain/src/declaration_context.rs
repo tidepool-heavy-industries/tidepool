@@ -41346,7 +41346,6 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             ),
             semantic_sha256: None,
             include: &[source_root],
-            source_path: &target_path,
             source: &generated,
             evidence: &evidence,
             owners: std::slice::from_ref(&owner),

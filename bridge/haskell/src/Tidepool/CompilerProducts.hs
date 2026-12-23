@@ -2240,7 +2240,7 @@ issueFreshExecutionSource includes prepared evidence fullProducts productPackage
               marker path | path == origin = "@generated-source"
                           | otherwise = path
               recipe = ExecutionSourceRecipe (scopeProducerSha256 scope) (Just (scopeSemanticSha256 scope))
-                roots (origin,source) normalized
+                roots source normalized
                 (map snd (Map.toAscList (Map.fromList
                   [(executionIdentityKey (executionOwnerIdentity owner'),owner')
                   | owner' <- map (\original -> ExecutionSourceOwner original True Nothing) fresh ++ inherited])))
