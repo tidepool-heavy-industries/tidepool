@@ -1286,6 +1286,7 @@ def unit_families(package, target):
             haskell_worker=True,
         )
         activation_renderer_cases = ["artifacts::module_product_tests::activation_renderer_preserves_ordinary_input_group_issuers"]
+        compiler_free_modules = ["declaration_context::type_import_properties"]
         compiler_free = [
             "artifacts::typed_site_tests::observed_compiler_cannot_compile_without_configured_deployment",
             "artifacts::typed_site_tests::safe_refusal_rederives_producer_and_build_products_identity",
@@ -1306,9 +1307,9 @@ def unit_families(package, target):
         active_inputs.env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
         world_growth = "artifacts::module_product_tests::captured_growth_measurements"
         return {
-            "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"exact": compiler_free}),
+            "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": compiler_free_modules, "exact": compiler_free}),
             "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base),
-                                {"modules": owned_modules, "exclude_exact": [*activation_renderer_cases, *compiler_free, source_boot_case], "exclude_modules": [*helpers, *manual, active_only, packet_helpers, world_growth]}),
+                                {"modules": owned_modules, "exclude_exact": [*activation_renderer_cases, *compiler_free, source_boot_case], "exclude_modules": [*helpers, *manual, *compiler_free_modules, active_only, packet_helpers, world_growth]}),
             "cold_workers": TestFamily(CompilerOwnership.OWNED_ROOTED, source_boot_inputs, {"exact": [source_boot_case]}),
             "world_growth_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base),
                 {"modules": [world_growth]}, FamilyDisposition.MANUAL),

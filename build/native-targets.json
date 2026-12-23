@@ -4699,6 +4699,7 @@
                 "module_candidates::codec_measurement",
                 "module_candidates::tests::retained_diagnostics",
                 "checked_cell::tests::external_vectors",
+                "declaration_context::type_import_properties",
                 "artifacts::world_value_selection_tests::active_only",
                 "module_candidates::fixture_packets::packet_helpers",
                 "artifacts::module_product_tests::captured_growth_measurements"
@@ -4801,7 +4802,9 @@
               ],
               "exclude_exact": [],
               "exclude_modules": [],
-              "modules": []
+              "modules": [
+                "declaration_context::type_import_properties"
+              ]
             },
             "resource_env": [
               "TIDEPOOL_TEST_SYSTEMCTL",

@@ -20313,6 +20313,9 @@ mod candidate_offer_history_tests;
 mod cold_exact_native_demand_tests;
 
 #[cfg(test)]
+mod type_import_properties;
+
+#[cfg(test)]
 pub(crate) fn issue_fixture_compiler_support(
     projection: CompilerInputProjection,
     artifacts: ArtifactView,
