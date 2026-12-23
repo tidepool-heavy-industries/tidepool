@@ -6,10 +6,12 @@
 module Tidepool.ExecutionEncode
   ( encodeSymbol, encodeTypeIdentity, encodeConstructorIdentity, encodeWireProgram, encodeProjectedGroup, encodeModuleProducts
   , ModuleProductEncoding, prepareModuleProductEncoding
-  , moduleProductInput, moduleProductBytes, moduleProductDigest, moduleProductSize, encodeModuleProductInventory
+  , moduleProductInput, moduleProductGroups, moduleProductBytes, moduleProductDigest, moduleProductSize, encodeModuleProductInventory
   , ModuleProductDonor, retainModuleProductDonor, reuseModuleProductDonor, moduleProductDonorOwner, moduleProductDonorCharge
   , ProjectedGroupEncoding, prepareProjectedGroupEncoding, ModuleProductGroups(..), prepareModuleProductEncodingFromGroups
-  , projectedGroupEncodingInput, projectedGroupEncodingBytes, encodePackageGroup
+  , projectedGroupEncodingInput, projectedGroupEncodingBytes, projectedGroupEncodingDigest, encodePackageGroup
+  , ModuleFragments, moduleFragments, fragmentManifest, fragmentPack, fragmentBodyCount
+  , logicalFragmentSizes, fragmentEnvelopeSizes
   ) where
 
 import Codec.CBOR.Encoding
@@ -29,6 +31,8 @@ import Data.Sequence qualified as Seq
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TE
+import Data.Set qualified as Set
+import Data.Word (Word64)
 import Tidepool.ExecutionSchema
 
 encodeWireProgram :: WireProgram -> ByteString
@@ -128,12 +132,15 @@ framedGroups (SelectedModuleGroups groups) = (SelectedModuleFrame,NE.toList grou
 -- | The singleton frame and its digest are lazy until a consumer asks for
 -- bytes or an identity. The semantic input remains independently inspectable.
 data ModuleProductEncoding = ModuleProductEncoding
-  (Text, Text, ByteString, [ProjectedGroup]) ByteString ByteString Integer !ModuleProductFrame
+  (Text, Text, ByteString, [ProjectedGroup]) ByteString ByteString Integer !ModuleProductGroups
 
 -- A record selector would let clients change an issued size or byte string
 -- independently of the original selection, even with a private constructor.
 moduleProductInput :: ModuleProductEncoding -> (Text, Text, ByteString, [ProjectedGroup])
 moduleProductInput (ModuleProductEncoding input _ _ _ _) = input
+
+moduleProductGroups :: ModuleProductEncoding -> ModuleProductGroups
+moduleProductGroups (ModuleProductEncoding _ _ _ _ selected) = selected
 
 moduleProductBytes, moduleProductDigest :: ModuleProductEncoding -> ByteString
 moduleProductBytes (ModuleProductEncoding _ bytes _ _ _) = bytes
@@ -145,22 +152,26 @@ moduleProductSize (ModuleProductEncoding _ _ _ size _) = size
 -- Encoded payload and semantic group are issued together by this encoder.
 -- Retained raw projection can share these leaves without callers pairing an
 -- unrelated byte string with a group's certification evidence.
-data ProjectedGroupEncoding = ProjectedGroupEncoding ProjectedGroup ByteString
+data ProjectedGroupEncoding = ProjectedGroupEncoding ProjectedGroup ByteString ByteString
 
 prepareProjectedGroupEncoding :: ProjectedGroup -> ProjectedGroupEncoding
-prepareProjectedGroupEncoding group = ProjectedGroupEncoding group (encodeProjectedGroup group)
+prepareProjectedGroupEncoding group = ProjectedGroupEncoding group bytes (SHA256.hash bytes)
+  where bytes = encodeProjectedGroup group
 
 projectedGroupEncodingInput :: ProjectedGroupEncoding -> ProjectedGroup
-projectedGroupEncodingInput (ProjectedGroupEncoding group _) = group
+projectedGroupEncodingInput (ProjectedGroupEncoding group _ _) = group
 
 projectedGroupEncodingBytes :: ProjectedGroupEncoding -> ByteString
-projectedGroupEncodingBytes (ProjectedGroupEncoding _ bytes) = bytes
+projectedGroupEncodingBytes (ProjectedGroupEncoding _ bytes _) = bytes
+
+projectedGroupEncodingDigest :: ProjectedGroupEncoding -> ByteString
+projectedGroupEncodingDigest (ProjectedGroupEncoding _ _ digest) = digest
 
 prepareModuleProductEncodingFromGroups
   :: Text -> Text -> ByteString -> ModuleProductGroups -> ModuleProductEncoding
 prepareModuleProductEncodingFromGroups unit owner interface selected =
   ModuleProductEncoding (unit,owner,interface,map projectedGroupEncodingInput groups)
-    singleton (SHA256.hash singleton) size frame
+    singleton (SHA256.hash singleton) size selected
   where
     (frame,groups) = framedGroups selected
     singleton = toStrictByteString (moduleProductPrefix frame 1 <> array
@@ -236,7 +247,7 @@ reuseModuleProductDonor donor unit owner interface selected
       || donorGroups donor /= map projectedGroupEncodingBytes groups = Nothing
   | otherwise = Just (ModuleProductEncoding
       (unit,owner,interface,map projectedGroupEncodingInput groups)
-      bytes (donorDigest donor) (toInteger (BS.length bytes)) frame)
+      bytes (donorDigest donor) (toInteger (BS.length bytes)) selected)
   where
     (frame,groups) = framedGroups selected
     bytes = donorBytes donor
@@ -244,6 +255,76 @@ reuseModuleProductDonor donor unit owner interface selected
 prepareModuleProductEncoding :: (Text, Text, ByteString, [ProjectedGroup]) -> ModuleProductEncoding
 prepareModuleProductEncoding (unit,owner,interface,groups) =
   prepareModuleProductEncodingFromGroups unit owner interface (CompleteModuleGroups (map prepareProjectedGroupEncoding groups))
+
+-- A row issues coverage and exact ordinals, independently of physical
+-- delivery. Shared interfaces and projected groups occupy one pack slot in
+-- first-reference order. Offers suppress only the exact (digest,length) pair.
+data Fragment = Fragment ByteString ByteString
+
+fragmentKey :: Fragment -> (ByteString,Word64)
+fragmentKey (Fragment bytes digest) = (digest,fromIntegral (BS.length bytes))
+
+fragmentEntry :: (Fragment -> ByteString) -> ModuleProductEncoding -> (Encoding,[Fragment])
+fragmentEntry digest row =
+  (array [encodeString unit,encodeString name,encodeString coverage,
+    encodeListLen 2 <> reference iface, list encodeGroup groups], iface : map snd groups)
+  where
+    (unit,name,interface,_) = moduleProductInput row
+    iface = Fragment interface (SHA256.hash interface)
+    (frame,projected) = framedGroups (moduleProductGroups row)
+    coverage = case frame of
+      CompleteModuleFrame -> "complete"
+      SelectedModuleFrame -> "selected"
+    groups = [(projectedOriginalOrdinal (projectedGroupEncodingInput group),
+               Fragment (projectedGroupEncodingBytes group) (projectedGroupEncodingDigest group))
+             | group <- projected]
+    encodeGroup (ordinal,fragment) = encodeListLen 3 <> encodeWord32 ordinal <> reference fragment
+    reference fragment = encodeWord64 (snd (fragmentKey fragment)) <> encodeBytes (digest fragment)
+
+fragmentHeader :: Text -> Int -> Encoding
+fragmentHeader tag count = encodeListLen 3 <> encodeString tag <> encodeWord 1 <> encodeListLen (fromIntegral count)
+
+-- Bound the logical inventory, including repeats and offered bodies, before
+-- hashing any content or allocating a pack. Every digest has the same width.
+logicalFragmentSizes :: ModuleProductEncoding -> (Int,Integer)
+logicalFragmentSizes row = (length bodies,foldl' add (encodedLength entry) bodies)
+  where
+    (entry,bodies) = fragmentEntry (const (BS.replicate 32 0)) row
+    add total fragment = total + bodySize (snd (fragmentKey fragment))
+
+fragmentEnvelopeSizes :: Int -> Int -> Integer
+fragmentEnvelopeSizes rows bodies = encodedLength (fragmentHeader "TPFRAGMAN" rows)
+  + encodedLength (fragmentHeader "TPFRAGPACK" bodies)
+
+encodedLength :: Encoding -> Integer
+encodedLength = toInteger . BS.length . toStrictByteString
+
+bodySize :: Word64 -> Integer
+bodySize len = toInteger len + cborWidth (toInteger len)
+
+data ModuleFragments = ModuleFragments !ByteString [ByteString] !Integer !Int
+
+fragmentManifest :: ModuleFragments -> ByteString
+fragmentManifest (ModuleFragments manifest _ _ _) = manifest
+
+fragmentBodyCount :: ModuleFragments -> Int
+fragmentBodyCount (ModuleFragments _ _ _ count) = count
+
+fragmentPack :: ModuleFragments -> (Integer,Encoding)
+fragmentPack (ModuleFragments _ bodies size count) =
+  (encodedLength header + size,header <> foldMap encodeBytes bodies)
+  where header = fragmentHeader "TPFRAGPACK" count
+
+moduleFragments :: Set.Set (ByteString,Word64) -> [ModuleProductEncoding] -> ModuleFragments
+moduleFragments offered rows = ModuleFragments manifest (reverse reversed) bytes count
+  where
+    entries = map (fragmentEntry (fst . fragmentKey)) rows
+    manifest = toStrictByteString (fragmentHeader "TPFRAGMAN" (length rows) <> foldMap fst entries)
+    (_,reversed,bytes,count) = foldl' add (offered,[],0,0) (concatMap snd entries)
+    add state@(!seen,bodies,!size,!n) fragment@(Fragment body _)
+      | Set.member key seen = state
+      | otherwise = (Set.insert key seen,body:bodies,size + bodySize (snd key),n+1)
+      where key = fragmentKey fragment
 
 -- | A complete inventory shares one TPMOD header. Executables with selected
 -- support keep each singleton intact so the receiver authenticates the same
@@ -256,7 +337,7 @@ encodeModuleProductInventory modules = case traverse completeRow modules of
   Nothing -> toStrictByteString $ array
     [encodeString "TPEXECMOD", encodeWord64 1, list (encodeBytes . moduleProductBytes) modules]
   where
-    completeRow (ModuleProductEncoding _ bytes _ _ frame) = case frame of
+    completeRow (ModuleProductEncoding _ bytes _ _ selected) = case fst (framedGroups selected) of
       CompleteModuleFrame -> Just (BS.drop (singletonPrefixLength CompleteModuleFrame) bytes)
       SelectedModuleFrame -> Nothing
 
