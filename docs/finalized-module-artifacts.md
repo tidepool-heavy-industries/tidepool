@@ -171,10 +171,12 @@ One wire annotation covers the reached occurrences with the same ordered
 physical slots. Only the direct grant can supply a new target. Other
 bindings retained in the inventory stay out of the request.
 
-An empty launch still fixes the available groups. World requests and
-programs that admit new inputs after a launch resolve demands against
-their own rows. Continuing the same program without changing its inputs
-preserves its previous choices.
+A finite launch fixes the available groups even when the set is empty.
+Matching receipts for an ordinary output must agree on their source
+claims. Source admission checks the supplied rows before narrowing
+the retained implementations to source imports. Only a checked World
+continuation can extend the same program's input prefix. Later stages
+can use new inputs while earlier selections keep their issued bindings.
 
 The last field of a resolution identifies the importing artifact. The
 target artifact is in `originalBinding`. The worker matches every available

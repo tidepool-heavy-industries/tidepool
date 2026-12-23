@@ -7,22 +7,25 @@ G2 remains unqualified; [current state and evidence](../plans/shared-warm-compil
 tracks exact compilation and execution checkpoints. Historical timing and test
 observations below retain their original revisions.
 
-`CompilerSourceSupport` now holds one persistent selected-row map. A row couples
-its actual canonical/Original acquisition, checked publication birth and native
-decision. Recorded roles and native decisions are derived indexes, updated at
-changed keys. Equal records cannot substitute for live acquisitions. Exact
-context recovery authenticates recorded ownership separately. Fresh demand
-issued by the compiler can acquire an available exact dependency. It cannot
-promote that dependency into an earlier explicitly empty root selection or
-repair a selected group's missing acquisition.
+[CompilerSourceSupport](../tidepool/toolchain/src/artifact_inventory/compiler_projection.rs)
+holds the selected compiler rows. Each row couples its acquired interface,
+optional Original, publication evidence and native decision. The compiler
+reads the Original when selected and otherwise reads the interface.
+Request metadata, execution and World continuation follow that choice.
+The retained inventory can hold other acquisitions of the same bytes.
+Physical transport adds an advertised implementation only where needed.
 
-Runtime cell inputs and prepared evidence are World-only. The notebook retirement
-was extended across Rust and Haskell through `26244edfb3`: the old checked-cell
-issuers, `check_cell`, `--cell`/field 31 and their exclusive recipe machinery are
-deleted. Parser-only `--cell-plan` and ordinary native bootstrap/installer
-compilation remain live, separate operations. Checked-value authority tests now
-acquire real World products; decoder tests retain data-only inputs. The broader
-deletion is source-integrated and still awaits joined compilation and execution.
+A checked value keeps its issuing TYPE dependencies. A parent cache may
+contain the same binding from a different acquisition. Reuse the whole
+product only when the leaf and every dependency match the selected
+closure. Compatible physical rows can still back dependencies. Borrowing
+a row this way cannot issue it as a new value. A value that already has a
+producer stays bound to that producer.
+
+A finite request fixes its native choices at launch, including empty choices.
+A World can advance its input prefix between checked stages. Each completed
+stage retains its own source receipts and native selections. Exact context
+recovery authenticates the recorded bindings again.
 
 ## Current dataflow
 
@@ -35,7 +38,8 @@ boundaries, not disjoint timing phases.
 | Boundary | Authoritative owner and carried facts | Consumer and authority check |
 |---|---|---|
 | Source/request → compiler inputs | Runtime [source admission](../tidepool/runtime/src/session/source_admission.rs), [cell admission](../tidepool/runtime/src/session/admission.rs) and [inspection](../tidepool/runtime/src/session/inspection.rs) retain the actual source, target lease, current-view observations and ordered cell reservation. | `prepare_cell_program_admitted_inner` in [turn.rs](../tidepool/runtime/src/session/turn.rs) checks preparation admission and execution purpose before dispatch. `run_admitted_compiler_world` / `run_admitted_world_scope_inspection` acquire a World or answer under their own admission. A captured view describes state; it grants neither source access nor execution. |
-| Inputs → held compiler World | Rust [CompilerWorldRestoration / CompilerWorld](../tidepool/toolchain/src/compiler_world.rs) retain producer/profile, exact context, compiler-input projection, bindings and lexical facts. Haskell [HeldCompilerWorld](../bridge/haskell/src/Tidepool/GhcPipeline.hs) retains admitted input facts, realization, backing and prepared modules. | [Main.hs](../bridge/haskell/app/Main.hs) dispatches exact-input acquisition to `scopedEnsureWorld`. `runHeldWorldSource` serves cell/observation preparation; `runWorldPublicModule` resolves public modules from captured source selection. Realization/residency is an observation of a worker admission, not a lease or runtime permission. |
+| Cell submission → parser → reservation | The [session](../tidepool/runtime/src/session/admission.rs) issues a `PrivateCellPreparation` with its readiness snapshot and optional operand, or a `HostCellPreparation` with its published or private target, source and session leases. | [RuntimeWorldCellPlan](../tidepool/runtime/src/session/turn.rs) pairs the parser result with the preparation that chose the World. Reservation checks that same preparation against the intended operation and current session state. |
+| Inputs → held compiler World | Rust [CompilerWorldRestoration / CompilerWorld](../tidepool/toolchain/src/compiler_world.rs) retain producer/profile, exact context, compiler-input projection, bindings and lexical facts. Haskell [HeldCompilerWorld](../bridge/haskell/src/Tidepool/GhcPipeline.hs) retains admitted input facts, realization, backing and prepared modules. | [Main.hs](../bridge/haskell/app/Main.hs) dispatches exact-input acquisition to `scopedEnsureWorld`. `runHeldWorldSource` serves cell/observation preparation; `runWorldPublicModule` resolves public modules from captured source selection. Public queries and dependency checks share each immutable `CapturedCompilerFile` digest after its first use. Realization/residency is an observation of a worker admission, not a lease or runtime permission. |
 | Source imports → completed import admission | [ImportAdmission](../bridge/haskell/src/Tidepool/ImportAdmission.hs) exposes opaque completed owners; [GhcPipeline](../bridge/haskell/src/Tidepool/GhcPipeline.hs) owns qualification, selected-owner resolution, actual frontend and completion transitions through the private representation. Captured source and scoped request facts precede the actual root's matched driver syntax. | Early matched syntax is DATA for planning and source qualification. After `cpBeforeModule` selectively installs source-less interfaces, preparation resolves exact owners and refines its own parsed module. Successful whole compilation issues the compact completed owner; a parsed or typechecked module alone cannot issue the terminal receipt. |
 | World/ordinary request → captured compiler output | Haskell [CompilerRequest](../bridge/haskell/src/Tidepool/CompilerRequest.hs) acquires `PreparedOutputAuthority` before compilation and returns `NativeOutputs` with its product context or explicit `PortableOutputs`. [CompilerProducts](../bridge/haskell/src/Tidepool/CompilerProducts.hs) retains package bodies and captured defining interfaces under the actual producer/profile; World completion also carries the same request's pending dependencies. | Rust [invocation_output.rs](../tidepool/toolchain/src/artifacts/invocation_output.rs) owns named output layouts and `CapturedNativeOutput`. Its internal `Finite` owner denotes live ordinary native extraction, not the retired notebook path; it requires an admitted package-service profile. World capture retains its actual checked program. Portable output cannot issue native products. [Certified products](../tidepool/toolchain/src/certified_products.rs) authenticate the captured bytes. A reply alone cannot seal executable output. |
 | Captured output → physical cohort and target selection | [CapturedCompilerStage](../tidepool/toolchain/src/declaration_context.rs) owns the actual operation, captured facts, demanded-row issuer and whole-stage output. `CertifiedProducts` privately pairs that stage with its advancing prefix and authoritative selection. [World native-demand resolver](../tidepool/toolchain/src/compiler_world/native_demand.rs) retains initial request inputs and stage demand; `WorldProgramContinuation` advances source/TYPE inputs separately. | `PhysicalCohortInputs` borrows the issued bundle; `ArtifactInventory::select_native_target` consumes it with the actual ordered prepared-target imports. Item prefixes cannot issue physical capture. `stage_inputs` checks the request/stage/inventory owner; an empty prefix `ReceiptNativeInputDemand` does not reconstruct executable demand. `OriginalBindingSelection::from_world_stage` keeps nominal references separate. `CompiledArtifacts`, compile-input sealing and declaration joins carry `IssuedOriginalOutput` instead of reconstructing selection/view pairs. |
