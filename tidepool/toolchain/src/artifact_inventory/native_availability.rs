@@ -116,12 +116,6 @@ pub(super) struct TargetGroupSelection {
 }
 
 #[derive(Clone, Copy)]
-enum RetainedTargetOrigin {
-    CurrentStage,
-    PriorProgramStage,
-    HistoricalInput,
-}
-#[derive(Clone, Copy)]
 enum CellStageReuse {
     CurrentStage,
     PriorProgramStage,
@@ -142,7 +136,7 @@ pub(super) fn select_target_group(
     operation: &tidepool_repr::execution_schema::InventoryOperation,
     incoming: &mut BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
 ) -> Result<TargetGroupSelection, CompileError> {
-    use crate::certified_products::{CertifiedNativeGroupSupport, ReceiptImportOwner};
+    use crate::certified_products::ReceiptImportOwner;
     let evidence = |error| CompileError::CompilerEvidence(Box::new(error));
     let (binding, offer, origin) = match reference {
         ReceiptImportOwner::OriginalBinding { .. } => {
@@ -150,7 +144,7 @@ pub(super) fn select_target_group(
             (
                 chosen.binding(),
                 chosen.contribution().offer().clone(),
-                RetainedTargetOrigin::HistoricalInput,
+                IssuedBindingOrigin::HistoricalOffer,
             )
         }
         ReceiptImportOwner::Source { .. } => {
@@ -168,11 +162,11 @@ pub(super) fn select_target_group(
                 crate::certified_products::TargetSourceOrigin::Current(current) => {
                     let completed = current.completed_for_target(physical)?;
                     let (binding, offer) = completed_target_group(&completed)?;
-                    (binding, offer, RetainedTargetOrigin::CurrentStage)
+                    (binding, offer, IssuedBindingOrigin::CurrentStage)
                 }
                 crate::certified_products::TargetSourceOrigin::PriorProgram(completed) => {
                     let (binding, offer) = completed_target_group(&completed)?;
-                    (binding, offer, RetainedTargetOrigin::PriorProgramStage)
+                    (binding, offer, IssuedBindingOrigin::PriorProgramStage)
                 }
                 crate::certified_products::TargetSourceOrigin::SelectedInput => {
                     if !selection.permits_native_group(key.artifact, product.owner(), ordinal) {
@@ -201,23 +195,14 @@ pub(super) fn select_target_group(
                         (
                             binding,
                             chosen.contribution().offer().clone(),
-                            RetainedTargetOrigin::HistoricalInput,
+                            IssuedBindingOrigin::HistoricalOffer,
                         )
                     } else {
-                        let binding =
-                            verified_root_choice(selection, key, product.owner(), &entry)?;
-                        let support = selection
-                            .native_group_support(key, product.owner(), binding)
-                            .ok_or_else(|| {
-                                failure("target input group lost its chosen contribution")
-                            })?;
-                        let CertifiedNativeGroupSupport::Issued(offer) = support else {
-                            return Err(failure("target input group lacks issued availability"));
-                        };
+                        let choice = verified_root_choice(selection, key, product.owner(), &entry)?;
                         (
-                            binding,
-                            offer.clone(),
-                            RetainedTargetOrigin::HistoricalInput,
+                            choice.binding,
+                            choice.offer.clone(),
+                            IssuedBindingOrigin::HistoricalSelected(choice.selected.clone()),
                         )
                     }
                 }
@@ -269,7 +254,7 @@ pub(super) fn select_target_entry(
         physical,
         binding,
         offer,
-        RetainedTargetOrigin::CurrentStage,
+        IssuedBindingOrigin::CurrentStage,
         incoming,
     )
 }
@@ -279,7 +264,7 @@ fn retain_target_group(
     physical: &ArtifactView,
     binding: NativeGroupBinding,
     offer: IssuedNativeOffer,
-    origin: RetainedTargetOrigin,
+    origin: IssuedBindingOrigin,
     incoming: &mut BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
 ) -> Result<TargetGroupSelection, CompileError> {
     let support = NativeSupportRef::checked(
@@ -288,14 +273,12 @@ fn retain_target_group(
         binding,
         crate::certified_products::CertifiedNativeGroupSupport::Issued(&offer),
     )?;
-    let issued = support.describe(
-        binding,
-        match origin {
-            RetainedTargetOrigin::CurrentStage => IssuedBindingOrigin::CurrentStage,
-            RetainedTargetOrigin::PriorProgramStage => IssuedBindingOrigin::PriorProgramStage,
-            RetainedTargetOrigin::HistoricalInput => IssuedBindingOrigin::HistoricalOffer,
-        },
-    )?;
+    let reuse = match &origin {
+        IssuedBindingOrigin::CurrentStage => Some(CellStageReuse::CurrentStage),
+        IssuedBindingOrigin::PriorProgramStage => Some(CellStageReuse::PriorProgramStage),
+        IssuedBindingOrigin::HistoricalOffer | IssuedBindingOrigin::HistoricalSelected(_) => None,
+    };
+    let issued = support.describe(binding, origin)?;
     support.acquire(state, physical, incoming, &issued)?;
     let entry = Arc::clone(
         support
@@ -304,20 +287,8 @@ fn retain_target_group(
             .ok_or_else(|| failure("target group lost its exact payload"))?,
     );
     let mut sources = NativeSourceReceipts::default();
-    match origin {
-        RetainedTargetOrigin::CurrentStage => copy_solved_offer_sources(
-            &offer,
-            &issued.closure,
-            CellStageReuse::CurrentStage,
-            &mut sources,
-        )?,
-        RetainedTargetOrigin::PriorProgramStage => copy_solved_offer_sources(
-            &offer,
-            &issued.closure,
-            CellStageReuse::PriorProgramStage,
-            &mut sources,
-        )?,
-        RetainedTargetOrigin::HistoricalInput => {}
+    if let Some(reuse) = reuse {
+        copy_solved_offer_sources(&offer, &issued.closure, reuse, &mut sources)?;
     }
     sources.insert(NativeSourceUse::Root(binding), issued.source.clone());
     Ok(TargetGroupSelection {
@@ -1261,27 +1232,62 @@ fn root_refusal(key: NativeGroupKey, cause: NativeAdmissionRefusal) -> CompileEr
     native_admission_failure(key, cause)
 }
 
-/// Root provenance: consume the root's carried exact chosen binding. Missing,
-/// explicit-empty, unavailable, and conflicting choices stay distinguishable.
-/// An absent choice never becomes permission to select a retained candidate.
-pub(super) fn verified_root_choice(
-    selection: &crate::certified_products::CertifiedSourceSelection,
+/// Live root admission needs both the recorded choice and the issuer acquired
+/// for that choice. Available offers alone cannot reconstruct its provenance.
+#[derive(Debug)]
+pub(super) struct VerifiedRootChoice<'a> {
+    binding: NativeGroupBinding,
+    offer: &'a IssuedNativeOffer,
+    selected: &'a SelectedNativeSupport,
+}
+
+impl<'a> VerifiedRootChoice<'a> {
+    fn acquire(binding: NativeGroupBinding, selected: &'a SelectedNativeSupport) -> Option<Self> {
+        // A combined cause can retain a live acquisition for one source even
+        // though a different source's selected acquisition is still missing.
+        let SelectedNativeSupport::Acquired(_) = selected else {
+            return None;
+        };
+        let offer = selected.checked_acquisitions(binding).next()?;
+        Some(Self {
+            binding,
+            offer,
+            selected,
+        })
+    }
+}
+
+pub(super) fn verified_root_choice<'a>(
+    selection: &'a crate::certified_products::CertifiedSourceSelection,
     key: NativeGroupKey,
     owner: &tidepool_repr::execution_schema::CachedHomeOwner,
     entry: &ArtifactEntry,
-) -> Result<NativeGroupBinding, CompileError> {
+) -> Result<VerifiedRootChoice<'a>, CompileError> {
+    continuation_root(selection, key, owner, entry)?.ok_or_else(|| {
+        root_refusal(
+            key,
+            NativeAdmissionRefusal::RootChoiceMissing {
+                owner: module_identity(owner),
+            },
+        )
+    })
+}
+
+/// Only a producer outside the continuation can proceed to current-product
+/// admission. A carried input must have a checked acquisition for this root.
+fn continuation_root<'a>(
+    selection: &'a crate::certified_products::CertifiedSourceSelection,
+    key: NativeGroupKey,
+    owner: &tidepool_repr::execution_schema::CachedHomeOwner,
+    entry: &ArtifactEntry,
+) -> Result<Option<VerifiedRootChoice<'a>>, CompileError> {
     use crate::certified_products::{
         CertificationError, InputDecisionRefusal, NativeGroupCandidates,
     };
     let identity = module_identity(owner);
     let (support, native_owner) = match selection.continuation_input(&identity) {
         Ok(Some(input)) => input,
-        Ok(None) => {
-            return Err(root_refusal(
-                key,
-                NativeAdmissionRefusal::RootChoiceMissing { owner: identity },
-            ))
-        }
+        Ok(None) => return Ok(None),
         Err(error @ CertificationError::InputDecision { .. }) => {
             let CertificationError::InputDecision { reason, .. } = &error else {
                 unreachable!("arm narrowed to input decisions");
@@ -1338,14 +1344,21 @@ pub(super) fn verified_root_choice(
             },
         ));
     }
-    // An exact carried choice is authority. Candidate availability only says
-    // whether that chosen binding was actually issued here; it never selects a
-    // different candidate when this one is absent.
     match selection.native_group_candidates(key, owner) {
         Ok(NativeGroupCandidates::IssuedAvailability(candidates))
             if candidates.contains(chosen) =>
         {
-            Ok(*chosen)
+            let choice = support
+                .compiler_roles()
+                .selected_native_support(&identity, *chosen)
+                .and_then(|selected| VerifiedRootChoice::acquire(*chosen, selected))
+                .ok_or_else(|| {
+                    root_refusal(
+                        key,
+                        NativeAdmissionRefusal::InputIssuedSupportMissing { candidate: *chosen },
+                    )
+                })?;
+            Ok(Some(choice))
         }
         Ok(NativeGroupCandidates::IssuedAvailability(_)) => Err(root_refusal(
             key,
@@ -1885,33 +1898,11 @@ pub(super) fn bind_certified_input_demand(
                     },
                 ));
             }
-            let carried = selection
-                .continuation_input(&module_identity(owner))
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
-            if let Some((source, _)) = carried {
-                let chosen = verified_root_choice(selection, *key, owner, &entry)?;
-                let selected = source
-                    .compiler_roles()
-                    .selected_native_support(&module_identity(owner), chosen);
-                let support = selected
-                    .into_iter()
-                    .flat_map(|selected| selected.checked_acquisitions(chosen))
-                    .next()
-                    .map(crate::certified_products::CertifiedNativeGroupSupport::Issued)
-                    .ok_or_else(|| {
-                        native_admission_failure(
-                            *key,
-                            NativeAdmissionRefusal::InputIssuedSupportMissing { candidate: chosen },
-                        )
-                    })?;
+            if let Some(choice) = continuation_root(selection, *key, owner, &entry)? {
                 (
-                    chosen,
-                    support,
-                    RootIssuer::Historical(
-                        selected
-                            .cloned()
-                            .unwrap_or_else(compiler_projection::SelectedNativeSupport::missing),
-                    ),
+                    choice.binding,
+                    crate::certified_products::CertifiedNativeGroupSupport::Issued(choice.offer),
+                    RootIssuer::Historical(choice.selected.clone()),
                 )
             } else {
                 let current = selection
@@ -4565,7 +4556,7 @@ mod normalized_dependency_tests {
                         &receiving,
                         *group,
                         offer.clone(),
-                        RetainedTargetOrigin::HistoricalInput,
+                        IssuedBindingOrigin::HistoricalOffer,
                         &mut incoming,
                     )
                     .unwrap();
@@ -4609,7 +4600,7 @@ mod normalized_dependency_tests {
                         &receiving,
                         foreign,
                         offer.clone(),
-                        RetainedTargetOrigin::HistoricalInput,
+                        IssuedBindingOrigin::HistoricalOffer,
                         &mut BTreeMap::new(),
                     )
                     .is_err(),
@@ -4818,7 +4809,7 @@ mod normalized_dependency_tests {
             &physical,
             left,
             offer.clone(),
-            RetainedTargetOrigin::PriorProgramStage,
+            IssuedBindingOrigin::PriorProgramStage,
             &mut BTreeMap::new(),
         )
         .unwrap();
@@ -4842,7 +4833,7 @@ mod normalized_dependency_tests {
             &physical,
             left,
             offer.clone(),
-            RetainedTargetOrigin::CurrentStage,
+            IssuedBindingOrigin::CurrentStage,
             &mut BTreeMap::new(),
         )
         .unwrap();
@@ -4856,7 +4847,7 @@ mod normalized_dependency_tests {
             &physical,
             left,
             offer.clone(),
-            RetainedTargetOrigin::HistoricalInput,
+            IssuedBindingOrigin::HistoricalOffer,
             &mut BTreeMap::new(),
         )
         .unwrap();
@@ -4885,7 +4876,7 @@ mod normalized_dependency_tests {
             &physical,
             right,
             offer.clone(),
-            RetainedTargetOrigin::CurrentStage,
+            IssuedBindingOrigin::CurrentStage,
             &mut BTreeMap::new(),
         )
         .unwrap();
@@ -4901,7 +4892,7 @@ mod normalized_dependency_tests {
             &physical,
             right,
             offer.clone(),
-            RetainedTargetOrigin::HistoricalInput,
+            IssuedBindingOrigin::HistoricalOffer,
             &mut BTreeMap::new(),
         )
         .unwrap();
@@ -4918,7 +4909,7 @@ mod normalized_dependency_tests {
                 &physical,
                 left,
                 graph_only,
-                RetainedTargetOrigin::PriorProgramStage,
+                IssuedBindingOrigin::PriorProgramStage,
                 &mut BTreeMap::new(),
             )
             .is_err(),
@@ -6065,6 +6056,35 @@ mod normalized_dependency_tests {
         let current = selection.current_product(key, &entry).unwrap().unwrap();
         let binding = verified_current_product(&current).unwrap().unwrap();
         assert_eq!(binding, expected_binding);
+    }
+
+    #[test]
+    fn missing_selected_acquisition_cannot_borrow_a_merged_live_offer() {
+        let (entry, selection) = pending_selection(b"merged-selection", "MergedSelection", 5, 97);
+        let key = NativeGroupKey {
+            artifact: entry.descriptor.id,
+            original_ordinal: 5,
+        };
+        let current = selection.current_product(key, &entry).unwrap().unwrap();
+        let group = verified_current_product(&current).unwrap().unwrap();
+        let Some(crate::certified_products::CertifiedNativeGroupSupport::Issued(offer)) =
+            current.own_group_support(group)
+        else {
+            panic!("the completed product issued this group");
+        };
+        let acquired = SelectedNativeSupport::Acquired(Arc::from([offer.clone()]));
+        let missing = SelectedNativeSupport::missing();
+        assert!(VerifiedRootChoice::acquire(group, &acquired)
+            .unwrap()
+            .offer
+            .same_issuance(offer));
+        for (mut combined, other) in [(acquired.clone(), &missing), (missing.clone(), &acquired)] {
+            assert!(combined.merge(other));
+            assert!(combined
+                .checked_acquisitions(group)
+                .any(|row| row.same_issuance(offer)));
+            assert!(VerifiedRootChoice::acquire(group, &combined).is_none());
+        }
     }
 
     #[test]
