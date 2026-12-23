@@ -70,7 +70,7 @@ fn reservations_deduplicate_exact_ids_without_retaining_handle_peers() {
     let future = peer.id;
     let cancelled = SessionVarId::from_extract(3);
     let reservation = table.acquire_leases([future, future, cancelled]);
-    assert_eq!(reservation, HashSet::from([future, cancelled]));
+    assert_eq!(reservation.ids(), &[future, cancelled]);
     assert_eq!(table.lease_count(future), 1);
     assert_eq!(table.bind_in(scope, peer).unwrap(), future);
     assert_eq!(table.lease_count(first), 0);
@@ -79,7 +79,7 @@ fn reservations_deduplicate_exact_ids_without_retaining_handle_peers() {
     assert!(table.retire_owner(future).unwrap().evicted.is_none());
     assert!(table.scope_reachable_binding_ids(&tree, scope).is_empty());
     assert!(table.get(future).is_some());
-    let released = table.release_leases(reservation);
+    let released = table.release_leases(reservation).unwrap();
     assert_eq!(released.len(), 1);
     assert_eq!(released[0].id, future);
     assert_eq!(table.lease_count(cancelled), 0);
@@ -150,6 +150,34 @@ fn host_owner_commit_snapshots_follow_leased_and_retired_bindings() {
     assert_indexes(&table);
 }
 
+#[test]
+fn release_requires_the_original_table_and_preserves_a_frozen_readers_hold() {
+    let mut scopes = ScopeTree::new();
+    let scope = scopes.mint_isolated();
+    let mut table = BindingTable::new();
+    let mut foreign = BindingTable::new();
+    let id = table.bind_in(scope, entry("x", 42)).unwrap();
+    assert_eq!(foreign.bind_in(scope, entry("x", 42)).unwrap(), id);
+    let hold = table.acquire_leases([id, id]);
+    let other = foreign.acquire_leases([id]);
+    let reader = scopes.mint_isolated();
+    table.seed_detached_scope(&scopes, scope, reader);
+    assert!(table.retire_owner(id).unwrap().evicted.is_none());
+    let Err(hold) = foreign.release_leases(hold) else {
+        panic!("a different table accepted the receipt");
+    };
+    assert_eq!(foreign.lease_count(id), 1);
+    assert_eq!(table.lease_count(id), 2);
+    assert!(table.release_leases(hold).unwrap().is_empty());
+    assert_eq!(table.lease_count(id), 1);
+    assert_eq!(table.resolve_in(&scopes, reader, "x").unwrap().id, id);
+    let evicted = table.drain_scope(reader);
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(evicted[0].id, id);
+    assert!(foreign.release_leases(other).unwrap().is_empty());
+    assert_eq!(foreign.lease_count(id), 0);
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(128))]
     #[test]
@@ -160,7 +188,7 @@ proptest::proptest! {
     ) {
         enum Action {
             Withdraw(SessionVarId),
-            Release(SessionVarId),
+            Release(SessionVarId, BindingRetention),
             Capture,
         }
         let mut tree = ScopeTree::new();
@@ -174,11 +202,12 @@ proptest::proptest! {
             let mut binding = entry("value", index as u64 + 1);
             binding.value.handle = PreparedHandle::new(ValueHandle(1), RuntimeRep::LiftedRef);
             let id = binding.id;
-            assert_eq!(table.acquire_leases([id]), HashSet::from([id]));
+            let receipt = table.acquire_leases([id]);
+            assert_eq!(receipt.ids(), &[id]);
             table.bind_in(scope, binding).unwrap();
             owners.insert(id);
             events.push((withdraw, Action::Withdraw(id)));
-            events.push((release, Action::Release(id)));
+            events.push((release, Action::Release(id, receipt)));
         }
         events.extend(captures.map(|rank| (rank, Action::Capture)));
         events.sort_by_key(|(rank, _)| *rank);
@@ -194,9 +223,9 @@ proptest::proptest! {
                     assert!(table.retire_owner(id).is_none());
                     retired.evicted.into_iter().collect::<Vec<_>>()
                 }
-                Action::Release(id) => {
+                Action::Release(id, receipt) => {
                     reservations.remove(&id);
-                    let evicted = table.release_leases([id]);
+                    let evicted = table.release_leases(receipt).unwrap();
                     assert_eq!(table.scope_witness(&tree, scope), before);
                     evicted
                 }
@@ -385,7 +414,7 @@ fn witnesses_follow_owner_mutations_without_invalidating_frozen_siblings() {
     assert_eq!(table.scope_witness(&tree, child), frozen);
     let leased_revision = table.mutation_revision();
     let shares = table.acquire_leases([first]);
-    table.release_leases(shares);
+    assert!(table.release_leases(shares).unwrap().is_empty());
     assert_eq!(table.mutation_revision(), leased_revision);
     let child_before = table.scope_witness(&tree, child);
     table.remove_current_in(child, "answer");

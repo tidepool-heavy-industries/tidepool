@@ -17,8 +17,8 @@ use std::sync::{
 };
 
 use tidepool_codegen::binding_table::{
-    BindingEntry, BindingRetirement, BindingScopeWitness, BindingTable, BindingTipId,
-    SourceLeaseKey, SourceLeaseKeys,
+    BindingEntry, BindingRetention, BindingRetirement, BindingScopeWitness, BindingTable,
+    BindingTipId, SourceLeaseKey, SourceLeaseKeys,
 };
 use tidepool_codegen::machine::{CancelHandle, MachineDisposition};
 #[cfg(test)]
@@ -1065,17 +1065,25 @@ impl PersistentSession {
     pub(super) fn acquire_binding_leases(
         &mut self,
         ids: impl IntoIterator<Item = SessionVarId>,
-    ) -> std::collections::HashSet<SessionVarId> {
+    ) -> BindingRetention {
         self.bindings.acquire_leases(ids)
     }
 
     /// Final lease release can reclaim storage but cannot withdraw an owner.
     pub(super) fn settle_binding_leases(
         &mut self,
-        leases: impl IntoIterator<Item = SessionVarId>,
+        leases: impl IntoIterator<Item = BindingRetention>,
     ) -> usize {
-        let evicted = self.bindings.release_leases(leases);
-        self.release_binding_roots(evicted)
+        leases
+            .into_iter()
+            .map(|receipt| {
+                let evicted = self
+                    .bindings
+                    .release_leases(receipt)
+                    .expect("cleanup queue belongs to its issuing binding table");
+                self.release_binding_roots(evicted)
+            })
+            .sum()
     }
 
     /// One resolution pass over the exact scoped dependency closure. Sorted
@@ -7606,7 +7614,7 @@ pub(super) mod checkpoint_scope_tests {
                     assert_eq!(session.retire_binding_owner(sibling_id), Some(sibling));
                     assert!(session.resolve_in(sibling, "sibling").is_none());
                     assert!(session.bindings().get(sibling_id).is_some());
-                    assert_eq!(session.settle_binding_leases(lease), 1);
+                    assert_eq!(session.settle_binding_leases([lease]), 1);
                     assert!(session.bindings().get(sibling_id).is_none());
                     assert_eq!(
                         session
@@ -9515,7 +9523,7 @@ mod maintained_binding_lifetime_properties {
         scopes: BTreeMap<Frame, ScopeId>,
         writers: BTreeMap<Frame, Arc<RuntimeLexicalScopeLease>>,
         handles: BTreeMap<Root, PreparedHandle>,
-        leases: BTreeMap<Lease, HashSet<SessionVarId>>,
+        leases: BTreeMap<Lease, BindingRetention>,
         interfaces: BTreeMap<Generation, Arc<[u8]>>,
     }
 
@@ -9571,7 +9579,7 @@ mod maintained_binding_lifetime_properties {
             let ids: HashSet<_> = lease.members().iter().map(|b| b.id()).collect();
             let before = Binding::ALL.map(|b| state.bindings().lease_count(b.id()));
             let actual = state.acquire_binding_leases(lease.members().iter().map(|b| b.id()));
-            assert_eq!(actual, ids);
+            assert_eq!(actual.ids().iter().copied().collect::<HashSet<_>>(), ids);
             for (binding, count) in Binding::ALL.into_iter().zip(before) {
                 assert_eq!(
                     state.bindings().lease_count(binding.id()),
@@ -9842,11 +9850,10 @@ mod maintained_binding_lifetime_properties {
                     }
                 }
                 Action::Release(lease) => {
-                    let ids = fixture.leases.remove(&lease).unwrap();
-                    let mut ordered = ids.iter().copied().collect::<Vec<_>>();
-                    ordered.sort_by_key(|id| id.raw());
+                    let receipt = fixture.leases.remove(&lease).unwrap();
+                    let ids: HashSet<_> = lease.members().iter().map(|b| b.id()).collect();
                     let counts = Binding::ALL.map(|b| state.bindings().lease_count(b.id()));
-                    assert_eq!(state.settle_binding_leases(ordered), released);
+                    assert_eq!(state.settle_binding_leases([receipt]), released);
                     for (binding, count) in Binding::ALL.into_iter().zip(counts) {
                         assert_eq!(
                             state.bindings().lease_count(binding.id())

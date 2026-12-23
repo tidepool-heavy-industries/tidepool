@@ -51,7 +51,7 @@ fn retired_values_cannot_start_new_declaration_custody() {
         Err(BindingPromotionError::MissingOrForeignBinding)
     ));
     assert_eq!(table.scope_witness(&tree, scope), before);
-    assert_eq!(table.release_leases(retained).len(), 1);
+    assert_eq!(table.release_leases(retained).unwrap().len(), 1);
     assert_eq!(table.scope_witness(&tree, scope), before);
 }
 
@@ -99,7 +99,7 @@ fn declaration_hidden_custody_survives_guard_retirement_and_publication_without_
     assert_eq!(table.lease_count(dependency), 2);
     assert!(table.resolve_in(&tree, private, "hidden_input").is_none());
     assert!(table.retire_owner(input).unwrap().evicted.is_none());
-    assert!(table.release_leases(guard).is_empty());
+    assert!(table.release_leases(guard).unwrap().is_empty());
     assert_eq!(table.lease_count(input), 1);
     assert_eq!(table.lease_count(dependency), 1);
     // Repeating an authored origin keeps the same frozen support and scoped
@@ -293,7 +293,7 @@ fn declaration_republication_keeps_only_selected_promoted_bindings() {
             select_both.then_some(a)
         );
         let witness = table.scope_witness(&tree, reader);
-        let evicted = table.release_leases(lease);
+        let evicted = table.release_leases(lease).unwrap();
         assert_eq!(evicted.len(), usize::from(!select_both));
         assert_eq!(table.get(a).is_some(), select_both);
         assert_eq!(table.scope_witness(&tree, reader), witness);
@@ -1446,7 +1446,7 @@ fn declaration_install_reservation_tracks_independent_value_leases() {
         ready.commit();
     });
     assert_eq!(table.lease_count(value), 2);
-    assert!(table.release_leases(retained).is_empty());
+    assert!(table.release_leases(retained).unwrap().is_empty());
     assert_eq!(table.lease_count(value), 1);
     assert_eq!(table.drain_scope(scope).len(), 1);
     assert!(table.is_empty());
@@ -1489,7 +1489,7 @@ fn reserve_promotion_requires_the_issuing_table_and_live_scopes() {
     drop(reserved);
     assert_eq!(issuer.lease_count(requested), 1);
     let plan = prepare(&mut issuer);
-    assert!(issuer.release_leases(grant).is_empty());
+    assert!(issuer.release_leases(grant).unwrap().is_empty());
     let ready = issuer.reserve_promotion(&tree, plan).unwrap();
     without_allocations(|| {
         ready.commit();

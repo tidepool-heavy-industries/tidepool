@@ -1532,6 +1532,22 @@ fn release_id(counts: &mut HashMap<SessionVarId, NonZeroUsize>, id: SessionVarId
     }
 }
 
+/// A single acquisition of explicit binding custody. The issuing table
+/// accepts the complete receipt exactly once, even if the IDs also occur
+/// in frozen readers, checkpoints or independent reservations.
+#[derive(Debug)]
+#[must_use = "return the receipt to its issuing binding table"]
+pub struct BindingRetention {
+    issuer: Arc<()>,
+    ids: Vec<SessionVarId>,
+}
+
+impl BindingRetention {
+    pub fn ids(&self) -> &[SessionVarId] {
+        &self.ids
+    }
+}
+
 impl Default for BindingTable {
     fn default() -> Self {
         Self {
@@ -3785,7 +3801,7 @@ impl BindingTable {
         self.capturable_membership.remove(&scope);
         let (mut released, mut source_instances) = self.release_tip(scope);
         if let Some(promoted) = self.promoted.remove(&scope) {
-            released.extend(self.release_leases(promoted));
+            released.extend(self.release_ids(promoted));
         }
         if let Some(promoted) = self.promoted_source_instances.remove(&scope) {
             self.release_source_shares(&promoted, &mut source_instances);
@@ -4202,7 +4218,7 @@ impl BindingTable {
         let mut sources = Vec::new();
         while let Some(chunk) = pending.pop() {
             if let Ok(chunk) = Arc::try_unwrap(chunk) {
-                bindings.extend(self.release_leases(chunk.bindings));
+                bindings.extend(self.release_ids(chunk.bindings));
                 self.release_source_shares(&chunk.source_instances, &mut sources);
                 pending.extend(chunk.parents);
             }
@@ -4215,30 +4231,43 @@ impl BindingTable {
     pub fn acquire_leases(
         &mut self,
         ids: impl IntoIterator<Item = SessionVarId>,
-    ) -> HashSet<SessionVarId> {
-        let retained = ids.into_iter().collect();
-        self.lease_exact_ids(&retained);
-        retained
+    ) -> BindingRetention {
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_unstable_by_key(|id| id.raw());
+        ids.dedup();
+        self.lease_exact_ids(&ids);
+        BindingRetention {
+            issuer: Arc::clone(&self.preparation_owner),
+            ids,
+        }
     }
 
-    fn lease_exact_ids(&mut self, ids: &HashSet<SessionVarId>) {
+    fn lease_exact_ids<'a>(&mut self, ids: impl IntoIterator<Item = &'a SessionVarId>) {
         for id in ids {
             retain_id(&mut self.leases, *id);
         }
     }
 
-    /// Release a previously acquired set; the session owns deregistration of
-    /// the returned roots. Unmaterialized identities need no special cleanup.
+    /// A receipt presented to a different table is returned intact.
+    /// The session deregisters the machine roots of evicted entries.
     pub fn release_leases(
+        &mut self,
+        receipt: BindingRetention,
+    ) -> Result<Vec<BindingEntry>, BindingRetention> {
+        if !Arc::ptr_eq(&self.preparation_owner, &receipt.issuer) {
+            return Err(receipt);
+        }
+        Ok(self.release_ids(receipt.ids))
+    }
+
+    fn release_ids(
         &mut self,
         retained: impl IntoIterator<Item = SessionVarId>,
     ) -> Vec<BindingEntry> {
         let mut released = Vec::new();
         for id in retained {
-            if self.leases.contains_key(&id) {
-                release_id(&mut self.leases, id);
-                released.extend(self.reclaim_detached(id));
-            }
+            release_id(&mut self.leases, id);
+            released.extend(self.reclaim_detached(id));
         }
         released
     }

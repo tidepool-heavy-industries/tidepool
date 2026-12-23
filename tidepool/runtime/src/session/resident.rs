@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 
 use tidepool_bridge::HaskellValue;
-use tidepool_codegen::binding_table::{BindingEntry, BoundValue};
+use tidepool_codegen::binding_table::{BindingEntry, BindingRetention, BoundValue};
 use tidepool_codegen::prepared_program::{
     session_var_id, ImageRegistry, Parcel, PreparedHandle, PreparedOuter, PreparedResult, ProgramId,
 };
@@ -2660,7 +2660,7 @@ impl Drop for RootCustody {
 #[must_use]
 #[derive(Debug)]
 pub struct BindingLease {
-    retained: Vec<SessionVarId>,
+    retained: Option<BindingRetention>,
     cleanup: CustodyLease,
 }
 
@@ -2799,10 +2799,11 @@ impl Drop for PreparedStartupEntry {
 
 impl Drop for BindingLease {
     fn drop(&mut self) {
-        self.cleanup
-            .binding_leases
-            .lock()
-            .push(std::mem::take(&mut self.retained));
+        self.cleanup.binding_leases.lock().push(
+            self.retained
+                .take()
+                .expect("only the destructor consumes the receipt"),
+        );
     }
 }
 
@@ -2814,7 +2815,7 @@ impl PersistentSession {
         ids: impl IntoIterator<Item = SessionVarId>,
     ) -> BindingLease {
         BindingLease {
-            retained: self.acquire_binding_leases(ids).into_iter().collect(),
+            retained: Some(self.acquire_binding_leases(ids)),
             cleanup: CustodyLease::new(Arc::clone(&self.custody_cleanup)),
         }
     }
@@ -2876,7 +2877,7 @@ impl Drop for CustodyLease {
 #[derive(Default)]
 pub(super) struct CustodyCleanup {
     abandoned: Mutex<Vec<ValueHandle>>,
-    binding_leases: Mutex<Vec<Vec<SessionVarId>>>,
+    binding_leases: Mutex<Vec<BindingRetention>>,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     external_leases: AtomicUsize,
     startup_entries: Mutex<Vec<StartupInstallation>>,
@@ -11114,9 +11115,7 @@ where
             }
         }
         let leases = std::mem::take(&mut *self.custody_cleanup.binding_leases.lock());
-        let binding_count = self
-            .state
-            .settle_binding_leases(leases.into_iter().flatten());
+        let binding_count = self.state.settle_binding_leases(leases);
         let handles = self.custody_cleanup.take_all();
         let count = handles.len();
         if let Some(engine) = self.state.prepared_mut() {
@@ -11905,6 +11904,37 @@ mod custody_release_tests {
                 before
             );
         }
+    }
+
+    #[test]
+    fn queued_receipts_settle_each_acquisition_once_including_abandoned_reservations() {
+        let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let scope = source.scope();
+        let id = SessionVarId::from_extract(610);
+        drop(session.state.lease_binding_ids([id, id]));
+        assert_eq!(session.outstanding_custody(), 0);
+        assert_eq!(session.state.bindings().lease_count(id), 0);
+
+        assert_eq!(bind_fixture(&mut session, &source, scope, 610), id);
+        let handle = session.state.bindings().get(id).unwrap().value.handle;
+        let first = session.state.lease_binding_ids([id, id]);
+        let second = session.state.lease_binding_ids([id, id]);
+        assert_eq!(session.state.bindings().lease_count(id), 2);
+        session.retire_binding_owner(id);
+        assert!(session.state.bindings().get(id).is_some());
+        drop((first, second));
+        assert_eq!(session.custody_cleanup.binding_leases.lock().len(), 2);
+        assert_eq!(session.outstanding_custody(), 0);
+        assert_eq!(session.state.bindings().lease_count(id), 0);
+        assert!(session.state.bindings().get(id).is_none());
+        major_collect(&mut session);
+        assert!(session
+            .state
+            .prepared()
+            .unwrap()
+            .prepared_handle_of(handle.raw())
+            .is_none());
     }
 
     #[test]
