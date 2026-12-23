@@ -1030,12 +1030,8 @@ fn assert_world_completed_output_keeps_actual_producer(
         let ArtifactPayload::Original(product) = &producer.payload else {
             unreachable!()
         };
-        // Ordinary A and retained-Core B have separate version/replay domains.
-        // B's actual output acquisition carries its completed own offer, while
-        // its source identity remains in the authenticated canonical/Core proof.
-        // Shared canonical/body facts do not equate their Original owners.
-        // Equal-Original acquisition histories are covered by the independent
-        // ordinary requests in authored_promotion_preserves_actual_offered_acquisition.
+        // The shared canonical interface and demanded body survive retained-Core
+        // preparation. The two Originals have different coverage and replay proofs.
         assert_eq!(product.owner().unit, prior_product.owner().unit);
         assert_eq!(product.owner().module, prior_product.owner().module);
         assert_eq!(
@@ -1050,25 +1046,19 @@ fn assert_world_completed_output_keeps_actual_producer(
                 .map(|admission| admission.source_sha256()),
         );
         assert!(product.module_interface().core_bytes().is_some());
-        assert!(product.source_admission().is_none());
         assert!(product.interface_bytes() == prior_product.interface_bytes());
-        assert!(product.product_bytes() == prior_product.product_bytes());
+        let demanded = assert_selected_helper_body(prior_product, product);
         assert!(product.package_imports_bytes() == prior_product.package_imports_bytes());
         assert_ne!(
             product.owner().module_version,
             prior_product.owner().module_version,
-            "retained-Core versions bind the authenticated canonical/body/dependency graph"
+            "the retained-Core version binds the canonical certificate and selected product"
         );
         assert!(product.certification_bytes() != prior_product.certification_bytes());
         assert!(product.execution_source().is_none());
         assert!(prior_product.execution_source().is_some());
         assert!(product.source_admission().is_none());
         assert!(prior_product.source_admission().is_some());
-        assert_current_producer_excludes_historical_original(
-            stage.as_ref(),
-            &producer,
-            &prior_acquisition,
-        );
         let offer = stage
             .source_selection()
             .completed_original_offer(owner, producer.descriptor.id)
@@ -1084,23 +1074,21 @@ fn assert_world_completed_output_keeps_actual_producer(
             ArtifactEntry::canonical_artifact_id(product.module_interface()),
             stage.issued_artifacts(),
         ));
-        assert!(!producer.native_group_ordinals.is_empty());
-        for ordinal in &producer.native_group_ordinals {
-            assert!(
-                stage
-                    .source_selection()
-                    .current_product(
-                        NativeGroupKey {
-                            artifact: producer.descriptor.id,
-                            original_ordinal: *ordinal,
-                        },
-                        &producer,
-                    )
-                    .unwrap()
-                    .is_some(),
-                "every actual B group belongs to this current physical issuer"
-            );
-        }
+        assert_eq!(producer.native_group_ordinals, BTreeSet::from([demanded]));
+        assert!(
+            stage
+                .source_selection()
+                .current_product(
+                    NativeGroupKey {
+                        artifact: producer.descriptor.id,
+                        original_ordinal: demanded,
+                    },
+                    &producer,
+                )
+                .unwrap()
+                .is_some(),
+            "the demanded body belongs to the current physical issuer"
+        );
         let physical = stage
             .issued_artifacts()
             .observed_payload(&offer.original())
@@ -1192,14 +1180,87 @@ fn assert_world_completed_output_keeps_actual_producer(
             continuation.compiler_source_support(),
             owner,
         );
+        assert_current_producer_excludes_historical_original(
+            stage.as_ref(),
+            &producer,
+            retained_offer,
+        );
     }
+}
+
+fn assert_selected_helper_body(
+    complete: &CertifiedRecoveryProduct,
+    selected: &CertifiedRecoveryProduct,
+) -> u32 {
+    use crate::certified_products::tests::{world_module_manifest, world_module_pack};
+    use tidepool_repr::execution_schema::{
+        InventoryOperation, ModuleOfferEligibility, ModuleProductCoverage, ModuleProductOffer,
+    };
+
+    // Reopen both singleton formats through the same fragment reader. The
+    // round trip must preserve the opaque TPGRP bytes and their commitments.
+    let requirements = crate::prepared_artifact::production_requirements().unwrap();
+    let reopen = |product: &CertifiedRecoveryProduct| {
+        let owner = product.owner();
+        let bytes = product.product_bytes();
+        let opened = ModuleProductOffer::default()
+            .resolve(
+                &world_module_manifest(&[(&owner.unit, &owner.module, bytes)]),
+                &world_module_pack(&[bytes]),
+                &requirements,
+                Arc::new(InventoryOperation::new(Default::default())),
+                ModuleOfferEligibility::FinalStage,
+            )
+            .unwrap();
+        let [row] = opened.products() else {
+            panic!("one certified helper singleton")
+        };
+        assert_eq!(row.framing(), bytes);
+        assert_eq!(*row.framing_sha256(), owner.product_sha256);
+        assert!(row
+            .groups
+            .iter()
+            .map(|group| group.fragment_sha256())
+            .eq(product.original_native().fragment_digests()));
+        row.clone()
+    };
+    let complete = reopen(complete);
+    let selected = reopen(selected);
+    assert_eq!(complete.coverage(), ModuleProductCoverage::Complete);
+    assert_eq!(selected.coverage(), ModuleProductCoverage::Selected);
+    assert_ne!(complete.framing_sha256(), selected.framing_sha256());
+
+    // The cell mentions only 'second'. Its position in the selected packet
+    // differs from its position in the ordinary inventory.
+    let position = |name: &str| {
+        complete
+            .groups
+            .iter()
+            .position(|group| matches!(group.binders(), [binder] if binder.occurrence == name))
+            .expect("the ordinary helper contains both authored bindings")
+    };
+    let second = position("second");
+    assert_ne!(position("first"), second);
+    assert_eq!(selected.groups.len(), 1);
+    let (expected, expected_bytes, expected_digest) = complete.group_fragment(second).unwrap();
+    let (actual, bytes, digest) = selected.group_fragment(0).unwrap();
+    assert_eq!(actual.original_ordinal(), expected.original_ordinal());
+    assert_eq!(actual.binders(), expected.binders());
+    assert_eq!(
+        actual.definitions().envelope(),
+        expected.definitions().envelope()
+    );
+    assert_eq!(digest, expected_digest);
+    assert_eq!(bytes, expected_bytes);
+    expected.original_ordinal()
 }
 
 fn assert_current_producer_excludes_historical_original(
     source: &crate::declaration_context::CapturedCompilerStage,
     current: &Arc<ArtifactEntry>,
-    historical: &Arc<ArtifactEntry>,
+    historical_offer: &IssuedNativeOffer,
 ) {
+    let historical = historical_offer.original_acquisition();
     assert_ne!(current.descriptor.id, historical.descriptor.id);
     assert_eq!(current.descriptor.owner, historical.descriptor.owner);
     let canonical = |entry: &ArtifactEntry| {
@@ -1209,18 +1270,24 @@ fn assert_current_producer_excludes_historical_original(
         ArtifactEntry::canonical_artifact_id(product.module_interface())
     };
     assert_eq!(canonical(current), canonical(historical));
+    // The physical stage can omit A entirely. Supplying A beside B requires
+    // the historical binding closure carried by the retained request offer.
+    let baseline = source
+        .issued_artifacts()
+        .retain_issued_offer_custody([historical_offer.clone()])
+        .unwrap();
     let projection = CompilerInputProjection::from_issued_entries(&[Arc::clone(current)]).unwrap();
     let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
     let pending = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
         &projection,
-        &source.issued_artifacts().metadata_snapshot(),
+        &baseline.metadata_snapshot(),
         &validation.inventory,
     )
     .unwrap();
     assert!(pending.has_unissued_current_native_products());
     let captured = crate::declaration_context::CapturedCompilerStage::issue(
         pending,
-        source.issued_artifacts(),
+        &baseline,
         vec![Arc::clone(current), Arc::clone(historical)],
         &mut validation,
     )
