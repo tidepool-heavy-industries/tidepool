@@ -13,6 +13,7 @@ import Data.Foldable (toList)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (find, isInfixOf, nub, sort, foldl')
+import Data.List.NonEmpty (NonEmpty(..))
 import Data.Maybe (isJust, isNothing)
 import Data.String (fromString)
 import Data.Set qualified as Set
@@ -32,16 +33,19 @@ import GHC.Unit.Module.Env (extendModuleEnv)
 import GHC.Types.TypeEnv (emptyTypeEnv, plusTypeEnv)
 import GHC.Builtin.Types (boolTy)
 import GHC.Core (Bind(Rec), Expr(..), bindersOf, bindersOfBinds, flattenBinds)
+import GHC.Core.Class (className)
 import GHC.Core.DataCon (dataConName, dataConRepArgTys)
 import GHC.Core.DataCon qualified as DC
 import GHC.Core.TyCon (PromDataConInfo(NoPromInfo))
 import GHC.Core.TyCon qualified as TC
-import GHC.Core.Type (mkTyConApp, typeKind)
+import GHC.Core.Type (mkTyConApp, splitTyConApp_maybe, typeKind)
 import GHC.Core.Coercion (mkNomReflCo)
+import GHC.Builtin.Types (intTyCon)
 import GHC.Builtin.Types.Prim (wordPrimTy)
 import GHC.Core.FVs (exprSomeFreeVarsList)
 import GHC.Core.TyCo.Rep (Scaled(..), Type(TyConApp, CastTy))
-import GHC.Types.Id (idName, idType, mkVanillaGlobal)
+import GHC.Tc.Utils.TcType (tcSplitDFunTy)
+import GHC.Types.Id (idName, idType, isDFunId, mkVanillaGlobal)
 import GHC.Types.Var (varName, varUnique)
 import GHC.Types.Unique.Set (elementOfUniqSet)
 import GHC.Types.Name (isSystemName, mkExternalName, mkSystemName, nameModule_maybe, nameOccName, setNameUnique)
@@ -660,18 +664,32 @@ verifyProjectionInterning dir = do
   verifyGeneratedComponents context strictPlainResult
   putStrLn "projection interning: deterministic bytes and 16 constructor-conflict paths passed"
 
--- Reuse the real generated library compiled above. Its dictionary and
--- reflection groups exercise the same partition as decoded interfaces.
+-- Reuse the library fixture, including a complete lowering where available.
+-- A projected view cannot substitute for the eager oracle.
+data FixturePreparation = FixturePreparation
+  Prepared.HomePlan (Prepared.HomeUnit -> IO PreparedModule) PreparedModule
+
+prepareFixture :: PreparedPipelineResult -> Prepared.PreparedSiteEnvironment -> String -> IO FixturePreparation
+prepareFixture result sites owner = do
+  let env = prHscEnv (pprPipelineResult result)
+      location = recoveredLocation (recoveredFixtureInput owner result)
+      original = finalizedFixtureOwner owner result
+      plan = Prepared.homePlan original
+      lower unit = Prepared.acquireHomeUnit sites env location Map.empty unit >>= Prepared.runPreparedModuleTask
+  eager <- case [m | m <- pprModules result, pmModule m == Prepared.homePlanOwner plan
+                    , pmCoverage m == CompleteSourceModule, Prepared.pmHasOriginalRoster m] of
+    [m] -> pure m
+    [] -> Prepared.prepareModuleWithSiteEnvironment sites env location Map.empty original
+    _ -> fail ("multiple complete preparations of " ++ owner)
+  pure (FixturePreparation plan lower eager)
+
 verifyGeneratedComponents :: Projection.ProjectionContext -> PreparedPipelineResult -> IO ()
 verifyGeneratedComponents context result = do
-  let owner = mkModuleName "Tidepool.Effects.Core"
-      env = prHscEnv (pprPipelineResult result)
-  original <- maybe (fail "missing generated effect original") pure
-    (Map.lookup owner (pprFinalizedModules result))
-  eager <- case [m | m <- pprModules result, moduleName (pmModule m) == owner] of
-    [m] -> pure m
-    _ -> fail "missing generated effect preparation"
-  let groups = cg_binds (finalizedTidyGuts original)
+  let env = prHscEnv (pprPipelineResult result)
+  sites <- resolvePreparedSiteEnvironment env
+  fixture@(FixturePreparation plan lower eager) <- prepareFixture result sites "Tidepool.Effects.Core"
+  let original = Prepared.homePlanOriginal plan
+      groups = cg_binds (finalizedTidyGuts original)
       outline = Outline.finalizedCoreOutline original
       roots = ["$fEqKvError","$fShowKvError","$tcKvError"]
       select names = maybe (fail "generated component missing") pure
@@ -701,19 +719,94 @@ verifyGeneratedComponents context result = do
       sortByBinders = Map.fromList . map (\g -> (Schema.projectedBinders g,Schema.projectedBody g))
   expected <- either (fail . show) pure (project eager)
   actual <- either (fail . show) pure (project subset)
+  requested <- forM names $ \name -> maybe (fail "unresolved generated HOME root") pure
+    (Prepared.homeUnitForName plan name)
+  let selectedUnits = Map.fromList [(Prepared.homeUnitKey unit,unit) | unit <- requested]
+  assert (sum (map Prepared.homeUnitGroupCount (Map.elems selectedUnits)) == IntMap.size rows
+      && Prepared.homePlanGroupCount plan == length groups)
+    "generated HOME requests changed the canonical Core component cover"
+  pieces <- mapM lower (Map.elems selectedUnits)
+  case pieces of
+    first : rest | Prepared.validateHomeUnits (first :| rest) -> pure ()
+    _ -> fail "generated HOME preparations do not form a disjoint roster"
+  projected <- Map.unions <$> mapM (either (fail . show) pure . project) pieces
   let issued = Set.fromList (map Schema.symbolOccurrence (concat (Map.keys expected)))
-  assert (all ((`Set.member` issued) . Text.pack) roots && expected == actual)
+  assert (all ((`Set.member` issued) . Text.pack) roots && expected == actual && projected == expected)
     ("demand changed generated dictionary or reflection groups " ++ show (Map.keys actual,Map.keys expected))
+
+  let duplicateFields = [(b,symbol)
+        | b <- bindersOfBinds groups, nameOf b == "headBranch"
+        , Just symbol <- [nameSymbolIdentity "value" (varName b)]]
+  assert (length duplicateFields == 2
+      && Set.fromList (map (Schema.symbolRecordParent . snd) duplicateFields)
+        == Set.fromList [Just "OnBranch", Just "HeadChangeReceipt"])
+    ("missing generated duplicate fields " ++ show (map snd duplicateFields))
+  forM_ duplicateFields $ \(binder,symbol) -> do
+    selectedField <- maybe (fail "parent-qualified field absent") pure (Prepared.homeUnitFor plan symbol)
+    let key = Prepared.homeUnitKey selectedField
+    assert (Just key == (Prepared.homeUnitKey <$> Prepared.homeUnitForName plan (varName binder))
+        && isNothing (Prepared.homeUnitFor plan (symbol { Schema.symbolRecordParent = Nothing })))
+      "an unqualified field label selected a generated component"
+    field <- lower selectedField
+    assert (Map.lookup (varName binder) (Projection.preparedTopIdentityBindings [field]) == Just symbol)
+      "selected field lost its parent during preparation"
   putStrLn ("Effects.Core demanded/selected/all Core groups: " ++ show (needed,IntMap.size rows,length groups))
-  verifyDisplayComponents context env original outline eager
+  verifyDisplayComponents context env outline fixture
+  prepareFixture result sites "Tidepool.Inspection.Display" >>= verifyDisplayDictionaries context
+
+-- The library compiled for this fixture includes the actual tuple family.
+-- Select by dictionary type, so generated names cannot stand in for demand.
+verifyDisplayDictionaries :: Projection.ProjectionContext -> FixturePreparation -> IO ()
+verifyDisplayDictionaries context (FixturePreparation plan lower eager) = do
+  let original = Prepared.homePlanOriginal plan
+      dictionaries =
+        [(binder,tc,length arguments)
+        | binder <- bindersOfBinds (cg_binds (finalizedTidyGuts original)), isDFunId binder
+        , (_,_,cls,[ty]) <- [tcSplitDFunTy (idType binder)]
+        , occNameString (nameOccName (className cls)) == "Display"
+        , Just (tc,arguments) <- [splitTyConApp_maybe ty]]
+      tuples = [(binder,n) | (binder,tc,n) <- dictionaries, TC.isTupleTyCon tc, n >= 2]
+      tupleNames = Set.fromList [varName binder | (binder,_) <- tuples]
+      unitFor binder = maybe (fail "missing Display instance unit") pure
+        (Prepared.homeUnitFor plan (Projection.preparedRootIdentity binder))
+      assertOnly prepared expected = assert
+        (Set.intersection tupleNames (Prepared.pmOriginalTopNames prepared) == Set.fromList expected)
+        "Display demand included an unrelated tuple dictionary"
+  (number,pair) <- case ([b | (b,tc,_) <- dictionaries, tc == intTyCon],[b | (b,2) <- tuples]) of
+    ([number],[pair]) | length tuples > 2 -> pure (number,pair)
+    _ -> fail ("missing real Display dictionary controls " ++ show (length dictionaries,map snd tuples))
+  scalarUnit <- unitFor number
+  tupleUnit <- unitFor pair
+  scalar <- lower scalarUnit
+  two <- lower tupleUnit
+  assertOnly scalar []
+  assertOnly two [varName pair]
+  assert (Prepared.validateHomeUnits (scalar :| [two]))
+    "Display growth mixed or aliased unrelated dictionaries"
+  let project binder prepared = do
+        let slots = Set.fromList [slot | (slot,(binding,_)) <- Prepared.preparedBindingsWithOrdinals prepared
+              , elem (varName binder) (map varName (Projection.topBinders binding))]
+        projected <- either (fail . show) pure
+          (Projection.projectPreparedModuleGroupsSelected context prepared (Just slots))
+        case projected of
+          [group] -> pure (Schema.projectedBody group)
+          _ -> fail "missing unique Display dictionary group"
+  forM_ [(number,scalar),(pair,two)] $ \(binder,prepared) -> do
+    actual <- project binder prepared
+    expected <- project binder eager
+    assert (actual == expected) "demand changed a Display dictionary body"
+  putStrLn ("Display Int/pair/all Core groups, tuple dictionaries: " ++ show
+    (Prepared.homeUnitGroupCount scalarUnit,Prepared.homeUnitGroupCount tupleUnit,
+      Prepared.homePlanGroupCount plan,length tuples))
 
 -- The hosted display path imports two nullary Console wrappers. Resolve
 -- them from GHC's declarations, then replay incremental demand against the
 -- same finalized Core through the production fat-interface component path.
-verifyDisplayComponents :: Projection.ProjectionContext -> HscEnv -> FinalizedModule
-  -> Outline.CoreOutline FinalizedModule -> PreparedModule -> IO ()
-verifyDisplayComponents context env original outline eager = do
-  let guts = finalizedTidyGuts original
+verifyDisplayComponents :: Projection.ProjectionContext -> HscEnv
+  -> Outline.CoreOutline FinalizedModule -> FixturePreparation -> IO ()
+verifyDisplayComponents context env outline (FixturePreparation plan lower eager) = do
+  let original = Prepared.homePlanOriginal plan
+      guts = finalizedTidyGuts original
       owner = cg_module guts
       home = finalizedHomeModInfo original
       wrapper occurrence = case
@@ -754,6 +847,34 @@ verifyDisplayComponents context env original outline eager = do
   let byBinder = Map.fromList . map (\g -> (Schema.projectedBinders g,bodyOf g))
   assert (length expected == 2 && all checkShape expected && Map.size (byBinder expected) == 2)
     ("unexpected generated Console wrapper shapes " ++ show (map Schema.projectedBinders expected))
+  let requireUnit symbol = maybe (fail ("missing Console unit for " ++ show symbol)) pure
+        (Prepared.homeUnitFor plan symbol)
+  homeWrappers <- forM [a,b] $ \wrapperId -> do
+    unit <- requireUnit (Projection.preparedRootIdentity wrapperId)
+    prepared <- lower unit
+    assert (Prepared.homeUnitGroupCount unit == 1 && not (preparedUsesSiteAuthority prepared)
+        && (varName <$> Prepared.preparedExpectedEntry prepared wrapperId) == Just (varName wrapperId)
+        && Prepared.pmHomeUnit prepared == Just (Prepared.homeUnitKey unit))
+      "a nullary Console wrapper pulled in an unrelated group or worker"
+    pure prepared
+  workerUnit <- maybe (fail "missing implicit worker selection") pure (Prepared.homeConstructorWorkers plan)
+  forM_ [conA,conB] $ \constructor -> do
+    let workerId = DC.dataConWorkId constructor
+    selected <- requireUnit (Projection.preparedRootIdentity workerId)
+    assert (Prepared.homeUnitKey selected == Prepared.ConstructorWorkers
+        && Prepared.homeUnitKey workerUnit == Prepared.ConstructorWorkers
+        && Prepared.homeUnitGroupCount selected == 0)
+      "constructor work and wrapper evidence were conflated"
+  workerBody <- lower workerUnit
+  forM_ [conA,conB] $ \constructor -> do
+    let workerId = DC.dataConWorkId constructor
+    assert ((varName <$> Prepared.preparedExpectedEntry workerBody workerId) == Just (varName workerId))
+      "constructor worker lost its declaring HOME entry"
+  let workerRoster = Projection.preparedTopIdentityBindings [workerBody]
+  homeGroups <- concat <$> mapM (requireRight . Projection.projectPreparedModuleGroups context) homeWrappers
+  assert (Prepared.validateHomeUnits (workerBody :| homeWrappers) && preparedUsesSiteAuthority workerBody
+      && length homeGroups == 2 && byBinder homeGroups == byBinder expected)
+    "generated HOME worker authority or wrapper bodies disagree with eager preparation"
   captured <- captureFinalizedCore original >>= requireRight
   iface <- attachFinalizedCore env home (artifactBytes captured) >>= requireRight
   let attached = hscUpdateHPT (\hpt -> addToHpt hpt (moduleName owner) (home { hm_iface = iface })) env
@@ -829,7 +950,7 @@ verifyDisplayComponents context env original outline eager = do
   acquire <- Prepared.newPreparedComponentUnitsPreparer attached owners bodies
   completed <- step acquire Nothing joint 3
   (workers,full) <- inspect completed
-  assert (workers == workersA && workers == workersB && Map.size full == 2
+  assert (workers == workersA && workers == workersB && workers == workerRoster && Map.size full == 2
       && Map.union firstA firstB == full && fromA == full && fromB == full
       && byBinder (Map.elems full) == byBinder expected)
     "generated Console wrapper identities, bodies or dependencies changed with demand history"
