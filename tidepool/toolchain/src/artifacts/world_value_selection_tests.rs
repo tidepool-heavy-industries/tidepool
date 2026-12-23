@@ -1934,23 +1934,81 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
         .type_interfaces()
         .prepare_compilation(directory.path(), endpoint.identity().producer_bytes())
         .unwrap();
-    let expected = warmed
-        .artifacts
-        .iter()
-        .map(|artifact| {
-            (
+    let paths = |artifacts: &[crate::declaration_join::DeclarationArtifact]| {
+        artifacts
+            .iter()
+            .map(|artifact| {
                 (
-                    artifact.interface.unit.clone(),
-                    artifact.interface.module.clone(),
-                ),
-                artifact.interface.path.clone(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
+                    (
+                        artifact.interface.unit.clone(),
+                        artifact.interface.module.clone(),
+                    ),
+                    artifact.interface.path.clone(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let sender_paths = paths(&warmed.artifacts);
     assert!(
-        expected.len() >= 2,
+        sender_paths.len() >= 2,
         "the actual JsonValue prototype has nonempty HOME TYPE dependencies"
     );
+
+    // Reopen the issuer's real TYPE graph to give the other World equal
+    // bindings with independent physical custody, without checking a second
+    // fixture or introducing another compiler producer.
+    let restored = {
+        let root = test_support::compiler_input_directory().unwrap();
+        let context = crate::declaration_context::ExactDeclarationContext::empty()
+            .extend_type_interfaces(prototype.type_interfaces())
+            .unwrap();
+        let references = context.materialize_module_interfaces(root.path()).unwrap();
+        let graph = context.artifact_view();
+        let selection = graph.capture_graph_selection();
+        let acquired = crate::declaration_context::RecoveredArtifactInventory::capture_bound(
+            root.path(),
+            &[],
+            &references,
+            &[],
+            &[],
+            &graph.descriptors(),
+            &selection.bindings,
+            &graph.binding_dependencies(),
+        )
+        .unwrap();
+        let recipient = acquired
+            .context_with_graph_selection(
+                &selection,
+                &context.compiler_input_projection().roles(),
+                vec![],
+                &mut PackageInterfaceValidation::default(),
+            )
+            .unwrap();
+        Arc::new(
+            recipient
+                .select_original_type_interfaces(&[], &[prototype.signature()])
+                .unwrap(),
+        )
+    };
+    assert!(restored.same_authenticated_interfaces(prototype.type_interfaces()));
+    let recipient_directory = test_support::compiler_input_directory().unwrap();
+    let reopened = restored
+        .prepare_compilation(
+            recipient_directory.path(),
+            endpoint.identity().producer_bytes(),
+        )
+        .unwrap();
+    let receiver_paths = paths(&reopened.artifacts);
+    assert_ne!(
+        receiver_paths, sender_paths,
+        "the two acquisitions must be distinguishable"
+    );
+    let recipient = world
+        .with_type_interfaces(&[restored])
+        .unwrap()
+        .prepare_host_types(std::slice::from_ref(&prototype))
+        .unwrap();
+
     let mut interfaces = Vec::new();
     let prepared = world
         .prepare_host_types(std::slice::from_ref(&prototype))
@@ -1964,9 +2022,14 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
         prepared.get(&independent).is_none(),
         "a fresh prototype needs its own preparation"
     );
-    let selected = prepared.get(&prototype).unwrap();
-    for (generation, binding) in [(902, "hostFirst"), (903, "hostSecond")] {
-        let request = selected
+    drop(independent);
+    for (generation, binding, incoming, expected) in [
+        (902, "hostFirst", &prepared, &sender_paths),
+        (903, "hostSecond", &recipient, &receiver_paths),
+    ] {
+        let request = incoming
+            .get(&prototype)
+            .unwrap()
             .clone()
             .interface_request(
                 [29; 32],
@@ -1974,6 +2037,15 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
                 binding.to_owned(),
             )
             .unwrap();
+        let offer = request
+            .prepare_interface_offer(endpoint.identity().producer_bytes())
+            .unwrap();
+        assert_eq!(
+            &paths(&offer.compilation.artifacts),
+            expected,
+            "GHC receives the recipient's TYPE inputs"
+        );
+        drop(offer);
         let (interface, _) = settle(|| issue_host_binding_interface(&request, &mut |_| {}));
         assert!(interface.issued_for(&request));
         assert!(Arc::ptr_eq(interface.prototype(), &prototype));
@@ -1993,7 +2065,7 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
             assert_eq!(
                 &physical.path,
                 &expected[&(owner.unit.clone(), owner.module.clone())],
-                "actual host prepare/seal keeps the original physical TYPE input"
+                "the sealed value retains the exact physical TYPE input offered to GHC"
             );
         }
         interfaces.push(interface);
@@ -2010,6 +2082,8 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
     );
     drop(warmed);
     drop(prepared);
+    drop(reopened);
+    drop(recipient);
     drop(original);
     drop(prototype);
     let interface = interfaces.remove(0);
