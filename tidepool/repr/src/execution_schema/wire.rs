@@ -220,7 +220,7 @@ impl<'a> Deref for Record<'a> {
     }
 }
 
-/// A closed TPMODPACK has one flat array of opaque byte strings. Check only
+/// A closed TPFRAGPACK has one flat array of opaque byte strings. Check only
 /// the header up front, then consume each inline body at its manifest position.
 pub(super) struct ModulePack<'a> {
     prefix_len: usize,
@@ -236,7 +236,7 @@ impl<'a> ModulePack<'a> {
         let input_len = input.len();
         budget.charge(4)?; // envelope, tag, version, row array
         if take_head(&mut input, 4)? != 3
-            || take_payload(&mut input, 3)? != b"TPMODPACK"
+            || take_payload(&mut input, 3)? != b"TPFRAGPACK"
             || take_head(&mut input, 0)? != 1
         {
             return Err(ParseError::Malformed("unsupported module pack".into()));
@@ -297,7 +297,7 @@ fn canonical_head_len(argument: u64) -> usize {
     }
 }
 
-fn take_head(input: &mut &[u8], major: u8) -> Result<u64, ParseError> {
+pub(super) fn take_head(input: &mut &[u8], major: u8) -> Result<u64, ParseError> {
     let h = head(input)?;
     if h.bytes != canonical_head_len(h.argument) {
         return Err(ParseError::Malformed(
@@ -311,7 +311,7 @@ fn take_head(input: &mut &[u8], major: u8) -> Result<u64, ParseError> {
     Ok(h.argument)
 }
 
-fn take_payload<'a>(input: &mut &'a [u8], major: u8) -> Result<&'a [u8], ParseError> {
+pub(super) fn take_payload<'a>(input: &mut &'a [u8], major: u8) -> Result<&'a [u8], ParseError> {
     let len = usize_arg(take_head(input, major)?)?;
     let (payload, remaining) = input.split_at_checked(len).ok_or(ParseError::Truncated)?;
     *input = remaining;
@@ -635,7 +635,7 @@ fn check_frame_size(actual: usize, limits: InventoryDecodeLimits) -> Result<(), 
     Ok(())
 }
 
-fn check_header(
+pub(super) fn check_header(
     coverage: ModuleProductCoverage,
     unit: &str,
     module: &str,
@@ -679,7 +679,7 @@ pub(super) fn frame_header_len(
 }
 
 pub(super) fn write_frame_header(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl std::io::Write,
     coverage: ModuleProductCoverage,
     unit: &str,
     module: &str,
@@ -699,7 +699,7 @@ pub(super) fn write_frame_header(
     out.push(Header::Array(Some(count))).unwrap();
 }
 
-pub(super) fn write_frame_group(bytes: &mut Vec<u8>, group: &[u8]) {
+pub(super) fn write_frame_group(bytes: &mut impl std::io::Write, group: &[u8]) {
     Encoder::from(bytes).bytes(group, None).unwrap();
 }
 

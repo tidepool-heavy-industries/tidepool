@@ -232,6 +232,13 @@ struct ManifestRow {
     unit: &'static str,
     module: &'static str,
     body: Vec<u8>,
+    interface: Vec<u8>,
+    groups: Vec<Vec<u8>>,
+    coverage: &'static str,
+}
+
+fn key(body: &[u8]) -> ([u8; 32], u64) {
+    (Sha256::digest(body).into(), body.len() as u64)
 }
 
 impl ManifestRow {
@@ -240,11 +247,14 @@ impl ManifestRow {
             unit,
             module,
             body: inventory(vec![row(unit, module, interface, groups)]),
+            interface: interface.to_vec(),
+            groups: groups.to_vec(),
+            coverage: "complete",
         }
     }
 
     fn key(&self) -> ([u8; 32], u64) {
-        (Sha256::digest(&self.body).into(), self.body.len() as u64)
+        key(&self.interface)
     }
 
     fn descriptor_fields(&self) -> Vec<Value> {
@@ -252,8 +262,21 @@ impl ManifestRow {
         vec![
             Value::Text(self.unit.into()),
             Value::Text(self.module.into()),
-            len.into(),
-            Value::Bytes(hash.to_vec()),
+            self.coverage.into(),
+            Value::Array(vec![len.into(), Value::Bytes(hash.to_vec())]),
+            Value::Array(
+                self.groups
+                    .iter()
+                    .map(|body| {
+                        let (hash, len) = key(body);
+                        let ordinal = ciborium::de::from_reader::<Value, _>(body.as_slice())
+                            .ok()
+                            .and_then(|v| v.as_array()?.get(2).cloned())
+                            .unwrap_or(0.into());
+                        Value::Array(vec![ordinal, len.into(), Value::Bytes(hash.to_vec())])
+                    })
+                    .collect(),
+            ),
         ]
     }
 }
@@ -266,7 +289,7 @@ fn packet(tag: &str, rows: Vec<Value>) -> Vec<u8> {
 
 fn manifest(rows: &[&ManifestRow]) -> Vec<u8> {
     packet(
-        "TPMODMAN",
+        "TPFRAGMAN",
         rows.iter()
             .map(|row| Value::Array(row.descriptor_fields()))
             .collect(),
@@ -274,10 +297,14 @@ fn manifest(rows: &[&ManifestRow]) -> Vec<u8> {
 }
 
 fn pack(rows: &[&ManifestRow]) -> Vec<u8> {
+    let mut seen = std::collections::BTreeSet::new();
     packet(
-        "TPMODPACK",
+        "TPFRAGPACK",
         rows.iter()
-            .map(|row| Value::Bytes(row.body.clone()))
+            .flat_map(|row| std::iter::once(&row.interface).chain(&row.groups))
+            .filter(|bytes| seen.insert(key(bytes)))
+            .cloned()
+            .map(Value::Bytes)
             .collect(),
     )
 }
@@ -300,23 +327,26 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
     let right = ManifestRow::new("unit", "Other", &[4], &[]);
     let first = [&stable, &left];
     let cold = offer();
-    assert_eq!(cold.offered_rows().len(), 0);
+    assert_eq!(cold.offered_fragments().len(), 0);
     let base = cold
         .resolve(&manifest(&first), &pack(&first), &req, op(), FinalStage)
         .unwrap();
     assert_eq!(base.reused_groups(), 0);
-    assert_eq!(offer().offered_rows().len(), 0);
+    assert_eq!(offer().offered_fragments().len(), 0);
     cache.publish(&base).unwrap();
 
     let pinned = offer();
     let keys = |offer: &ModuleProductOffer| {
         offer
-            .offered_rows()
+            .offered_fragments()
             .collect::<std::collections::BTreeSet<_>>()
     };
-    assert_eq!(keys(&pinned), [stable.key(), left.key()].into());
+    assert_eq!(
+        keys(&pinned),
+        [stable.key(), left.key(), key(&stable.groups[0])].into()
+    );
     let capped = cache.offer(&req, policy, 1).unwrap();
-    assert_eq!(capped.offered_rows().len(), 0);
+    assert_eq!(capped.offered_fragments().len(), 0);
     assert_eq!(
         capped
             .resolve(&manifest(&first), &pack(&first), &req, op(), FinalStage)
@@ -330,7 +360,19 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
     let failed = [&right, &broken];
     assert_eq!(
         pinned
-            .resolve(&manifest(&failed), &pack(&failed), &req, op(), FinalStage)
+            .resolve(
+                &manifest(&failed),
+                &packet(
+                    "TPFRAGPACK",
+                    vec![
+                        Value::Bytes(right.interface.clone()),
+                        Value::Bytes(vec![0xff])
+                    ]
+                ),
+                &req,
+                op(),
+                FinalStage
+            )
             .err(),
         Some(refusal)
     );
@@ -350,7 +392,7 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
         .collect();
     assert_eq!(mixed.products(), expected.as_slice());
     assert_eq!(mixed.reused_groups(), 1);
-    assert_eq!(mixed.received_rows(), 1);
+    assert_eq!(mixed.received_fragments(), 1);
     assert_eq!(
         *mixed.manifest_sha256(),
         <[u8; 32]>::from(Sha256::digest(&current))
@@ -358,7 +400,10 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
     assert_eq!(mixed.expanded_len(), right.body.len() + stable.body.len());
     assert_eq!(keys(&offer()), keys(&pinned));
     cache.publish(&mixed).unwrap();
-    assert_eq!(keys(&offer()), [stable.key(), right.key()].into());
+    assert_eq!(
+        keys(&offer()),
+        [stable.key(), right.key(), key(&stable.groups[0])].into()
+    );
 
     // The old offer still owns both rows, including the one evicted on publication.
     let previous = [&left, &stable];
@@ -368,8 +413,11 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
     assert_eq!(restored.products()[0].framing(), left.body.as_slice());
     assert_eq!(restored.products()[1].framing(), stable.body.as_slice());
     assert_eq!(restored.reused_groups(), 1);
-    assert_eq!(restored.received_rows(), 0);
-    assert_eq!(keys(&offer()), [stable.key(), right.key()].into());
+    assert_eq!(restored.received_fragments(), 0);
+    assert_eq!(
+        keys(&offer()),
+        [stable.key(), right.key(), key(&stable.groups[0])].into()
+    );
 }
 
 #[test]
@@ -390,7 +438,7 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
         .resolve(&current, &full, &req, cold_op.clone(), FinalStage)
         .unwrap();
     cache.publish(&base).unwrap();
-    let pinned = cache.offer(&req, policy, 1).unwrap();
+    let pinned = cache.offer(&req, policy, 2).unwrap();
     let warm_op = operation(policy);
     let reused = pinned
         .resolve(&current, &empty, &req, warm_op.clone(), FinalStage)
@@ -456,7 +504,7 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
         Err(ParseError::Malformed(_))
     ));
     let changed_policy = cache.offer(&req, tighter, 1).unwrap();
-    assert_eq!(changed_policy.offered_rows().len(), 0);
+    assert_eq!(changed_policy.offered_fragments().len(), 0);
     assert!(
         matches!(changed_policy.resolve(&current, &full, &req, operation(tighter), FinalStage),
         Err(ParseError::ByteLimit { actual, limit }) if actual == group_len && limit + 1 == actual)
@@ -469,7 +517,7 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
         Err(ParseError::Malformed(_))
     ));
     let changed_abi = cache.offer(&foreign, policy, 1).unwrap();
-    assert_eq!(changed_abi.offered_rows().len(), 0);
+    assert_eq!(changed_abi.offered_fragments().len(), 0);
     let refusal = operation(policy)
         .parse_module_products(&stable.body, &foreign)
         .unwrap_err();
@@ -497,7 +545,10 @@ fn partial_pack_still_charges_the_expanded_module_inventory() {
         .unwrap();
     cache.publish(&initial).unwrap();
     let pinned = cache.offer(&req, policy, 2).unwrap();
-    assert_eq!(pinned.offered_rows().collect::<Vec<_>>(), vec![a.key()]);
+    assert_eq!(
+        pinned.offered_fragments().collect::<Vec<_>>(),
+        vec![a.key()]
+    );
     let current = manifest(&[&a, &b]);
     let partial = pack(&[&b]);
     assert!(current.len() + partial.len() < policy.max_bytes);
@@ -506,7 +557,7 @@ fn partial_pack_still_charges_the_expanded_module_inventory() {
         Err(ParseError::InventoryByteLimit { actual, limit }) if actual == expanded && limit == expanded - 1)
     );
     let after = cache.offer(&req, policy, 2).unwrap();
-    assert_eq!(after.offered_rows().collect::<Vec<_>>(), vec![a.key()]);
+    assert_eq!(after.offered_fragments().collect::<Vec<_>>(), vec![a.key()]);
     assert_eq!(
         after
             .resolve(&manifest(&[&a]), &pack(&[]), &req, op(), FinalStage)
@@ -517,7 +568,7 @@ fn partial_pack_still_charges_the_expanded_module_inventory() {
 }
 
 #[test]
-fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
+fn only_canonical_fragments_resolve_the_requested_descriptors() {
     let req = requirements();
     let policy = InventoryDecodeLimits::default();
     let op = || operation(policy);
@@ -560,14 +611,17 @@ fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
     ));
     refused(
         &current,
-        &packet("TPMODPACK", vec![Value::Text("wrong wire type".into())]),
+        &packet("TPFRAGPACK", vec![Value::Text("wrong wire type".into())]),
     );
     refused(&current, &empty);
-    refused(&current, &pack(&[&good, &good]));
+    refused(
+        &current,
+        &packet("TPFRAGPACK", vec![Value::Bytes(good.interface.clone()); 2]),
+    );
     assert_eq!(good.body.len(), other.body.len());
     refused(&current, &pack(&[&other]));
 
-    let second = ManifestRow::new("unit", "Third", &[0x42], &[]);
+    let second = ManifestRow::new("unit", "Third", &[0x44], &[]);
     let both = manifest(&[&good, &second]);
     assert_eq!(
         resolve(&both, &pack(&[&good, &second]))
@@ -579,43 +633,42 @@ fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
     refused(&both, &pack(&[&second, &good]));
 
     for (field, value) in [
-        (2, (good.key().1 + 1).into()),
-        (3, Value::Bytes(vec![0; 31])),
+        (2, "selected".into()), // selected slices cannot be empty
+        (2, "other".into()),
+        (
+            3,
+            Value::Array(vec![2.into(), Value::Bytes(good.key().0.to_vec())]),
+        ),
+        (3, Value::Array(vec![1.into(), Value::Bytes(vec![0; 31])])),
     ] {
         let mut descriptor = good.descriptor_fields();
         descriptor[field] = value;
-        refused(&packet("TPMODMAN", vec![Value::Array(descriptor)]), &full);
+        refused(&packet("TPFRAGMAN", vec![Value::Array(descriptor)]), &full);
     }
-
-    let mislabeled = ManifestRow {
-        unit: good.unit,
-        module: "Different",
-        body: good.body.clone(),
-    };
-    // The second descriptor repeats the first digest under another owner.
-    // Refuse before demanding or charging for a second inline body.
-    for eligibility in [FinalStage, IntermediateStage] {
-        assert!(
-            matches!(cold.resolve(&manifest(&[&good, &mislabeled]), &full, &req, op(), eligibility),
-            Err(ParseError::Malformed(detail)) if detail == "duplicate module manifest digest")
-        );
-    }
-    refused(&manifest(&[&mislabeled]), &full);
-    // Valid CBOR for an array of length three, spelled with a nonminimal head.
-    let mut noncanonical = ManifestRow::new("unit", "First", &[0x42], &[]);
-    assert_eq!(noncanonical.body[0], 0x83);
-    noncanonical.body.splice(..1, [0x98, 0x03]);
-    refused(&manifest(&[&noncanonical]), &pack(&[&noncanonical]));
-
-    let pair = ManifestRow {
-        unit: "unit",
-        module: "First",
-        body: inventory(vec![
-            row("unit", "First", &[1], &[]),
-            row("unit", "Second", &[2], &[]),
-        ]),
-    };
-    refused(&manifest(&[&pair]), &pack(&[&pair]));
+    let mut noncanonical = current.clone();
+    noncanonical.splice(..1, [0x98, 3]);
+    refused(&noncanonical, &full);
+    // One shared interface can be referenced by distinct modules, but each
+    // owner must still occur exactly once and the pack cannot repeat a body.
+    let sibling = ManifestRow::new("unit", "Sibling", &good.interface, &[]);
+    let shared = manifest(&[&good, &sibling]);
+    let checked = resolve(&shared, &full).unwrap();
+    assert_eq!(checked.products().len(), 2);
+    assert_eq!(checked.full_pack_len(), full.len());
+    assert_eq!(checked.fragment_count(), 1);
+    assert_eq!(checked.expanded_len(), good.body.len() + sibling.body.len());
+    let mut conflict = sibling.descriptor_fields();
+    conflict[3] = Value::Array(vec![2.into(), Value::Bytes(good.key().0.to_vec())]);
+    refused(
+        &packet(
+            "TPFRAGMAN",
+            vec![
+                Value::Array(good.descriptor_fields()),
+                Value::Array(conflict),
+            ],
+        ),
+        &full,
+    );
 
     let cache = ModuleProductBodyCache::default();
     cache.publish(&valid).unwrap();
@@ -631,11 +684,6 @@ fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
             .products(),
         valid.products()
     );
-    // A valid digest in the offer doesn't authorize a different owner label on a hit.
-    assert!(matches!(
-        pinned.resolve(&manifest(&[&mislabeled]), &empty, &req, op(), FinalStage),
-        Err(ParseError::Malformed(_))
-    ));
     assert!(matches!(
         pinned.resolve(
             &manifest(&[&good, &other]),
@@ -658,7 +706,7 @@ fn shared_framing_hashes_and_owned_copies_belong_to_the_exact_row() {
         .unwrap()
         .pop()
         .unwrap();
-    let expected_body = record.key().0;
+    let expected_body = key(&record.body).0;
     let expected_interface = <[u8; 32]>::from(Sha256::digest([12, 14, 19]));
     let checked = ModuleProductOffer::default()
         .resolve(
@@ -670,7 +718,7 @@ fn shared_framing_hashes_and_owned_copies_belong_to_the_exact_row() {
         )
         .unwrap();
     let world = &checked.products()[0];
-    assert_eq!(checked.received_rows(), 1);
+    assert_eq!(checked.received_fragments(), 1);
     assert_eq!(world, &finite);
     for row in [world, &finite] {
         assert_eq!(*row.framing_sha256(), expected_body);
@@ -875,4 +923,128 @@ fn retained_fragments_reconstruct_bounded_singletons_without_reencoding() {
             .unwrap(),
         inventory(vec![row("u", "M", &interface, &[])])
     );
+}
+
+#[test]
+fn selected_groups_move_between_inventories_without_reframing_or_reissuing_coverage() {
+    use tidepool_repr::execution_schema::{Group, ModuleProductCoverage};
+    let group = |name: &str, ordinal| {
+        let mut wire = testing::wire_program();
+        let Group::NonRecursive(binding) = &mut wire.bindings[0] else {
+            unreachable!()
+        };
+        binding.identity.occurrence = name.to_owned();
+        tidepool_test_data::prepared_encode::encode_projected_group(
+            &testing::projected_group(wire, ordinal).unwrap(),
+        )
+    };
+    let a = group("a", 7);
+    let b = group("b", 2);
+    let selected = |groups: &[Vec<u8>]| {
+        let mut result = ManifestRow::new("fixture", "Fixture", &[42], groups);
+        result.coverage = "selected";
+        result
+    };
+    let req = requirements();
+    let policy = InventoryDecodeLimits::default();
+    let cache = ModuleProductBodyCache::default();
+    let offer = || cache.offer(&req, policy, 8).unwrap();
+    let accept = |row: &ManifestRow, pack: &[u8]| {
+        offer()
+            .resolve(&manifest(&[row]), pack, &req, operation(policy), FinalStage)
+            .unwrap()
+    };
+    let one = selected(std::slice::from_ref(&a));
+    let first = accept(&one, &pack(&[&one]));
+    cache.publish(&first).unwrap();
+    let pin = offer();
+    assert_eq!(pin.offered_fragments().len(), 2);
+    let both = selected(&[a.clone(), b.clone()]);
+    let extra = packet("TPFRAGPACK", vec![Value::Bytes(b.clone())]);
+    let next = accept(&both, &extra);
+    assert_eq!(next.received_fragments(), 1);
+    assert_eq!(next.reused_groups(), 1);
+    assert_eq!(next.full_pack_len(), pack(&[&both]).len());
+    let earlier = first.products()[0].group_fragment(0).unwrap();
+    let row = &next.products()[0];
+    let reused = row.group_fragment(0).unwrap();
+    assert!(std::ptr::eq(earlier.1, reused.1));
+    assert_eq!(*reused.2, key(&a).0);
+    assert_eq!(reused.0.original_ordinal(), 7);
+    assert_eq!(row.coverage(), ModuleProductCoverage::Selected);
+    assert_eq!(row.group_fragment(1).unwrap().1, b);
+    assert_eq!(
+        row.framing(),
+        packet(
+            "TPSLICE",
+            vec![self::row("fixture", "Fixture", &[42], &both.groups)]
+        )
+    );
+    cache.publish(&next).unwrap();
+    let empty = pack(&[]);
+    let complete = ManifestRow::new("fixture", "Fixture", &[42], &[b.clone(), a.clone()]);
+    let reordered = accept(&complete, &empty);
+    assert_eq!(
+        reordered.products()[0].coverage(),
+        ModuleProductCoverage::Complete
+    );
+    assert_eq!(reordered.reused_groups(), 2);
+    assert_eq!(reordered.products()[0].framing(), complete.body);
+    assert_eq!(
+        reordered.products()[0]
+            .group_fragment(0)
+            .unwrap()
+            .0
+            .original_ordinal(),
+        2
+    );
+    let miss = |row: &ManifestRow, pack: &[u8]| {
+        offer().resolve(&manifest(&[row]), pack, &req, operation(policy), FinalStage)
+    };
+    let renamed = ManifestRow::new("fixture", "Wrong", &[42], std::slice::from_ref(&a));
+    assert!(matches!(
+        miss(&renamed, &empty),
+        Err(ParseError::InvalidReference(_))
+    ));
+    let duplicate = selected(&[a.clone(), a.clone()]);
+    assert!(matches!(
+        miss(&duplicate, &empty),
+        Err(ParseError::DuplicateDefinition(_))
+    ));
+    let conflict = group("a", 3);
+    let same_binder = selected(&[a.clone(), conflict.clone()]);
+    assert!(matches!(
+        miss(
+            &same_binder,
+            &packet("TPFRAGPACK", vec![Value::Bytes(conflict)])
+        ),
+        Err(ParseError::InvalidReference(_))
+    ));
+    let mut wrong_ordinal = one.descriptor_fields();
+    wrong_ordinal[4].as_array_mut().unwrap()[0]
+        .as_array_mut()
+        .unwrap()[0] = 2.into();
+    assert!(matches!(
+        offer().resolve(
+            &packet("TPFRAGMAN", vec![Value::Array(wrong_ordinal)]),
+            &empty,
+            &req,
+            operation(policy),
+            FinalStage
+        ),
+        Err(ParseError::Malformed(_))
+    ));
+    let narrowed = accept(&selected(std::slice::from_ref(&b)), &empty);
+    cache.publish(&narrowed).unwrap();
+    assert_eq!(offer().offered_fragments().len(), 2);
+    assert!(!offer().offered_fragments().any(|k| k == key(&a)));
+    assert!(pin
+        .resolve(
+            &manifest(&[&one]),
+            &empty,
+            &req,
+            operation(policy),
+            FinalStage
+        )
+        .is_ok());
 }

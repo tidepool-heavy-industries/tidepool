@@ -241,7 +241,7 @@ import SourceBootCases (admitInspectionScope, counterValues)
 import CodecFixtureSupport
   ( CodecImportOwner(..), CertificateCodecFacts(..), readCertificateCodecFacts
   , WorldProductCoverage(..), readUnofferedWorldProducts
-  , readCodecTerm, readUnofferedModuleProducts, readScopeCodecFixture, scopeCodecField, scopeCodecAcquisition
+  , readCodecTerm, readFragmentBodies, readUnofferedModuleProducts, readScopeCodecFixture, scopeCodecField, scopeCodecAcquisition
   , ScopeCodecField(..), ScopeCodecAcquisition(..), replaceScopeCodecAcquisition, scopeCodecTerm )
 import SourceBootFixtureSupport (withScratch, withTiming, digest, capturePreparedFixture, captureDiagnostics, captureDiagnosticsWithCounters, capturedDiagnosticCounterValues
   , CapturedDiagnosticCounters, DiagnosticCounterCaptureFailure(..), requireUserError
@@ -5735,8 +5735,9 @@ checkOfferedWorldItem compiler question = do
       manifestPath = stage </> "module-product-manifest.cbor"
       packPath = stage </> "module-product-pack.cbor"
       itemPath = directory </> "item-0" </> "world-item.cbor"
-  unoffered <- readUnofferedWorldProducts stage
-  (offered,missing) <- case [body | (_,body,_) <- unoffered] of
+  _ <- readUnofferedWorldProducts stage
+  fragments <- readFragmentBodies stage
+  (offered,missing) <- case fragments of
     body:others -> pure (body,others)
     [] -> fail "World row-offer control needs an issued module"
   manifest <- BS.readFile manifestPath
@@ -5779,7 +5780,7 @@ checkOfferedWorldItem compiler question = do
   offeredItem <- BS.readFile itemPath
   offeredCertificate <- BS.readFile (stage </> "certified-products.cbor")
   offeredDependency <- readCodecTerm (stage </> "dependencies.cbor")
-  unless (certificate == offeredCertificate && packed == TList [TString "TPMODPACK",TInt 1,TList (map TBytes missing)]
+  unless (certificate == offeredCertificate && packed == TList [TString "TPFRAGPACK",TInt 1,TList (map TBytes missing)]
       && manifest == offeredManifest && item == offeredItem && dependency == offeredDependency)
     (fail "World row offer changed the item, semantic manifest or unoffered module bytes")
   receipt <- readCodecTerm (worldCellPrepareOutput question)

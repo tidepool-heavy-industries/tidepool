@@ -4744,7 +4744,8 @@ originalProjectionProductsWithRequest compiler work request = do
   unless (codecCertificateModules sharedFacts == codecCertificateModules ordinaryFacts
       && null (codecCertificateTargets sharedFacts)) $
     fail "completed staged segment changed original certification facts"
-  case map fst rows of
+  fragments <- readFragmentBodies segmentDirectory
+  case fragments of
     first:second:rest -> do
       let offer body = (SHA.hash body,fromIntegral (BS.length body))
           (otherDigest,otherLength) = offer second
@@ -4755,7 +4756,7 @@ originalProjectionProductsWithRequest compiler work request = do
       offeredManifest <- BS.readFile (offeredDirectory </> "module-product-manifest.cbor")
       offeredPack <- readCodecTerm (offeredDirectory </> "module-product-pack.cbor")
       unless (offeredManifest == manifestBytes
-          && offeredPack == TList [TString "TPMODPACK",TInt 1,TList (map TBytes (second:rest))]) $
+          && offeredPack == TList [TString "TPFRAGPACK",TInt 1,TList (map TBytes (second:rest))]) $
         fail "row transport changed the semantic manifest or withheld a row without its exact offered length and digest"
     _ -> fail "partial-offer control needs two distinct issued module products"
   let packetDirectory = captureDirectory </> "projected-packet"
