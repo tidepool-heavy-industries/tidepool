@@ -11822,7 +11822,8 @@ where
         }
         let specification =
             self.world_cell_recipe(&context, cell_source, &purpose, leased_input.as_ref())?;
-        let (custody, leased_input) = match purpose {
+        use tidepool_runtime::session::turn::{HostCellTarget, WorldCellPreparation};
+        let (preparation, leased_input) = match &purpose {
             CellPreparationPurpose::PrivateExecution(execution) => {
                 let runtime_execution = execution.admission.clone();
                 let (preparation, leased_input) = self
@@ -11840,37 +11841,30 @@ where
                         Ok((preparation, leased_input))
                     })
                     .await?;
-                (
-                    CellPreparationCustody::Private {
-                        execution,
-                        preparation,
-                    },
-                    leased_input,
-                )
+                (WorldCellPreparation::Private(preparation), leased_input)
             }
-            CellPreparationPurpose::HostCarrier {
-                binding,
-                expected,
-                operation,
-            } if leased_input.is_none() => {
-                let world = match &operation.private {
-                    Some(preparation) => preparation.world().clone(),
+            CellPreparationPurpose::HostCarrier { operation, .. } if leased_input.is_none() => {
+                let target = match &operation.private {
+                    Some(preparation) => HostCellTarget::Private(preparation.clone()),
                     None => {
-                        self.access
+                        let world = self
+                            .access
                             .with_compiler_world(
                                 context.clone(),
                                 ActorWorldCapture::JsonCarrier,
                                 |_, _, world| Ok(world),
                             )
-                            .await?
+                            .await?;
+                        HostCellTarget::Published {
+                            scope: context.placement.lexical_scope,
+                            world,
+                        }
                     }
                 };
                 (
-                    CellPreparationCustody::Host {
-                        binding,
-                        expected,
-                        operation,
-                        world,
+                    WorldCellPreparation::Host {
+                        target,
+                        residency: operation.residency.clone(),
                     },
                     None,
                 )
@@ -11882,7 +11876,8 @@ where
             }
         };
         let mut cancel_on_drop = CancelCompilerTransactionOnDrop(None);
-        let parser_recipe = specification.clone();
+        // Bridge gaps between the compiler tickets and the final binding lease.
+        let handoff = preparation.residency().clone();
         let parser_source = context.source_dependency().clone();
         let compiler_work =
             crate::capabilities::CompilerOwnerScope::current().and_then(|scope| {
@@ -11890,7 +11885,7 @@ where
                     .with_source_dependency(context.source_dependency())
                     .admit_work()
             })?;
-        let compiler_work = compiler_work.for_resident_work(custody.clone());
+        let compiler_work = compiler_work.for_resident_work(preparation);
         cancel_on_drop.0 = Some(compiler_work.control());
         #[cfg(test)]
         let compiler_probe = host_residency_probe::capture(
@@ -11909,8 +11904,8 @@ where
                         host_residency_probe::block(&compiler_probe);
                         tidepool_runtime::session::turn::prepare_world_cell_plan_admitted(
                             owner,
-                            work.into_preparation(),
-                            parser_recipe,
+                            work,
+                            specification,
                         )
                     },
                 )
@@ -11921,35 +11916,19 @@ where
         .await
         .map_err(ResidentActorWorkbenchError::Join)??;
         let authority_digest = authority.authority_digest();
-        let admission_custody = custody.clone();
         let (admission, leased_input) = self
             .access
-            .with_compiler_machine(context.clone(), move |session, context, _, _| {
-                let admitted = match admission_custody {
-                    CellPreparationCustody::Host {
+            .with_compiler_machine(context.clone(), move |session, _, _, _| {
+                let admitted = match purpose {
+                    CellPreparationPurpose::HostCarrier {
+                        binding, expected, ..
+                    } => session.admit_world_planned_host_carrier(
+                        plan,
                         binding,
                         expected,
-                        operation,
-                        ..
-                    } => match operation.private {
-                        Some(preparation) => session.admit_world_planned_private_host_carrier(
-                            preparation,
-                            plan,
-                            binding,
-                            expected,
-                            authority_digest,
-                            operation.residency,
-                        ),
-                        None => session.admit_world_planned_host_carrier_cell_in(
-                            context.placement.lexical_scope,
-                            plan,
-                            binding,
-                            expected,
-                            authority_digest,
-                            operation.residency,
-                        ),
-                    },
-                    CellPreparationCustody::Private { execution, .. } => {
+                        authority_digest,
+                    ),
+                    CellPreparationPurpose::PrivateExecution(execution) => {
                         let admit =
                             |write: Option<&tidepool_runtime::session::PendingHostValueWrite>| {
                                 session.admit_world_planned_cell_with_input(
@@ -12090,7 +12069,7 @@ where
                 },
             },
         );
-        drop(custody);
+        drop(handoff);
         Ok(result)
     }
 
@@ -17507,38 +17486,6 @@ struct HostOperation {
 impl crate::termination::ResidentCompilerWork for HostOperation {
     fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
         &self.residency
-    }
-}
-
-#[derive(Clone)]
-enum CellPreparationCustody {
-    Private {
-        execution: Arc<ExecutionPrivateScope>,
-        preparation: tidepool_runtime::session::PrivateCellPreparation,
-    },
-    Host {
-        binding: String,
-        expected: HostBindingType,
-        operation: HostOperation,
-        world: Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
-    },
-}
-impl crate::termination::ResidentCompilerWork for CellPreparationCustody {
-    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
-        match self {
-            Self::Private { preparation, .. } => preparation.snapshot().residency(),
-            Self::Host { operation, .. } => &operation.residency,
-        }
-    }
-}
-
-impl CellPreparationCustody {
-    fn into_preparation(self) -> tidepool_runtime::session::turn::WorldCellPreparation {
-        use tidepool_runtime::session::turn::WorldCellPreparation;
-        match self {
-            Self::Private { preparation, .. } => WorldCellPreparation::Private(preparation),
-            Self::Host { world, .. } => WorldCellPreparation::Host(world),
-        }
     }
 }
 
@@ -22978,10 +22925,9 @@ pub(crate) mod request_tests {
                     .with_source_dependency(&dependency)
                     .admit_work()
                     .unwrap();
-                let work = work.for_resident_work(CellPreparationCustody::Private {
-                    execution,
-                    preparation,
-                });
+                let work = work.for_resident_work(
+                    tidepool_runtime::session::turn::WorldCellPreparation::Private(preparation),
+                );
                 spawn_blocking_in_span(move || {
                     let settled = work
                         .run_source_compiler_phase(
@@ -22989,9 +22935,7 @@ pub(crate) mod request_tests {
                             tidepool_toolchain::artifacts::CompileWorkload::Foreground,
                             |owner, work, _| {
                                 tidepool_runtime::session::turn::prepare_world_cell_plan_admitted(
-                                    owner,
-                                    work.into_preparation(),
-                                    recipe,
+                                    owner, work, recipe,
                                 )
                             },
                         )
@@ -36630,7 +36574,9 @@ pub(crate) mod request_tests {
                 .prepare_private_execution(execution.clone(), None)
                 .unwrap()
         });
-        let plan_work = plan_work.for_resident_work(preparation);
+        let plan_work = plan_work.for_resident_work(
+            tidepool_runtime::session::turn::WorldCellPreparation::Private(preparation),
+        );
         let settled_plan = plan_work
             .run_source_compiler_phase(
                 &dependency,
@@ -36638,7 +36584,7 @@ pub(crate) mod request_tests {
                 |owner, preparation, _| {
                     tidepool_runtime::session::turn::prepare_world_cell_plan_admitted(
                         owner,
-                        tidepool_runtime::session::turn::WorldCellPreparation::Private(preparation),
+                        preparation,
                         specification.clone(),
                     )
                 },

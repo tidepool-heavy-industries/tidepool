@@ -567,7 +567,13 @@ fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
             |owner, _| {
                 crate::session::turn::prepare_world_cell_plan_admitted(
                     owner,
-                    crate::session::turn::WorldCellPreparation::Host(snapshot.world().clone()),
+                    crate::session::turn::WorldCellPreparation::Host {
+                        target: crate::session::turn::HostCellTarget::Published {
+                            scope: scope.scope(),
+                            world: snapshot.world().clone(),
+                        },
+                        residency: foreign.acquire_session_residency(),
+                    },
                     specification.clone(),
                 )
             },
@@ -575,18 +581,15 @@ fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
         .unwrap();
     let plan = crate::session::turn::finish_world_cell_plan_admitted(settled).unwrap();
     let before_reservation = facts(&resident, scope.scope());
-    let token = foreign.acquire_session_residency();
     let refused_reservation = source_action(
         &mut resident,
         scope.original_source().clone(),
         |resident, _| {
-            resident.state.admit_world_planned_host_carrier_cell_in(
-                scope.scope(),
+            resident.state.admit_world_planned_host_carrier(
                 plan,
                 "foreignCarrier".into(),
                 HostBindingType::TEXT,
                 [0; 32],
-                token,
             )
         },
     );
@@ -611,25 +614,28 @@ fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
             |owner, _| {
                 crate::session::turn::prepare_world_cell_plan_admitted(
                     owner,
-                    crate::session::turn::WorldCellPreparation::Host(snapshot.world().clone()),
+                    crate::session::turn::WorldCellPreparation::Host {
+                        target: crate::session::turn::HostCellTarget::Published {
+                            scope: scope.scope(),
+                            world: snapshot.world().clone(),
+                        },
+                        residency: resident.acquire_session_residency(),
+                    },
                     specification,
                 )
             },
         )
         .unwrap();
     let plan = crate::session::turn::finish_world_cell_plan_admitted(settled).unwrap();
-    let token = resident.acquire_session_residency();
     let admitted = source_action(
         &mut resident,
         scope.original_source().clone(),
         |resident, _| {
-            resident.admit_world_planned_host_carrier_cell_in(
-                scope.scope(),
+            resident.admit_world_planned_host_carrier(
                 plan,
                 "foreignCarrier".into(),
                 HostBindingType::TEXT,
                 [0; 32],
-                token,
             )
         },
     )

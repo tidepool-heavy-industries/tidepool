@@ -3034,8 +3034,30 @@ impl std::ops::Deref for SettledCellProgram {
 /// Host carriers have their own mount and publication rules. Every authored
 /// private cell has a readiness snapshot, even without an input.
 pub enum WorldCellPreparation {
-    Host(Arc<tidepool_toolchain::compiler_world::CompilerWorld>),
     Private(super::PrivateCellPreparation),
+    Host {
+        target: HostCellTarget,
+        residency: super::ResidentSessionResidency,
+    },
+}
+
+/// A published carrier uses the scope's held World. A private carrier also
+/// pins the constructor and host frontier that selected its World.
+pub enum HostCellTarget {
+    Published {
+        scope: tidepool_codegen::scope::ScopeId,
+        world: Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
+    },
+    Private(Arc<super::PrivateHostCarrierPreparation>),
+}
+
+impl WorldCellPreparation {
+    pub fn residency(&self) -> &super::ResidentSessionResidency {
+        match self {
+            Self::Private(preparation) => preparation.snapshot().residency(),
+            Self::Host { residency, .. } => residency,
+        }
+    }
 }
 
 /// The settled parser result and the preparation that selected its input.
@@ -3078,8 +3100,12 @@ pub fn prepare_world_cell_plan_admitted(
                 .admit_parser(source)
                 .map_err(crate::RuntimeError::from)?,
         ),
-        WorldCellPreparation::Host(world) => {
+        WorldCellPreparation::Host { target, .. } => {
             source.admit(None).map_err(crate::RuntimeError::from)?;
+            let world = match target {
+                HostCellTarget::Published { world, .. } => world,
+                HostCellTarget::Private(preparation) => preparation.world(),
+            };
             (world, None)
         }
     };
@@ -7227,7 +7253,13 @@ prepare_cell_program_admitted(owner, admission, report)
                 |owner, _| {
                     prepare_world_cell_plan_admitted(
                         owner,
-                        WorldCellPreparation::Host(world.clone()),
+                        WorldCellPreparation::Host {
+                            target: HostCellTarget::Published {
+                                scope,
+                                world: world.clone(),
+                            },
+                            residency: resident.acquire_session_residency(),
+                        },
                         crate::session::world_cell_test_support::world_recipe(&specification),
                     )
                 },
@@ -7238,14 +7270,11 @@ prepare_cell_program_admitted(owner, admission, report)
             &mut resident,
             original.clone(),
             |resident, _| {
-                let residency = resident.acquire_session_residency();
-                resident.admit_world_planned_host_carrier_cell_in(
-                    scope,
+                resident.admit_world_planned_host_carrier(
                     plan,
                     "carrier".to_owned(),
                     HostBindingType::TEXT,
                     [1; 32],
-                    residency,
                 )
             },
         )

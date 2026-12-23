@@ -451,7 +451,6 @@ pub struct PrivatePreparationSnapshot {
 
 /// A parser receives the exact readiness snapshot and its hidden input together.
 /// A private cell without a hidden input still needs its execution's source.
-#[derive(Clone)]
 pub struct PrivateCellPreparation {
     snapshot: PrivatePreparationWork,
     operand: Option<Arc<RuntimeWorldCellOperand>>,
@@ -7408,76 +7407,40 @@ impl PersistentSession {
     }
 
     // boundary: see CELL-PREPARATION-BOUNDARY.md
-    /// Reserve every ordered source item of a published-world host carrier.
-    /// The carrier's own scope is target B; original source A is the current
-    /// source transaction lease that the published base validated.
-    pub fn admit_world_planned_host_carrier_cell_in(
+    /// Reserve against the host target that selected the parser World. A new
+    /// preparation of an identical World cannot replace an earlier host mount.
+    pub fn admit_world_planned_host_carrier(
         &mut self,
-        scope: ScopeId,
         plan: super::turn::RuntimeWorldCellPlan,
         binding: String,
         expected: super::resident::HostBindingType,
         authority_digest: [u8; 32],
-        residency: super::ResidentSessionResidency,
     ) -> Result<CellAdmissionWork, SessionError> {
-        residency.validate_for(self)?;
-        if self
-            .source_lease_in(scope)?
-            .private_lifecycle
-            .get()
-            .is_some()
-        {
-            return Err(SessionError::WorldCellRequiresServicePreparation);
-        }
-        self.admit_world_planned_host_carrier(
-            scope,
-            plan,
-            binding,
-            expected,
-            authority_digest,
-            None,
-            residency,
-        )
-    }
-
-    pub fn admit_world_planned_private_host_carrier(
-        &mut self,
-        preparation: Arc<PrivateHostCarrierPreparation>,
-        plan: super::turn::RuntimeWorldCellPlan,
-        binding: String,
-        expected: super::resident::HostBindingType,
-        authority_digest: [u8; 32],
-        residency: super::ResidentSessionResidency,
-    ) -> Result<CellAdmissionWork, SessionError> {
-        residency.validate_for(self)?;
-        self.validate_private_host_carrier(&preparation)?;
-        if !matches!(&preparation.constructor, PrivateHostConstructor::Checked { authority_digest: prepared } if authority_digest == *prepared)
-        {
+        use super::turn::{HostCellTarget, WorldCellPreparation};
+        let (plan, WorldCellPreparation::Host { target, residency }) = plan.into_parts() else {
             return Err(SessionError::StaleStagedDeclaration);
-        }
-        self.admit_world_planned_host_carrier(
-            preparation.scope(),
-            plan,
-            binding,
-            expected,
-            authority_digest,
-            Some(preparation),
-            residency,
-        )
-    }
-
-    fn admit_world_planned_host_carrier(
-        &mut self,
-        scope: ScopeId,
-        plan: super::turn::RuntimeWorldCellPlan,
-        binding: String,
-        expected: super::resident::HostBindingType,
-        authority_digest: [u8; 32],
-        private_preparation: Option<Arc<PrivateHostCarrierPreparation>>,
-        residency: super::ResidentSessionResidency,
-    ) -> Result<CellAdmissionWork, SessionError> {
-        let (plan, super::turn::WorldCellPreparation::Host(_)) = plan.into_parts() else {
-            return Err(SessionError::StaleStagedDeclaration);
+        };
+        residency.validate_for(self)?;
+        let (scope, private_preparation) = match target {
+            HostCellTarget::Published { scope, .. } => {
+                if self
+                    .source_lease_in(scope)?
+                    .private_lifecycle
+                    .get()
+                    .is_some()
+                {
+                    return Err(SessionError::WorldCellRequiresServicePreparation);
+                }
+                (scope, None)
+            }
+            HostCellTarget::Private(preparation) => {
+                self.validate_private_host_carrier(&preparation)?;
+                if !matches!(&preparation.constructor, PrivateHostConstructor::Checked { authority_digest: prepared } if authority_digest == *prepared)
+                {
+                    return Err(SessionError::StaleStagedDeclaration);
+                }
+                (preparation.scope(), Some(preparation))
+            }
         };
         if plan.operand().is_some() {
             return Err(SessionError::StaleStagedDeclaration);

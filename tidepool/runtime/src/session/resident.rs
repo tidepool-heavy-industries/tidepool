@@ -5436,24 +5436,16 @@ where
     }
 
     /// Admit one compiler-issued binder reserved for a native host payload.
-    pub fn admit_world_planned_host_carrier_cell_in(
+    pub fn admit_world_planned_host_carrier(
         &mut self,
-        scope: ScopeId,
         plan: super::turn::RuntimeWorldCellPlan,
         binding: String,
         expected: HostBindingType,
         authority_digest: [u8; 32],
-        residency: super::ResidentSessionResidency,
     ) -> Result<super::CellAdmissionWork, SessionError> {
         self.settle_dropped_custody();
-        self.state.admit_world_planned_host_carrier_cell_in(
-            scope,
-            plan,
-            binding,
-            expected,
-            authority_digest,
-            residency,
-        )
+        self.state
+            .admit_world_planned_host_carrier(plan, binding, expected, authority_digest)
     }
 
     pub fn begin_durable_private_execution(
@@ -5551,26 +5543,6 @@ where
         self.settle_dropped_custody();
         self.state
             .prepare_private_host_carrier(execution, authority_digest, prototype)
-    }
-
-    pub fn admit_world_planned_private_host_carrier(
-        &mut self,
-        preparation: Arc<super::PrivateHostCarrierPreparation>,
-        plan: super::turn::RuntimeWorldCellPlan,
-        binding: String,
-        expected: HostBindingType,
-        authority_digest: [u8; 32],
-        residency: super::ResidentSessionResidency,
-    ) -> Result<super::CellAdmissionWork, SessionError> {
-        self.settle_dropped_custody();
-        self.state.admit_world_planned_private_host_carrier(
-            preparation,
-            plan,
-            binding,
-            expected,
-            authority_digest,
-            residency,
-        )
     }
 
     pub fn private_publication_diagnostic(

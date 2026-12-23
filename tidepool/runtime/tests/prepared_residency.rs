@@ -184,7 +184,7 @@ impl CheckedExecution {
     ) -> tidepool_runtime::session::PreparedHostCarrier {
         use tidepool_runtime::session::{
             turn::{
-                finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted,
+                finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted, HostCellTarget,
                 WorldCellPreparation,
             },
             HostCarrier,
@@ -241,7 +241,10 @@ impl CheckedExecution {
                 |owner, _| {
                     prepare_world_cell_plan_admitted(
                         owner,
-                        WorldCellPreparation::Host(preparation.world().clone()),
+                        WorldCellPreparation::Host {
+                            target: HostCellTarget::Private(preparation),
+                            residency: session.acquire_session_residency(),
+                        },
                         specification,
                     )
                 },
@@ -249,15 +252,7 @@ impl CheckedExecution {
             .unwrap();
         let plan = finish_world_cell_plan_admitted(settled).unwrap();
         let admission = source_action(session, &self.source, |session, _| {
-            let residency = session.acquire_session_residency();
-            session.admit_world_planned_private_host_carrier(
-                preparation,
-                plan,
-                name.to_owned(),
-                expected,
-                digest,
-                residency,
-            )
+            session.admit_world_planned_host_carrier(plan, name.to_owned(), expected, digest)
         })
         .unwrap();
         let (bound, compiled, reservation) = self.consume(session, admission, name);
