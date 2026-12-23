@@ -8892,6 +8892,21 @@ impl CheckedValueTypeProduct {
             payload_work: recovery_artifacts::RecoveryArtifactWork::default(),
         }))
     }
+    /// Custody can distinguish the original acquisitions before a caller has
+    /// selected bindings. Only matches_expected authorizes complete reuse.
+    fn retains_acquisitions(
+        &self,
+        artifacts: &impl crate::artifact_inventory::ArtifactEntryMap<ArtifactId>,
+    ) -> bool {
+        std::iter::once(&self.leaf)
+            .chain(self.dependencies.values())
+            .all(|row| {
+                artifacts
+                    .get(&row.entry.descriptor.id)
+                    .is_some_and(|entry| row.entry.same_issued_facts(entry))
+            })
+    }
+
     pub(crate) fn matches_expected(
         &self,
         expected: &crate::artifact_inventory::ExpectedCheckedValueClosure,
@@ -9622,6 +9637,7 @@ impl RetainedArtifactMaterialization {
         }
         let groups =
             Self::collect_selected_group_refs(observed.iter().copied(), selected_native_groups)?;
+        let mut checked = Vec::new();
         for &owner in &observed {
             package_rows.extend(
                 owner
@@ -9630,13 +9646,22 @@ impl RetainedArtifactMaterialization {
                     .filter(|(id, _)| artifacts.contains_key(*id))
                     .map(|(id, row)| (*id, row)),
             );
-            rows.extend(
-                owner
-                    .rows
-                    .iter()
-                    .filter(|(id, _)| artifacts.contains_key(*id))
-                    .map(|(id, row)| (*id, row)),
-            );
+            // Keep ordinary backing in physical order. A checked product can
+            // also supply bytes even when its issuing acquisitions differ.
+            if owner
+                .checked_value_product()
+                .is_some_and(|product| product.retains_acquisitions(artifacts))
+            {
+                checked.push(owner);
+            } else {
+                rows.extend(
+                    owner
+                        .rows
+                        .iter()
+                        .filter(|(id, _)| artifacts.contains_key(*id))
+                        .map(|(id, row)| (*id, row)),
+                );
+            }
             graph_paths.extend(
                 owner
                     .graph_paths
@@ -9644,6 +9669,11 @@ impl RetainedArtifactMaterialization {
                     .filter(|(digest, _)| selected_graphs.contains(*digest))
                     .map(|(digest, file)| (*digest, file)),
             );
+        }
+        // An exact product already supplies all its rows. Prefer it over
+        // detached bytes so projection can keep the complete physical owner.
+        for owner in checked {
+            rows.extend(owner.rows.iter().map(|(id, row)| (*id, row)));
         }
         Ok(MaterializationFacts {
             rows,

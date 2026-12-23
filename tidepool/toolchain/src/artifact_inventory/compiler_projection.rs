@@ -9816,6 +9816,211 @@ mod tests {
     }
 
     #[test]
+    fn checked_value_type_product_inherits_only_the_selected_acquisition_after_merge() {
+        use crate::declaration_context::{CheckedValueRowSource, RetainedArtifactMaterialization};
+
+        let (left, certificate) = checked_value_type_product_fixture(0);
+        let (right, _) = checked_value_type_product_fixture(0);
+        let (cold, _) = checked_value_type_product_fixture(0);
+        let capture = |source: &CompilerSourceSupport| {
+            RetainedArtifactMaterialization::capture_checked_value(
+                source,
+                CheckedValueRowSource::Fresh(&certificate),
+            )
+            .map(|(product, _)| product)
+        };
+        let a = capture(&left).unwrap();
+        let b = capture(&right).unwrap();
+        assert_eq!(a.leaf_binding(), b.leaf_binding());
+        assert_eq!(a.leaf_entry(), b.leaf_entry());
+        assert!(!a.leaf_entry().same_issued_facts(b.leaf_entry()));
+        // A produced value remains bound to its first exact acquisition even
+        // when another cache holds a complete product with the same binding.
+        let issuer = crate::declaration_context::CheckedValueRowIssuer::new(certificate.clone());
+        let produced = |source: &CompilerSourceSupport| {
+            RetainedArtifactMaterialization::capture_checked_value(
+                source,
+                CheckedValueRowSource::Produced(&issuer),
+            )
+            .map(|(product, _)| product)
+        };
+        assert!(Arc::ptr_eq(&a, &produced(&left).unwrap()));
+        assert!(produced(&right).is_err());
+        assert!(Arc::ptr_eq(&a, &produced(&left).unwrap()));
+        assert!(Arc::ptr_eq(&b, &capture(&right).unwrap()));
+        let owner = &a.leaf_entry().descriptor.owner;
+        let detached = right
+            .selected_interfaces()
+            .unwrap()
+            .type_interfaces_for_owners(vec![owner.clone()])
+            .unwrap();
+        let inventory = ArtifactInventory::default();
+        // Same issued leaf, independently acquired dependencies.
+        let crossed = CompilerSourceSupport::new(
+            right.projection.clone(),
+            inventory
+                .admit_shared(
+                    &inventory.empty_view(),
+                    right
+                        .selected
+                        .iter()
+                        .map(|(name, row)| {
+                            if name == owner {
+                                a.leaf_entry().clone()
+                            } else {
+                                row.interface().1.clone()
+                            }
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            [],
+            Default::default(),
+        )
+        .unwrap();
+        let mixed = capture(&crossed).unwrap();
+        assert!(mixed.leaf_entry().same_issued_facts(a.leaf_entry()));
+        assert!(!mixed.same_issued_product(&a));
+
+        // Both warm parents can supply bytes for dependencies. Only the one
+        // that supplied the selected row can supply the whole checked product.
+        for (case, receiving, incoming, warm) in [
+            ("warm left + cold", &left, &cold, &a),
+            ("warm right + cold", &right, &cold, &b),
+            ("cold + warm left", &cold, &left, &a),
+            ("cold + warm right", &cold, &right, &b),
+            ("warm left + warm right", &left, &right, &a),
+            ("warm right + warm left", &right, &left, &b),
+            ("warm left + shared leaf", &left, &crossed, &a),
+            ("warm left + detached", &left, &detached, &a),
+        ] {
+            let merged = receiving.merge(incoming).unwrap();
+            let elected = receiving.selected[owner].interface();
+            let expected = merged
+                .selected_interfaces()
+                .unwrap()
+                .checked_value_type_closure(&certificate)
+                .unwrap();
+            assert_eq!(expected.leaf_binding(), elected.0, "{case}");
+            assert!(expected.entries()[&elected.0].same_issued_facts(&elected.1));
+            let product = capture(&merged).unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert!(product.matches_expected(&expected).unwrap(), "{case}");
+            assert!(product.leaf_entry().same_issued_facts(&elected.1), "{case}");
+            if warm.leaf_entry().same_issued_facts(&elected.1) {
+                assert!(Arc::ptr_eq(&product, warm), "{case}");
+            } else {
+                assert!(
+                    !product
+                        .test_leaf_row_owner()
+                        .ptr_eq(&warm.test_leaf_row_owner()),
+                    "{case}"
+                );
+                assert_eq!(product.dependencies().len(), 4);
+                for (binding, dependency) in product.dependencies() {
+                    let physical = warm.dependencies()[binding].test_row_owner();
+                    assert!(
+                        dependency.test_row_owner().ptr_eq(&physical),
+                        "{case}: {binding:?}"
+                    );
+                }
+                // A borrowed dependency can itself be selected as a leaf later.
+                // Its backing doesn't make it an issuance by this receiver.
+                let nested = value_certificate(
+                    "TypeValue",
+                    vec![ExactModuleIdentity {
+                        unit: "unit".into(),
+                        module: "TypeJoin".into(),
+                    }],
+                );
+                let (leaf, _) = RetainedArtifactMaterialization::capture_checked_value(
+                    &merged,
+                    CheckedValueRowSource::Fresh(&nested),
+                )
+                .unwrap();
+                let borrowed = &product.dependencies()[&leaf.leaf_binding()];
+                assert!(leaf.leaf_entry().same_issued_facts(borrowed.entry()));
+                assert!(!leaf
+                    .test_leaf_row_owner()
+                    .ptr_eq(&borrowed.test_row_owner()));
+            }
+            assert!(Arc::ptr_eq(&product, &capture(&merged).unwrap()), "{case}");
+        }
+    }
+
+    #[test]
+    fn checked_value_type_append_searches_past_independent_parent_products() {
+        use crate::declaration_context::{CheckedValueRowSource, RetainedArtifactMaterialization};
+
+        let (prior, certificate) = checked_value_type_product_fixture(0);
+        let (incoming, _) = checked_value_type_product_fixture(0);
+        let capture = |source: &CompilerSourceSupport| {
+            RetainedArtifactMaterialization::capture_checked_value(
+                source,
+                CheckedValueRowSource::Fresh(&certificate),
+            )
+            .unwrap()
+            .0
+        };
+        let parent = capture(&prior);
+        let elected = capture(&incoming);
+        let prior_view = prior.artifacts();
+        let both = prior_view
+            .merge_validated_namespace(incoming.artifacts(), prior_view.namespace())
+            .unwrap();
+        for (available, has_match) in [(prior_view.clone(), false), (both, true)] {
+            let unselected = CompilerSourceSupport::new(
+                CompilerInputProjection::default(),
+                available,
+                [],
+                Default::default(),
+            )
+            .unwrap();
+            let child = unselected
+                .checked_program_extension(&incoming)
+                .unwrap()
+                .apply()
+                .unwrap()
+                .support;
+            let expected = child
+                .selected_interfaces()
+                .unwrap()
+                .checked_value_type_closure(&certificate)
+                .unwrap();
+            assert_eq!(parent.leaf_binding(), expected.leaf_binding());
+            assert!(!parent.matches_expected(&expected).unwrap());
+            let mut inherited = Vec::new();
+            child
+                .artifacts
+                .lease
+                .collect_inherited_materializations(&mut inherited, &mut BTreeSet::new())
+                .unwrap();
+            let candidates = inherited
+                .iter()
+                .filter_map(|owner| owner.checked_value_product())
+                .collect::<Vec<_>>();
+            assert_eq!(candidates.len(), 1 + usize::from(has_match));
+            assert!(Arc::ptr_eq(candidates[0], &parent));
+
+            let product = capture(&child);
+            assert!(product.matches_expected(&expected).unwrap());
+            if has_match {
+                assert!(Arc::ptr_eq(candidates[1], &elected));
+                assert!(Arc::ptr_eq(&product, &elected));
+            } else {
+                assert!(!product
+                    .test_leaf_row_owner()
+                    .ptr_eq(&parent.test_leaf_row_owner()));
+                for (binding, dependency) in product.dependencies() {
+                    assert!(dependency
+                        .test_row_owner()
+                        .ptr_eq(&parent.dependencies()[binding].test_row_owner()));
+                }
+            }
+            assert!(Arc::ptr_eq(&product, &capture(&child)));
+        }
+    }
+
+    #[test]
     fn checked_value_type_product_borrows_shared_dependency_physical_rows() {
         use crate::declaration_context::{CheckedValueRowSource, RetainedArtifactMaterialization};
         let (source, certificate) = checked_value_type_product_fixture(0);

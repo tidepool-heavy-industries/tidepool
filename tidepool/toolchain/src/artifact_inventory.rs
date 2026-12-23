@@ -8282,13 +8282,12 @@ impl ArtifactView {
                 .checked_value_product()
                 .filter(|product| product.leaf_binding() == expected.leaf_binding())
             {
-                if !product.matches_expected(expected)? {
-                    return Err(failure(
-                        "inherited checked value TYPE product differs from its expected closure",
-                    ));
+                // A parent can have independently acquired the same binding.
+                // Only the parent's matching closure can satisfy this view.
+                if product.matches_expected(expected)? {
+                    inherited = Some(product.clone());
+                    break;
                 }
-                inherited = Some(product.clone());
-                break;
             }
         }
         let product = prepare(&physical, inherited)?;
