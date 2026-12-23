@@ -35948,7 +35948,10 @@ pub(crate) mod request_tests {
                     .resume_value(context.clone(), continuation, 73_i64)
                     .await
                     .unwrap();
-                assert!(matches!(parent, ResidentOutcome::Completed { .. }));
+                assert!(
+                    matches!(parent, ResidentOutcome::CompletedWithoutResult { .. }),
+                    "the checked parent discards its return after spawning the callback: {parent:?}"
+                );
                 if cleanup_before_child {
                     assert!(callback_ran_before_cleanup);
                     assert!(matches!(

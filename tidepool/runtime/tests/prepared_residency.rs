@@ -224,13 +224,18 @@ impl CheckedExecution {
         error
     }
 
+    /// Execute and settle a checked effect, returning only its compile time.
+    /// The action itself checks the payload and requests no presented value.
+    #[track_caller]
     fn run_discarded_expression(
         &self,
         session: &mut FixtureSession,
         text: &str,
         imports: &str,
-    ) -> ResidentOutcome {
+    ) -> std::time::Duration {
+        let start = std::time::Instant::now();
         let (bound, compiled, reservation) = self.compile(session, text, imports);
+        let elapsed = start.elapsed();
         assert!(
             bound.is_empty(),
             "expression must not capture a value binder"
@@ -245,8 +250,17 @@ impl CheckedExecution {
                 .next_item(),
             1
         );
-        outcome
+        assert_discarded(&outcome);
+        elapsed
     }
+}
+
+#[track_caller]
+fn assert_discarded(outcome: &ResidentOutcome) {
+    assert!(
+        matches!(outcome, ResidentOutcome::CompletedWithoutResult { .. }),
+        "a checked expression must finish without a returned value: {outcome:?}"
+    );
 }
 
 impl Notebook {
@@ -791,12 +805,11 @@ fn prepared_session_residency_stays_bounded_across_many_turns() {
     let checked = notebook.checked();
     checked.bind(&mut notebook.session, "x <- pure (1 :: Int)");
     repeated_turns(&mut notebook, 12, |notebook| {
-        let outcome = checked.run_discarded_expression(
+        checked.run_discarded_expression(
             &mut notebook.session,
             "if x + (2 :: Int) == 3 then pure () else error \"wrong result\"",
             "",
         );
-        assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
     });
 }
 
@@ -965,7 +978,7 @@ fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
             .any(|(name, id)| name == &binder.name
                 && *id == tidepool_repr::SessionVarId::from_extract(binder.var_id)));
     }
-    let outcome = checked.run_discarded_expression(
+    checked.run_discarded_expression(
         &mut notebook.session,
         "case (carriedA, carriedB, carriedText) of \
          { (Aeson.Object a, Aeson.Object b, TidepoolHostTextInternal.Text _ _ _) -> \
@@ -976,7 +989,6 @@ fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
          _ -> error \"carrier constructor mismatch\" }",
         imports,
     );
-    assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
 }
 
 #[test]
@@ -1008,10 +1020,7 @@ fn retired_carrier_execution_rejects_deferred_declaration_use() {
     checked.adopt_declaration(session, "capturedUse = capturedCarrier", "");
     let read = r#"if capturedUse == object ["tag" .= Aeson.String "captured"]
                    then pure () else error "declaration lost its captured carrier""#;
-    assert!(matches!(
-        checked.run_discarded_expression(session, read, ""),
-        ResidentOutcome::Completed { .. }
-    ));
+    checked.run_discarded_expression(session, read, "");
 
     // A compiled read keeps its original reservation. Losing the private
     // target before installation must leave that reservation unadvanced.
@@ -1019,9 +1028,14 @@ fn retired_carrier_execution_rejects_deferred_declaration_use() {
     assert!(bound.is_empty());
     let before = reservation.prefix().snapshot();
     let private = checked.execution.private_scope();
+    assert_eq!(session.scope_binding_count(private), 1);
     let retired = session.retire_scope(private);
     assert_eq!(retired.scopes_retired, 1);
-    assert_eq!(retired.bindings_retired, 1);
+    assert_eq!(session.scope_binding_count(private), 0);
+    // The unstarted read still owns its input. Scope retirement withdraws
+    // the name immediately, but cannot evict that binding yet.
+    assert_eq!(retired.bindings_retired, 0);
+    let retained = session.persistent_roots_count();
     assert!(session
         .current_binding_in(private, "capturedCarrier")
         .is_none());
@@ -1039,6 +1053,8 @@ fn retired_carrier_execution_rejects_deferred_declaration_use() {
     );
     assert!(Arc::ptr_eq(&before, &reservation.prefix().snapshot()));
     assert_eq!(session.residency(), residency);
+    drop((before, reservation, compiled));
+    assert_eq!(session.persistent_roots_count() + 1, retained);
 }
 
 #[test]
@@ -1169,11 +1185,10 @@ fn reopening_session_root_rejects_prior_carrier_reservation() {
         HostPayload::Json(&serde_json::json!({"who": "new"})),
     );
     assert!(std::fs::metadata(&interface).unwrap().len() > 0);
-    let outcome = current.run_discarded_expression(
+    current.run_discarded_expression(
         r#"if carried == object ["who" .= Aeson.String "new"]
            then pure () else error "stale payload""#,
     );
-    assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
 }
 
 /// Measure admission of a read at 10 and 200 accumulated checked bindings.
@@ -1187,22 +1202,7 @@ fn checked_carrier_growth_admission_compile_time() {
         let name = format!("carried{i}");
         incarnation.mount_json(&name, &serde_json::json!({"tag": i}));
         let read = format!("seq {name} (pure ())");
-        let start = std::time::Instant::now();
-        let (bound, compiled, reservation) =
-            incarnation
-                .checked
-                .compile(&mut incarnation.session, &read, "");
-        let elapsed = start.elapsed();
-        assert!(bound.is_empty());
-        let outcome = run_checked_turn(
-            &mut incarnation.session,
-            &incarnation.checked.source,
-            &reservation,
-            &compiled,
-            &bound,
-        )
-        .unwrap();
-        assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+        let elapsed = incarnation.run_discarded_expression(&read);
         if matches!(i, 10 | 200) {
             eprintln!(
                 "checked_carrier_growth_admission_compile_time bindings={i} wall_ms={}",
@@ -1245,7 +1245,8 @@ impl CheckedIncarnation {
             .mount(&mut self.session, &carrier, HostPayload::Json(value))
     }
 
-    fn run_discarded_expression(&mut self, source: &str) -> ResidentOutcome {
+    #[track_caller]
+    fn run_discarded_expression(&mut self, source: &str) -> std::time::Duration {
         self.checked
             .run_discarded_expression(&mut self.session, source, "")
     }
@@ -1264,15 +1265,13 @@ fn different_incarnations_sharing_one_root_do_not_cross_read_same_named_generati
     );
     assert_eq!(first_binder.name, second_binder.name);
     for _ in 0..2 {
-        let outcome = second.run_discarded_expression(
+        second.run_discarded_expression(
             "case carried of { Aeson.Object o -> \
          if Map.lookup \"who\" o == Just (Aeson.String \"second\") \
          then pure () else error \"cross-incarnation payload mismatch\"; \
          _ -> error \"cross-incarnation constructor mismatch\" }",
         );
-        assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
-        let outcome = first.run_discarded_expression("case carried of { Aeson.Object o -> if Map.lookup \"who\" o == Just (Aeson.String \"first\") then pure () else error \"first incarnation payload mismatch\"; _ -> error \"first constructor mismatch\" }");
-        assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+        first.run_discarded_expression("case carried of { Aeson.Object o -> if Map.lookup \"who\" o == Just (Aeson.String \"first\") then pure () else error \"first incarnation payload mismatch\"; _ -> error \"first constructor mismatch\" }");
     }
 }
 
@@ -1299,12 +1298,8 @@ fn fifty_accumulated_session_bindings_read_back_correctly_across_repeat_compiles
         COUNT - 1
     );
 
-    for attempt in 0..2 {
-        let outcome = incarnation.run_discarded_expression(&read_back_expr);
-        assert!(
-            matches!(outcome, ResidentOutcome::Completed { .. }),
-            "attempt {attempt}: all 50 ordered payload assertions must complete: {outcome:?}"
-        );
+    for _ in 0..2 {
+        incarnation.run_discarded_expression(&read_back_expr);
     }
 }
 
@@ -1536,7 +1531,7 @@ fn closing_one_realm_notifies_exact_retirement_and_preserves_sibling() {
                     session.resume_classified(holes[1].clone(), ())
                 })
                 .unwrap();
-                assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+                assert_discarded(&outcome);
                 assert_eq!(
                     *restored_events.lock().unwrap(),
                     [ResidentContinuationEvent::Retired(
