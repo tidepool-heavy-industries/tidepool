@@ -4488,6 +4488,261 @@ fn direct_native_advertisement_follows_canonical_binding_and_keeps_historical_pe
 }
 
 #[test]
+fn type_import_reanchoring_preserves_only_the_issued_native_dependency() {
+    use crate::artifact_inventory::NativeOriginalRequirement;
+
+    let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
+    let child = product("AffinityChild", 71);
+    let hidden = crate::certified_products::fixture_finalized_product_with_requirements(
+        original_groups_fixture_with_interface(
+            "AffinityHidden",
+            vec![(7, vec![]), (9001, vec![])],
+            72,
+            &BTreeMap::new(),
+            b"AffinityHidden".to_vec(),
+        ),
+        producer,
+        Some(BTreeMap::from([(
+            (child.owner().unit.clone(), child.owner().module.clone()),
+            child.module_interface().interface_sha256(),
+        )])),
+    );
+    let root = dependent_product(
+        "AffinityRoot",
+        73,
+        vec![(3, vec![source_import(&hidden, 7)])],
+    );
+    let witnesses = recovered_witness_fixtures(&[child, hidden, root]);
+    let [child, hidden, root] = witnesses.as_slice() else {
+        unreachable!()
+    };
+    let child = Arc::new(ArtifactEntry::canonical(
+        child.product.module_interface().clone(),
+    ));
+    let canonical = Arc::new(ArtifactEntry::canonical(
+        hidden.product.module_interface().clone(),
+    ));
+    let hidden = Arc::new(ArtifactEntry::original(producer, hidden.product.clone()).unwrap());
+    let root = Arc::new(ArtifactEntry::original(producer, root.product.clone()).unwrap());
+    let child_owner = &child.descriptor.owner;
+    let owner = &hidden.descriptor.owner;
+    let root_owner = &root.descriptor.owner;
+    let hidden_id = hidden.descriptor.id;
+
+    // P was issued alone against C, exactly the row that re-anchoring P' to C
+    // would reconstruct. Q's group 3 consumes only P7, without a TYPE edge.
+    let inventory = ArtifactInventory::default();
+    let child_view = inventory
+        .admit_shared(&inventory.empty_view(), vec![child.clone()])
+        .unwrap();
+    let canonical_view = inventory
+        .admit_shared(&child_view, vec![canonical.clone()])
+        .unwrap();
+    let physical = inventory
+        .admit_shared(&canonical_view, vec![hidden.clone(), root.clone()])
+        .unwrap();
+    let complete = fixture_compiler_support(
+        CompilerInputProjection::from_issued_entries(&[
+            child.clone(),
+            hidden.clone(),
+            root.clone(),
+        ])
+        .unwrap(),
+        physical,
+        &mut PackageInterfaceValidation::default(),
+    );
+    let types = complete
+        .selected_interfaces()
+        .unwrap()
+        .support_for_owners(vec![child_owner.clone(), root_owner.clone()])
+        .unwrap();
+    let receiver = types
+        .retain_normalized_availability(
+            &complete
+                .native_availability()
+                .for_compiler_roles(types.compiler_roles(), complete.artifacts())
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(receiver.world_primary_type_row(owner).is_none());
+    let receiver = ExactDeclarationContext::from_facts(DeclarationContextFacts {
+        producer,
+        compiler_support: receiver,
+        lexical: Default::default(),
+        source_scope: Default::default(),
+        template_imports: None,
+    })
+    .finish()
+    .unwrap();
+    let other = fixture_compiler_support(
+        CompilerInputProjection::from_issued_entries(&[child.clone(), canonical.clone()]).unwrap(),
+        inventory
+            .admit_shared(
+                &inventory.empty_view(),
+                vec![child.clone(), canonical.clone()],
+            )
+            .unwrap(),
+        &mut PackageInterfaceValidation::default(),
+    );
+    let binding = |support: &crate::artifact_inventory::CompilerSourceSupport,
+                   owner: &ExactModuleIdentity| {
+        *support
+            .world_primary_type_row(owner)
+            .unwrap()
+            .interface_binding
+    };
+    let child_binding = binding(&complete, child_owner);
+    let physical_binding = binding(&complete, owner);
+    // Ensure ordinary reissuance of P -> C would collide with Q's exact
+    // historical dependency. An unrelated sibling would hide that failure.
+    let historical =
+        complete.artifacts().selection_snapshot().scopes[&physical_binding.selection].proof();
+    let parent = ArtifactBindingNode::Artifact(physical_binding);
+    assert_eq!(historical.nodes, [parent]);
+    assert_eq!(
+        historical.dependencies,
+        [(
+            parent,
+            ArtifactBindingNode::Artifact(child_binding),
+            ArtifactDependency::Interface
+        )]
+    );
+    assert_ne!(binding(&other, child_owner), child_binding);
+    assert_ne!(binding(&other, owner), physical_binding);
+    let initial = receiver.capture_world_primary_inputs(producer).unwrap();
+    for (donor, direct) in [(&complete, true), (&other, false)] {
+        let incoming =
+            SelectedTypeInterfaces::from_type_roots(donor, producer, vec![owner.clone()]).unwrap();
+        let context = receiver.clone().extend_type_interfaces(&incoming).unwrap();
+        let incremental = initial
+            .import_type_interfaces(&[Arc::new(incoming)])
+            .unwrap();
+        assert_eq!(incremental.changed_owners, [owner.clone()]);
+        assert_eq!(
+            incremental
+                .primary
+                .inputs
+                .native_selection
+                .candidates
+                .require_unique(owner)
+                .unwrap(),
+            direct.then_some(hidden_id)
+        );
+        // A later explicit Original can attach to either interface. Demoting it
+        // leaves historical proof but may not grant a fresh TYPE import a body.
+        let imported = context
+            .compiler_source_support()
+            .selected_interfaces()
+            .unwrap()
+            .type_interfaces_for_owners(vec![owner.clone()])
+            .unwrap();
+        let types = imported.artifacts();
+        let explicit = types
+            .inventory()
+            .admit_shared(types, vec![hidden.clone()])
+            .unwrap();
+        let canonical_id = canonical.descriptor.id;
+        assert_eq!(
+            explicit.selection_snapshot().namespace[&canonical_id],
+            binding(&imported, owner)
+        );
+        let demoted = types.retain_custody(&explicit).unwrap();
+        let qualify = |view: &ArtifactView| {
+            NativeOriginalRequirement::from_issued_group_custody(hidden_id, canonical_id, view)
+                .unwrap()
+        };
+        let requirement = qualify(&explicit).unwrap();
+        assert!(requirement
+            .qualify_availability(&explicit)
+            .unwrap()
+            .is_some());
+        assert!(requirement
+            .qualify_issued_availability(&demoted)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            requirement
+                .qualify_availability(&demoted)
+                .unwrap()
+                .is_some(),
+            direct
+        );
+        assert_eq!(qualify(&demoted).is_some(), direct);
+        let issuer = fixture_compiler_support(
+            CompilerInputProjection::from_issued_entries(&[child.clone(), hidden.clone()]).unwrap(),
+            explicit,
+            &mut PackageInterfaceValidation::default(),
+        );
+        let offer = issuer
+            .native_offers()
+            .iter()
+            .find(|offer| offer.original() == hidden_id)
+            .unwrap();
+        assert!(offer.is_full());
+        assert_eq!(
+            offer
+                .qualified_private_availability(imported.compiler_roles(), &demoted)
+                .is_some(),
+            direct
+        );
+        assert_eq!(
+            offer.matches_direct_canonical_binding(hidden_id, canonical_id, &demoted),
+            direct
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = encoded_fixture_snapshot(&context);
+        let acquired = capture_compiler_inventory(&context, &directory.path().join("products"));
+        let restored = acquired
+            .context_for_expected_snapshot(snapshot.root(), &snapshot)
+            .unwrap()
+            .finish()
+            .unwrap();
+        for context in [context, restored] {
+            let support = context.compiler_source_support();
+            assert_eq!(binding(support, child_owner), child_binding);
+            assert_eq!(binding(support, owner) == physical_binding, direct);
+            let scratch = tempfile::tempdir_in(directory.path()).unwrap();
+            let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let request = ExactCompileContext::new(Arc::new(context))
+                .prepare_compilation(scratch.path(), PRODUCER)
+                .unwrap()
+                .materialize(&mut resources)
+                .unwrap();
+            let inputs = request.compiler_inputs();
+            let permission = inputs.native_availability(hidden_id).unwrap();
+            assert!(permission.permits(7) && !permission.permits(9001));
+            assert_eq!(
+                permission
+                    .offers()
+                    .map(|offer| offer.original())
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([root.descriptor.id])
+            );
+            assert_eq!(
+                request.transport_metadata.entries[owner].descriptor.id,
+                if direct {
+                    hidden_id
+                } else {
+                    canonical.descriptor.id
+                }
+            );
+            let private = inputs.private_native_availability();
+            let selected = inputs
+                .advertised_native_originals()
+                .unwrap()
+                .receipt_original(
+                    &private,
+                    &owner.unit,
+                    &owner.module,
+                    &witnesses[1].product.owner().module_version,
+                )
+                .unwrap();
+            assert_eq!(selected.is_some(), direct);
+        }
+    }
+}
+
+#[test]
 fn direct_native_advertisement_uses_descendant_contribution_without_sibling_custody() {
     let offer_operation = std::sync::Arc::new(
         tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),

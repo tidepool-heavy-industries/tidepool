@@ -1469,9 +1469,8 @@ impl NativeOriginalRequirement {
                 || view
                     .lease
                     .selection
-                    .namespace
-                    .get(&original)
-                    .is_some_and(|selected| selected != carrier)
+                    .direct_native_interface(*carrier, canonical)
+                    != Some(canonical_binding)
                 || !state.outgoing(*node).any(|(target, label)| {
                     target == InventoryNodeKey::Artifact(canonical_binding)
                         && *label == ArtifactDependency::Interface
