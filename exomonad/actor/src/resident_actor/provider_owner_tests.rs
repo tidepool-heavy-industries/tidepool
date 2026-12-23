@@ -474,13 +474,8 @@ async fn commit_error_fences_provider_and_sibling_owners_with_source() {
     let (private, _private_cleanup) = forest
         .environment
         .runner
-        .begin_activation_private_execution(
-            context.clone(),
-            provider.owner.clone(),
-            PublicationDecision::new(),
-            None,
-            crate::RetainedActorExit::new(),
-        )
+        .application_workbench()
+        .begin_cell_execution_for_test(context.clone(), provider.owner.clone())
         .await
         .unwrap();
     let mut receipt = machines.checkout_run(session).unwrap().detach();

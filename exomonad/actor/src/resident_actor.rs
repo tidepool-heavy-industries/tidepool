@@ -8233,7 +8233,7 @@ where
                 public_compile_context,
                 owner.clone(),
                 tidepool_runtime::session::PublicationDecision::new(),
-                Some(observation),
+                observation,
                 kernel.retained_exit(),
             )
             .await?;

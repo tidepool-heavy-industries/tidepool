@@ -1111,13 +1111,8 @@ async fn native_operation_sequence_with_compiler_owner(
         let error = fixture
             .environment
             .runner
-            .begin_activation_private_execution(
-                context.clone(),
-                owner.clone(),
-                tidepool_runtime::session::PublicationDecision::new(),
-                None,
-                crate::RetainedActorExit::new(),
-            )
+            .application_workbench()
+            .begin_cell_execution_for_test(context.clone(), owner.clone())
             .await
             .err()
             .expect("fenced native graph refuses private execution");
@@ -1164,13 +1159,8 @@ async fn native_operation_sequence_with_compiler_owner(
         let (private, _private_cleanup) = fixture
             .environment
             .runner
-            .begin_activation_private_execution(
-                context.clone(),
-                owner.clone(),
-                tidepool_runtime::session::PublicationDecision::new(),
-                None,
-                crate::RetainedActorExit::new(),
-            )
+            .application_workbench()
+            .begin_cell_execution_for_test(context.clone(), owner.clone())
             .await
             .unwrap();
         drop(private);

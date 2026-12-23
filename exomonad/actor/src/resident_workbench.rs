@@ -6773,18 +6773,16 @@ impl ActorWorkbenchSource {
     }
 
     fn observation_scaffold(
-        self,
+        &self,
         context: &crate::ActorSessionContext,
-        profile: tidepool_toolchain::compiler_world::WorldObservationProfile,
         input: Option<&HostInputType>,
-    ) -> Result<
-        Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>,
-        ResidentActorWorkbenchError,
-    > {
+    ) -> Result<CapturedObservationScaffold, ResidentActorWorkbenchError> {
         use tidepool_toolchain::compiler_world::{
             WorldObservationProfile, WorldObservationScaffold,
         };
-        let source = self.with_helpers(context, PreambleBindings::TypeObservation);
+        let source = self
+            .clone()
+            .with_helpers(context, PreambleBindings::TypeObservation);
         let mut fragment = cell_module_preamble(
             &hide_preamble_exports(
                 &source.preamble,
@@ -6794,10 +6792,7 @@ impl ActorWorkbenchSource {
             ),
             "TidepoolWorldObservation",
         )?;
-        let effects = match profile {
-            WorldObservationProfile::Workbench => context.haskell_effects_alias.expression(),
-            WorldObservationProfile::HostCarrier => "'[]",
-        };
+        let effects = context.haskell_effects_alias.expression();
         let inert = PreambleBindings::TypeObservation.body(String::new);
         fragment.push_str(&format!("\n__tidepool_inspection_row :: Eff {effects} ()\n__tidepool_inspection_row = {inert}\n"));
         let request = source
@@ -6825,17 +6820,19 @@ impl ActorWorkbenchSource {
                     ))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Arc::new(
-            WorldObservationScaffold::new(
-                profile,
-                fragment.into(),
-                imports.specs().to_vec(),
-                request,
-                input,
-            )
-            .and_then(|scaffold| scaffold.with_declaration_projections(selected))
-            .map_err(ResidentActorWorkbenchError::Compile)?,
-        ))
+        let scaffold = WorldObservationScaffold::new(
+            WorldObservationProfile::Workbench,
+            fragment.into(),
+            imports.specs().to_vec(),
+            request,
+            input,
+        )
+        .and_then(|scaffold| scaffold.with_declaration_projections(selected))
+        .map_err(ResidentActorWorkbenchError::Compile)?;
+        Ok(CapturedObservationScaffold {
+            scaffold: Arc::new(scaffold),
+            inspection: PrivateInspectionContext::capture(self, context)?,
+        })
     }
 }
 
@@ -7112,7 +7109,7 @@ pub(crate) struct CapturedObservationScaffold {
 }
 
 pub(crate) struct ExecutionPrivateScope {
-    inspection: Option<PrivateInspectionContext>,
+    inspection: PrivateInspectionContext,
     pub owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
     pub public_scope: tidepool_codegen::scope::ScopeId,
     pub private_scope: tidepool_codegen::scope::ScopeId,
@@ -11302,15 +11299,10 @@ where
         context: &crate::ActorSessionContext,
     ) -> Result<CapturedObservationScaffold, ResidentActorWorkbenchError> {
         let input = self.capture_cell_input_type(context).await?;
-        let scaffold = self.access.source.config.clone().observation_scaffold(
-            context,
-            tidepool_toolchain::compiler_world::WorldObservationProfile::Workbench,
-            input.as_ref(),
-        )?;
-        Ok(CapturedObservationScaffold {
-            scaffold,
-            inspection: PrivateInspectionContext::capture(&self.access.source.config, context)?,
-        })
+        self.access
+            .source
+            .config
+            .observation_scaffold(context, input.as_ref())
     }
 
     pub(crate) fn capture_activation_observation_scaffold(
@@ -11322,15 +11314,10 @@ where
             binding: HostInputBinding::Activation,
             prototype: input.type_prototype().clone(),
         };
-        let scaffold = self.access.source.config.clone().observation_scaffold(
-            context,
-            tidepool_toolchain::compiler_world::WorldObservationProfile::Workbench,
-            Some(&input),
-        )?;
-        Ok(CapturedObservationScaffold {
-            scaffold,
-            inspection: PrivateInspectionContext::capture(&self.access.source.config, context)?,
-        })
+        self.access
+            .source
+            .config
+            .observation_scaffold(context, Some(&input))
     }
 
     /// Retain only the existing checked TYPE owner before private admission.
@@ -13448,7 +13435,7 @@ where
         context: crate::ActorSessionContext,
         owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
         decision: Arc<tidepool_runtime::session::PublicationDecision>,
-        observation: Option<CapturedObservationScaffold>,
+        observation: CapturedObservationScaffold,
     ) -> Result<ExecutionPrivateScope, ResidentActorWorkbenchError> {
         let notebook = NOTEBOOK_EXECUTION_OWNER
             .try_with(Clone::clone)
@@ -13472,7 +13459,7 @@ where
         context: crate::ActorSessionContext,
         owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
         decision: Arc<tidepool_runtime::session::PublicationDecision>,
-        observation: Option<CapturedObservationScaffold>,
+        observation: CapturedObservationScaffold,
         retirement: crate::RetainedActorExit,
     ) -> Result<(ExecutionPrivateScope, ActivationPrivateGuard), ResidentActorWorkbenchError> {
         let entry = self
@@ -13529,7 +13516,7 @@ where
         context: crate::ActorSessionContext,
         owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
         decision: Arc<tidepool_runtime::session::PublicationDecision>,
-        observation: Option<CapturedObservationScaffold>,
+        observation: CapturedObservationScaffold,
         enrollment: PrivateBirthOwner,
     ) -> Result<ExecutionPrivateScope, ResidentActorWorkbenchError> {
         let native = match &enrollment {
@@ -13551,24 +13538,20 @@ where
                 "private admission requires its original public owner".into(),
             ));
         }
-        let (observation, inspection) = match observation {
-            Some(captured) => {
-                let current =
-                    PrivateInspectionContext::capture(&self.access.source.config, &context)?;
-                if !captured.inspection.actor.same_actor_context(&current.actor)
-                    || !captured.inspection.same_environment(&current)
-                {
-                    return Err(ResidentActorWorkbenchError::ActorProtocol(
-                        "observation scaffold differs from its admitted actor/source context"
-                            .into(),
-                    ));
-                }
-                (Some(captured.scaffold), Some(captured.inspection))
-            }
-            None => (None, None),
-        };
+        let CapturedObservationScaffold {
+            scaffold,
+            inspection,
+        } = observation;
+        let current = PrivateInspectionContext::capture(&self.access.source.config, &context)?;
+        if !inspection.actor.same_actor_context(&current.actor)
+            || !inspection.same_environment(&current)
+        {
+            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                "observation scaffold differs from its admitted actor/source context".into(),
+            ));
+        }
         self.access
-            .with_compiler_world(context, observation, move |session, context, _world| {
+            .with_compiler_world(context, Some(scaffold), move |session, context, _world| {
                 let public_scope = context.placement.lexical_scope;
                 if !owner.matches_context(&context) {
                     return Err(ResidentActorWorkbenchError::ActorProtocol(
@@ -17625,6 +17608,8 @@ where
 
     /// Capture under checkout, acquire under compiler ownership, then install
     /// against the same public/source base before admitting private execution.
+    /// An absent observation retains the installed lexical surface for a
+    /// carrier or an inspection. Every private birth supplies a fresh capture.
     async fn with_compiler_world<ResultValue>(
         &self,
         context: crate::ActorSessionContext,
@@ -21899,7 +21884,7 @@ pub(crate) mod request_tests {
                     context.clone(),
                     public_owner,
                     tidepool_runtime::session::PublicationDecision::new(),
-                    Some(observation),
+                    observation,
                     crate::RetainedActorExit::new(),
                 )
                 .await
@@ -22034,6 +22019,22 @@ pub(crate) mod request_tests {
         }).await;
     }
 
+    // Reapplying this exact observation must be a no-op. Logical IDs alone
+    // cannot distinguish distinct host prototypes with identical signatures.
+    fn assert_admitted_observation(
+        execution: &ExecutionPrivateScope,
+        expected: Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>,
+    ) {
+        let admitted = execution.admission.compiler_world().unwrap();
+        let replayed = admitted
+            .with_observation_scaffold(None, Some(expected))
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(admitted, &replayed),
+            "private admission must install the current observation"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires the dedicated rooted compiler-world service execution group"]
     async fn world_operand_type_closure_does_not_require_a_primary_type_projection() {
@@ -22042,13 +22043,21 @@ pub(crate) mod request_tests {
             let (frontend, context, _frontend_cleanup) = fixture
                 .workbench
                 .shared_view()
-                .with_json_input(Some(serde_json::json!({"greeting": "operand only"})))
                 .admit_private_cell_with_source_for_test(
                     fixture.public.clone(),
                     fixture.captured.clone(),
                     fixture.source_owner.clone(),
                 )
                 .await;
+            let ordinary = fixture
+                .workbench
+                .capture_observation_scaffold(&fixture.public)
+                .await
+                .unwrap();
+            assert_admitted_observation(
+                frontend.private_execution.as_ref().unwrap(),
+                ordinary.scaffold,
+            );
             frontend
                 .access
                 .with_machine(context.clone(), |session, context, _| {
@@ -22057,11 +22066,15 @@ pub(crate) mod request_tests {
                         .unwrap();
                     assert!(view.exact_declaration_context().is_none_or(|context| context.compiler_roles().keys()
                     .all(|owner| owner.module != "Tidepool.Aeson.Value")),
-                    "this private World has no JSON observation scaffold or primary JSON TYPE row");
+                    "this private scope has no primary JSON TYPE row");
                     Ok(())
                 })
                 .await
                 .unwrap();
+            // Supply the operand only after private admission. Its JSON TYPE
+            // closure must come from the operand, never from the observation.
+            let frontend = frontend
+                .with_json_input(Some(serde_json::json!({"greeting": "operand only"})));
             let input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
             let name = input.mounted_input().name.clone();
             let (plan, input) = plan_actual_world_input(
@@ -23382,14 +23395,8 @@ pub(crate) mod request_tests {
             let public_owner =
                 crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
                     .unwrap();
-            let (private, _private_cleanup) = workbench_runner_for_test(&workbench)
-                .begin_activation_private_execution(
-                    context.clone(),
-                    public_owner,
-                    tidepool_runtime::session::PublicationDecision::new(),
-                    None,
-                    crate::RetainedActorExit::new(),
-                )
+            let (private, _private_cleanup) = workbench
+                .begin_cell_execution_for_test(context.clone(), public_owner)
                 .await
                 .unwrap();
             let private = Arc::new(private);
@@ -23602,8 +23609,8 @@ pub(crate) mod request_tests {
                     let public_owner = crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None).unwrap();
                     let (private, _private_cleanup) = workbench_runner_for_test(&workbench).begin_activation_private_execution(
                         context.clone(), public_owner, tidepool_runtime::session::PublicationDecision::new(),
-                        Some(observation), crate::RetainedActorExit::new()).await.unwrap();
-let private = Arc::new(private);
+                        observation, crate::RetainedActorExit::new()).await.unwrap();
+                    let private = Arc::new(private);
                     let mut private_context = context.clone();
                     private_context.placement.lexical_scope = private.private_scope;
                     let (frontend_context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
@@ -23791,15 +23798,11 @@ let private = Arc::new(private);
             let layers: crate::ActorSourceLayerResolver = owner.clone();
             for retained in 0..=3 {
                 if retained > 0 {
-                    let (private, _private_cleanup) = workbench_runner_for_test(&workbench)
-                            .begin_activation_private_execution(
-                                history_context.clone(),
-                                history_owner.clone(),
-                                tidepool_runtime::session::PublicationDecision::new(),
-                                None, crate::RetainedActorExit::new())
-                            .await
-                            .unwrap();
-let private = Arc::new(private);
+                    let (private, _private_cleanup) = workbench
+                        .begin_cell_execution_for_test(history_context.clone(), history_owner.clone())
+                        .await
+                        .unwrap();
+                    let private = Arc::new(private);
                     let mut private_context = history_context.clone();
                     private_context.placement.lexical_scope = private.private_scope;
                     let (writer_context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
@@ -24279,9 +24282,11 @@ let private = Arc::new(private);
             let layers: crate::ActorSourceLayerResolver = fixture.source_owner.clone();
             let descriptor = crate::ActorDescriptor::new("status publication", fixture.public.placement);
             let public_owner = crate::resident_actor::WorkbenchPublicOwner::issue(&fixture.public, &descriptor, None).unwrap();
-            let (private, _private_cleanup) = workbench_runner_for_test(&fixture.workbench).begin_activation_private_execution(
-                fixture.public.clone(), public_owner, tidepool_runtime::session::PublicationDecision::new(), None, crate::RetainedActorExit::new()).await.unwrap();
-let private = Arc::new(private);
+            let (private, _private_cleanup) = fixture.workbench
+                .begin_cell_execution_for_test(fixture.public.clone(), public_owner)
+                .await
+                .unwrap();
+            let private = Arc::new(private);
             let mut context = fixture.public.clone();
             context.placement.lexical_scope = private.private_scope;
             let (writer_context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
@@ -24786,6 +24791,30 @@ let private = Arc::new(private);
         }
     }
 
+    impl<H, O> ResidentActorWorkbench<H, O>
+    where
+        H: DispatchEffect<O> + Send + 'static,
+        O: OutputSink + Sync + 'static,
+    {
+        pub(crate) async fn begin_cell_execution_for_test(
+            &self,
+            context: crate::ActorSessionContext,
+            owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
+        ) -> Result<(ExecutionPrivateScope, ActivationPrivateGuard), ResidentActorWorkbenchError>
+        {
+            let observation = self.capture_observation_scaffold(&context).await?;
+            self.boundary_runner()
+                .begin_activation_private_execution(
+                    context,
+                    owner,
+                    tidepool_runtime::session::PublicationDecision::new(),
+                    observation,
+                    crate::RetainedActorExit::new(),
+                )
+                .await
+        }
+    }
+
     impl ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput> {
         async fn bind_json_for_test(
             &self,
@@ -25203,7 +25232,7 @@ let private = Arc::new(private);
                     context.clone(),
                     owner,
                     tidepool_runtime::session::PublicationDecision::new(),
-                    Some(observation),
+                    observation,
                     crate::RetainedActorExit::new(),
                 )
                 .await
@@ -25228,22 +25257,15 @@ let private = Arc::new(private);
         > {
             let authority =
                 crate::resident_actor::WorkbenchCompilationAuthority::for_test(context.clone());
-            let (private, _private_cleanup) = workbench_runner_for_test(&self)
-                .begin_activation_private_execution(
-                    context.clone(),
-                    owner,
-                    tidepool_runtime::session::PublicationDecision::new(),
-                    None,
-                    crate::RetainedActorExit::new(),
-                )
+            let frontend = self.with_compilation_authority(authority);
+            let (private, cleanup) = frontend
+                .begin_cell_execution_for_test(context.clone(), owner)
                 .await?;
-            let private = Arc::new(private);
             context.placement.lexical_scope = private.private_scope;
             Ok((
-                self.with_compilation_authority(authority)
-                    .with_private_execution(private),
+                frontend.with_private_execution(Arc::new(private)),
                 context,
-                _private_cleanup,
+                cleanup,
             ))
         }
     }
@@ -29235,13 +29257,10 @@ let private = Arc::new(private);
                             .placement
                             .lexical_scope,
                     );
-                    let (execution, _execution_cleanup) = workbench_runner_for_test(&workbench)
-                        .begin_activation_private_execution(
+                    let (execution, _execution_cleanup) = workbench
+                        .begin_cell_execution_for_test(
                             replacement.context.clone(),
                             replacement.public_owner.clone(),
-                            tidepool_runtime::session::PublicationDecision::new(),
-                            None,
-                            crate::RetainedActorExit::new(),
                         )
                         .await
                         .unwrap();
@@ -29698,15 +29717,11 @@ let private = Arc::new(private);
                 "preparedOriginalHistory :: Int\npreparedOriginalHistory = 41\nlet preparedOriginalWinner = preparedOriginalHistory",
                 "let repeatedOriginalWinner = preparedOriginalHistory",
             ] {
-            let (execution, _execution_cleanup) = workbench_runner_for_test(&workbench)
-                    .begin_activation_private_execution(
-                        context.clone(),
-                        Arc::clone(&public_owner),
-                        tidepool_runtime::session::PublicationDecision::new(),
-                        None, crate::RetainedActorExit::new())
-                    .await
-                    .unwrap();
-let execution = Arc::new(execution);
+            let (execution, _execution_cleanup) = workbench
+                .begin_cell_execution_for_test(context.clone(), Arc::clone(&public_owner))
+                .await
+                .unwrap();
+            let execution = Arc::new(execution);
             let mut private_context = context.clone();
             private_context.placement.lexical_scope = execution.private_scope;
             let (private_context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
@@ -29907,14 +29922,8 @@ let execution = Arc::new(execution);
                 })
                 .await
                 .unwrap();
-            let (execution, _execution_cleanup) = workbench_runner_for_test(&workbench)
-                .begin_activation_private_execution(
-                    context.clone(),
-                    Arc::clone(&public_owner),
-                    tidepool_runtime::session::PublicationDecision::new(),
-                    None,
-                    crate::RetainedActorExit::new(),
-                )
+            let (execution, _execution_cleanup) = workbench
+                .begin_cell_execution_for_test(context.clone(), Arc::clone(&public_owner))
                 .await
                 .unwrap();
             let execution = Arc::new(execution);
@@ -30851,14 +30860,8 @@ let execution = Arc::new(execution);
             Some(readiness),
         )
         .unwrap();
-        let (execution, _execution_cleanup) = workbench_runner_for_test(&workbench)
-            .begin_activation_private_execution(
-                context.clone(),
-                public_owner,
-                tidepool_runtime::session::PublicationDecision::new(),
-                None,
-                crate::RetainedActorExit::new(),
-            )
+        let (execution, _execution_cleanup) = workbench
+            .begin_cell_execution_for_test(context.clone(), public_owner)
             .await
             .unwrap();
         let execution = Arc::new(execution);
@@ -35471,14 +35474,8 @@ let execution = Arc::new(execution);
             let public_owner =
                 crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
                     .unwrap();
-            let (private, _private_cleanup) = workbench_runner_for_test(&workbench)
-                .begin_activation_private_execution(
-                    context.clone(),
-                    public_owner,
-                    tidepool_runtime::session::PublicationDecision::new(),
-                    None,
-                    crate::RetainedActorExit::new(),
-                )
+            let (private, _private_cleanup) = workbench
+                .begin_cell_execution_for_test(context.clone(), public_owner)
                 .await
                 .unwrap();
             let private = Arc::new(private);
@@ -36906,7 +36903,10 @@ let execution = Arc::new(execution);
                 context.clone(),
                 owner,
                 tidepool_runtime::session::PublicationDecision::new(),
-                None,
+                runner
+                    .application_workbench()
+                    .capture_activation_observation_scaffold(&context, &inputs[0])
+                    .unwrap(),
                 crate::RetainedActorExit::new(),
             )
             .await
@@ -37447,16 +37447,21 @@ let execution = Arc::new(execution);
                 bootstrap_compiler_calls,
                 "an unchanged request bootstrap performs no compiler submission"
             );
+            let observation = workbench
+                .capture_activation_observation_scaffold(&context, &input)
+                .unwrap();
+            let expected = observation.scaffold.clone();
             let (execution, _execution_cleanup) = runner
                 .begin_activation_private_execution(
                     context.clone(),
                     owner.clone(),
                     tidepool_runtime::session::PublicationDecision::new(),
-                    None,
+                    observation,
                     crate::RetainedActorExit::new(),
                 )
                 .await
                 .unwrap();
+            assert_admitted_observation(&execution, expected);
             let execution = Arc::new(execution);
             let mut private_context = context.clone();
             private_context.placement.lexical_scope = execution.private_scope;
@@ -37514,13 +37519,18 @@ let execution = Arc::new(execution);
                 before_manifest
             );
             assert_ne!(previous, Some(binding));
-            let expected = durable_owner.clone();
+            let ordinary = workbench
+                .capture_observation_scaffold(&context)
+                .await
+                .unwrap();
+            let (next, next_guard) = workbench
+                .begin_cell_execution_for_test(context.clone(), owner.clone())
+                .await
+                .expect("published activation admits an ordinary durable private cell");
+            assert_admitted_observation(&next, ordinary.scaffold);
             let custody = workbench
                 .access
-                .with_compiler_world(context.clone(), None, move |session, _, _| {
-                    let _admission = session
-                        .begin_durable_private_execution(&expected, public_scope)
-                        .map_err(ResidentError::Session)?;
+                .with_machine(context.clone(), move |session, _, _| {
                     assert_eq!(
                         session
                             .current_binding_in(public_scope, "sessionInput")
@@ -37534,7 +37544,11 @@ let execution = Arc::new(execution);
                     Ok(custody)
                 })
                 .await
-                .expect("published activation admits an ordinary durable private cell");
+                .unwrap();
+            runner
+                .settle_activation_private_execution(&next_guard)
+                .await
+                .unwrap();
             if captured.is_none() {
                 captured = Some(custody);
             }
@@ -37611,7 +37625,9 @@ let execution = Arc::new(execution);
                 context.clone(),
                 owner,
                 tidepool_runtime::session::PublicationDecision::new(),
-                None,
+                workbench
+                    .capture_activation_observation_scaffold(&context, &inputs[0])
+                    .unwrap(),
                 crate::RetainedActorExit::new(),
             )
             .await
@@ -37657,6 +37673,7 @@ let execution = Arc::new(execution);
     async fn renderer_activation_workbench(
         workbench: &ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
         context: &crate::ActorSessionContext,
+        input: &tidepool_runtime::session::RuntimeActivationInput,
     ) -> (
         ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
         crate::ActorSessionContext,
@@ -37670,7 +37687,9 @@ let execution = Arc::new(execution);
                 context.clone(),
                 owner,
                 tidepool_runtime::session::PublicationDecision::new(),
-                None,
+                workbench
+                    .capture_activation_observation_scaffold(context, input)
+                    .unwrap(),
                 crate::RetainedActorExit::new(),
             )
             .await
@@ -37724,7 +37743,7 @@ let execution = Arc::new(execution);
             let prepared_images = Arc::new(std::sync::atomic::AtomicU64::new(0));
             for (index, input) in inputs.into_iter().enumerate() {
                 let (mut activation, private_context, _activation_cleanup) =
-                    renderer_activation_workbench(&workbench, &context).await;
+                    renderer_activation_workbench(&workbench, &context, &input).await;
                 assert!(scopes.insert(private_context.placement.lexical_scope));
                 let observed = producers.clone();
                 let selected = native_at_selection.clone();
@@ -37808,7 +37827,7 @@ let execution = Arc::new(execution);
             let sealed_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let mut tasks = Vec::new();
             for input in inputs.into_iter().take(4) {
-                let (mut activation, context, _activation_cleanup) = renderer_activation_workbench(&workbench, &context).await;
+                let (mut activation, context, _activation_cleanup) = renderer_activation_workbench(&workbench, &context, &input).await;
                 let produced = producers.clone();
                 let sealed = sealed_count.clone();
                 activation.activation_preview_observer = Some(Arc::new(move |event| {
@@ -37856,12 +37875,15 @@ let execution = Arc::new(execution);
                 (source).bind_preparation(preparation_client.clone()),
                 None,
             );
+            let first_input = inputs.remove(0);
+            let second_input = inputs.remove(0);
+            let abandoned_input = inputs.remove(0);
             let (mut first, first_context, _first_cleanup) =
-                renderer_activation_workbench(&workbench, &context).await;
+                renderer_activation_workbench(&workbench, &context, &first_input).await;
             let (mut second, second_context, _second_cleanup) =
-                renderer_activation_workbench(&workbench, &context).await;
+                renderer_activation_workbench(&workbench, &context, &second_input).await;
             let (mut abandoned, abandoned_context, _abandoned_cleanup) =
-                renderer_activation_workbench(&workbench, &context).await;
+                renderer_activation_workbench(&workbench, &context, &abandoned_input).await;
             let (producer_entered, producer_seen) = tokio::sync::oneshot::channel();
             let producer_entered = Arc::new(Mutex::new(Some(producer_entered)));
             let (resume_producer, hold_producer) = std::sync::mpsc::channel();
@@ -37896,9 +37918,6 @@ let execution = Arc::new(execution);
                 }
                 Ok(())
             }));
-            let first_input = inputs.remove(0);
-            let second_input = inputs.remove(0);
-            let abandoned_input = inputs.remove(0);
             drop(inputs);
             let first_task = tokio::spawn(
                 crate::capabilities::CompilerOwnerScope::current()
@@ -38007,10 +38026,12 @@ let execution = Arc::new(execution);
                 (source).bind_preparation(preparation_client.clone()),
                 None,
             );
+            let first_input = inputs.remove(0);
+            let second_input = inputs.remove(0);
             let (mut first, first_context, _first_cleanup) =
-                renderer_activation_workbench(&workbench, &context).await;
+                renderer_activation_workbench(&workbench, &context, &first_input).await;
             let (second, second_context, _second_cleanup) =
-                renderer_activation_workbench(&workbench, &context).await;
+                renderer_activation_workbench(&workbench, &context, &second_input).await;
             let (sealed, sealed_seen) = tokio::sync::oneshot::channel();
             let sealed = Mutex::new(Some(sealed));
             let (resume, held) = std::sync::mpsc::channel();
@@ -38025,8 +38046,6 @@ let execution = Arc::new(execution);
                 }
                 Ok(())
             }));
-            let first_input = inputs.remove(0);
-            let second_input = inputs.remove(0);
             drop(inputs);
             let submissions = tidepool_extract_cmd::extract_spawn_count();
             let first_task = tokio::spawn(
@@ -38090,12 +38109,15 @@ let execution = Arc::new(execution);
                 source.bind_preparation(preparation_client),
                 None,
             );
+            let producer_input = inputs.remove(0);
+            let waiter_input = inputs.remove(0);
+            let later_input = inputs.remove(0);
             let (mut producer, producer_context, _producer_cleanup) =
-                renderer_activation_workbench(&workbench, &context).await;
+                renderer_activation_workbench(&workbench, &context, &producer_input).await;
             let (mut waiter, waiter_context, _waiter_cleanup) =
-                renderer_activation_workbench(&workbench, &context).await;
+                renderer_activation_workbench(&workbench, &context, &waiter_input).await;
             let (mut later, later_context, _later_cleanup) =
-                renderer_activation_workbench(&workbench, &context).await;
+                renderer_activation_workbench(&workbench, &context, &later_input).await;
             let (started, started_seen) = tokio::sync::oneshot::channel();
             let started = Mutex::new(Some(started));
             let (resume, held) = std::sync::mpsc::channel();
@@ -38128,9 +38150,6 @@ let execution = Arc::new(execution);
                 }
                 Ok(())
             }));
-            let producer_input = inputs.remove(0);
-            let waiter_input = inputs.remove(0);
-            let later_input = inputs.remove(0);
             let owner = crate::capabilities::CompilerOwnerScope::current().unwrap();
             let producer_task = tokio::spawn(owner.clone().scope(async move {
                 producer
@@ -38245,10 +38264,12 @@ let execution = Arc::new(execution);
                 (source).bind_preparation(preparation_client.clone()),
                 None,
             );
+            let first_input = inputs.remove(0);
+            let second_input = inputs.remove(0);
             let (mut first, first_context, _first_cleanup) =
-                renderer_activation_workbench(&workbench, &context).await;
+                renderer_activation_workbench(&workbench, &context, &first_input).await;
             let (mut second, second_context, _second_cleanup) =
-                renderer_activation_workbench(&workbench, &context).await;
+                renderer_activation_workbench(&workbench, &context, &second_input).await;
             let (started, started_seen) = tokio::sync::oneshot::channel();
             let started = Mutex::new(Some(started));
             let (waiting, waiting_seen) = tokio::sync::oneshot::channel();
@@ -38276,8 +38297,6 @@ let execution = Arc::new(execution);
             });
             first.activation_preview_observer = Some(observer.clone());
             second.activation_preview_observer = Some(observer);
-            let first_input = inputs.remove(0);
-            let second_input = inputs.remove(0);
             drop(inputs);
             let first_task = tokio::spawn(
                 crate::capabilities::CompilerOwnerScope::current()
@@ -38345,12 +38364,12 @@ let execution = Arc::new(execution);
             let machines = Arc::new(ActorMachineRegistry::new());
             machines.insert_idle(context.placement.session, Box::new(session));
             let workbench = ResidentActorWorkbench::new(machines.clone(), (source).bind_preparation(preparation_client.clone()), None);
-            let (first, first_context, _first_cleanup) = renderer_activation_workbench(&workbench, &context).await;
-            let (mut stale, stale_context, _stale_cleanup) = renderer_activation_workbench(&workbench, &context).await;
-            let (third, third_context, _third_cleanup) = renderer_activation_workbench(&workbench, &context).await;
             let first_input = inputs.remove(0);
             let stale_input = inputs.remove(0);
             let third_input = inputs.remove(0);
+            let (first, first_context, _first_cleanup) = renderer_activation_workbench(&workbench, &context, &first_input).await;
+            let (mut stale, stale_context, _stale_cleanup) = renderer_activation_workbench(&workbench, &context, &stale_input).await;
+            let (third, third_context, _third_cleanup) = renderer_activation_workbench(&workbench, &context, &third_input).await;
             drop(inputs);
             let submissions = tidepool_extract_cmd::extract_spawn_count();
             let warm = first.mount_activation_input(first_context, first_input, None, "()".into(), None, Vec::new()).await.unwrap();

@@ -1050,13 +1050,8 @@ async fn notebook_zero_hole_task_loss_closes_private_stage_on_idle_and_busy_mach
             // machine remains available to independent work.
             let (_next, next_guard) = fixture
                 .runner
-                .begin_activation_private_execution(
-                    fixture.public.clone(),
-                    fixture.owner.clone(),
-                    PublicationDecision::new(),
-                    None,
-                    crate::RetainedActorExit::new(),
-                )
+                .application_workbench()
+                .begin_cell_execution_for_test(fixture.public.clone(), fixture.owner.clone())
                 .await
                 .unwrap();
             fixture
@@ -1293,6 +1288,10 @@ impl NotebookLifecycleFixture {
                 }),
             )
             .unwrap();
+        let observation = workbench
+            .capture_observation_scaffold(&public)
+            .await
+            .unwrap();
         let private = Arc::new(
             guard
                 .registration()
@@ -1300,7 +1299,7 @@ impl NotebookLifecycleFixture {
                     public.clone(),
                     owner.clone(),
                     decision,
-                    None,
+                    observation,
                 ))
                 .await
                 .unwrap(),

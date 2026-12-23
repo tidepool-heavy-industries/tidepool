@@ -1170,7 +1170,7 @@ where
                                 context,
                                 owned.resources.public.clone(),
                                 decision,
-                                Some(observation),
+                                observation,
                             )
                             .await?,
                     );

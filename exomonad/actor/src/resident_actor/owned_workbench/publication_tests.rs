@@ -338,13 +338,8 @@ async fn sibling_fence_before_preflight(cancel: bool, client: crate::CompilerPre
         .await
         .unwrap();
     let (admitted, _admitted_cleanup) = runner
-        .begin_activation_private_execution(
-            context.clone(),
-            public_owner,
-            tidepool_runtime::session::PublicationDecision::new(),
-            None,
-            crate::RetainedActorExit::new(),
-        )
+        .application_workbench()
+        .begin_cell_execution_for_test(context.clone(), public_owner)
         .await
         .unwrap();
     let mut receipt = machines.checkout_run(session_id).unwrap().detach();

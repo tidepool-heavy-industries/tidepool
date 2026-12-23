@@ -114,13 +114,8 @@ async fn prepare_callback_fixture(
         crate::resident_actor::WorkbenchPublicOwner::issue(&public_context, &descriptor, None)
             .unwrap();
     let (execution, _execution_cleanup) = runner
-        .begin_activation_private_execution(
-            public_context.clone(),
-            owner,
-            tidepool_runtime::session::PublicationDecision::new(),
-            None,
-            crate::RetainedActorExit::new(),
-        )
+        .application_workbench()
+        .begin_cell_execution_for_test(public_context.clone(), owner)
         .await
         .unwrap();
     let execution = Arc::new(execution);
@@ -318,13 +313,8 @@ async fn retained_display_runs_after_private_admission_settles_and_current_scope
     .unwrap();
     let (execution_b, _execution_b_cleanup) = fixture
         .runner
-        .begin_activation_private_execution(
-            fixture.public_context.clone(),
-            owner,
-            tidepool_runtime::session::PublicationDecision::new(),
-            None,
-            crate::RetainedActorExit::new(),
-        )
+        .application_workbench()
+        .begin_cell_execution_for_test(fixture.public_context.clone(), owner)
         .await
         .unwrap();
     let scope_b = execution_b.private_scope;

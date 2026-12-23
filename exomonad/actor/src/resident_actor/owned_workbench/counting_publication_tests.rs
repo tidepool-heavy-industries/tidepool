@@ -101,13 +101,8 @@ async fn admit(
     let authority = WorkbenchCompilationAuthority::for_test(public.clone());
     let mut context = public;
     let (execution, _execution_cleanup) = runner
-        .begin_activation_private_execution(
-            context.clone(),
-            owner,
-            PublicationDecision::new(),
-            None,
-            crate::RetainedActorExit::new(),
-        )
+        .application_workbench()
+        .begin_cell_execution_for_test(context.clone(), owner)
         .await
         .unwrap();
     let execution = Arc::new(execution);
@@ -450,7 +445,10 @@ async fn activation_sibling_history(preparation: crate::CompilerPreparationClien
             context.clone(),
             Arc::clone(&owners[0].1),
             PublicationDecision::new(),
-            None,
+            runner
+                .application_workbench()
+                .capture_activation_observation_scaffold(&context, &input)
+                .unwrap(),
             crate::RetainedActorExit::new(),
         )
         .await

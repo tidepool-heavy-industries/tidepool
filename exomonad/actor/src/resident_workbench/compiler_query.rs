@@ -931,12 +931,7 @@ where
         let current_context =
             PrivateInspectionContext::capture(&self.access.source.config, &context)?;
         let scaffold = match &self.private_execution {
-            Some(execution)
-                if !execution
-                    .inspection
-                    .as_ref()
-                    .is_some_and(|inspection| inspection.matches(&current_context)) =>
-            {
+            Some(execution) if !execution.inspection.matches(&current_context) => {
                 return Ok(ScopedWorldInspection::Unsupported(
                     "query context differs from the admitted private invocation".into(),
                 ));
