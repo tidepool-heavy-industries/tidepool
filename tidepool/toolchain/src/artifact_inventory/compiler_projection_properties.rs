@@ -422,7 +422,11 @@ impl Catalog {
         );
     }
 
-    fn context(&self, view: &ArtifactView, roles: Roles) -> ExactDeclarationContext {
+    fn context(
+        &self,
+        view: &ArtifactView,
+        roles: Roles,
+    ) -> Result<ExactDeclarationContext, CompileError> {
         ExactDeclarationContext::retained_execution_fixture(
             Sha256::digest(PRODUCER).into(),
             view,
@@ -439,7 +443,6 @@ impl Catalog {
             owner(0),
             &(0..MODULES).map(owner).collect::<Vec<_>>(),
         )
-        .unwrap()
     }
 }
 
@@ -1076,13 +1079,29 @@ fn all_groups_distinguishes_native_zero_groups_from_non_native_custody() {
 fn same_view_a_b_a_materialization_reuses_only_the_exact_projection() {
     let catalog = Catalog::new(true, [101, 103, 107, 109, 113, 127]);
     let view = catalog.full_view();
-    let a = Arc::new(catalog.context(&view, [Some(0); MODULES]));
-    let b = Arc::new(
-        a.as_ref()
-            .clone()
-            .recover_fixture_projection(catalog.projection(a.artifact_view(), [Some(1); MODULES]))
-            .unwrap(),
-    );
+    // Each edge to a helper flips its version, including both sides of the
+    // helper cycle. An all-zero namespace would change an imported Original.
+    let versions_a = [0, 1, 0];
+    let versions_b = [1, 0, 1];
+    assert!(catalog.context(&view, [Some(0); MODULES]).is_err());
+    let a = Arc::new(catalog.context(&view, versions_a.map(Some)).unwrap());
+    let b = Arc::new(catalog.context(&view, versions_b.map(Some)).unwrap());
+
+    // Recovery creates distinct graph leases. Use the common physical view
+    // to force both cache keys to coexist, then check the actual requests below.
+    let materialize = |context: &ExactDeclarationContext, versions: [usize; MODULES]| {
+        let metadata = catalog
+            .projection(&view, versions.map(Some))
+            .project_metadata(view.metadata_snapshot())
+            .unwrap();
+        context.materialize_fixture_rows(&view, &metadata).unwrap()
+    };
+    let cached_a = materialize(&a, versions_a);
+    let cached_b = materialize(&b, versions_b);
+    assert!(!Arc::ptr_eq(&cached_a, &cached_b));
+    assert!(Arc::ptr_eq(&cached_a, &materialize(&a, versions_a)));
+    assert!(Arc::ptr_eq(&cached_b, &materialize(&b, versions_b)));
+
     let scratch = tempfile::tempdir().unwrap();
     let first = a
         .prepare_compilation(&scratch.path().join("a1"), PRODUCER)
@@ -1132,11 +1151,11 @@ fn same_view_a_b_a_materialization_reuses_only_the_exact_projection() {
         };
         assert_eq!(
             snapshots(&first)[&(owner(module).unit, owner(module).module)],
-            bytes(0)
+            bytes(versions_a[module])
         );
         assert_eq!(
             snapshots(&second)[&(owner(module).unit, owner(module).module)],
-            bytes(1)
+            bytes(versions_b[module])
         );
     }
     let again = a

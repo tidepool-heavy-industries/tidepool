@@ -19060,6 +19060,27 @@ impl ExactDeclarationContext {
             .into_plan()
     }
 
+    /// Exercise the physical writer independently of recovery, which allocates
+    /// a separate graph lease for each restored compiler namespace.
+    #[cfg(test)]
+    pub(crate) fn materialize_fixture_rows(
+        &self,
+        view: &ArtifactView,
+        metadata: &CompilerArtifactMetadata,
+    ) -> Result<Arc<RetainedArtifactMaterialization>, CompileError> {
+        let active = view.fixture_active_native_groups();
+        active.retain_materialization(metadata, |parents| {
+            self.materialize_retained_artifacts(
+                &active,
+                metadata,
+                parents,
+                tempfile::tempdir()?,
+                &RequestInputTransport::OwnedArena,
+                None,
+            )
+        })
+    }
+
     fn materialize_retained_artifacts(
         &self,
         active: &ActiveNativeGroups<'_>,
@@ -30943,18 +30964,7 @@ mod tests {
                 .all(|binding| cached.get(*binding).is_some()));
         }
         let materialize = |view: &ArtifactView, metadata: &CompilerArtifactMetadata| {
-            view.fixture_active_native_groups()
-                .retain_materialization(metadata, |parents| {
-                    context.materialize_retained_artifacts(
-                        &view.fixture_active_native_groups(),
-                        metadata,
-                        parents,
-                        tempfile::tempdir().unwrap(),
-                        &RequestInputTransport::OwnedArena,
-                        None,
-                    )
-                })
-                .unwrap()
+            context.materialize_fixture_rows(view, metadata).unwrap()
         };
         let first_owner = materialize(&first, &first_metadata);
         let second_owner = materialize(&second, &second_metadata);
