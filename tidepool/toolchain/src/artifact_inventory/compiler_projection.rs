@@ -2078,7 +2078,7 @@ impl CheckedProgramExtension<'_> {
 /// An operation's role closure borrows its original complete issuer. Native
 /// availability, input choices and instance authority remain with that issuer.
 pub(crate) struct DemandCompilerProjection {
-    selected: SelectedCompilerRows,
+    selected: Arc<SelectedCompilerRows>,
     source_support: Arc<CompilerSourceSupport>,
     projection: CompilerInputProjection,
     metadata: CompilerArtifactMetadata,
@@ -3820,14 +3820,15 @@ impl crate::declaration_context::RequestCompilerInputs {
         // cover the vector's capacity growth before copying any references.
         charge(operation.reserve::<(&ExactModuleIdentity, &ExactModuleIdentity)>(roots.len()))?;
         let mut projection = CompilerInputProjection::default();
-        let mut selected = BTreeMap::new();
-        let mut owners = BTreeSet::<ExactModuleIdentity>::new();
+        // Borrow the exact rows until the closure is complete. The dependency
+        // checks below see all selected peers, including cycles.
+        let mut reached = BTreeMap::new();
         let mut pending = roots.iter().collect::<Vec<_>>();
         let mut work = DemandCompilerProjectionWork::default();
         while let Some(owner) = pending.pop() {
             crate::host_work::checkpoint()?;
             charge(operation.charge(1))?;
-            if owners.contains(owner) {
+            if reached.contains_key(owner) {
                 continue;
             }
             work.owner_lookups += 2;
@@ -3852,16 +3853,19 @@ impl crate::declaration_context::RequestCompilerInputs {
                     "demanded compiler role differs from its admitted row",
                 ));
             }
-            // One set key and four map keys, plus conservative node/link
-            // storage. All String and role copies are charged before cloning.
-            charge(operation.reserve::<(ExactModuleIdentity, [usize; 4])>(1))?;
+            // Borrowed closure, owner and change sets, plus the four map keys
+            // for roles, recorded facts, acquired rows and metadata.
+            charge(
+                operation.reserve::<(&ExactModuleIdentity, &ResolvedCompilerRole, [usize; 4])>(1),
+            )?;
+            charge(operation.reserve::<(ExactModuleIdentity, [usize; 4])>(2))?;
             charge(
                 operation.reserve::<(ExactModuleIdentity, ResolvedCompilerRole, [usize; 8])>(1),
             )?;
             charge(operation.reserve::<(ExactModuleIdentity, CompilerInputRole, [usize; 8])>(1))?;
             charge(operation.reserve::<(ExactModuleIdentity, RecordedCompilerRow, [usize; 8])>(1))?;
             charge(operation.reserve::<(ExactModuleIdentity, Arc<ArtifactEntry>, [usize; 4])>(1))?;
-            for _ in 0..5 {
+            for _ in 0..6 {
                 charge(operation.charge(owner.unit.len()))?;
                 charge(operation.charge(owner.module.len()))?;
             }
@@ -3921,31 +3925,34 @@ impl crate::declaration_context::RequestCompilerInputs {
                     .expect("inventory lock");
                 ResolvedCompilerRole::validate_original_pair(&state, row.interface().0, *carrier)?;
             }
-            owners.insert(owner.clone());
             projection.admit_role(owner.clone(), role.clone())?;
-            selected.insert(owner.clone(), row.clone());
+            reached.insert(owner, row);
         }
         // The exact row and acquired payload handles already own canonical/native
         // admission. Rebuilding their descriptors would repeat certificate
         // hashing and encoding without acquiring any additional authority.
+        let mut selected = SelectedCompilerRows::empty();
+        let mut owners = BTreeSet::new();
         let mut entries = BTreeMap::new();
-        for (owner, row) in &selected {
+        for (&owner, &row) in &reached {
             crate::host_work::checkpoint()?;
             // Canonical requirements remain obligations even when this owner's
             // selected Original has a different interface-use census.
             projection.validate_requirements(
                 row.bindings().map(|(_, entry)| entry.as_ref()),
-                |required| selected.get(required).map(|row| row.interface().1.as_ref()),
+                |required| reached.get(required).map(|row| row.interface().1.as_ref()),
             )?;
+            selected.insert_incoming(owner.clone(), row.clone());
+            owners.insert(owner.clone());
             entries.insert(
                 owner.clone(),
                 Arc::clone(&row.original().unwrap_or(row.interface()).1),
             );
         }
-        work.selected_rows = selected.len();
+        work.selected_rows = selected.rows.len();
         work.metadata_entries = entries.len();
         Ok(DemandCompilerProjection {
-            selected: SelectedCompilerRows::from_admitted(selected),
+            selected: Arc::new(selected),
             source_support: source,
             projection,
             metadata: CompilerArtifactMetadata {
@@ -4499,32 +4506,20 @@ impl CompilerSourceSupport {
             native_availability: BTreeSet::new(),
         };
         let mut namespace = BTreeMap::new();
-        let mut selected = imbl::OrdMap::new();
-        for (owner, role) in demand.projection().snapshot_roles() {
+        // The demand owner already checked these exact rows against this
+        // source and closed their canonical and Original requirements.
+        for (owner, row) in demand.selected.iter() {
             crate::host_work::checkpoint()?;
             crate::host_work::record_host_work(
                 crate::host_work::HostWorkCounter::DemandSemanticRoleVisit,
                 1,
             );
             charge(operation.charge(1))?;
-            let row = self
-                .selected
-                .get(owner)
-                .ok_or_else(|| failure("demanded semantic role lost its acquired bindings"))?;
-            if row.interface().0.artifact != role.interface()
-                || row.original().map(|(binding, _)| binding.artifact) != role.original()
-            {
-                return Err(failure(
-                    "demanded semantic role differs from its acquired bindings",
-                ));
+            // Projected fact keys and the changed-owner set detached at close.
+            charge(operation.reserve::<(ExactModuleIdentity, [usize; 4])>(2))?;
+            for _ in 0..2 {
+                charge(operation.charge(owner.unit.len().saturating_add(owner.module.len())))?;
             }
-            charge(
-                operation.reserve::<(ExactModuleIdentity, ResolvedCompilerRole, [usize; 4])>(1),
-            )?;
-            charge(operation.charge(owner.unit.len().saturating_add(owner.module.len())))?;
-            selected.insert(owner.clone(), row.clone());
-            charge(operation.reserve::<(ExactModuleIdentity, [usize; 4])>(1))?;
-            charge(operation.charge(owner.unit.len().saturating_add(owner.module.len())))?;
             keys.roles.insert(owner.clone());
             for (binding, _) in row.bindings() {
                 if namespace
@@ -4651,11 +4646,7 @@ impl CompilerSourceSupport {
             native_offer_facts: facts.offers.clone(),
             native_closures: self.native_closures.clone(),
             native_fact_owner: Some(facts),
-            // The home census belongs to the demanded rows, not to cold
-            // custody or units merely mentioned by another retained row.
-            selected: Arc::new(SelectedCompilerRows::from_admitted(
-                selected.into_iter().collect(),
-            )),
+            selected: Arc::clone(&demand.selected),
         };
         timing.finish(true);
         Ok(draft)
@@ -8696,22 +8687,34 @@ mod tests {
                 "Seed",
                 &["Required"],
             ));
-            let required = Arc::new(crate::artifact_inventory::tests::entry(
+            let interface = |unit: &str, module: &str, requirements| {
+                Arc::new(ArtifactEntry::canonical(
+                    crate::certified_products::fixture_module_interface(
+                        [2; 32],
+                        unit,
+                        module,
+                        requirements,
+                    ),
+                ))
+            };
+            let leaf = interface("leaf_unit", "Leaf", BTreeMap::new());
+            let required = interface(
+                "unit",
                 "Required",
-                &["Leaf"],
-            ));
-            let leaf = Arc::new(crate::artifact_inventory::tests::entry("Leaf", &[]));
+                BTreeMap::from([(
+                    ("leaf_unit".into(), "Leaf".into()),
+                    leaf.descriptor.interface_sha256,
+                )]),
+            );
             let expected = [&seed, &required, &leaf]
                 .into_iter()
                 .map(|entry| (entry.descriptor.owner.clone(), Arc::clone(entry)))
                 .collect::<BTreeMap<_, _>>();
             let mut entries = expected.values().cloned().collect::<Vec<_>>();
-            entries.extend((0..unrelated).map(|index| {
-                Arc::new(crate::artifact_inventory::tests::entry(
-                    &format!("Unused{index}"),
-                    &[],
-                ))
-            }));
+            entries.extend(
+                (0..unrelated)
+                    .map(|index| interface(&format!("unused_{index}"), "Unused", BTreeMap::new())),
+            );
             let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
             let view = inventory
                 .admit_shared(&inventory.empty_view(), entries)
@@ -8727,6 +8730,7 @@ mod tests {
                 .inputs()
                 .clone();
             let support = inputs.shared_compiler_source_support();
+            assert_eq!(support.selected.home_units.len(), unrelated + 2);
             let roots = BTreeSet::from([seed.descriptor.owner.clone()]);
             let retained = Arc::clone(&inputs.metadata().retained);
             let operation =
@@ -8738,6 +8742,16 @@ mod tests {
                 .unwrap();
             let work = type_query_work::take();
             let after = inventory.metrics();
+            assert_eq!(
+                demanded
+                    .selected
+                    .home_units
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(["unit", "leaf_unit"]),
+            );
+            assert_eq!(&demanded.selected.changed_owners, demanded.owners());
             assert_eq!(
                 demanded.metadata().entries,
                 expected
