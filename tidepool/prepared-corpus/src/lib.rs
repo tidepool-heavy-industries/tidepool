@@ -1026,34 +1026,37 @@ mod tests {
 
     fn constructor_table() -> DataConTable {
         let mut table = DataConTable::new();
-        for (id, name, arity) in [
-            (1, "[]", 0),
-            (2, ":", 2),
-            (3, "Nothing", 0),
-            (4, "Just", 1),
-            (5, "Left", 1),
-            (6, "Right", 1),
-            (7, "(,)", 2),
-            (8, "True", 0),
-            (9, "False", 0),
-            (10, "C#", 1),
+        for (id, family, name, tag, arity) in [
+            (1, "List", "[]", 1, 0),
+            (2, "List", ":", 2, 2),
+            (3, "Maybe", "Nothing", 1, 0),
+            (4, "Maybe", "Just", 2, 1),
+            (5, "Either", "Left", 1, 1),
+            (6, "Either", "Right", 2, 1),
+            (7, "(,)", "(,)", 1, 2),
+            (8, "Bool", "True", 2, 0),
+            (9, "Bool", "False", 1, 0),
+            (10, "Char", "C#", 1, 1),
         ] {
             table
                 .insert_checked(DataCon {
-                    identity: tidepool_repr::execution_schema::SymbolIdentity {
-                        unit: "fixture".into(),
-                        module: "Fixture".into(),
-                        namespace: "constructor".into(),
-                        occurrence: name.to_owned(),
-                        record_parent: None,
-                    },
+                    identity: tidepool_repr::execution_schema::testing::metadata_identity(
+                        tidepool_repr::execution_schema::SymbolIdentity {
+                            unit: "fixture".into(),
+                            module: "Fixture".into(),
+                            namespace: "constructor".into(),
+                            occurrence: name.to_owned(),
+                            record_parent: None,
+                        },
+                        family,
+                    ),
                     id: DataConId(id),
                     name: name.into(),
-                    tag: 1,
+                    tag,
                     rep_arity: arity,
                     field_bangs: vec![SrcBang::NoSrcBang; arity as usize],
                     qualified_name: None,
-                    type_name: name.into(),
+                    type_name: family.into(),
                 })
                 .expect("valid fixture metadata");
         }
