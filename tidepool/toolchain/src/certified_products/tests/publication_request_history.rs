@@ -435,7 +435,7 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
                     } else {
                         CompilerInputRole::InterfaceOnly { interface: canonical.descriptor.id }
                     };
-                    selection.admit_current(product.owner(), origin,
+                    selection.admit_fixture_product(&product, origin,
                         product.module_interface(), &operation).unwrap();
                     selection.bind_produced_originals(
                         &IssuedGroupCandidates::bind(Arc::from([]), std::slice::from_ref(&product)).unwrap(),
@@ -1136,8 +1136,8 @@ fn issue_branch_product(
     let (product, _) =
         original_fixture_with_receipts(producer, draft, receipts, &HomeSourceMetadata::default());
     selection
-        .admit_current(
-            product.owner(),
+        .admit_fixture_product(
+            &product,
             ProductOrigin::Fresh,
             product.module_interface(),
             &operation,

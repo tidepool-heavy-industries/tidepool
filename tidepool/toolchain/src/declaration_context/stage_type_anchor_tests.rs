@@ -236,184 +236,190 @@ pub(super) fn assert_actual_borrowed_type_admission(
     );
 }
 
-/// The named repeated-source fixture chooses an actually available prior group.
-/// These positive execution checks do not impose native demand on Source metadata.
-/// Raw observation mutations below do not create a new certificate or choice.
-pub(super) fn assert_actual_available_prior_source_inputs(
-    continuation: &WorldProgramContinuation,
-    inputs: &DemandedWorldCompilerInputs,
-    selection: &crate::certified_products::CertifiedSourceSelection,
-    observed: &[crate::certified_products::ReceiptImportOwner],
-) {
-    use crate::certified_products::{
-        CertificationError, CertifiedSourceSelection, ReceiptImportOwner,
-    };
+impl WorldProgramSegment {
+    /// Check the real completed prefix without granting demand to metadata.
+    pub(crate) fn assert_actual_available_prior_source_inputs(&self) {
+        let inputs = &self.inputs;
+        let selection = self.originals.source_selection();
+        let continuation = &self.continuation;
+        let observed = self
+            .originals
+            .receipt()
+            .modules
+            .iter()
+            .flat_map(|module| module.groups.iter())
+            .flat_map(|group| &group.globals)
+            .map(|global| &global.owner);
+        use crate::certified_products::{
+            CertificationError, CertifiedSourceSelection, ReceiptImportOwner,
+        };
 
-    let mut exercised = 0;
-    for reference in observed {
-        let ReceiptImportOwner::Source {
-            unit,
-            module,
-            original_ordinal,
-            ..
-        } = reference
-        else {
-            unreachable!("only actual unversioned Source observations are borrowed");
-        };
-        let owner = identity(unit, module);
-        let Some(program) = inputs.program_support.as_ref() else {
-            break;
-        };
-        let Some(receipt) = program
-            .imports
-            .get(&owner)
-            .and_then(|row| row.physical_product.as_ref())
-        else {
-            continue;
-        };
-        let compiler_entry = program
-            .compiler_support
-            .implementation_entry(&owner)
-            .expect("actual produced Source has its held compiler entry");
-        let expected_entry = receipt
-            .row()
-            .target_original(receipt.row().original_owner())
-            .expect("actual produced Source retains its physical Original");
-        let ArtifactPayload::Original(product) = &expected_entry.payload else {
-            panic!("actual produced Source has its Original payload");
-        };
-        let key = crate::artifact_inventory::NativeGroupKey {
-            artifact: expected_entry.descriptor.id,
-            original_ordinal: *original_ordinal,
-        };
-        let expected = receipt.groups(key).collect::<BTreeSet<_>>();
-        if expected.is_empty() {
-            continue;
-        }
-        let source = selection
-            .target_source_entry(reference)
-            .expect("actual prior unversioned Source resolves after physical issuance");
-        let entry = source.entry();
-        let ordinal = source.ordinal();
-        assert_eq!(ordinal, *original_ordinal);
-        assert_eq!(entry.descriptor.id, expected_entry.descriptor.id);
-        let crate::certified_products::TargetSourceOrigin::PriorProgram(prior) = source.origin()
-        else {
-            panic!("actual prior Source retains produced provenance")
-        };
-        assert_eq!(prior.groups().collect::<BTreeSet<_>>(), expected);
-        if matches!(compiler_entry.payload, ArtifactPayload::Canonical(_)) {
-            assert!(
-                !selection.permits_native_group(key.artifact, product.owner(), ordinal),
-                "a canonical compiler role does not gain native permission from prior membership"
-            );
-        } else {
+        let mut exercised = 0;
+        for reference in observed {
+            let ReceiptImportOwner::Source {
+                unit,
+                module,
+                module_version: None,
+                original_ordinal,
+                binder,
+            } = reference
+            else {
+                continue;
+            };
+            let owner = identity(unit, module);
+            let Some(receipt) = inputs
+                .prior_native_products
+                .select(
+                    PriorNativeProductReference::Source {
+                        unit,
+                        module,
+                        version: None,
+                        ordinal: *original_ordinal,
+                        binder,
+                    },
+                    inputs.initial.operation(),
+                )
+                .unwrap()
+            else {
+                continue;
+            };
+            let expected_entry = receipt
+                .row()
+                .target_original(receipt.row().original_owner())
+                .expect("actual produced Source retains its physical Original");
+            let ArtifactPayload::Original(product) = &expected_entry.payload else {
+                panic!("actual produced Source has its Original payload");
+            };
+            let key = crate::artifact_inventory::NativeGroupKey {
+                artifact: expected_entry.descriptor.id,
+                original_ordinal: *original_ordinal,
+            };
+            let expected = receipt.groups(key).collect::<BTreeSet<_>>();
+            if expected.is_empty() {
+                continue;
+            }
+            let source = selection
+                .target_source_entry(reference)
+                .expect("actual prior unversioned Source resolves after physical issuance");
+            let entry = source.entry();
+            let ordinal = source.ordinal();
+            assert_eq!(ordinal, *original_ordinal);
+            assert_eq!(entry.descriptor.id, expected_entry.descriptor.id);
+            let crate::certified_products::TargetSourceOrigin::PriorProgram(prior) =
+                source.origin()
+            else {
+                panic!("actual prior Source retains produced provenance")
+            };
+            assert_eq!(prior.groups().collect::<BTreeSet<_>>(), expected);
+            // The driver consumes the prior group as a dependency. Its exact
+            // grant cannot promote this module into a direct compiler role.
+            assert!(inputs.support.compiler_roles().original_acquisition(&owner).is_none());
             assert!(selection.permits_native_group(key.artifact, product.owner(), ordinal));
-        }
-        for binding in expected {
-            assert!(std::ptr::eq(
-                prior
-                    .support(binding)
-                    .expect("prior Source carries exact support"),
-                receipt
-                    .support(key, binding)
-                    .expect("physical receipt owns exact support"),
+            for binding in expected {
+                assert!(std::ptr::eq(
+                    prior
+                        .support(binding)
+                        .expect("prior Source carries exact support"),
+                    receipt
+                        .support(key, binding)
+                        .expect("physical receipt owns exact support"),
+                ));
+            }
+
+            let mut wrong_version = reference.clone();
+            let mut version = product.owner().module_version.clone();
+            version.0[0] ^= 1;
+            if let ReceiptImportOwner::Source { module_version, .. } = &mut wrong_version {
+                *module_version = Some(version);
+            }
+            assert!(matches!(
+                selection.target_source_entry(&wrong_version),
+                Err(CertificationError::SourceOutsideCompilerSelection { .. })
             ));
-        }
+            let mut wrong_binder = reference.clone();
+            if let ReceiptImportOwner::Source { binder, .. } = &mut wrong_binder {
+                binder.occurrence.push_str("_unissued_binder");
+            }
+            assert!(matches!(
+                selection.target_source_entry(&wrong_binder),
+                Err(CertificationError::Mismatch(
+                    "target Source exact native membership"
+                        | "unversioned source lacks compiler selection"
+                ))
+            ));
 
-        let mut wrong_version = reference.clone();
-        let mut version = product.owner().module_version.clone();
-        version.0[0] ^= 1;
-        if let ReceiptImportOwner::Source { module_version, .. } = &mut wrong_version {
-            *module_version = Some(version);
+            // This is an absent-body ordinal control, not a Partial-offer oracle.
+            let absent = crate::artifact_inventory::NativeGroupKey {
+                original_ordinal: u32::MAX,
+                ..key
+            };
+            assert!(!entry
+                .native_group_ordinals
+                .contains(&absent.original_ordinal));
+            let mut wrong_ordinal = reference.clone();
+            if let ReceiptImportOwner::Source {
+                original_ordinal, ..
+            } = &mut wrong_ordinal
+            {
+                *original_ordinal = absent.original_ordinal;
+            }
+            assert!(matches!(
+                selection.target_source_entry(&wrong_ordinal),
+                Err(CertificationError::Mismatch(
+                    "target Source exact native membership"
+                        | "unversioned source lacks compiler selection"
+                ))
+            ));
+            assert!(!selection.permits_native_group(
+                absent.artifact,
+                product.owner(),
+                absent.original_ordinal
+            ));
+            // The same carried compiler support and availability, without the
+            // actual program-source row, cannot manufacture prior-stage origin.
+            let carried = CertifiedSourceSelection::from_compiler_inputs(
+                continuation.primary.inputs(),
+                inputs.initial.operation(),
+            )
+            .expect("ordinary carried selection remains valid");
+            assert!(matches!(
+                carried.target_source_entry(reference),
+                Err(CertificationError::Mismatch(
+                    "missing cached source version" | "unversioned source lacks compiler selection"
+                ))
+            ));
+            let initial = CertifiedSourceSelection::from_compiler_inputs(
+                inputs.initial.initial_inputs(),
+                inputs.initial.operation(),
+            )
+            .expect("actual initial request selection remains valid");
+            assert!(matches!(
+                initial.target_source_entry(reference),
+                Err(CertificationError::Mismatch(
+                    "missing cached source version" | "unversioned source lacks compiler selection"
+                ))
+            ));
+            assert_eq!(
+                prior.groups().collect::<BTreeSet<_>>(),
+                receipt.groups(key).collect::<BTreeSet<_>>()
+            );
+            exercised += 1;
+            break;
         }
-        assert!(matches!(
-            selection.target_source_entry(&wrong_version),
-            Err(CertificationError::SourceOutsideCompilerSelection { .. })
-        ));
-        let mut wrong_binder = reference.clone();
-        if let ReceiptImportOwner::Source { binder, .. } = &mut wrong_binder {
-            binder.occurrence.push_str("_unissued_binder");
-        }
-        assert!(matches!(
-            selection.target_source_entry(&wrong_binder),
-            Err(CertificationError::Mismatch(
-                "target Source exact native membership"
-                    | "unversioned source lacks compiler selection"
-            ))
-        ));
-
-        // This is an absent-body ordinal control, not a Partial-offer oracle.
-        let absent = crate::artifact_inventory::NativeGroupKey {
-            original_ordinal: u32::MAX,
-            ..key
-        };
-        assert!(!entry
-            .native_group_ordinals
-            .contains(&absent.original_ordinal));
-        let mut wrong_ordinal = reference.clone();
-        if let ReceiptImportOwner::Source {
-            original_ordinal, ..
-        } = &mut wrong_ordinal
-        {
-            *original_ordinal = absent.original_ordinal;
-        }
-        assert!(matches!(
-            selection.target_source_entry(&wrong_ordinal),
-            Err(CertificationError::Mismatch(
-                "target Source exact native membership"
-                    | "unversioned source lacks compiler selection"
-            ))
-        ));
-        assert!(!selection.permits_native_group(
-            absent.artifact,
-            product.owner(),
-            absent.original_ordinal
-        ));
-        // The same carried compiler support and availability, without the
-        // actual program-source row, cannot manufacture prior-stage origin.
-        let carried = CertifiedSourceSelection::from_compiler_inputs(
-            continuation.primary.inputs(),
-            inputs.initial.operation(),
-        )
-        .expect("ordinary carried selection remains valid");
-        assert!(matches!(
-            carried.target_source_entry(reference),
-            Err(CertificationError::Mismatch(
-                "missing cached source version" | "unversioned source lacks compiler selection"
-            ))
-        ));
-        let initial = CertifiedSourceSelection::from_compiler_inputs(
-            inputs.initial.initial_inputs(),
-            inputs.initial.operation(),
-        )
-        .expect("actual initial request selection remains valid");
-        assert!(matches!(
-            initial.target_source_entry(reference),
-            Err(CertificationError::Mismatch(
-                "missing cached source version" | "unversioned source lacks compiler selection"
-            ))
-        ));
-        assert_eq!(
-            prior.groups().collect::<BTreeSet<_>>(),
-            receipt.groups(key).collect::<BTreeSet<_>>()
+        assert!(
+            exercised > 0,
+            "named prior Source fixture owns an actually available group"
         );
-        exercised += 1;
-        break;
+        tracing::info!(
+            stage = inputs.initial.stage().index(),
+            prior = exercised,
+            wrong_version = exercised,
+            wrong_binder = exercised,
+            absent_ordinal = exercised,
+            carried_provenance = exercised,
+            "actual World prior Source controls"
+        );
     }
-    assert!(
-        exercised > 0,
-        "named prior Source fixture owns an actually available group"
-    );
-    tracing::info!(
-        stage = inputs.initial.stage().index(),
-        prior = exercised,
-        wrong_version = exercised,
-        wrong_binder = exercised,
-        absent_ordinal = exercised,
-        carried_provenance = exercised,
-        "actual World prior Source controls"
-    );
 }
 
 /// A completed dormant body can publish future permission while its current

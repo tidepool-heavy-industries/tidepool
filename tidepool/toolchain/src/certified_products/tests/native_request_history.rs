@@ -1149,8 +1149,8 @@ fn replay_native_transport_history(
     )
     .unwrap();
     output_selection
-        .admit_current(
-            dependent.owner(),
+        .admit_fixture_product(
+            &dependent,
             ProductOrigin::RetainedCore,
             dependent.module_interface(),
             &operation,

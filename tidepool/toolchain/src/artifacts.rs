@@ -919,7 +919,11 @@ pub(crate) fn prepare_world_cell_program_observing_home_contracts(
     program: Arc<crate::compiler_world::CheckedWorldCellProgram>,
     observe: &mut dyn FnMut(usize, &certified_products::CertifiedSegmentOriginals),
 ) -> Result<PreparedCellProgram, CompileError> {
-    prepare_world_cell_program_inner(program, observe, &mut |_| {})
+    prepare_world_cell_program_inner(
+        program,
+        &mut |index, stage| observe(index, &stage.originals),
+        &mut |_| {},
+    )
 }
 
 #[cfg(test)]
@@ -932,7 +936,7 @@ pub(crate) fn prepare_world_cell_program_observing_source_receipts(
 
 fn prepare_world_cell_program_inner(
     program: Arc<crate::compiler_world::CheckedWorldCellProgram>,
-    #[cfg(test)] observe: &mut dyn FnMut(usize, &certified_products::CertifiedSegmentOriginals),
+    #[cfg(test)] observe: &mut dyn FnMut(usize, &crate::declaration_context::WorldProgramSegment),
     #[cfg(test)] observe_source: &mut dyn FnMut(
         &mut crate::declaration_context::DecodedWorldSourceReceipt<'_>,
     ),
@@ -975,7 +979,7 @@ fn prepare_world_cell_program_inner(
         final_packages = Arc::clone(pending.segment().package_products());
         // The observer sees an actual issued owner; it cannot issue or replace it.
         #[cfg(test)]
-        observe(stage.index(), &pending.segment().originals);
+        observe(stage.index(), pending.segment());
         stage_timing.advance("admit");
         let (next, sealed) = match pending {
             crate::declaration_context::PendingWorldStage::Original(pending) => {

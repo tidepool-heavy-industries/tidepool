@@ -10122,58 +10122,36 @@ struct ProgramSourceSupport {
     imports: Arc<imbl::OrdMap<ExactModuleIdentity, ProgramSourceSupportRow>>,
 }
 
-/// Live same-program provenance; recovery constructs new support through its
-/// owning issuer and never reconstructs this continuation row.
+/// The namespace carries imports and their source admission. Physical output
+/// belongs to the completed stages and can span many slices of this module.
 #[derive(Clone, Debug)]
 struct ProgramSourceSupportRow {
     imports: Vec<ExactModuleIdentity>,
-    physical_product: Option<Arc<CompletedNativeProductAvailability>>,
-    admission: Option<Arc<SourceAdmissionBundle>>,
+    admission: Arc<SourceAdmissionBundle>,
 }
 
-// The completed Arc identifies this live physical issuance, including its exact
-// dependency graph. Equal import lists do not replace that issuing owner.
-impl PartialEq for ProgramSourceSupportRow {
-    fn eq(&self, other: &Self) -> bool {
-        self.imports == other.imports
-            && match (&self.physical_product, &other.physical_product) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
-    }
-}
-
-impl Eq for ProgramSourceSupportRow {}
-
-impl ProgramSourceSupportRow {
+impl CompletedNativeProductAvailability {
     fn matches_original_entry(&self, entry: &Arc<ArtifactEntry>) -> bool {
-        let Some(receipt) = &self.physical_product else {
-            return false;
-        };
         let ArtifactPayload::Original(product) = &entry.payload else {
             return false;
         };
-        receipt.row().original_artifact_id() == entry.descriptor.id
-            && receipt.row().original_owner() == product.owner()
+        self.row().original_artifact_id() == entry.descriptor.id
+            && self.row().original_owner() == product.owner()
             && ArtifactEntry::canonical_artifact_id(product.module_interface())
-                == receipt.row().canonical
-            && receipt
+                == self.row().canonical
+            && self
                 .row()
                 .target_original(product.owner())
                 .is_some_and(|actual| actual.as_ref() == entry.as_ref())
     }
 
     fn matches_domain_entry(&self, entry: &Arc<ArtifactEntry>) -> bool {
-        let Some(receipt) = &self.physical_product else {
-            return false;
-        };
         match &entry.payload {
             ArtifactPayload::Canonical(interface) => {
                 interface.source_imports().is_some()
-                    && entry.descriptor.id == receipt.row().canonical
-                    && entry.descriptor.owner.unit == receipt.row().original_owner().unit
-                    && entry.descriptor.owner.module == receipt.row().original_owner().module
+                    && entry.descriptor.id == self.row().canonical
+                    && entry.descriptor.owner.unit == self.row().original_owner().unit
+                    && entry.descriptor.owner.module == self.row().original_owner().module
             }
             ArtifactPayload::Original(_) => self.matches_original_entry(entry),
             _ => false,
@@ -10186,7 +10164,6 @@ impl ProgramSourceSupport {
         retained: &mut imbl::OrdMap<ExactModuleIdentity, ProgramSourceSupportRow>,
         owner: ExactModuleIdentity,
         mut imports: Vec<ExactModuleIdentity>,
-        physical_product: Option<Arc<CompletedNativeProductAvailability>>,
         admission: Arc<SourceAdmissionBundle>,
     ) -> Result<(), CompileError> {
         imports.sort();
@@ -10195,66 +10172,15 @@ impl ProgramSourceSupport {
             if previous.imports != imports {
                 return Err(failure("program support changed its original import graph"));
             }
-            if let (Some(previous), Some(incoming)) =
-                (&previous.physical_product, &physical_product)
-            {
-                if !Arc::ptr_eq(previous, incoming) {
-                    return Err(failure(
-                        "program support changed its completed source issuer",
-                    ));
-                }
-            }
         }
-        let physical_product = retained
-            .get(&owner)
-            .and_then(|row| row.physical_product.clone())
-            .or(physical_product);
         let admission = retained
             .get(&owner)
-            .and_then(|row| row.admission.as_ref())
+            .map(|row| &row.admission)
             .filter(|previous| previous.admits_lexical(&owner))
             .cloned()
             .unwrap_or(admission);
-        retained.insert(
-            owner,
-            ProgramSourceSupportRow {
-                imports,
-                physical_product,
-                admission: Some(admission),
-            },
-        );
+        retained.insert(owner, ProgramSourceSupportRow { imports, admission });
         Ok(())
-    }
-
-    fn physical_product(
-        &self,
-        owner: &ExactModuleIdentity,
-    ) -> Result<
-        Option<&Arc<CompletedNativeProductAvailability>>,
-        crate::certified_products::CertificationError,
-    > {
-        let Some(row) = self.imports.get(owner) else {
-            return Ok(None);
-        };
-        let Some(product) = &row.physical_product else {
-            return Ok(None);
-        };
-        let actual = self.compiler_support.implementation_entry(owner);
-        if actual.is_none_or(|entry| !row.matches_domain_entry(entry)) {
-            tracing::warn!(
-                issuer_check = "predecessor_home_membership",
-                ?owner,
-                expected_original = ?product.row().original_artifact_id(),
-                expected_canonical = ?product.row().canonical,
-                actual_artifact = ?actual.map(|entry| entry.descriptor.id),
-                actual_kind = ?actual.map(|entry| entry.descriptor.kind),
-                "prior program physical issuer mismatch"
-            );
-            return Err(crate::certified_products::CertificationError::Mismatch(
-                "prior program Source has another physical issuer",
-            ));
-        }
-        Ok(Some(product))
     }
 
     fn source_original(
@@ -10287,16 +10213,11 @@ impl ProgramSourceSupport {
         let mut retained =
             previous.map_or_else(imbl::OrdMap::new, |value| value.imports.as_ref().clone());
         for (owner, requirements) in imports {
-            let row = ProgramSourceSupportRow {
-                imports: requirements,
-                physical_product: physical.produced_source(&owner)?,
-                admission: Some(Arc::clone(&admission)),
-            };
-            if let Some(produced) = &row.physical_product {
+            if let Some(produced) = physical.produced_source(&owner)? {
                 let entry = incoming.implementation_entry(&owner).ok_or_else(|| {
                     failure("produced program source lacks its compiler support entry")
                 })?;
-                if !row.matches_domain_entry(entry) {
+                if !produced.matches_domain_entry(entry) {
                     return Err(failure(&format!(
                         "produced program source changed its physical entry; owner={owner:?}; incoming={:?}; incoming_kind={:?}; physical={:?}; physical_canonical={:?}",
                         entry.descriptor.id,
@@ -10306,13 +10227,7 @@ impl ProgramSourceSupport {
                     )));
                 }
             }
-            Self::retain_imports(
-                &mut retained,
-                owner,
-                row.imports,
-                row.physical_product,
-                Arc::clone(&admission),
-            )?;
+            Self::retain_imports(&mut retained, owner, requirements, Arc::clone(&admission))?;
         }
         Ok(Self {
             compiler_support,
@@ -10333,13 +10248,7 @@ impl ProgramSourceSupport {
         let mut retained =
             previous.map_or_else(imbl::OrdMap::new, |value| value.imports.as_ref().clone());
         for (owner, requirements) in imports {
-            Self::retain_imports(
-                &mut retained,
-                owner,
-                requirements,
-                None,
-                Arc::clone(&admission),
-            )?;
+            Self::retain_imports(&mut retained, owner, requirements, Arc::clone(&admission))?;
         }
         Ok(Self {
             compiler_support,
@@ -11067,10 +10976,14 @@ impl CompilerArtifactMetadata {
     }
 }
 
-/// A nominal receipt coordinate. HOME annotations carry a physical ordinal;
-/// Source references additionally carry the actual binder and optional version.
+/// Coordinates checked against the completed stages of this program. An explicit
+/// compiler role identifies its artifact. HOME and Source edges name groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PriorNativeProductReference<'a> {
+    Original {
+        owner: &'a ExactModuleIdentity,
+        artifact: crate::artifact_inventory::ArtifactId,
+    },
     Source {
         unit: &'a str,
         module: &'a str,
@@ -11095,6 +11008,7 @@ impl<'a> PriorNativeProductReference<'a> {
         Option<&'a tidepool_repr::execution_schema::ModuleVersion>,
     ) {
         match self {
+            Self::Original { owner, .. } => (&owner.unit, &owner.module, None),
             Self::Source {
                 unit,
                 module,
@@ -11112,6 +11026,7 @@ impl<'a> PriorNativeProductReference<'a> {
     fn matches(self, receipt: &CompletedNativeProductAvailability) -> bool {
         let owner = receipt.row().original_owner();
         match self {
+            Self::Original { artifact, .. } => receipt.row().original_artifact_id() == artifact,
             Self::Source {
                 ordinal, binder, ..
             } => crate::certified_products::source_entry_contains(
@@ -11132,6 +11047,61 @@ impl<'a> PriorNativeProductReference<'a> {
     }
 }
 
+/// The sole index of physical issuances available to a later stage. A name
+/// narrows the search, then the requested artifact or group identifies its
+/// issuer. Repeated use cannot turn two partial deliveries into Full.
+#[derive(Clone, Default)]
+struct PriorNativeProducts {
+    by_module:
+        imbl::OrdMap<ExactModuleIdentity, imbl::Vector<Arc<CompletedNativeProductAvailability>>>,
+}
+
+impl PriorNativeProducts {
+    fn append(
+        &mut self,
+        products: &[Arc<CompletedNativeProductAvailability>],
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<(), crate::certified_products::CertificationError> {
+        operation.reserve::<(ExactModuleIdentity, Arc<CompletedNativeProductAvailability>)>(
+            products.len(),
+        )?;
+        for product in products {
+            let owner = &product.own_offer().original_acquisition().descriptor.owner;
+            operation.charge(owner.unit.len() + owner.module.len())?;
+            self.by_module
+                .entry(owner.clone())
+                .or_default()
+                .push_back(Arc::clone(product));
+        }
+        Ok(())
+    }
+
+    fn select(
+        &self,
+        reference: PriorNativeProductReference<'_>,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<
+        Option<&Arc<CompletedNativeProductAvailability>>,
+        crate::certified_products::CertificationError,
+    > {
+        let (unit, module, _) = reference.module();
+        operation.charge(unit.len() + module.len())?;
+        let owner = ExactModuleIdentity {
+            unit: unit.to_owned(),
+            module: module.to_owned(),
+        };
+        let Some(products) = self.by_module.get(&owner) else {
+            return Ok(None);
+        };
+        CompletedNativeProductAvailability::select_prior(
+            products.iter().enumerate(),
+            reference,
+            Some(operation),
+        )
+        .map(|selected| selected.map(|selected| selected.product()))
+    }
+}
+
 /// Borrowed issued facts needed by output certification. Finite inputs require
 /// unambiguous native selection when consumed; demanded inputs retain their
 /// already selected map. The owned source support lets a demanded World carry
@@ -11143,8 +11113,7 @@ pub(crate) struct ProductCompilerInputs<'a> {
     native_selection: ProductNativeInputs<'a>,
     original_sources: &'a crate::certified_products::RetainedOriginalSources,
     original_bindings: Option<crate::certified_products::OriginalBindingSelection>,
-    program_support: Option<&'a ProgramSourceSupport>,
-    prior_native_products: Option<&'a imbl::Vector<WorldStageNativeProducts>>,
+    prior_native_products: Option<&'a PriorNativeProducts>,
 }
 
 #[derive(Clone, Copy)]
@@ -11219,20 +11188,11 @@ impl<'a> ProductCompilerInputs<'a> {
             native_selection: ProductNativeInputs::Candidates(&inputs.native_selection),
             original_sources: &inputs.original_sources,
             original_bindings: None,
-            program_support: None,
             prior_native_products: None,
         }
     }
 
-    fn with_program_support(mut self, support: Option<&'a ProgramSourceSupport>) -> Self {
-        self.program_support = support;
-        self
-    }
-
-    fn with_prior_native_products(
-        mut self,
-        products: &'a imbl::Vector<WorldStageNativeProducts>,
-    ) -> Self {
+    fn with_prior_native_products(mut self, products: &'a PriorNativeProducts) -> Self {
         self.prior_native_products = Some(products);
         self
     }
@@ -11248,67 +11208,35 @@ impl<'a> ProductCompilerInputs<'a> {
         Option<&Arc<CompletedNativeProductAvailability>>,
         crate::certified_products::CertificationError,
     > {
-        let (unit, module, _) = reference.module();
-        let owner = ExactModuleIdentity {
-            unit: unit.to_owned(),
-            module: module.to_owned(),
-        };
-        let source = self
-            .program_support
-            .map(|support| support.physical_product(&owner))
-            .transpose()?
-            .flatten();
-        WorldStageNativeProducts::prior_product(
-            self.prior_native_products,
-            reference,
-            source,
-            operation,
-        )
+        match self.prior_native_products {
+            Some(products) => products.select(reference, operation),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn produced_source(
         &self,
         entry: &Arc<ArtifactEntry>,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<
         Option<&Arc<CompletedNativeProductAvailability>>,
         crate::certified_products::CertificationError,
     > {
-        let Some(support) = self.program_support else {
+        let reference = PriorNativeProductReference::Original {
+            owner: &entry.descriptor.owner,
+            artifact: entry.descriptor.id,
+        };
+        let Some(receipt) = self.prior_nominal_source_product(reference, operation)? else {
             return Ok(None);
         };
-        let Some(row) = support.imports.get(&entry.descriptor.owner) else {
-            return Ok(None);
-        };
-        let Some(receipt) = &row.physical_product else {
-            return Ok(None);
-        };
-        let actual = support
-            .compiler_support
-            .implementation_entry(&entry.descriptor.owner);
-        let actual_matches = actual.is_some_and(|actual| actual.as_ref() == entry.as_ref());
-        let original_matches = row.matches_original_entry(entry);
-        let direct_canonical_matches =
-            receipt.matches_direct_canonical_binding(self.source_support.artifacts());
-        if !direct_canonical_matches || !actual_matches || !original_matches {
-            tracing::warn!(
-                issuer_check = "explicit_original_role",
-                owner = ?entry.descriptor.owner,
-                expected_original = ?receipt.row().original_artifact_id(),
-                expected_canonical = ?receipt.row().canonical,
-                claimed_artifact = ?entry.descriptor.id,
-                claimed_kind = ?entry.descriptor.kind,
-                actual_artifact = ?actual.map(|entry| entry.descriptor.id),
-                actual_kind = ?actual.map(|entry| entry.descriptor.kind),
-                actual_matches,
-                original_matches,
-                direct_canonical_matches,
-                "prior program physical issuer mismatch"
-            );
+        if !receipt.matches_original_entry(entry)
+            || !receipt.matches_direct_canonical_binding(self.source_support.artifacts())
+        {
             return Err(crate::certified_products::CertificationError::Mismatch(
                 "prior program Source has another physical issuer",
             ));
         }
-        Ok(row.physical_product.as_ref())
+        Ok(Some(receipt))
     }
 
     /// Carry the semantic support a demanded owner projected from its own
@@ -11327,7 +11255,6 @@ impl<'a> ProductCompilerInputs<'a> {
             native_selection: ProductNativeInputs::Selected(&inputs.native_selection),
             original_sources,
             original_bindings: Some(original_bindings),
-            program_support: None,
             prior_native_products: None,
         }
     }
@@ -11486,8 +11413,7 @@ impl<'a> ProductInputFacts<'a> {
         program: &'a ProgramSourceSupportState,
         groups: &'a CertifiedArtifactGroupBindings,
     ) -> Self {
-        let mut compiler = ProductCompilerInputs::from_exact(inputs.compiler())
-            .with_program_support(program.program_support.as_ref());
+        let mut compiler = ProductCompilerInputs::from_exact(inputs.compiler());
         if std::ptr::eq(request.inputs.as_ref(), inputs) {
             compiler.native_selection = ProductNativeInputs::Selected(&request.selected_native);
         }
@@ -11511,8 +11437,8 @@ impl<'a> ProductInputFacts<'a> {
         compiler: ProductCompilerInputs<'a>,
         groups: &'a DemandCertifiedGroups,
         checked_values: &'a crate::checked_cell::CheckedValueImportAuthority,
+        program_support: Option<&'a ProgramSourceSupport>,
     ) -> Self {
-        let program_support = compiler.program_support;
         Self {
             context,
             compiler,
@@ -11541,7 +11467,7 @@ pub(crate) struct DemandedWorldCompilerInputs {
     stage_primary: WorldPrimaryInputs,
     checked_values: crate::checked_cell::CheckedValueImportAuthority,
     program_support: Option<ProgramSourceSupport>,
-    prior_native_products: imbl::Vector<WorldStageNativeProducts>,
+    prior_native_products: PriorNativeProducts,
 }
 
 impl DemandedWorldCompilerInputs {
@@ -11579,7 +11505,6 @@ impl DemandedWorldCompilerInputs {
             &self.demand.cold().original_sources,
             self.original_bindings.clone(),
         )
-        .with_program_support(self.program_support.as_ref())
         .with_prior_native_products(&self.prior_native_products)
     }
 
@@ -11589,6 +11514,7 @@ impl DemandedWorldCompilerInputs {
             self.compiler_inputs(),
             &self.groups,
             &self.checked_values,
+            self.program_support.as_ref(),
         )
     }
 
@@ -13375,7 +13301,7 @@ impl ProductInputFacts<'_> {
                     || self
                         .program_support
                         .and_then(|support| support.imports.get(owner))
-                        .and_then(|row| row.admission.as_ref())
+                        .map(|row| &row.admission)
                         .is_some_and(|admission| admission.admits_lexical(owner))
             },
             &validation.inventory,
@@ -13542,7 +13468,7 @@ impl ProductInputFacts<'_> {
             |owner| {
                 self.program_support
                     .and_then(|support| support.imports.get(owner))
-                    .and_then(|row| row.admission.as_ref())
+                    .map(|row| &row.admission)
                     .is_some_and(|admission| admission.admits_lexical(owner))
                     && match &compilation_binding {
                         SourceCompilationBinding::World(binding) => {
@@ -13656,7 +13582,7 @@ pub(crate) struct WorldProgramContinuation {
     program: ProgramSourceSupportState,
     private_input: Option<Arc<OriginalCompilerInputs>>,
     native_prefix: Option<Arc<crate::artifacts::SealedTurnProducts>>,
-    prior_native_products: imbl::Vector<WorldStageNativeProducts>,
+    prior_native_products: PriorNativeProducts,
     next_stage: usize,
 }
 
@@ -13665,7 +13591,7 @@ pub(crate) struct WorldProgramContinuation {
 /// already-issued products it used. It grants no compiler namespace role.
 pub(crate) struct PriorProgramSourceWitness<'a> {
     support: Option<&'a ProgramSourceSupport>,
-    native_products: &'a imbl::Vector<WorldStageNativeProducts>,
+    native_products: &'a PriorNativeProducts,
     operation: &'a tidepool_repr::execution_schema::InventoryOperation,
 }
 
@@ -13683,26 +13609,13 @@ impl PriorProgramSourceWitness<'_> {
         Option<&Arc<CompletedNativeProductAvailability>>,
         crate::certified_products::CertificationError,
     > {
-        self.operation
-            .charge(unit.len().saturating_add(module.len()))?;
-        let owner = ExactModuleIdentity {
-            unit: unit.to_owned(),
-            module: module.to_owned(),
-        };
-        let source = self
-            .support
-            .map(|support| support.physical_product(&owner))
-            .transpose()?
-            .flatten();
-        WorldStageNativeProducts::prior_product(
-            Some(self.native_products),
+        self.native_products.select(
             PriorNativeProductReference::Home {
                 unit,
                 module,
                 version: None,
                 ordinal,
             },
-            source,
             self.operation,
         )
     }
@@ -13724,7 +13637,7 @@ impl WorldProgramContinuation {
             program: ProgramSourceSupportState::default(),
             private_input: None,
             native_prefix: None,
-            prior_native_products: imbl::Vector::new(),
+            prior_native_products: PriorNativeProducts::default(),
             next_stage: 0,
         }
     }
@@ -14236,13 +14149,12 @@ impl WorldProgramSegment {
             self.originals.captured_stage(),
         )?;
         self.continuation
-            .request
-            .operation()
-            .reserve::<WorldStageNativeProducts>(1)
-            .map_err(|error| compiler_evidence_failure(error.into()))?;
-        self.continuation
             .prior_native_products
-            .push_back(native_products.clone());
+            .append(
+                &native_products.products,
+                self.continuation.request.operation(),
+            )
+            .map_err(compiler_evidence_failure)?;
         self.continuation.next_stage = self.stage.index() + 1;
         Ok((
             self.continuation,
@@ -14487,36 +14399,6 @@ impl WorldStageNativeProducts {
         })
     }
 
-    /// Only completed stages of this program lend nominal membership. This
-    /// does not consult general custody, issue SOURCE roles, or choose groups.
-    fn prior_product<'a>(
-        stages: Option<&'a imbl::Vector<Self>>,
-        reference: PriorNativeProductReference<'_>,
-        source: Option<&'a Arc<CompletedNativeProductAvailability>>,
-        operation: &tidepool_repr::execution_schema::InventoryOperation,
-    ) -> Result<
-        Option<&'a Arc<CompletedNativeProductAvailability>>,
-        crate::certified_products::CertificationError,
-    > {
-        if let Some(stages) = stages {
-            operation.charge(stages.len())?;
-        }
-        CompletedNativeProductAvailability::select_prior(
-            source
-                .into_iter()
-                .chain(
-                    stages
-                        .into_iter()
-                        .flatten()
-                        .flat_map(|stage| stage.products.iter()),
-                )
-                .enumerate(),
-            reference,
-            Some(operation),
-        )
-        .map(|selected| selected.map(|selected| selected.product()))
-    }
-
     pub(crate) fn stage(&self) -> &Arc<crate::compiler_world::CheckedWorldCellStage> {
         &self.stage
     }
@@ -14632,28 +14514,12 @@ pub(crate) fn assert_completed_nominal_program_support(
         .source_support
         .implementation_entry(owner)
         .is_none());
-    let fragment = crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
-        physical.compiler_inputs(),
-    )
-    .unwrap();
-    // This control borrows a completed physical row only. It intentionally
-    // issues no lexical source claim.
-    let support = ProgramSourceSupport {
-        compiler_support: fragment,
-        imports: Arc::new(
-            [(
-                owner.clone(),
-                ProgramSourceSupportRow {
-                    imports: Vec::new(),
-                    physical_product: Some(Arc::clone(&expected)),
-                    admission: None,
-                },
-            )]
-            .into_iter()
-            .collect(),
-        ),
-    };
-    let inputs = ProductCompilerInputs::from_exact(receiving).with_program_support(Some(&support));
+    // A completed physical row grants no lexical source claim.
+    let mut history = PriorNativeProducts::default();
+    history
+        .append(std::slice::from_ref(&expected), operation)
+        .unwrap();
+    let inputs = ProductCompilerInputs::from_exact(receiving).with_prior_native_products(&history);
     let carried = inputs
         .prior_nominal_source_product(
             PriorNativeProductReference::Home {
@@ -14782,11 +14648,14 @@ pub(crate) fn assert_world_repeated_source_refusals(
                 segment.originals.captured_stage(),
             )
             .unwrap();
-            let mut history = imbl::Vector::new();
-            history.push_back(captured.clone());
-            history.push_back(captured.clone());
-            let mut receiving = segment.inputs.compiler_inputs();
-            receiving.program_support = None;
+            let mut history = PriorNativeProducts::default();
+            history
+                .append(&captured.products, &validation.inventory)
+                .unwrap();
+            history
+                .append(&captured.products, &validation.inventory)
+                .unwrap();
+            let receiving = segment.inputs.compiler_inputs();
             let before = receiving
                 .source_support
                 .artifacts()

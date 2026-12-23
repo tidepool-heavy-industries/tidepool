@@ -1,6 +1,6 @@
 use super::*;
 use crate::cell_plan::WorldCellAdmissionSubject;
-use crate::checked_cell::{CheckedPlannedCellSlot, ProducedValueTypeInterfaces};
+use crate::checked_cell::ProducedValueTypeInterfaces;
 use crate::compiler_world::{
     CapturedCompilerSourceRoot, CapturedCompilerSources, CheckedWorldCellProgram, CompilerWorld,
     CompilerWorldCellOperand, CompilerWorldLexicalSurface, VisibleWorldBindings,
@@ -2200,7 +2200,7 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
             prepare_world_cell_program_observing_home_contracts(checked, &mut |index, originals| {
                 assert_eq!(index, 0);
                 let product = originals
-                    .recovery_products()
+                    .current_products()
                     .iter()
                     .find(|product| product.owner().module == "ZZZ")
                     .expect("new support issuance");
@@ -2263,14 +2263,14 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
     // One typed stage shares the two support groups. The first target has
     // no Text dependency and neither target needs the third export.
     let bindings = "let leftNumber = ZZZ.plainNumber 7\nlet rightNumber = ZZZ.textNumber \"two\"";
-    let check_support = |stage: &crate::compiler_world::CheckedWorldCellStage, coverage| {
+    let check_support = |stage: &crate::compiler_world::CheckedWorldCellStage| {
         let support = stage
             .module_products()
             .products()
             .iter()
             .find(|row| row.module == "ZZZ")
             .unwrap();
-        assert_eq!(support.coverage(), coverage);
+        assert_eq!(support.coverage(), ModuleProductCoverage::Selected);
         let exports = support
             .groups
             .iter()
@@ -2278,10 +2278,7 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
             .map(|binder| binder.occurrence.as_str())
             .collect::<BTreeSet<_>>();
         assert!(exports.contains("plainNumber") && exports.contains("textNumber"));
-        assert_eq!(
-            exports.contains("unusedNumber"),
-            coverage == ModuleProductCoverage::Complete
-        );
+        assert!(!exports.contains("unusedNumber"));
     };
     let (prepared, admission) = settle(|| {
         let checked = prepare_checked_with_template(
@@ -2297,7 +2294,7 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
             panic!("one executable stage for both bindings")
         };
         assert_eq!(stage.ordinals(), &[0, 1]);
-        check_support(stage, ModuleProductCoverage::Selected);
+        check_support(stage);
         prepare_world_cell_program(checked)
     });
     let paired = prepared
@@ -2351,21 +2348,18 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
     );
     assert_eq!(later.interface_bytes(), a.interface_bytes());
 
-    // A captured import can lend its canonical source for partial promotion.
-    // A declaration at the same ordinal must retain the whole owner.
+    // Both lexical prefixes lend their canonical source to the same executable stage.
     use crate::cell_plan::WorldCellReservationRequest as Request;
-    for (prefix, slot, template, coverage) in [
+    for (prefix, slot, template) in [
         (
             "import qualified ZZZ",
             Request::Prologue { declaration: 96 },
             include_str!("../../tests/fixtures/world-native/CellTemplate.hs").to_owned(),
-            ModuleProductCoverage::Selected,
         ),
         (
             "data Boundary = Boundary",
             Request::Declaration { declaration: 96 },
             template.clone(),
-            ModuleProductCoverage::Complete,
         ),
     ] {
         let (prepared, admission) = settle(|| {
@@ -2390,14 +2384,11 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
             };
             assert_eq!(prior.ordinals(), &[0]);
             assert_eq!(stage.ordinals(), &[1, 2]);
-            check_support(stage, coverage);
+            check_support(stage);
             let receiver = certified_products::FinalizationSource::world(&checked, stage).unwrap();
-            assert_eq!(
-                receiver
-                    .validate_selected_support_stage(stage.module_products())
-                    .is_ok(),
-                coverage == ModuleProductCoverage::Selected
-            );
+            receiver
+                .validate_selected_support_stage(stage.module_products())
+                .unwrap();
             assert!(receiver
                 .validate_selected_support_stage(prior.module_products())
                 .is_err());
@@ -2409,9 +2400,6 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
             );
             let mut canonical = None;
             prepare_world_cell_program_observing_home_contracts(checked, &mut |index, originals| {
-                if coverage != ModuleProductCoverage::Selected {
-                    return;
-                }
                 if index == 0 {
                     canonical =
                         originals.artifact_entries().iter().find_map(|entry| {
@@ -2435,7 +2423,7 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
                         certified_products::ProductOrigin::RetainedCore
                     );
                     let issued = originals
-                        .recovery_products()
+                        .current_products()
                         .iter()
                         .find(|product| product.owner().module == "ZZZ")
                         .unwrap();
@@ -2455,7 +2443,7 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
 #[ignore = "requires the declared rooted compiler service"]
 fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
     let mut ingress = Vec::new();
-    let mut promoted = None;
+    let mut promoted = BTreeMap::new();
     let ((prepared, checked), admission) = settle(|| {
         // Typed declaration stages import Display in their generated scaffold.
         let (endpoint, world, source) = open_world_with_primary_and_module(
@@ -2479,7 +2467,7 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
             }),
             None,
         )?;
-        assert_eq!(plan.items().len(), 5);
+        assert_eq!(plan.items().len(), 7);
         let origin = CompilerTransactionOrigin::current().unwrap();
         let subject = WorldCellAdmissionSubject::for_source_transaction(
             &origin,
@@ -2489,20 +2477,10 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
             1,
             [b"prior Source first-demand control".to_vec()],
         )?;
-        let slots = vec![
-            CheckedPlannedCellSlot::Bind { value: 71 },
-            CheckedPlannedCellSlot::Declaration { declaration: 72 },
-            CheckedPlannedCellSlot::Bind { value: 73 },
-            CheckedPlannedCellSlot::Declaration { declaration: 74 },
-            CheckedPlannedCellSlot::Bind { value: 75 },
-        ];
-        let mut binders = vec![Vec::new(); 5];
-        for (index, generation, name) in [
-            (0, 71, "priorSeed"),
-            (2, 73, "priorPlain"),
-            (4, 75, "priorText"),
-        ] {
-            binders[index].push((
+        use crate::cell_plan::WorldCellReservationRequest as Request;
+        let bind = |generation, name: &str| Request::Bind {
+            value: generation,
+            bindings: vec![(
                 name.to_owned(),
                 tidepool_repr::SessionVarId::from_extract(
                     tidepool_codegen::prepared_program::session_var_id(
@@ -2511,36 +2489,20 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
                         name,
                     ),
                 ),
-            ));
-        }
-        let reservation = plan.reserve(
-            plan.issue_admission_token(
-                subject,
-                slots
-                    .into_iter()
-                    .zip(binders)
-                    .map(|(slot, bindings)| {
-                        use crate::cell_plan::WorldCellReservationRequest as Request;
-                        use crate::checked_cell::CheckedPlannedCellSlot as Slot;
-                        match slot {
-                            Slot::Prologue { declaration } => {
-                                assert!(bindings.is_empty());
-                                Request::Prologue { declaration }
-                            }
-                            Slot::Declaration { declaration } => {
-                                assert!(bindings.is_empty());
-                                Request::Declaration { declaration }
-                            }
-                            Slot::Bind { value } => Request::Bind { value, bindings },
-                            Slot::Expression => {
-                                assert!(bindings.is_empty());
-                                Request::Expression
-                            }
-                        }
-                    })
-                    .collect(),
-            )?,
-        )?;
+            )],
+        };
+        let reservation = plan.reserve(plan.issue_admission_token(
+            subject,
+            vec![
+                bind(71, "priorSeed"),
+                Request::Declaration { declaration: 72 },
+                bind(73, "priorPlain"),
+                bind(74, "priorSibling"),
+                Request::Declaration { declaration: 75 },
+                bind(76, "priorText"),
+                bind(77, "priorAgain"),
+            ],
+        )?)?;
         let checked = crate::compiler_world::admit_world_cell_program(
             &endpoint,
             reservation,
@@ -2553,13 +2515,16 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
         })?;
         assert_eq!(checked.stages().len(), 5);
         let mut initial = None;
-        let prepared = prepare_world_cell_program_observing_home_contracts(
+        let prepared = prepare_world_cell_program_inner(
             Arc::clone(&checked),
-            &mut |stage, originals| {
-                let [ordinal] = checked.stages()[stage].ordinals() else {
-                    panic!("one real checked item per first-demand fixture stage")
-                };
-                if *ordinal == 0 {
+            &mut |stage, segment| {
+                let originals = &segment.originals;
+                if stage == 4 {
+                    segment.assert_actual_available_prior_source_inputs();
+                }
+                let ordinals = checked.stages()[stage].ordinals();
+                assert_eq!(ordinals, [&[0][..], &[1], &[2, 3], &[4], &[5, 6]][stage]);
+                if stage == 0 {
                     initial =
                         originals.artifact_entries().iter().find_map(|entry| {
                             match &entry.payload {
@@ -2579,41 +2544,57 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
                     .modules
                     .iter()
                     .find(|row| row.module == "Module");
-                if *ordinal == 2 {
-                    let supplied = supplied.expect("first call supplies Module");
-                    assert_eq!(
-                        supplied.origin,
-                        certified_products::ProductOrigin::RetainedCore
-                    );
-                    let product = originals
-                        .recovery_products()
-                        .iter()
-                        .find(|product| product.owner().module == "Module")
-                        .expect("actual promoted Module");
-                    assert_eq!(Some(product.module_interface()), initial.as_ref());
-                    assert!(promoted.replace(product.clone()).is_none());
+                if !matches!(stage, 2 | 4) {
+                    assert!(supplied.is_none(), "unexpected Module issuance at {stage}");
+                    return;
+                }
+                let supplied = supplied.expect("first demand supplies a Module fragment");
+                assert_eq!(
+                    supplied.origin,
+                    certified_products::ProductOrigin::RetainedCore
+                );
+                let product = originals
+                    .current_products()
+                    .get(&supplied.unit, &supplied.module)
+                    .expect("actual promoted Module");
+                assert_eq!(Some(product.module_interface()), initial.as_ref());
+                assert!(!product.original_native().is_complete());
+                let exports = product
+                    .original_native()
+                    .group_binders()
+                    .flat_map(|(_, binders)| binders)
+                    .map(|symbol| symbol.occurrence.as_str())
+                    .filter(|name| matches!(*name, "plainNumber" | "textNumber" | "unusedNumber"))
+                    .collect::<BTreeSet<_>>();
+                let wanted = if stage == 2 {
+                    BTreeSet::from(["plainNumber", "unusedNumber"])
                 } else {
-                    assert!(
-                        supplied.is_none(),
-                        "unexpected Module issuance at {ordinal}"
-                    );
-                }
-                if checked
-                    .item(*ordinal)
-                    .expect("actual checked stage item")
-                    .executable()
-                    .is_some()
-                {
-                    ingress.push((*ordinal, originals.assert_home_contract_ingress_controls()));
-                }
+                    BTreeSet::from(["textNumber"])
+                };
+                assert_eq!(exports, wanted, "first demand at stage {stage}");
+                assert!(promoted.insert(stage, product.clone()).is_none());
+                let item = certified_products::decode_segment_item_with_operation(
+                    crate::checked_cell::world_output_bytes(
+                        &checked,
+                        &PathBuf::from(format!("item-{}/certified-products.cbor", ordinals[0])),
+                    )
+                    .unwrap(),
+                    originals.operation(),
+                )
+                .unwrap();
+                ingress.push((
+                    ordinals[0],
+                    originals.assert_home_contract_ingress_controls(&item),
+                ));
             },
+            &mut |_| {},
         )?;
         Ok((prepared, checked))
     });
     let program = prepared
         .seal(&admission)
         .expect("actual prior Source program END");
-    assert_eq!(program.items().len(), 5);
+    assert_eq!(program.items().len(), 7);
     let mut unused_current = 0;
     let mut unused_prior = 0;
     let mut ordered_refusals = 0;
@@ -2632,10 +2613,9 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
                     if binding.binding.artifact() == group.artifact && binding.original_ordinal == group.original_ordinal)),
                 "the actual acquired closure contains no binding for the unused physical group"
             );
-            if prior {
-                unused_prior += 1;
-            } else {
-                unused_current += 1;
+            match prior {
+                certified_products::AnnotationOrigin::Current => unused_current += 1,
+                certified_products::AnnotationOrigin::Prior => unused_prior += 1,
             }
         }
     }
@@ -2649,11 +2629,20 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
         ordered_refusals > 0,
         "actual distinct ordered package-owner premise"
     );
-    // Raw unused annotations above enter the actual issuer, while this complete
-    // native history uses the producer's original transport. This is not a
-    // transport mutation or an injected-prior end-to-end metamorphic control.
-    let promoted = promoted.expect("first call issued the shared carrier");
-    for (index, expected, packageful) in [(2, "plainNumber", false), (4, "textNumber", true)] {
+    // The physical carriers differ. The canonical owner stays the same even
+    // when the last target reuses a body from the first stage.
+    assert_ne!(promoted[&2].owner(), promoted[&4].owner());
+    assert_eq!(
+        promoted[&2].home_code_owner(),
+        promoted[&4].home_code_owner()
+    );
+    for (index, expected, stage, packageful) in [
+        (2, "plainNumber", 2, false),
+        (3, "unusedNumber", 2, false),
+        (5, "textNumber", 4, true),
+        (6, "plainNumber", 2, false),
+    ] {
+        let promoted = &promoted[&stage];
         let products = program.items()[index].native_products().unwrap();
         let target = products.linked_native_target().unwrap();
         let actual_binder = products
@@ -2707,11 +2696,11 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
             );
             assert!(
                 certified_products::authenticates_original_native_group(
-                    &promoted,
+                    promoted,
                     body.original_ordinal(),
                     exact,
                 ),
-                "both demands must link the actual group issued at item 2"
+                "target {index} links the exact group issued at stage {stage}"
             );
             assert_eq!(exact.owner(), promoted.owner());
             assert_eq!(acquired.home_code_owner(), Some(body.owner()));

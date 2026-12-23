@@ -616,22 +616,13 @@ impl ValidatedHomeContracts {
                     "HOME annotation names an undeclared target",
                 ));
             }
-            operation.charge(receipt.modules.len())?;
-            let current = key.version.is_none()
-                && receipt
-                    .modules
-                    .iter()
-                    .any(|module| module.unit == key.unit && module.module == key.module);
-            let membership = if current {
-                operation.charge(source_selection.modules.len())?;
-                let native = source_selection
-                    .modules
-                    .iter()
-                    .find(|((unit, module), _)| unit == &key.unit && module == &key.module)
-                    .and_then(|(_, selected)| selected.native())
-                    .ok_or(CertificationError::Mismatch(
-                        "HOME current Original membership",
-                    ))?;
+            operation.charge(key.unit.len() + key.module.len())?;
+            let current = if key.version.is_none() {
+                source_selection.current_group(&key.unit, &key.module, key.original_ordinal)
+            } else {
+                None
+            };
+            let membership = if let Some(native) = current {
                 let mut group = None;
                 for candidate in current_groups.iter() {
                     operation.charge(1)?;
@@ -1734,68 +1725,32 @@ enum SegmentOriginalAdmission {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum AnnotationOrigin {
+    Current,
+    Prior,
+}
+
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct HomeContractIngressControls {
-    pub(crate) unused: Vec<(crate::artifact_inventory::NativeGroupKey, bool)>,
+    pub(crate) unused: Vec<(crate::artifact_inventory::NativeGroupKey, AnnotationOrigin)>,
     pub(crate) ordered_refusals: usize,
     pub(crate) count_refusals: usize,
 }
 
 impl CertifiedSegmentOriginals {
     #[cfg(test)]
-    pub(crate) fn assert_home_contract_ingress_controls(&self) -> HomeContractIngressControls {
+    pub(crate) fn assert_home_contract_ingress_controls(
+        &self,
+        item: &SegmentItemReceipt,
+    ) -> HomeContractIngressControls {
         use crate::artifact_inventory::ArtifactPayload;
         let mut observed = HomeContractIngressControls::default();
-        let Some(target) = self.receipt.package_links.target_roots.keys().next() else {
-            return observed;
-        };
+        let target = &item.selection.target;
+        assert!(self.receipt.package_links.target_roots.contains_key(target));
         let mut unused = Vec::new();
-        for group in self.products.data.groups.iter() {
-            if !self.receipt.modules.iter().any(|module| {
-                module.unit == group.owner().unit && module.module == group.owner().module
-            }) {
-                continue;
-            }
-            if group
-                .group()
-                .binders()
-                .iter()
-                .any(|binder| binder.occurrence == "unusedNumber")
-            {
-                assert!(!group
-                    .imports()
-                    .iter()
-                    .any(|import| matches!(import, ReceiptImportOwner::Package { .. })));
-                unused.push((
-                    group.owner().clone(),
-                    group.group().original_ordinal(),
-                    self.products.data.groups.artifact(group),
-                    false,
-                ));
-            }
-        }
-        for prior in self
-            .products
-            .source_selection()
-            .prior_program_products
-            .iter()
-        {
-            let owner = prior.row().original_owner();
-            if self
-                .receipt
-                .modules
-                .iter()
-                .any(|module| module.unit == owner.unit && module.module == owner.module)
-            {
-                continue;
-            }
-            let entry = prior
-                .row()
-                .target_original(owner)
-                .expect("actual prior physical entry");
-            let ArtifactPayload::Original(product) = &entry.payload else {
-                panic!("actual prior physical Original payload")
-            };
+        let mut observe = |product: &CertifiedRecoveryProduct, artifact, origin| {
             for group in product.original_native().groups.iter() {
                 if group
                     .group()
@@ -1808,12 +1763,45 @@ impl CertifiedSegmentOriginals {
                         .iter()
                         .any(|import| matches!(import, ReceiptImportOwner::Package { .. })));
                     unused.push((
-                        owner.clone(),
+                        product.owner().clone(),
                         group.group().original_ordinal(),
-                        prior.row().original_artifact_id(),
-                        true,
+                        artifact,
+                        origin,
                     ));
+                    return;
                 }
+            }
+        };
+        for product in self
+            .current_products()
+            .iter()
+            .filter(|product| product.owner().module == "Module")
+        {
+            let native = self
+                .products
+                .source_selection()
+                .modules
+                .get(&(product.owner().unit.clone(), product.owner().module.clone()))
+                .and_then(ReceiptSourceSelection::native)
+                .expect("current product is issued");
+            observe(
+                product,
+                native.original_artifact_id().unwrap(),
+                AnnotationOrigin::Current,
+            );
+        }
+        for prior in self
+            .products
+            .source_selection()
+            .prior_program_products
+            .iter()
+        {
+            let entry = prior.own_offer().original_acquisition();
+            let ArtifactPayload::Original(product) = &entry.payload else {
+                panic!("actual prior physical Original payload")
+            };
+            if product.owner().module == "Module" {
+                observe(product, entry.descriptor.id, AnnotationOrigin::Prior);
             }
         }
         // Change only decoded annotation DATA. Every candidate is checked by
@@ -1875,15 +1863,7 @@ impl CertifiedSegmentOriginals {
                 },
                 Vec::new(),
             );
-            refuses(
-                &absent,
-                if prior {
-                    // A prior offer must contain this exact ordinal to be selected.
-                    "prior HOME lacks its exact program issuer"
-                } else {
-                    "HOME current physical ordinal"
-                },
-            );
+            refuses(&absent, "prior HOME lacks its exact program issuer");
             let mut wrong_owner = receipt.clone();
             let roots = Arc::make_mut(&mut wrong_owner.package_links.home_roots);
             roots.remove(&key);
@@ -2160,6 +2140,11 @@ impl CertifiedSegmentOriginals {
     pub(crate) fn package_links(&self) -> &PackageLinks {
         &self.receipt.package_links
     }
+    #[cfg(test)]
+    pub(crate) fn current_products(&self) -> CurrentProducts<'_> {
+        self.products.data.current_products()
+    }
+
     pub(crate) fn recovery_products(
         &self,
     ) -> &[crate::recovery_artifacts::CertifiedRecoveryProduct] {
@@ -6676,6 +6661,7 @@ enum ReceiptNativeState {
     Input(Arc<crate::declaration_context::NativeTransportAvailability>),
     PendingCurrent {
         original: ReceiptOriginalIdentity,
+        physical_groups: Arc<BTreeSet<u32>>,
         version: ReceiptSourceVersion,
         dependencies: Vec<crate::artifact_inventory::NativeOriginalRequirement>,
     },
@@ -6718,9 +6704,27 @@ impl ReceiptNativeState {
                 .filter_map(|offer| offer.proof()),
         )
     }
+    /// Physical membership precedes policy. Withholding a physically present
+    /// group cannot make another carrier eligible to supply it.
+    fn contains(&self, ordinal: u32) -> bool {
+        match self {
+            Self::PendingCurrent {
+                physical_groups, ..
+            } => physical_groups.contains(&ordinal),
+            Self::CompletedCurrent { receipt, .. } | Self::CompletedPrior(receipt) => receipt
+                .own_offer()
+                .original_acquisition()
+                .native_group_ordinals
+                .contains(&ordinal),
+            Self::Input(row) => row
+                .target_original(row.original_owner())
+                .is_some_and(|entry| entry.native_group_ordinals.contains(&ordinal)),
+        }
+    }
+
     fn permits(&self, ordinal: u32) -> bool {
         match self {
-            Self::PendingCurrent { .. } => true,
+            Self::PendingCurrent { .. } => self.contains(ordinal),
             _ => self.issued_row().is_some_and(|row| row.permits(ordinal)),
         }
     }
@@ -6985,18 +6989,27 @@ impl CertifiedSourceSelection {
         Ok(())
     }
 
+    fn current_group(
+        &self,
+        unit: &str,
+        module: &str,
+        ordinal: u32,
+    ) -> Option<&ReceiptNativeSelection> {
+        self.modules
+            .get(&(unit.to_owned(), module.to_owned()))
+            .and_then(ReceiptSourceSelection::native)
+            .filter(|selection| {
+                matches!(selection.origin(), ReceiptNativeOrigin::NewProduct)
+                    && selection.state.contains(ordinal)
+            })
+    }
+
     fn retain_consulted_prior_sources(
         &mut self,
         inputs: &crate::declaration_context::ProductCompilerInputs<'_>,
         receipt: &CertifiedReceipt,
         operation: &InventoryOperation,
     ) -> CertResult<()> {
-        operation.reserve::<(&str, &str)>(receipt.modules.len())?;
-        let current: BTreeSet<_> = receipt
-            .modules
-            .iter()
-            .map(|module| (module.unit.as_str(), module.module.as_str()))
-            .collect();
         let mut products = Vec::new();
         for reference in receipt
             .modules
@@ -7015,10 +7028,14 @@ impl CertifiedSourceSelection {
             else {
                 continue;
             };
-            if current.contains(&(unit.as_str(), module.as_str())) {
+            operation.charge(unit.len() + module.len())?;
+            if module_version.is_none()
+                && self
+                    .current_group(unit, module, *original_ordinal)
+                    .is_some()
+            {
                 continue;
             }
-            operation.charge(unit.len() + module.len())?;
             let Some(product) = inputs.prior_nominal_source_product(
                 crate::declaration_context::PriorNativeProductReference::Source {
                     unit,
@@ -7059,15 +7076,14 @@ impl CertifiedSourceSelection {
             products.push(Arc::clone(product));
         }
         for key in receipt.package_links.home_roots.keys() {
+            operation.charge(key.unit.len().saturating_add(key.module.len()))?;
             if key.version.is_none()
-                && receipt
-                    .modules
-                    .iter()
-                    .any(|module| module.unit == key.unit && module.module == key.module)
+                && self
+                    .current_group(&key.unit, &key.module, key.original_ordinal)
+                    .is_some()
             {
                 continue;
             }
-            operation.charge(key.unit.len().saturating_add(key.module.len()))?;
             let Some(product) = inputs.prior_nominal_source_product(
                 crate::declaration_context::PriorNativeProductReference::Home {
                     unit: &key.unit,
@@ -7661,7 +7677,7 @@ impl CertifiedSourceSelection {
                         "request actual Original identity",
                     ));
                 }
-                let state = if let Some(receipt) = inputs.produced_source(entry)? {
+                let state = if let Some(receipt) = inputs.produced_source(entry, operation)? {
                     ReceiptNativeState::CompletedPrior(Arc::clone(receipt))
                 } else {
                     ReceiptNativeState::Input(inputs.native_availability(original).ok_or(
@@ -8268,7 +8284,7 @@ impl CertifiedSourceSelection {
                     })
                     .next()
                     .is_some(),
-                ReceiptNativeState::PendingCurrent { .. } => true,
+                ReceiptNativeState::PendingCurrent { .. } => selected.state.contains(ordinal),
             };
         }
         if let Some(permitted) = self.private_native.permits(original, owner, ordinal) {
@@ -8304,8 +8320,8 @@ impl CertifiedSourceSelection {
             })
     }
 
-    /// A matching current backing is authoritative. Policy validation consumes
-    /// this same result; only a different version may select a historical issuer.
+    /// A current delivery owns its exact group coordinates. Another group from
+    /// the same canonical module may have been issued by a prior stage.
     fn select_exact_source(
         &self,
         query: SourceReceiptQuery<'_>,
@@ -8320,6 +8336,11 @@ impl CertifiedSourceSelection {
                     .is_none_or(|version| version == &selected.owner.module_version)
             })
         {
+            if query.version.is_none() && !selected.state.contains(query.ordinal) {
+                if let Some(prior) = self.select_prior_product(query.as_prior_reference())? {
+                    return Ok(ResolvedSourceOwner::Prior(prior));
+                }
+            }
             return Ok(ResolvedSourceOwner::Selected(selected));
         }
         if let Some(prior) = self.select_prior_product(query.as_prior_reference())? {
@@ -8533,6 +8554,7 @@ impl CertifiedSourceSelection {
                             owner: witness.owner.clone(),
                             state: ReceiptNativeState::PendingCurrent {
                                 original: ReceiptOriginalIdentity::Bound(entry.descriptor.id),
+                                physical_groups: Arc::new(entry.native_group_ordinals.clone()),
                                 version: ReceiptSourceVersion::Original,
                                 dependencies: Vec::new(),
                             },
@@ -8634,11 +8656,32 @@ impl CertifiedSourceSelection {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn admit_fixture_product(
+        &mut self,
+        product: &CertifiedRecoveryProduct,
+        origin: ProductOrigin,
+        canonical: &CertifiedModuleInterface,
+        operation: &InventoryOperation,
+    ) -> CertResult<()> {
+        self.admit_current(
+            product.owner(),
+            origin,
+            canonical,
+            product
+                .original_native()
+                .group_binders()
+                .map(|(ordinal, _)| ordinal),
+            operation,
+        )
+    }
+
     fn admit_current(
         &mut self,
         owner: &CachedHomeOwner,
         origin: ProductOrigin,
         canonical: &CertifiedModuleInterface,
+        ordinals: impl ExactSizeIterator<Item = u32>,
         operation: &InventoryOperation,
     ) -> CertResult<()> {
         let key = (owner.unit.clone(), owner.module.clone());
@@ -8677,6 +8720,8 @@ impl CertifiedSourceSelection {
                     + std::mem::size_of::<ReceiptSourceSelection>(),
             )?;
         }
+        operation.reserve::<u32>(ordinals.len())?;
+        let physical_groups = Arc::new(ordinals.collect());
         let version = match origin {
             ProductOrigin::Cached => ReceiptSourceVersion::Original,
             ProductOrigin::Fresh => ReceiptSourceVersion::Fresh,
@@ -8690,6 +8735,7 @@ impl CertifiedSourceSelection {
                     owner: owner.clone(),
                     state: ReceiptNativeState::PendingCurrent {
                         original: ReceiptOriginalIdentity::PendingProduct,
+                        physical_groups,
                         version,
                         dependencies: Vec::new(),
                     },
@@ -15869,9 +15915,6 @@ fn certify_products_with_support(
         }
         None => CertifiedSourceSelection::new_product_ingress(),
     };
-    if let Some(inputs) = compiler_inputs.as_ref() {
-        source_selection.retain_consulted_prior_sources(inputs, receipt, &validation.inventory)?;
-    }
     for interface in &module_interfaces {
         source_selection.admit_interface(
             &crate::artifact_inventory::ArtifactEntry::canonical(interface.clone()),
@@ -15902,7 +15945,16 @@ fn certify_products_with_support(
             &module_interfaces,
             &inherited_module_interfaces,
         )?;
-        source_selection.admit_current(owner, *origin, canonical, &validation.inventory)?;
+        source_selection.admit_current(
+            owner,
+            *origin,
+            canonical,
+            accepted.groups.iter().map(|group| group.original_ordinal),
+            &validation.inventory,
+        )?;
+    }
+    if let Some(inputs) = compiler_inputs.as_ref() {
+        source_selection.retain_consulted_prior_sources(inputs, receipt, &validation.inventory)?;
     }
     let mut source_groups = match exact {
         Some(admission) => admission
@@ -21840,8 +21892,8 @@ pub(crate) mod tests {
             let owner = entry.descriptor.owner.clone();
             let mut selected = CertifiedSourceSelection::empty_product_output();
             selected
-                .admit_current(
-                    product.owner(),
+                .admit_fixture_product(
+                    &product,
                     ProductOrigin::Fresh,
                     product.module_interface(),
                     &operation,
@@ -22137,8 +22189,8 @@ pub(crate) mod tests {
             unreachable!()
         };
         retained_current
-            .admit_current(
-                latest_original.owner(),
+            .admit_fixture_product(
+                &latest_original,
                 ProductOrigin::RetainedCore,
                 latest_original.module_interface(),
                 &operation,
@@ -22548,8 +22600,8 @@ pub(crate) mod tests {
         ));
         let mut passive_selection = CertifiedSourceSelection::empty_product_output();
         passive_selection
-            .admit_current(
-                product.owner(),
+            .admit_fixture_product(
+                &product,
                 ProductOrigin::Fresh,
                 product.module_interface(),
                 &operation,
@@ -22972,8 +23024,8 @@ pub(crate) mod tests {
         let fresh_entry = Arc::new(ArtifactEntry::original(producer, fresh.clone()).unwrap());
         let mut fresh_selection = selection.clone();
         fresh_selection
-            .admit_current(
-                fresh.owner(),
+            .admit_fixture_product(
+                &fresh,
                 ProductOrigin::Fresh,
                 fresh.module_interface(),
                 &operation,
@@ -23199,8 +23251,8 @@ pub(crate) mod tests {
         let empty_owner = empty_entry.descriptor.owner.clone();
         let mut empty_selection = selection.clone();
         empty_selection
-            .admit_current(
-                empty_product.owner(),
+            .admit_fixture_product(
+                &empty_product,
                 ProductOrigin::Fresh,
                 empty_product.module_interface(),
                 &operation,
@@ -23475,7 +23527,7 @@ pub(crate) mod tests {
         let operation = InventoryOperation::new(Default::default());
         let mut selected = CertifiedSourceSelection::new_product_ingress();
         selected
-            .admit_current(product.owner(), ProductOrigin::Fresh, canonical, &operation)
+            .admit_fixture_product(&product, ProductOrigin::Fresh, canonical, &operation)
             .unwrap();
         assert!(
             selected.compiler_projection(&view).is_err(),
@@ -23629,8 +23681,8 @@ pub(crate) mod tests {
             issued.roles()[0].interface()
         );
         assert!(matches!(
-            selection.admit_current(
-                other.owner(),
+            selection.admit_fixture_product(
+                &other,
                 ProductOrigin::Fresh,
                 other.module_interface(),
                 &operation
@@ -23641,12 +23693,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(selection.compiler_projection(&view).unwrap(), issued);
         selection
-            .admit_current(
-                original.owner(),
-                ProductOrigin::Fresh,
-                canonical,
-                &operation,
-            )
+            .admit_fixture_product(&original, ProductOrigin::Fresh, canonical, &operation)
             .unwrap();
         selection
             .bind_produced_originals(
@@ -23664,12 +23711,7 @@ pub(crate) mod tests {
         );
         assert!(upgraded.roles()[0].original().is_some());
         selection
-            .admit_current(
-                original.owner(),
-                ProductOrigin::Cached,
-                canonical,
-                &operation,
-            )
+            .admit_fixture_product(&original, ProductOrigin::Cached, canonical, &operation)
             .unwrap();
         selection
             .bind_produced_originals(
@@ -23678,12 +23720,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(selection.compiler_projection(&view).unwrap(), upgraded);
         assert!(matches!(
-            selection.admit_current(
-                original.owner(),
-                ProductOrigin::Fresh,
-                canonical,
-                &operation
-            ),
+            selection.admit_fixture_product(&original, ProductOrigin::Fresh, canonical, &operation),
             Err(CertificationError::Mismatch(
                 "compiler original owner replaced"
             ))
@@ -23821,7 +23858,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             selection
-                .admit_current(original.owner(), origin, canonical, &operation)
+                .admit_fixture_product(&original, origin, canonical, &operation)
                 .unwrap();
             selection
                 .bind_produced_originals(
@@ -23919,12 +23956,7 @@ pub(crate) mod tests {
             if !namespace_original {
                 assert_eq!(carried.receipt_native_body_owners().count(), 0);
                 carried
-                    .admit_current(
-                        original.owner(),
-                        ProductOrigin::Cached,
-                        canonical,
-                        &operation,
-                    )
+                    .admit_fixture_product(&original, ProductOrigin::Cached, canonical, &operation)
                     .unwrap();
                 carried
                     .bind_produced_originals(
@@ -23945,12 +23977,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         selection
-            .admit_current(
-                original.owner(),
-                ProductOrigin::Cached,
-                canonical,
-                &operation,
-            )
+            .admit_fixture_product(&original, ProductOrigin::Cached, canonical, &operation)
             .unwrap();
         selection
             .bind_produced_originals(
@@ -23959,8 +23986,8 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(selection.compiler_projection(&view).unwrap(), prior);
         assert!(selection
-            .admit_current(
-                original.owner(),
+            .admit_fixture_product(
+                &original,
                 ProductOrigin::RetainedCore,
                 canonical,
                 &operation
@@ -23993,12 +24020,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             absent
-                .admit_current(
-                    missing.owner(),
-                    ProductOrigin::RetainedCore,
-                    canonical,
-                    &operation,
-                )
+                .admit_fixture_product(&missing, ProductOrigin::RetainedCore, canonical, &operation)
                 .unwrap();
             absent
                 .bind_produced_originals(
@@ -24256,8 +24278,8 @@ pub(crate) mod tests {
                         input_only.issued_artifacts().selected_native_groups()
                     );
                     selection
-                        .admit_current(
-                            fresh.owner(),
+                        .admit_fixture_product(
+                            &fresh,
                             ProductOrigin::RetainedCore,
                             fresh.module_interface(),
                             &operation,
@@ -24648,8 +24670,8 @@ pub(crate) mod tests {
                         for index in &output_indices {
                             let output = &products[*index].product;
                             selection
-                                .admit_current(
-                                    output.owner(),
+                                .admit_fixture_product(
+                                    &output,
                                     ProductOrigin::RetainedCore,
                                     output.module_interface(),
                                     &operation,
@@ -25045,8 +25067,8 @@ pub(crate) mod tests {
                 unreachable!()
             };
             selection
-                .admit_current(
-                    parent_product.owner(),
+                .admit_fixture_product(
+                    &parent_product,
                     ProductOrigin::RetainedCore,
                     parent_product.module_interface(),
                     &operation,
@@ -25506,8 +25528,8 @@ pub(crate) mod tests {
         let mut selection =
             CertifiedSourceSelection::from_compiler_inputs(input, &operation).unwrap();
         selection
-            .admit_current(
-                product.owner(),
+            .admit_fixture_product(
+                &product,
                 ProductOrigin::RetainedCore,
                 product.module_interface(),
                 &operation,
@@ -26109,8 +26131,8 @@ pub(crate) mod tests {
                 let mut selection =
                     CertifiedSourceSelection::from_compiler_inputs(input, &operation).unwrap();
                 selection
-                    .admit_current(
-                        output_product.owner(),
+                    .admit_fixture_product(
+                        &output_product,
                         ProductOrigin::RetainedCore,
                         output_product.module_interface(),
                         &operation,
@@ -26410,8 +26432,8 @@ pub(crate) mod tests {
             )
             .unwrap();
             selection
-                .admit_current(
-                    fresh.owner(),
+                .admit_fixture_product(
+                    &fresh,
                     ProductOrigin::RetainedCore,
                     fresh.module_interface(),
                     &operation,
@@ -26665,8 +26687,8 @@ pub(crate) mod tests {
         let mut selection =
             CertifiedSourceSelection::from_compiler_inputs(request, &operation).unwrap();
         selection
-            .admit_current(
-                fresh.owner(),
+            .admit_fixture_product(
+                &fresh,
                 ProductOrigin::RetainedCore,
                 fresh.module_interface(),
                 &operation,
@@ -27514,8 +27536,8 @@ pub(crate) mod tests {
         );
         let mut current_selection = CertifiedSourceSelection::new_product_ingress();
         current_selection
-            .admit_current(
-                new.owner(),
+            .admit_fixture_product(
+                &new,
                 ProductOrigin::Fresh,
                 new.module_interface(),
                 &validation.inventory,
@@ -27603,8 +27625,8 @@ pub(crate) mod tests {
             ))
         ));
         assert!(matches!(
-            old_selection.clone().admit_current(
-                new.owner(),
+            old_selection.clone().admit_fixture_product(
+                &new,
                 ProductOrigin::Fresh,
                 new.module_interface(),
                 &validation.inventory
@@ -27740,8 +27762,8 @@ pub(crate) mod tests {
         let sources = available_original_source_map(&products, &[], &validation.inventory).unwrap();
         let mut current = CertifiedSourceSelection::new_product_ingress();
         current
-            .admit_current(
-                new_helper.owner(),
+            .admit_fixture_product(
+                &new_helper,
                 ProductOrigin::Fresh,
                 new_helper.module_interface(),
                 &validation.inventory,
@@ -27903,6 +27925,10 @@ pub(crate) mod tests {
                 &staged,
                 ProductOrigin::RetainedCore,
                 product.module_interface(),
+                product
+                    .original_native()
+                    .group_binders()
+                    .map(|(ordinal, _)| ordinal),
                 &validation.inventory,
             )
             .unwrap();
@@ -28628,8 +28654,8 @@ pub(crate) mod tests {
                 // source owner, independently of this request's empty baseline.
                 selection = CertifiedSourceSelection::new_product_ingress();
                 selection
-                    .admit_current(
-                        product.owner(),
+                    .admit_fixture_product(
+                        &product,
                         ProductOrigin::Fresh,
                         product.module_interface(),
                         &validation.inventory,
@@ -29277,8 +29303,8 @@ pub(crate) mod tests {
             CertifiedSourceSelection::from_compiler_inputs(input, &validation.inventory)
                 .map_err(evidence)?;
         selection
-            .admit_current(
-                consumer.owner(),
+            .admit_fixture_product(
+                &consumer,
                 ProductOrigin::RetainedCore,
                 consumer.module_interface(),
                 &validation.inventory,
@@ -29728,8 +29754,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         selection
-            .admit_current(
-                product.owner(),
+            .admit_fixture_product(
+                &product,
                 ProductOrigin::Cached,
                 product.module_interface(),
                 &validation.inventory,
@@ -29957,8 +29983,8 @@ pub(crate) mod tests {
         let j_entry = Arc::new(ArtifactEntry::original(producer.sha256(), j.clone()).unwrap());
         for product in [&g, &j] {
             current
-                .admit_current(
-                    product.owner(),
+                .admit_fixture_product(
+                    &product,
                     ProductOrigin::Cached,
                     product.module_interface(),
                     &validation.inventory,
@@ -30428,8 +30454,8 @@ pub(crate) mod tests {
             }
             for product in &current {
                 selection
-                    .admit_current(
-                        product.owner(),
+                    .admit_fixture_product(
+                        &product,
                         ProductOrigin::Cached,
                         product.module_interface(),
                         &validation.inventory,
@@ -30834,8 +30860,8 @@ pub(crate) mod tests {
                 let mut output_validation = PackageInterfaceValidation::default();
                 let mut output_selection = CertifiedSourceSelection::new_product_ingress();
                 output_selection
-                    .admit_current(
-                        dependency.owner(),
+                    .admit_fixture_product(
+                        &dependency,
                         ProductOrigin::Cached,
                         dependency.module_interface(),
                         &output_validation.inventory,
@@ -30978,8 +31004,8 @@ pub(crate) mod tests {
             // Model the production cached-product admission, as in View.Wire.
             // This is an issuer component test, not a GHC compilation history.
             selection
-                .admit_current(
-                    current.owner(),
+                .admit_fixture_product(
+                    &current,
                     ProductOrigin::Cached,
                     current.module_interface(),
                     &validation.inventory,
@@ -42002,8 +42028,8 @@ pub(crate) mod tests {
             "the newly produced Parent must not be an inherited request input"
         );
         selection
-            .admit_current(
-                parent.owner(),
+            .admit_fixture_product(
+                &parent,
                 ProductOrigin::Fresh,
                 parent.module_interface(),
                 &operation,
