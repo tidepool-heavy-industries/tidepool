@@ -36,7 +36,7 @@ pub(crate) struct SourceSelectedOriginalClaim {
     pub(crate) source_sha256: [u8; 32],
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceSelectedOriginal {
     interface: crate::certified_products::CertifiedModuleInterface,
     imports: Vec<ExactModuleIdentity>,

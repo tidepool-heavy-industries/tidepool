@@ -11358,24 +11358,7 @@ impl ExactProgramSegmentAdmission {
         // evidence. The first match already authenticated those bytes.
         for admission in matched {
             admission.validate_request(request)?;
-            if admission.evidence_bytes != first.evidence_bytes
-                || admission.exact_imports != first.exact_imports
-                || admission.exact_source_imports != first.exact_source_imports
-                || admission.scaffold_roots != first.scaffold_roots
-                || admission.claims.roles != first.claims.roles
-                || admission.selected_originals.len() != first.selected_originals.len()
-                || admission
-                    .selected_originals
-                    .iter()
-                    .any(|(owner, original)| {
-                        first.selected_originals.get(owner).is_none_or(|expected| {
-                            original.interface() != expected.interface()
-                                || original.imports() != expected.imports()
-                        })
-                    })
-            {
-                return Err(failure("projected segment source receipts disagree"));
-            }
+            first.require_same_product_claims(admission, inventory)?;
         }
         Ok(product)
     }
@@ -12301,6 +12284,43 @@ impl ExactSourceAdmission {
 
     pub(crate) fn compiler_dependencies(&self) -> &CompilerDependencies {
         self.claims.dependencies()
+    }
+
+    /// Separate projections may observe the same source. A product has only one
+    /// source proof, so no receipt ordering may decide its import permissions.
+    fn require_same_product_claims(
+        &self,
+        other: &Self,
+        inventory: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<(), CompileError> {
+        if self.exact_imports == other.exact_imports
+            && self.exact_source_imports == other.exact_source_imports
+            && self.scaffold_roots == other.scaffold_roots
+            && self.claims.roles == other.claims.roles
+            && self.selected_originals == other.selected_originals
+        {
+            // Preserve lexical worker paths before normalization, but ignore
+            // formatting and JSON field order. Most receipts share exact bytes.
+            if self.evidence_bytes == other.evidence_bytes {
+                return Ok(());
+            }
+            let document = |bytes: &[u8]| {
+                crate::artifacts::charge_source_evidence(inventory, bytes.len())?;
+                serde_json::from_slice::<serde_json::Value>(bytes).map_err(failure)
+            };
+            if document(&self.evidence_bytes)? == document(&other.evidence_bytes)? {
+                return Ok(());
+            }
+        }
+        Err(CompileError::SourceAdmission(Box::new(
+            SourceAdmissionFailure {
+                owner: self.generated_source_owner(),
+                boundary: SourceAdmissionBoundary::FiniteRequest,
+                claim: None,
+                held: None,
+                reason: SourceAdmissionRefusal::ConflictingClaim,
+            },
+        )))
     }
 
     pub(crate) fn validate_ineligible_evidence(&self, bytes: &[u8]) -> Result<(), CompileError> {
@@ -13353,7 +13373,7 @@ impl<'a> ExactReceiptAdmission<'a> {
     ) -> Result<ExactSourceReceipt<'a>, CompileError> {
         use sha2::Digest;
         let expected: [u8; 32] = sha2::Sha256::digest(source.as_bytes()).into();
-        let source = self
+        let mut matches = self
             .validate_outputs_selected_with_validation(
                 source_path
                     .parent()
@@ -13363,13 +13383,16 @@ impl<'a> ExactReceiptAdmission<'a> {
                 validation,
             )?
             .into_iter()
-            .find(|admitted| {
+            .filter(|admitted| {
                 admitted.witness.source_path() == source_path
                     && admitted.witness.source_sha256() == &expected
-            })
-            .ok_or_else(|| {
-                failure("source and final product evidence lack their exact consumed receipt")
-            })?;
+            });
+        let source = matches.next().ok_or_else(|| {
+            failure("source and final product evidence lack their exact consumed receipt")
+        })?;
+        for other in matches {
+            source.require_same_product_claims(&other, &validation.inventory)?;
+        }
         Ok(ExactSourceReceipt {
             owner: *self,
             source,
@@ -34769,7 +34792,7 @@ mod tests {
     }
 
     #[test]
-    fn projected_source_receipts_compare_checked_import_role_owners() {
+    fn ordinary_products_require_agreeing_checked_import_roles_across_matching_receipts() {
         let directory = tempfile::tempdir().unwrap();
         let empty = Arc::new(
             ExactDeclarationContext::from_authenticated_interfaces(
@@ -34787,45 +34810,66 @@ mod tests {
             .unwrap();
         let receipt = support_receipt(directory.path(), &request);
         let original = read_receipt(&receipt);
-        let output = directory.path().join("outputs");
-        for (name, mask) in [("first", 1), ("second", 5)] {
-            let root = output.join(".exact-compilations").join(name);
-            std::fs::create_dir_all(&root).unwrap();
-            let snapshot = root.join("source.hs");
-            std::fs::copy(
-                original.as_array().unwrap()[6].as_text().unwrap(),
-                &snapshot,
-            )
-            .unwrap();
-            let mut value = original.clone();
-            value.as_array_mut().unwrap()[6] = path_value(&snapshot).unwrap();
-            value.as_array_mut().unwrap()[10].as_array_mut().unwrap()[0]
-                .as_array_mut()
-                .unwrap()[4] = Value::Integer(mask.into());
-            write_receipt(&root.join("receipt.cbor"), &value);
-        }
-        let segment = request.admit_program_segment(&output).unwrap();
+        let input = directory.path().join("Target.hs");
+        let source = std::fs::read_to_string(&input).unwrap();
+        let bytes = std::fs::read(&receipt).unwrap();
+        write_receipt(&receipt, &original);
+        assert_eq!(std::fs::read(&receipt).unwrap(), bytes);
         let mut evidence: crate::cache::DependencyEvidence =
             serde_json::from_str(original.as_array().unwrap()[7].as_text().unwrap()).unwrap();
         evidence.cache_safe = false;
         evidence.selection_complete = false;
         let evidence = serde_json::to_vec(&evidence).unwrap();
-        let input = directory.path().join("Target.hs");
-        let operation =
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
-        let refusal = segment
-            .product_admission(
-                &request,
-                &input,
-                "module Target where\n",
-                &evidence,
-                &operation,
-            )
-            .err()
-            .unwrap();
-        assert!(refusal
-            .to_string()
-            .contains("projected segment source receipts disagree"));
+        let admit = |masks: [u8; 2]| {
+            for (name, mask) in ["first", "second"].into_iter().zip(masks) {
+                let root = directory.path().join(".exact-compilations").join(name);
+                std::fs::create_dir_all(&root).unwrap();
+                let snapshot = root.join("source.hs");
+                std::fs::write(&snapshot, &source).unwrap();
+                let mut value = original.clone();
+                value.as_array_mut().unwrap()[6] = path_value(&snapshot).unwrap();
+                value.as_array_mut().unwrap()[10].as_array_mut().unwrap()[0]
+                    .as_array_mut()
+                    .unwrap()[4] = Value::Integer(mask.into());
+                if name == "second" {
+                    value.as_array_mut().unwrap()[7] = text(
+                        serde_json::to_string_pretty(
+                            &serde_json::from_str::<serde_json::Value>(
+                                original.as_array().unwrap()[7].as_text().unwrap(),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap(),
+                    );
+                }
+                write_receipt(&root.join("receipt.cbor"), &value);
+            }
+            // Metadata queries can independently observe the same source.
+            assert_eq!(request.validate_outputs(directory.path()).unwrap().len(), 2);
+            let mut validation = PackageInterfaceValidation::default();
+            let receipt = request
+                .receipt_admission()
+                .admit_source_receipt_with_validation(&input, &source, &mut validation)?;
+            receipt.match_product(crate::artifacts::SourceObservation {
+                worker_bytes: &evidence,
+                input_path: &input,
+                target_source: &source,
+                inventory: &validation.inventory,
+            })?;
+            Ok::<_, CompileError>(())
+        };
+        admit([1, 1]).unwrap();
+        admit([5, 5]).unwrap();
+        for masks in [[1, 5], [5, 1]] {
+            let result = admit(masks);
+            assert!(
+                matches!(&result, Err(CompileError::SourceAdmission(error))
+                if error.boundary == SourceAdmissionBoundary::FiniteRequest
+                    && error.owner == identity("fixture", "Target")
+                    && error.reason == SourceAdmissionRefusal::ConflictingClaim),
+                "unexpected {masks:?} result {result:?}"
+            );
+        }
     }
 
     #[test]
