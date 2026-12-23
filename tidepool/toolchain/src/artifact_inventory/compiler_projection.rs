@@ -6249,6 +6249,7 @@ impl CompilerSourceSupport {
         let availability = crate::declaration_context::RequestNativeAvailability::from_issued_rows(
             selection.issued_native_availability().cloned(),
         )?;
+        let offers = Self::project_offers(&selected, &availability, None)?;
         let base = &selection.current_compiler_selection().base;
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "exact.compiler_support.program_source",
@@ -6259,9 +6260,7 @@ impl CompilerSourceSupport {
                 artifacts: artifacts.clone(),
                 selected,
             },
-            selection
-                .issued_native_availability()
-                .flat_map(|row| row.offers().cloned()),
+            offers,
             availability,
             Some(base.native_fact_owner()),
             base.acquired_native_closures().clone(),
