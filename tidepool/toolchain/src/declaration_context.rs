@@ -36765,8 +36765,29 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .artifact_ids()
             .contains(&unowned.artifact_id()));
 
+        // A nominal dependency alone brings the TYPE interface into scope.
+        // Only actual source support can retain its implementation for imports.
+        let nominal = PreparedValueSourceSupport::new(context.clone(), &[])
+            .unwrap()
+            .retain_output(&value, None)
+            .unwrap();
+        assert!(nominal.lexical.is_empty());
+        assert!(nominal
+            .compiler_support
+            .compiler_roles()
+            .get(&source)
+            .unwrap()
+            .original()
+            .is_none());
+
+        let source_row = ExactLexicalNode {
+            owner: source.clone(),
+            imports: vec![],
+        };
         COMPILER_METADATA_SNAPSHOTS.with(|count| count.set(0));
-        let prepared = PreparedValueSourceSupport::new(context.clone(), &[]).unwrap();
+        let prepared =
+            PreparedValueSourceSupport::new(context.clone(), std::slice::from_ref(&source_row))
+                .unwrap();
         assert_eq!(COMPILER_METADATA_SNAPSHOTS.with(|count| count.get()), 0);
         context.compiler_metadata_snapshot().unwrap();
         assert_eq!(
@@ -36775,13 +36796,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             "the observer detects an explicit full metadata projection",
         );
         let surface = prepared.retain_output(&value, None).unwrap();
-        assert_eq!(
-            surface.lexical,
-            vec![ExactLexicalNode {
-                owner: source.clone(),
-                imports: vec![]
-            }]
-        );
+        assert_eq!(surface.lexical, vec![source_row]);
         assert!(
             surface.compiler_support.projection().snapshot_roles()[&source]
                 .original()
