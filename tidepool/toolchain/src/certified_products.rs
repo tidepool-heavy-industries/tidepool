@@ -2862,6 +2862,13 @@ impl OriginalNativeWitness {
         &self.descriptor
     }
 
+    /// The issuer matched every projected group to its certificate in this order.
+    pub(crate) fn fragment_digests(&self) -> impl ExactSizeIterator<Item = &[u8; 32]> {
+        self.groups
+            .iter()
+            .map(|group| group.group().fragment_sha256())
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
         self.coverage == ModuleProductCoverage::Complete
     }
@@ -12055,15 +12062,37 @@ impl ParsedHomeCertification {
     }
 }
 
-/// The exact physical certificate and the decoded facts admitted from it.
+/// The exact logical receipt and the decoded facts admitted from it.
 /// Fresh external package observations remain the consuming operation's work.
 #[derive(Debug)]
-pub(crate) struct VerifiedHomeCertification {
+pub struct VerifiedHomeCertification {
     bytes: Vec<u8>,
     witness: HomeCertification,
 }
 
+/// Borrowed view of a fragment and the edges in its particular delivery.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedReceiptFragment<'a>(&'a HomeFragment);
+
+impl<'a> VerifiedReceiptFragment<'a> {
+    pub fn body_sha256(self) -> &'a [u8; 32] {
+        &self.0.tpgrp
+    }
+
+    pub fn globals(self) -> &'a [AcceptedGlobal] {
+        &self.0.globals
+    }
+}
+
 impl VerifiedHomeCertification {
+    pub fn fragments(&self) -> impl ExactSizeIterator<Item = VerifiedReceiptFragment<'_>> {
+        self.witness.groups.iter().map(VerifiedReceiptFragment)
+    }
+
+    pub(crate) fn coverage(&self) -> ModuleProductCoverage {
+        self.witness.coverage
+    }
+
     pub(crate) fn capture_with_custody(
         bytes: Vec<u8>,
         owner: &CachedHomeOwner,
@@ -17328,19 +17357,24 @@ pub(crate) mod tests {
         let [reference] = references.as_slice() else {
             panic!("one original recovery reference")
         };
-        let certificate_path = materialized.path().join(&reference.certification_path);
+        let certificate_path = materialized
+            .path()
+            .join(reference.witness_paths().next().unwrap());
+        let original_witness = std::fs::read(&certificate_path).unwrap();
         crate::recovery_artifacts::verify_materialized_ref(materialized.path(), reference).unwrap();
         let mut changed = decode_home_witness(issued.certification_bytes()).unwrap();
         changed.groups[0].sites = Some(typed_site_companion_fixture(17, "Foreign.first", true));
         let changed = encode_home_witness(&changed).unwrap();
         assert_ne!(changed.as_slice(), issued.certification_bytes());
-        std::fs::write(&certificate_path, changed).unwrap();
+        let changed =
+            split_fragment_receipt(&changed, &InventoryOperation::new(Default::default())).unwrap();
+        std::fs::write(&certificate_path, &changed.groups[0]).unwrap();
         assert!(
             crate::recovery_artifacts::verify_materialized_ref(materialized.path(), reference)
                 .is_err(),
             "changed companion bytes cannot authenticate under the original recovery reference"
         );
-        std::fs::write(&certificate_path, issued.certification_bytes()).unwrap();
+        std::fs::write(&certificate_path, original_witness).unwrap();
         crate::recovery_artifacts::verify_materialized_ref(materialized.path(), reference).unwrap();
         let recovered = recovered_witness_fixtures(&[issued.clone()]);
         let product = &recovered[0].product;
@@ -17749,7 +17783,7 @@ pub(crate) mod tests {
                 &mut offer_validation
             )
             .is_err());
-        std::fs::write(root.path().join(&original.certification_path), b"tampered").unwrap();
+        std::fs::write(root.path().join(original.header_path()), b"tampered").unwrap();
         assert!(RecoveredArtifactInventory::capture(
             root.path(),
             &[original],
@@ -32665,16 +32699,13 @@ pub(crate) mod tests {
 
         // Tamper with stored input after valid publication. The changed HOME
         // remains canonical but disagrees with the unchanged TPMOD group.
-        let bytes = std::fs::read(root.path().join(&references[1].certification_path)).unwrap();
+        let bytes = acquire(&references[1]).certification_bytes().to_vec();
         let mut witness = decode_home_witness(&bytes).unwrap();
         assert_eq!(witness.groups[0].ordinal, 11);
         witness.groups[0].ordinal = 12;
         let bytes = encode_home_witness(&witness).unwrap();
         let mut tampered = references[1].clone();
-        tampered.certification_sha256 = sha(&bytes);
-        tampered.certification_path = PathBuf::from("artifacts")
-            .join(format!("{}.owners", hex(&tampered.certification_sha256)));
-        std::fs::write(root.path().join(&tampered.certification_path), bytes).unwrap();
+        tampered.replace_certificate_fixture(root.path(), &bytes);
 
         let acquired = vec![acquire(&references[0]), acquire(&tampered)];
         let before = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
@@ -32801,7 +32832,7 @@ pub(crate) mod tests {
         #![proptest_config(proptest::test_runner::Config { cases: 24, ..proptest::test_runner::Config::default() })]
         #[test]
         fn recovery_certificate_histories_preserve_retained_bytes_and_fresh_acquisition(
-            history in proptest::collection::vec((0usize..5, 0u8..5), 1..16)
+            history in proptest::collection::vec((0usize..6, 0u8..5), 1..16)
         ) {
             let root = tempfile::tempdir().unwrap();
             let external = tempfile::tempdir().unwrap();
@@ -32831,12 +32862,13 @@ pub(crate) mod tests {
                 &[InheritedProductInput { artifact: &acquired }], &[],
             ).is_ok(), "retained package tokens survive selected-origin removal");
             assert_eq!(reference.package_interfaces.len(), 1);
-            let paths = [root.path().join(&reference.certification_path),
+            let paths = [root.path().join(reference.header_path()),
                 root.path().join(&reference.interface().interface_path), root.path().join(reference.fragment_paths().next().unwrap()),
                 root.path().join(&reference.interface().package_imports_path),
-                root.path().join(&reference.package_interfaces[0].path)];
+                root.path().join(&reference.package_interfaces[0].path),
+                root.path().join(reference.witness_paths().next().unwrap())];
             let originals = paths.iter().map(|path| std::fs::read(path).unwrap()).collect::<Vec<_>>();
-            let controls = [(0, 1), (4, 2), (4, 0), (0, 0)];
+            let controls = [(0, 1), (4, 2), (4, 0), (0, 0), (5, 1), (5, 0)];
             for (index, operation) in controls.into_iter().chain(history) {
                 let path = &paths[index];
                 if std::fs::symlink_metadata(path).is_ok() { std::fs::remove_file(path).unwrap(); }
@@ -34894,7 +34926,8 @@ pub(crate) mod tests {
         let mut wrong_owner = owner.clone();
         wrong_owner.module_version = ModuleVersion([9; 32]);
         let wrong_seal = encode_home_certification(&wrong_owner, &[], &BTreeMap::new()).unwrap();
-        let certificate_path = run.path().join(&refs[0].certification_path);
+        let certificate_path = run.path().join(refs[0].header_path());
+        let original_header = std::fs::read(&certificate_path).unwrap();
         std::fs::write(&certificate_path, &wrong_seal).unwrap();
         assert!(crate::recovery_artifacts::verify_materialized_ref(run.path(), &refs[0]).is_err());
         // The prior acquisition still owns its exact immutable certificate.
@@ -34906,7 +34939,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .is_empty());
-        std::fs::write(&certificate_path, &seal).unwrap();
+        std::fs::write(&certificate_path, original_header).unwrap();
         let mut wrong_reference = refs[0].clone();
         wrong_reference.certification_sha256 = [0; 32];
         assert!(
@@ -34916,16 +34949,7 @@ pub(crate) mod tests {
         let mut witness = decode_home_witness(&seal).unwrap();
         witness.owner.skinny_iface_sha256 = [0; 32];
         let wrong_bytes = encode_home_witness(&witness).unwrap();
-        wrong_reference.certification_sha256 = sha(&wrong_bytes);
-        wrong_reference.certification_path = PathBuf::from("artifacts").join(format!(
-            "{}.owners",
-            hex(&wrong_reference.certification_sha256)
-        ));
-        std::fs::write(
-            run.path().join(&wrong_reference.certification_path),
-            wrong_bytes,
-        )
-        .unwrap();
+        wrong_reference.replace_certificate_fixture(run.path(), &wrong_bytes);
         assert!(
             crate::recovery_artifacts::verify_materialized_ref(run.path(), &wrong_reference)
                 .is_err()
@@ -39628,8 +39652,8 @@ pub(crate) mod tests {
         );
         assert!(!verified.package_imports_bytes().is_empty());
         assert_eq!(
-            verified.reference().certification_path.extension().unwrap(),
-            "owners"
+            verified.certification_bytes(),
+            certified.data().recovery_products[0].certification_bytes()
         );
         // Raw evidence and completed facts can no longer be paired by the
         // caller. Substitute a genuinely admitted raw observation instead;

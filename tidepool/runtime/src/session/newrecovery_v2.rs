@@ -203,7 +203,6 @@ impl RecoveryArtifactClosure {
         match self {
             Self::Home(reference) => {
                 module_paths(&reference.module_interface, &mut paths);
-                paths.push((C::Certificate, reference.certification_path.as_path()));
                 if let Some(source) = &reference.execution_source {
                     paths.push((C::ExecutionSource, source.path.as_path()));
                 }

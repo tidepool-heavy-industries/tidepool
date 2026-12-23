@@ -4296,13 +4296,7 @@ fn ordinary_exact_scope_retains_transitive_original_binding_capture() {
             &context.artifact_view().artifact_ids().into_iter().collect(),
         )
         .unwrap();
-    use ciborium::value::Value;
-    fn array(value: &Value) -> &[Value] {
-        value.as_array().expect("issued HOME array")
-    }
-    fn text(value: &Value) -> &str {
-        value.as_text().expect("issued HOME text")
-    }
+    use tidepool_toolchain::certified_products::ReceiptImportOwner;
     let mut retained_x = None;
     let mut original_j_edges = 0;
     for reference in references {
@@ -4311,46 +4305,40 @@ fn ordinary_exact_scope_retains_transitive_original_binding_capture() {
         else {
             continue;
         };
-        let bytes = std::fs::read(artifacts.path().join(&reference.certification_path)).unwrap();
-        assert_eq!(
-            <[u8; 32]>::from(sha2::Sha256::digest(&bytes)),
-            reference.certification_sha256
-        );
-        let witness: Value = ciborium::from_reader(bytes.as_slice()).unwrap();
-        let witness = array(&witness);
-        assert_eq!(text(&witness[0]), "TPHOMEOWNERS");
-        for group in array(&witness[3]) {
-            for global in array(&array(group)[2]) {
-                let global = array(global);
-                let owner = array(&global[4]);
-                if reference.module == j.module && text(&owner[0]) == "retained" {
-                    let identity = array(&owner[1]);
-                    if text(&identity[3]) == "x" {
-                        let identity = tidepool_repr::execution_schema::SymbolIdentity {
-                            unit: text(&identity[0]).into(),
-                            module: text(&identity[1]).into(),
-                            namespace: text(&identity[2]).into(),
-                            occurrence: text(&identity[3]).into(),
-                            record_parent: identity[4].as_text().map(str::to_owned),
-                        };
-                        let generation = u64::try_from(owner[2].as_integer().unwrap()).unwrap();
-                        assert_eq!(identity.module, binding_module.module_name());
-                        assert_eq!(generation, binding_module.gen().0);
-                        retained_x = Some((identity, generation));
-                    }
+        let verified = tidepool_toolchain::recovery_artifacts::verify_materialized_ref(
+            artifacts.path(),
+            &reference,
+        )
+        .unwrap();
+        let module = &reference.interface().module;
+        for global in verified
+            .certification()
+            .fragments()
+            .flat_map(|fragment| fragment.globals())
+        {
+            match &global.owner {
+                ReceiptImportOwner::Retained {
+                    identity,
+                    generation,
+                } if module == &j.module && identity.occurrence == "x" => {
+                    assert_eq!(identity.module, binding_module.module_name());
+                    assert_eq!(*generation, binding_module.gen().0);
+                    retained_x = Some((identity.clone(), *generation));
                 }
-                if reference.module == k.module
-                    && text(&owner[0]) == "original-binding"
-                    && text(&owner[1]) == j.unit
-                    && text(&owner[2]) == j.module
-                    && text(&array(&global[0])[3]) == "j"
+                ReceiptImportOwner::OriginalBinding {
+                    unit,
+                    module: target,
+                    original,
+                    ..
+                } if module == &k.module
+                    && unit == &j.unit
+                    && target == &j.module
+                    && global.identity.occurrence == "j" =>
                 {
-                    assert_eq!(
-                        array(&owner[4])[0].as_bytes().unwrap().as_slice(),
-                        &j_artifact.0
-                    );
+                    assert_eq!(original.artifact, j_artifact);
                     original_j_edges += 1;
                 }
+                _ => {}
             }
         }
     }

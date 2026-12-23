@@ -26,9 +26,13 @@ pub struct RecoveryArtifactRef {
     pub module_interface: RecoveryModuleInterfaceRef,
     pub module_version: [u8; 32],
     pub product_sha256: [u8; 32],
-    fragments: RecoveryFragments,
+    #[serde(
+        serialize_with = "RecoveryFragments::serialize",
+        deserialize_with = "RecoveryFragments::deserialize_shared"
+    )]
+    fragments: Arc<RecoveryFragments>,
     pub product_bytes: u64,
-    pub certification_path: PathBuf,
+    header_sha256: [u8; 32],
     pub certification_sha256: [u8; 32],
     pub certification_bytes: u64,
     pub package_interfaces: Vec<crate::certified_products::RecoveryPackageInterfaceRef>,
@@ -54,15 +58,36 @@ enum RecoveryFragments {
 #[serde(deny_unknown_fields)]
 struct RecoveryFragment {
     body_sha256: [u8; 32],
+    witness_sha256: [u8; 32],
 }
 
 impl RecoveryFragment {
+    fn witness_path(&self) -> PathBuf {
+        PathBuf::from("artifacts").join(format!("{}.tpwitness", hex(&self.witness_sha256)))
+    }
+
     fn body_path(&self) -> PathBuf {
         PathBuf::from("artifacts").join(format!("{}.tpgrp", hex(&self.body_sha256)))
     }
 }
 
+fn header_path(digest: &[u8; 32]) -> PathBuf {
+    PathBuf::from("artifacts").join(format!("{}.tphead", hex(digest)))
+}
+
 impl RecoveryFragments {
+    fn deserialize_shared<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<Self>, D::Error> {
+        let fragments = Self::deserialize(deserializer)?;
+        if matches!(&fragments, Self::Selected(rows) if rows.is_empty()) {
+            return Err(serde::de::Error::custom(
+                "selected HOME receipt has no fragments",
+            ));
+        }
+        Ok(Arc::new(fragments))
+    }
+
     fn parts(&self) -> (ModuleProductCoverage, &[RecoveryFragment]) {
         match self {
             Self::Complete(rows) => (ModuleProductCoverage::Complete, rows),
@@ -73,6 +98,7 @@ impl RecoveryFragments {
     fn publish(
         root: &Path,
         product: &CertifiedRecoveryProduct,
+        witnesses: &[Vec<u8>],
         mode: MaterializationMode,
         validation: &mut PackageInterfaceValidation,
     ) -> Result<Self, RecoveryArtifactError> {
@@ -80,24 +106,32 @@ impl RecoveryFragments {
             .inventory
             .framing_groups(product.product_bytes())
             .map_err(framing_error)?;
+        let digests = product.original_native().fragment_digests();
+        if bodies.len() != witnesses.len() || bodies.len() != digests.len() {
+            return Err(RecoveryArtifactError::InvalidReference);
+        }
         validation
             .inventory
-            .charge(
-                bodies
-                    .len()
-                    .saturating_mul(std::mem::size_of::<RecoveryFragment>()),
-            )
+            .reserve::<RecoveryFragment>(bodies.len())
             .map_err(accounting_charge_error)?;
         let mut fragments = Vec::with_capacity(bodies.len());
-        for body in bodies {
+        for ((body, witness), &body_sha256) in bodies.into_iter().zip(witnesses).zip(digests) {
             crate::host_work::checkpoint()?;
             let fragment = RecoveryFragment {
-                body_sha256: validation.digest(body),
+                body_sha256,
+                witness_sha256: validation.digest(witness),
             };
             materialize_copy_with_validation(
                 &root.join(fragment.body_path()),
                 body,
                 &fragment.body_sha256,
+                mode,
+                validation,
+            )?;
+            materialize_copy_with_validation(
+                &root.join(fragment.witness_path()),
+                witness,
+                &fragment.witness_sha256,
                 mode,
                 validation,
             )?;
@@ -112,6 +146,39 @@ impl RecoveryFragments {
 }
 
 impl RecoveryArtifactRef {
+    pub(crate) fn header_path(&self) -> PathBuf {
+        header_path(&self.header_sha256)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_certificate_fixture(&mut self, root: &Path, bytes: &[u8]) {
+        let parts = crate::certified_products::split_fragment_receipt(
+            bytes,
+            &PackageInterfaceValidation::default().inventory,
+        )
+        .unwrap();
+        self.certification_sha256 = Sha256::digest(bytes).into();
+        self.certification_bytes = bytes.len() as u64;
+        self.header_sha256 = Sha256::digest(&parts.header).into();
+        fs::write(root.join(self.header_path()), parts.header).unwrap();
+        let (RecoveryFragments::Complete(rows) | RecoveryFragments::Selected(rows)) =
+            Arc::make_mut(&mut self.fragments);
+        assert_eq!(rows.len(), parts.groups.len());
+        for (fragment, witness) in rows.iter_mut().zip(parts.groups) {
+            fragment.witness_sha256 = Sha256::digest(&witness).into();
+            fs::write(root.join(fragment.witness_path()), witness).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn witness_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.fragments
+            .parts()
+            .1
+            .iter()
+            .map(RecoveryFragment::witness_path)
+    }
+
     #[cfg(test)]
     pub(crate) fn fragment_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.fragments
@@ -119,6 +186,48 @@ impl RecoveryArtifactRef {
             .1
             .iter()
             .map(RecoveryFragment::body_path)
+    }
+
+    fn recover_certificate(
+        &self,
+        root: &Path,
+        validation: &mut PackageInterfaceValidation,
+    ) -> Result<Vec<u8>, RecoveryArtifactError> {
+        let header_path = resolve_owned(root, &self.header_path())?;
+        let mut remaining = CERTIFICATION_LIMIT.min(self.certification_bytes);
+        let header = read_checked(&header_path, &self.header_sha256, remaining, validation)?;
+        remaining -= header.len() as u64;
+        let (_, rows) = self.fragments.parts();
+        validation
+            .inventory
+            .reserve::<Vec<u8>>(rows.len())
+            .map_err(accounting_charge_error)?;
+        let mut groups = Vec::with_capacity(rows.len());
+        for fragment in rows {
+            let path = resolve_owned(root, &fragment.witness_path())?;
+            let witness = read_checked(&path, &fragment.witness_sha256, remaining, validation)?;
+            remaining -= witness.len() as u64;
+            groups.push(witness);
+        }
+        let bytes = crate::certified_products::join_fragment_receipt(
+            &header,
+            &groups,
+            &validation.inventory,
+        )
+        .map_err(|error| {
+            recovery_validation_error(
+                error,
+                RecoveryArtifactError::InvalidCertifiedOwners(header_path.clone()),
+            )
+        })?;
+        if bytes.len() as u64 != self.certification_bytes
+            || validation.digest(&bytes) != self.certification_sha256
+        {
+            return Err(RecoveryArtifactError::CertifiedOwnersDigestMismatch(
+                header_path,
+            ));
+        }
+        Ok(bytes)
     }
 
     fn recover_product(
@@ -946,7 +1055,6 @@ pub struct VerifiedRecoveryArtifact {
     reference: RecoveryArtifactRef,
     interface_path: PathBuf,
     package_imports_path: PathBuf,
-    certification_path: PathBuf,
     certification: crate::certified_products::VerifiedHomeCertification,
     product_bytes: Vec<u8>,
     module_interface: crate::certified_products::CertifiedModuleInterface,
@@ -969,10 +1077,6 @@ impl VerifiedRecoveryArtifact {
         &self.package_imports_path
     }
 
-    pub fn certification_path(&self) -> &Path {
-        &self.certification_path
-    }
-
     pub fn reference(&self) -> &RecoveryArtifactRef {
         &self.reference
     }
@@ -993,7 +1097,7 @@ impl VerifiedRecoveryArtifact {
         self.certification.bytes()
     }
 
-    pub(crate) fn certification(&self) -> &crate::certified_products::VerifiedHomeCertification {
+    pub fn certification(&self) -> &crate::certified_products::VerifiedHomeCertification {
         &self.certification
     }
 
@@ -3375,8 +3479,15 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
         let mut refs = Vec::with_capacity(self.products.len());
         for (product, interface) in self.products.iter().zip(&self.interfaces) {
             let owner = &product.owner;
-            let certification_sha256 = validation.digest(&product.certification_bytes);
-            let certification_path = certified_owners_path(&certification_sha256);
+            let certification_sha256 = validation.digest(product.certification_bytes());
+            let parts = crate::certified_products::split_fragment_receipt(
+                product.certification_bytes(),
+                &validation.inventory,
+            )
+            .map_err(|error| {
+                recovery_validation_error(error, RecoveryArtifactError::InvalidReference)
+            })?;
+            let header_sha256 = validation.digest(&parts.header);
             let execution_source =
                 product
                     .execution_source()
@@ -3385,15 +3496,17 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
                         sha256: graph.digest(),
                         bytes: graph.bytes().len() as u64,
                     });
-            let fragments = RecoveryFragments::publish(recovery_root, product, mode, validation)?;
+            let fragments = RecoveryFragments::publish(
+                recovery_root,
+                product,
+                &parts.groups,
+                mode,
+                validation,
+            )?;
             materialize_copy_with_validation(
-                &owned.join(
-                    certification_path
-                        .file_name()
-                        .ok_or(RecoveryArtifactError::InvalidReference)?,
-                ),
-                &product.certification_bytes,
-                &certification_sha256,
+                &recovery_root.join(header_path(&header_sha256)),
+                &parts.header,
+                &header_sha256,
                 mode,
                 validation,
             )?;
@@ -3402,9 +3515,9 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
                 product_sha256: owner.product_sha256,
                 product_bytes: product.product_bytes().len() as u64,
                 certification_bytes: product.certification_bytes().len() as u64,
-                certification_path,
+                header_sha256,
                 certification_sha256,
-                fragments,
+                fragments: Arc::new(fragments),
                 package_interfaces: product
                     .original_native()
                     .package_interfaces()
@@ -3493,7 +3606,6 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
         || anchor.module.is_empty()
         || anchor.interface_path != canonical_interface_path(&anchor.skinny_iface_sha256)
         || anchor.package_imports_path != package_sidecar_path(&anchor.interface_path)
-        || reference.certification_path != certified_owners_path(&reference.certification_sha256)
     {
         return Err(RecoveryArtifactError::InvalidReference);
     }
@@ -3504,18 +3616,10 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
     }
     let interface_path = recovery_root.join(&anchor.interface_path);
     let package_imports_path = recovery_root.join(&anchor.package_imports_path);
-    let certification_path = resolve_owned(recovery_root, &reference.certification_path)
+    let certification_path = recovery_root.join(reference.header_path());
+    let certification_bytes = reference
+        .recover_certificate(recovery_root, validation)
         .map_err(classify_certification_path_error)?;
-    let certification_bytes = read_checked(
-        &certification_path,
-        &reference.certification_sha256,
-        CERTIFICATION_LIMIT.min(reference.certification_bytes),
-        validation,
-    )
-    .map_err(classify_certification_path_error)?;
-    if certification_bytes.len() as u64 != reference.certification_bytes {
-        return Err(RecoveryArtifactError::InvalidReference);
-    }
     let parsed = crate::certified_products::ParsedHomeCertification::parse(
         certification_bytes,
         &owner,
@@ -3568,6 +3672,17 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
             certification_path,
         ));
     }
+    let (coverage, fragments) = reference.fragments.parts();
+    if certification.coverage() != coverage
+        || !certification
+            .fragments()
+            .map(|fragment| fragment.body_sha256())
+            .eq(fragments.iter().map(|fragment| &fragment.body_sha256))
+    {
+        return Err(RecoveryArtifactError::InvalidCertifiedOwners(
+            certification_path,
+        ));
+    }
     let execution_source = reference
         .execution_source
         .as_ref()
@@ -3588,7 +3703,6 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
         reference: reference.clone(),
         interface_path,
         package_imports_path,
-        certification_path,
         certification,
         product_bytes,
         execution_source,
@@ -4332,16 +4446,29 @@ mod tests {
             .unwrap()
             .set_modified(unchanged)
             .unwrap();
+        let first_witness = run.path().join(first.witness_paths().next().unwrap());
+        File::options()
+            .write(true)
+            .open(&first_witness)
+            .unwrap()
+            .set_modified(unchanged)
+            .unwrap();
         let (ab, second) = issue(&[17, 29]);
+        assert_eq!(first.witness_paths().next(), second.witness_paths().next());
+        assert_eq!(
+            fs::metadata(first_witness).unwrap().modified().unwrap(),
+            unchanged
+        );
+        assert_ne!(first.header_sha256, second.header_sha256);
         assert_eq!(first.module_interface, second.module_interface);
         assert_eq!(first.interface(), second.interface());
         assert!(fs::read_dir(run.path().join("artifacts"))
             .unwrap()
-            .all(|entry| !entry
-                .unwrap()
-                .path()
-                .to_string_lossy()
-                .ends_with(".products.cbor")));
+            .all(|entry| {
+                let path = entry.unwrap().path();
+                !path.to_string_lossy().ends_with(".products.cbor")
+                    && path.extension().is_none_or(|ext| ext != "owners")
+            }));
         assert_ne!(first.product_sha256, second.product_sha256);
         assert_ne!(first.certification_sha256, second.certification_sha256);
         let after = bodies();
@@ -4358,6 +4485,33 @@ mod tests {
                 expected.certification_bytes()
             );
         }
+        let later_witness = run.path().join(second.witness_paths().nth(1).unwrap());
+        let witness = fs::read(&later_witness).unwrap();
+        let mut damaged = witness.clone();
+        damaged[0] ^= 1;
+        fs::write(&later_witness, &damaged).unwrap();
+        assert!(matches!(
+            verify_materialized_ref(run.path(), &second),
+            Err(RecoveryArtifactError::CertifiedOwnersDigestMismatch(path)) if path == later_witness
+        ));
+        fs::remove_file(&later_witness).unwrap();
+        assert!(matches!(
+            verify_materialized_ref(run.path(), &second),
+            Err(RecoveryArtifactError::CertifiedOwnersUnavailable(path)) if path == later_witness
+        ));
+        assert!(verify_materialized_ref(run.path(), &first).is_ok());
+        fs::write(&later_witness, &witness).unwrap();
+
+        let mut swapped = second.clone();
+        assert!(Arc::ptr_eq(&swapped.fragments, &second.fragments));
+        let RecoveryFragments::Selected(rows) = Arc::make_mut(&mut swapped.fragments) else {
+            panic!("selected receipt")
+        };
+        rows.swap(0, 1);
+        assert!(matches!(
+            verify_materialized_ref(run.path(), &swapped),
+            Err(RecoveryArtifactError::CertifiedOwnersDigestMismatch(_))
+        ));
         let later = after.difference(&before).next().unwrap();
         fs::write(later, fs::read(first_path).unwrap()).unwrap();
         assert!(matches!(
@@ -4400,10 +4554,7 @@ mod tests {
             references[1].interface().interface_path
         );
         assert_eq!(references[0].fragments, references[1].fragments);
-        assert_ne!(
-            references[0].certification_path,
-            references[1].certification_path
-        );
+        assert_ne!(references[0].header_path(), references[1].header_path());
         for (reference, product) in references.iter().zip(&products) {
             let verified = verify_materialized_ref(run.path(), reference).unwrap();
             assert_eq!(
@@ -4411,22 +4562,19 @@ mod tests {
                 product.certification_bytes()
             );
             assert_eq!(
-                reference.certification_path,
-                certified_owners_path(&Sha256::digest(product.certification_bytes()).into())
+                reference.certification_sha256,
+                <[u8; 32]>::from(Sha256::digest(product.certification_bytes()))
             );
         }
         let mut substituted = references[0].clone();
-        substituted.certification_path = references[1].certification_path.clone();
+        substituted.header_sha256 = references[1].header_sha256;
+        substituted.certification_bytes = references[1].certification_bytes;
         substituted.certification_sha256 = references[1].certification_sha256;
         assert!(matches!(
             verify_materialized_ref(run.path(), &substituted),
             Err(RecoveryArtifactError::InvalidCertifiedOwners(_))
         ));
-        fs::write(
-            run.path().join(&references[0].certification_path),
-            b"corrupt",
-        )
-        .unwrap();
+        fs::write(run.path().join(&references[0].header_path()), b"corrupt").unwrap();
         assert!(matches!(
             verify_materialized_ref(run.path(), &references[0]),
             Err(RecoveryArtifactError::CertifiedOwnersDigestMismatch(_))
@@ -5464,8 +5612,8 @@ mod tests {
         assert!(!verified.package_imports_bytes().is_empty());
         assert!(!verified.certification_bytes().is_empty());
         assert_eq!(
-            verified.reference.certification_path,
-            certified_owners_path(&verified.reference.certification_sha256)
+            <[u8; 32]>::from(Sha256::digest(verified.certification_bytes())),
+            verified.reference.certification_sha256
         );
         assert!(verified
             .reference
@@ -5480,23 +5628,22 @@ mod tests {
             verify_materialized_ref(run.path(), &escaped),
             Err(RecoveryArtifactError::InvalidReference)
         ));
+        let mut empty_slice = serde_json::to_value(&refs[0]).unwrap();
+        empty_slice["fragments"] = serde_json::json!({"Selected": []});
+        assert!(serde_json::from_value::<RecoveryArtifactRef>(empty_slice).is_err());
         let mut misplaced = refs[0].clone();
-        misplaced.fragments = RecoveryFragments::Selected(Vec::new());
+        misplaced.fragments = Arc::new(RecoveryFragments::Selected(
+            refs[0].fragments.parts().1.to_vec(),
+        ));
         assert!(matches!(
             verify_materialized_ref(run.path(), &misplaced),
-            Err(RecoveryArtifactError::InvalidReference)
+            Err(RecoveryArtifactError::InvalidCertifiedOwners(_))
         ));
         misplaced = refs[0].clone();
-        misplaced.certification_path = PathBuf::from("artifacts/other.hi.owners");
+        misplaced.certification_sha256 = [99; 32];
         assert!(matches!(
             verify_materialized_ref(run.path(), &misplaced),
-            Err(RecoveryArtifactError::InvalidReference)
-        ));
-        misplaced.certification_path =
-            certification_sidecar_path(&misplaced.interface().interface_path);
-        assert!(matches!(
-            verify_materialized_ref(run.path(), &misplaced),
-            Err(RecoveryArtifactError::InvalidReference)
+            Err(RecoveryArtifactError::CertifiedOwnersDigestMismatch(_))
         ));
         let path = run
             .path()
@@ -5518,20 +5665,20 @@ mod tests {
             verified.package_imports_bytes(),
         )
         .unwrap();
-        fs::remove_file(&verified.certification_path).unwrap();
+        let header = run.path().join(verified.reference.header_path());
+        fs::remove_file(&header).unwrap();
         assert!(matches!(
             verify_materialized_ref(run.path(), &refs[0]),
             Err(RecoveryArtifactError::CertifiedOwnersUnavailable(_))
         ));
-        fs::write(&verified.certification_path, verified.certification_bytes()).unwrap();
-        fs::write(&verified.certification_path, b"tampered").unwrap();
+        fs::write(&header, b"tampered").unwrap();
         assert!(matches!(
             verify_materialized_ref(run.path(), &refs[0]),
             Err(RecoveryArtifactError::CertifiedOwnersDigestMismatch(_))
         ));
         let mut legacy = serde_json::to_value(&refs[0]).unwrap();
         let record = legacy.as_object_mut().unwrap();
-        record.remove("certification_path");
+        record.remove("header_sha256");
         record.remove("certification_sha256");
         assert!(serde_json::from_value::<RecoveryArtifactRef>(legacy).is_err());
     }
@@ -5555,10 +5702,7 @@ mod tests {
             references[0].interface().interface_path,
             references[1].interface().interface_path
         );
-        assert_ne!(
-            references[0].certification_path,
-            references[1].certification_path
-        );
+        assert_ne!(references[0].header_path(), references[1].header_path());
         assert_eq!(
             references[0].interface().interface_path,
             references[2].interface().interface_path
@@ -5696,12 +5840,14 @@ mod tests {
                 .unwrap()
                 .remove(0);
         let verified = verify_materialized_ref(run.path(), &reference).unwrap();
-        fs::remove_file(&verified.certification_path).unwrap();
+        let path = run.path().join(verified.reference.header_path());
+        let header = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
         assert!(matches!(
             verify_materialized_ref(run.path(), &reference),
             Err(RecoveryArtifactError::CertifiedOwnersUnavailable(_))
         ));
-        fs::write(&verified.certification_path, product.certification_bytes()).unwrap();
+        fs::write(&path, &header).unwrap();
 
         let mut wrong_owner = product.owner().clone();
         wrong_owner.module_version = ModuleVersion([9; 32]);
@@ -5714,22 +5860,20 @@ mod tests {
         )
         .unwrap();
         let mut substituted = reference.clone();
-        substituted.certification_sha256 = Sha256::digest(&wrong).into();
-        substituted.certification_path = certified_owners_path(&substituted.certification_sha256);
-        fs::write(run.path().join(&substituted.certification_path), wrong).unwrap();
+        substituted.replace_certificate_fixture(run.path(), &wrong);
         assert!(matches!(
             verify_materialized_ref(run.path(), &substituted),
             Err(RecoveryArtifactError::InvalidCertifiedOwners(_))
         ));
-        let malformed = product
-            .certification_bytes()
-            .iter()
-            .copied()
-            .chain([0])
-            .collect::<Vec<_>>();
-        substituted.certification_sha256 = Sha256::digest(&malformed).into();
-        substituted.certification_path = certified_owners_path(&substituted.certification_sha256);
-        fs::write(run.path().join(&substituted.certification_path), malformed).unwrap();
+        let mut malformed_header = header;
+        malformed_header.push(0);
+        let malformed = crate::certified_products::join_fragment_receipt(
+            &malformed_header,
+            &[] as &[Vec<u8>],
+            &PackageInterfaceValidation::default().inventory,
+        )
+        .unwrap();
+        substituted.replace_certificate_fixture(run.path(), &malformed);
         assert!(matches!(
             verify_materialized_ref(run.path(), &substituted),
             Err(RecoveryArtifactError::InvalidCertifiedOwners(_))
