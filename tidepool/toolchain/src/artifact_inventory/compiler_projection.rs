@@ -3253,7 +3253,7 @@ impl SelectedCompilerInterfaces<'_> {
                 .copied();
             if namespace != Some(binding) {
                 return Err(admission_failure(
-                    ArtifactInventoryFailure::CheckedValueTypeBindingMismatch {
+                    ArtifactInventoryFailure::SelectedTypeBindingMismatch {
                         owner: entry.descriptor.owner.clone(),
                         expected: binding,
                         selected: namespace,
@@ -3267,7 +3267,7 @@ impl SelectedCompilerInterfaces<'_> {
                 .interface();
             if selected.0 != binding {
                 return Err(admission_failure(
-                    ArtifactInventoryFailure::CheckedValueTypeBindingMismatch {
+                    ArtifactInventoryFailure::SelectedTypeBindingMismatch {
                         owner: entry.descriptor.owner.clone(),
                         expected: binding,
                         selected: Some(selected.0),
@@ -5008,62 +5008,6 @@ impl CompilerSourceSupport {
         Ok(support)
     }
 
-    fn append_produced_interfaces(
-        &self,
-        projection: CompilerInputProjection,
-        artifacts: ArtifactView,
-        interfaces: impl IntoIterator<Item = Arc<ArtifactEntry>>,
-    ) -> Result<Self, CompileError> {
-        let mut selected = self.selected.as_ref().clone();
-        for entry in interfaces {
-            let owner = entry.descriptor.owner.clone();
-            let role = projection
-                .roles
-                .get(&owner)
-                .ok_or_else(|| failure("produced interface lacks its selected role"))?;
-            if role.interface() != entry.descriptor.id {
-                return Err(failure(
-                    "produced interface differs from selected compiler role",
-                ));
-            }
-            if selected.rows.contains_key(&owner) {
-                continue;
-            }
-            if role.original().is_some() {
-                return Err(failure("produced interface cannot issue an Original role"));
-            }
-            let binding = *artifacts
-                .lease
-                .selection
-                .namespace
-                .get(&entry.descriptor.id)
-                .ok_or_else(|| failure("produced interface lacks its exact binding"))?;
-            let acquired = artifacts
-                .lease
-                .payloads
-                .get(&entry.descriptor.id)
-                .ok_or_else(|| failure("produced interface lacks its acquired payload"))?;
-            if entry != *acquired {
-                return Err(metadata_conflict::refusal(acquired, &entry));
-            }
-            let entry = if entry.has_fact_owner(acquired.fact_owner()) {
-                entry
-            } else {
-                Arc::new(entry.adopt_facts(acquired.fact_owner().clone()))
-            };
-            selected.changed_owners.insert(owner.clone());
-            selected.rows.insert(
-                owner.clone(),
-                ResolvedCompilerRole::from_issued_bindings((binding, entry), None),
-            );
-        }
-        let mut draft = self.reopen();
-        draft.projection = projection;
-        draft.artifacts = artifacts;
-        draft.selected = Arc::new(selected);
-        draft.close()
-    }
-
     fn rebuild(
         &self,
         projection: CompilerInputProjection,
@@ -6421,19 +6365,7 @@ impl CompilerSourceSupport {
             JoinedInterfaceRole::LexicalJoin,
             inputs.owners().to_vec(),
         ));
-        let issued = CompilerInputProjection::from_issued_entries(&[entry.clone()])?;
-        let namespace = source.projection.merge(&issued)?;
-        let joined = source
-            .artifacts
-            .inventory()
-            .admit_projected_with_native_requirements(
-                &source.artifacts,
-                vec![Arc::clone(&entry)],
-                &namespace.interface_only(),
-                &[],
-            )?;
-        let joined = joined.merge_selected(&source.artifacts, &namespace)?;
-        source.append_produced_interfaces(namespace, joined, [entry])
+        source.admit_joined_interfaces(vec![entry])
     }
 
     pub(crate) fn close_complete_output(
@@ -6976,12 +6908,7 @@ impl CompilerSourceSupport {
         &self,
         values: &[Arc<crate::recovery_artifacts::CertifiedValueInterface>],
     ) -> Result<Self, CompileError> {
-        let mut timing = crate::timing::InvocationTiming::start_scoped(
-            "exact.value_interface_admission",
-            "create_entries",
-        );
         if values.is_empty() {
-            timing.finish(true);
             return Ok(self.clone());
         }
         let entries = values
@@ -6994,17 +6921,29 @@ impl CompilerSourceSupport {
                 ))
             })
             .collect::<Vec<_>>();
-        timing.advance("plan_value_rows");
+        self.admit_joined_interfaces(entries)
+    }
+
+    /// The lexical and value producers certify different payloads, but both
+    /// depend solely on the selected interface bindings. No native decision
+    /// is recomputed or widened when the batch is added.
+    pub(super) fn admit_joined_interfaces(
+        &self,
+        entries: Vec<Arc<ArtifactEntry>>,
+    ) -> Result<Self, CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "exact.joined_interface_admission",
+            "plan_interface_rows",
+        );
         let append = self
             .artifacts
             .inventory()
-            .prepare_value_interface_append(self, entries)?;
-        if append.changes.is_empty() {
+            .prepare_interface_append(self, entries)?;
+        timing.advance("issue_interface_rows");
+        let Some(appended) = append.issue()? else {
             timing.finish(true);
             return Ok(self.clone());
-        }
-        timing.advance("issue_value_rows");
-        let appended = append.issue()?;
+        };
         let mut draft = self.reopen();
         draft.artifacts = appended.artifacts;
         let selected = Arc::make_mut(&mut draft.selected);
@@ -7014,7 +6953,7 @@ impl CompilerSourceSupport {
                 ResolvedCompilerRole::from_issued_bindings(interface, None),
             );
         }
-        timing.advance("close_value_rows");
+        timing.advance("close_interface_rows");
         let result = draft.close();
         timing.finish(result.is_ok());
         result
@@ -8814,10 +8753,11 @@ mod tests {
         )
     }
 
-    fn checked_value_admission(
+    // Compare fresh appends against construction of the complete TYPE graph.
+    fn recompute_value_admission(
         source: &CompilerSourceSupport,
         values: &[Arc<crate::recovery_artifacts::CertifiedValueInterface>],
-    ) -> Result<CompilerSourceSupport, CompileError> {
+    ) -> Result<(CompilerInputProjection, ArtifactView), CompileError> {
         let entries = values
             .iter()
             .map(|value| {
@@ -8830,14 +8770,16 @@ mod tests {
             .collect::<Vec<_>>();
         let issued = CompilerInputProjection::from_issued_entries(&entries)?;
         let projection = source.projection.merge(&issued)?;
-        let catalog = NativeDependencyCatalog::from_source(source)?;
-        let artifacts = projection.admit_interfaces_with_native_offers(
-            &source.artifacts,
-            entries.clone(),
-            &source.native_offers,
-            &catalog,
-        )?;
-        source.append_produced_interfaces(projection, artifacts, entries)
+        let artifacts = source
+            .artifacts
+            .inventory()
+            .admit_projected_with_native_requirements(
+                &source.artifacts,
+                entries,
+                &projection,
+                &[],
+            )?;
+        Ok((projection, artifacts))
     }
 
     #[test]
@@ -9414,14 +9356,12 @@ mod tests {
                 &actual.selected.home_units,
                 &source.selected.home_units
             ));
-            let oracle = checked_value_admission(&source, &[value.clone()]).unwrap();
-            assert_eq!(actual.projection, oracle.projection);
-            assert!(actual
-                .native_availability
-                .same_recorded_facts(&oracle.native_availability));
+            let (projection, artifacts) =
+                recompute_value_admission(&source, std::slice::from_ref(&value)).unwrap();
+            assert_eq!(actual.projection, projection);
             assert_eq!(
                 graph.native_groups,
-                oracle.artifacts.capture_graph_selection().native_groups
+                artifacts.capture_graph_selection().native_groups
             );
             let repeated = actual.admit_value_interfaces(&[value]).unwrap();
             assert!(Arc::ptr_eq(
@@ -9437,7 +9377,9 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(24))]
         #[test]
-        fn value_repeat_requires_exact_dependency_issuer(extra in 1usize..5) {
+        fn value_repeat_requires_exact_dependency_issuer(
+            extra in 1usize..5, depth in 0usize..6, recursive in proptest::bool::ANY,
+        ) {
             let inventory = ArtifactInventory::default();
             let canonical = Arc::new(crate::artifact_inventory::tests::entry("SharedCanonical", &[]));
             let make = |extra: usize| {
@@ -9452,20 +9394,49 @@ mod tests {
                 ).unwrap()
             };
             let first = make(0);
-            let value = value_certificate("IssuedValue", vec![canonical.descriptor.owner.clone()]);
-            let first = first.admit_value_interfaces(&[value.clone()]).unwrap();
+            // A chain of submitted users, optionally recursive, ends at an
+            // external binding. A disconnected row shares the old batch scope.
+            let owner = |index: usize| ExactModuleIdentity {
+                unit: "unit".into(), module: format!("IssuedValue{index}"),
+            };
+            let mut requirements = vec![canonical.descriptor.owner.clone()];
+            if recursive && depth > 0 {
+                requirements.push(owner(depth));
+            }
+            let value = value_certificate(&owner(0).module, requirements);
+            let mut batch = vec![value.clone()];
+            batch.extend((1..=depth).map(|index| {
+                value_certificate(&owner(index).module, vec![owner(index - 1)])
+            }));
+            let leaf = batch.last().unwrap().clone();
+            let independent = owner(depth + 1);
+            batch.push(value_certificate(&independent.module, vec![]));
+            let first = first.admit_value_interfaces(&batch).unwrap();
             let second = make(extra);
             let a = first.selected[&canonical.descriptor.owner].interface().0;
             let b = second.selected[&canonical.descriptor.owner].interface().0;
             proptest::prop_assert_eq!(a.artifact, b.artifact);
             proptest::prop_assert_ne!(a, b);
             let mixed = second.merge(&first).unwrap();
-            let value_owner = ExactModuleIdentity { unit: "unit".into(), module: "IssuedValue".into() };
+            let value_owner = owner(0);
             let old_value = mixed.selected[&value_owner].interface().0;
             let old_edge = (InventoryNodeKey::Artifact(old_value), InventoryNodeKey::Artifact(a), ArtifactDependency::Interface);
             proptest::prop_assert!(mixed.artifacts.binding_dependencies().contains(&old_edge));
+            if depth > 0 {
+                // Repeating only the leaf cannot silently retarget an
+                // unsubmitted parent's transitive dependency.
+                let partial = mixed.admit_value_interfaces(std::slice::from_ref(&leaf)).unwrap();
+                let closure = partial.selected_interfaces().unwrap();
+                proptest::prop_assert!(matches!(closure.checked_value_type_closure(&leaf),
+                    Err(CompileError::ArtifactInventory(error))
+                        if matches!(error.failure, ArtifactInventoryFailure::SelectedTypeBindingMismatch {
+                            expected, selected: Some(actual), ..
+                        } if expected == a && actual == b)
+                ), "missing parent was rebound without its certificate");
+            }
+            batch.reverse();
             let work = inventory.metrics();
-            let repeated = mixed.admit_value_interfaces(&[value.clone()]).unwrap();
+            let repeated = mixed.admit_value_interfaces(&batch).unwrap();
             let after = inventory.metrics();
             proptest::prop_assert_eq!(after.graph_visits, work.graph_visits);
             proptest::prop_assert_eq!(after.admission_owner_lookups, work.admission_owner_lookups);
@@ -9478,8 +9449,30 @@ mod tests {
             proptest::prop_assert!(edges.contains(&new_edge));
             proptest::prop_assert!(edges.contains(&old_edge));
             proptest::prop_assert!(repeated.compiler_primary_input(&value_owner).unwrap().is_some());
-            proptest::prop_assert_eq!(repeated.selected_interfaces().unwrap().checked_value_type_closure(&value).unwrap().entries().len(), 2);
-            proptest::prop_assert_eq!(first.selected_interfaces().unwrap().checked_value_type_closure(&value).unwrap().entries().len(), 2);
+            let selected = |source: &CompilerSourceSupport, index| {
+                source.selected[&owner(index)].interface().0
+            };
+            for index in 1..=depth {
+                proptest::prop_assert_ne!(selected(&first, index), selected(&repeated, index));
+                for branch in [&first, &repeated] {
+                    let user_edge = (
+                        InventoryNodeKey::Artifact(selected(branch, index)),
+                        InventoryNodeKey::Artifact(selected(branch, index - 1)),
+                        ArtifactDependency::Interface,
+                    );
+                    proptest::prop_assert!(edges.contains(&user_edge));
+                }
+            }
+            proptest::prop_assert_eq!(first.selected[&independent].interface().0,
+                repeated.selected[&independent].interface().0);
+            for source in [&first, &repeated] {
+                let interfaces = source.selected_interfaces().unwrap();
+                let closure = interfaces.checked_value_type_closure(&leaf).unwrap();
+                proptest::prop_assert_eq!(closure.entries().len(), depth + 2);
+            }
+            batch.reverse();
+            let again = repeated.admit_value_interfaces(&batch).unwrap();
+            proptest::prop_assert!(Arc::ptr_eq(&repeated.artifacts.lease, &again.artifacts.lease));
             let unrelated = value_certificate("UnrelatedFreshValue", vec![]);
             let appended = mixed.admit_value_interfaces(&[unrelated]).unwrap();
             proptest::prop_assert_eq!(appended.selected[&canonical.descriptor.owner].interface().0, b);
@@ -9582,7 +9575,7 @@ mod tests {
             .interface_seals
             .insert(required.descriptor.owner.clone(), [0; 32]);
         assert!(
-            matches!(inventory.prepare_value_interface_append(&source, vec![Arc::new(sealed)]), Err(CompileError::ArtifactInventory(error))
+            matches!(inventory.prepare_interface_append(&source, vec![Arc::new(sealed)]), Err(CompileError::ArtifactInventory(error))
             if matches!(error.failure, ArtifactInventoryFailure::InterfaceSealMismatch { .. }))
         );
     }
@@ -9662,11 +9655,11 @@ mod tests {
         );
         let batch = [left.clone(), right.clone()];
         let actual = source.admit_value_interfaces(&batch).unwrap();
-        let oracle = checked_value_admission(&source, &batch).unwrap();
-        assert_eq!(actual.projection, oracle.projection);
+        let (projection, artifacts) = recompute_value_admission(&source, &batch).unwrap();
+        assert_eq!(actual.projection, projection);
         assert_eq!(
             actual.artifacts.capture_graph_selection(),
-            oracle.artifacts.capture_graph_selection()
+            artifacts.capture_graph_selection()
         );
         let product =
             crate::declaration_context::RetainedArtifactMaterialization::capture_checked_value(
@@ -9990,7 +9983,7 @@ mod tests {
             .err()
             .expect("the exact parent edge must reject another selected child binding");
         assert!(
-            matches!(error, CompileError::ArtifactInventory(error) if error.failure == ArtifactInventoryFailure::CheckedValueTypeBindingMismatch {
+            matches!(error, CompileError::ArtifactInventory(error) if error.failure == ArtifactInventoryFailure::SelectedTypeBindingMismatch {
                 owner, expected: expected_binding, selected: Some(selected_binding),
             })
         );

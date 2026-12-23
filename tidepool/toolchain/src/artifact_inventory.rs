@@ -2038,10 +2038,8 @@ pub enum ArtifactInventoryFailure {
     NativeOwnerAmbiguity { owner: ExactModuleIdentity },
     #[error("artifact {artifact:?} has multiple issued dependency bindings")]
     BindingAmbiguity { artifact: ArtifactId },
-    #[error(
-        "checked value TYPE dependency {owner:?} requires {expected:?}, selected {selected:?}"
-    )]
-    CheckedValueTypeBindingMismatch {
+    #[error("TYPE dependency {owner:?} requires {expected:?}, selected {selected:?}")]
+    SelectedTypeBindingMismatch {
         owner: ExactModuleIdentity,
         expected: ArtifactBinding,
         selected: Option<ArtifactBinding>,
@@ -3408,16 +3406,7 @@ impl InventoryState {
         self.selection_plans
             .get(&node.selection())
             .into_iter()
-            .flat_map(move |proof| {
-                let proof = proof.proof();
-                let start = proof
-                    .dependencies
-                    .partition_point(|(source, _, _)| *source < node);
-                proof.dependencies[start..]
-                    .iter()
-                    .take_while(move |(source, _, _)| *source == node)
-                    .map(|(_, target, label)| (*target, label))
-            })
+            .flat_map(move |proof| proof.proof().outgoing(node))
     }
     fn live_nodes(&self) -> BTreeSet<InventoryNodeKey> {
         self.views
@@ -3634,29 +3623,29 @@ struct SelectedInterfaces {
 /// Only the submitted batch can introduce a new TYPE binding. All other
 /// references are exact, borrowed from the issuing compiler support.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-enum ValueInterfaceTarget {
+enum InterfaceTarget {
     Selected(ArtifactBinding),
     Batch(ArtifactId),
 }
 
-struct ValueInterfaceRow {
+struct InterfaceRow {
     entry: Arc<ArtifactEntry>,
-    dependencies: BTreeSet<ValueInterfaceTarget>,
+    dependencies: BTreeSet<InterfaceTarget>,
 }
 
 /// Only changed rows and their batch-local users acquire a new scope.
-struct CheckedValueInterfaceAppend {
+struct CheckedInterfaceAppend {
     parent: ArtifactView,
-    changes: BTreeMap<ArtifactId, ValueInterfaceRow>,
+    changes: BTreeMap<ArtifactId, InterfaceRow>,
 }
 
-struct AppendedValueInterfaces {
+struct AppendedInterfaces {
     artifacts: ArtifactView,
     selected: BTreeMap<ExactModuleIdentity, (ArtifactBinding, Arc<ArtifactEntry>)>,
 }
 
-impl CheckedValueInterfaceAppend {
-    fn issue(self) -> Result<AppendedValueInterfaces, CompileError> {
+impl CheckedInterfaceAppend {
+    fn issue(self) -> Result<Option<AppendedInterfaces>, CompileError> {
         let inventory = self.parent.inventory().clone();
         let provisional = ArtifactSelectionId([0; 32]);
         let local = |artifact| {
@@ -3674,10 +3663,10 @@ impl CheckedValueInterfaceAppend {
                     .iter()
                     .map(|target| {
                         let target = match target {
-                            ValueInterfaceTarget::Selected(binding) => {
+                            InterfaceTarget::Selected(binding) => {
                                 InventoryNodeKey::Artifact(*binding)
                             }
-                            ValueInterfaceTarget::Batch(id) => local(*id),
+                            InterfaceTarget::Batch(id) => local(*id),
                         };
                         (target, ArtifactDependency::Interface)
                     })
@@ -3686,10 +3675,7 @@ impl CheckedValueInterfaceAppend {
             })
             .collect();
         let Some(proof) = ScopeProofV3::issue(&rows, provisional) else {
-            return Ok(AppendedValueInterfaces {
-                artifacts: self.parent,
-                selected: BTreeMap::new(),
-            });
+            return Ok(None);
         };
         let selection = proof.selection;
         let mut state = inventory.0.lock().expect("inventory lock");
@@ -3733,10 +3719,10 @@ impl CheckedValueInterfaceAppend {
             },
             introduced,
         );
-        Ok(AppendedValueInterfaces {
+        Ok(Some(AppendedInterfaces {
             artifacts: ArtifactView::from_custody(lease),
             selected,
-        })
+        }))
     }
 }
 
@@ -4712,26 +4698,23 @@ impl ArtifactInventory {
         })
     }
 
-    /// Plan a simultaneous value declaration from the actual selected TYPE
+    /// Bind a lexical join or simultaneous value batch to its selected TYPE
     /// bindings. Retaining another version in physical custody cannot select it.
-    fn prepare_value_interface_append(
+    fn prepare_interface_append(
         &self,
         source: &CompilerSourceSupport,
         entries: Vec<Arc<ArtifactEntry>>,
-    ) -> Result<CheckedValueInterfaceAppend, CompileError> {
+    ) -> Result<CheckedInterfaceAppend, CompileError> {
         let parent = source.artifacts();
         if !Arc::ptr_eq(&self.0, &parent.lease.inventory.0) {
-            return Err(failure("value interface belongs to another inventory"));
+            return Err(failure("joined interface belongs to another inventory"));
         }
         let batch = CompilerInputProjection::from_issued_entries(&entries)?;
         let mut incoming = BTreeMap::new();
         for entry in entries {
-            if !matches!(
-                &entry.payload,
-                ArtifactPayload::Interface(_, JoinedInterfaceRole::ValueInterface)
-            ) {
+            if !matches!(&entry.payload, ArtifactPayload::Interface(..)) {
                 return Err(failure(
-                    "value extension requires a certified value interface",
+                    "interface extension requires a certified joined interface",
                 ));
             }
             let id = entry.descriptor.id;
@@ -4758,7 +4741,7 @@ impl ArtifactInventory {
                     .copied();
                 if selected != Some(expected) {
                     return Err(admission_failure(
-                        ArtifactInventoryFailure::CheckedValueTypeBindingMismatch {
+                        ArtifactInventoryFailure::SelectedTypeBindingMismatch {
                             owner: owner.clone(),
                             expected,
                             selected,
@@ -4773,10 +4756,10 @@ impl ArtifactInventory {
             if let Some(prior) = source.projection().snapshot_roles().get(owner) {
                 CompilerInputProjection::choose_role(owner, prior, role)?;
                 let binding = selected(owner)?
-                    .ok_or_else(|| failure("selected value lacks its TYPE binding"))?;
+                    .ok_or_else(|| failure("selected interface lacks its TYPE binding"))?;
                 if binding.artifact != role.interface() || prior.original().is_some() {
                     return Err(failure(
-                        "value certificate differs from its acquired TYPE role",
+                        "joined interface differs from its acquired TYPE role",
                     ));
                 }
                 reused.insert(binding.artifact, binding);
@@ -4795,12 +4778,13 @@ impl ArtifactInventory {
                 .chain(entry.interface_seals.keys())
                 .collect::<BTreeSet<_>>()
             {
+                let is_dependency = entry.requirements.binary_search(required).is_ok();
                 let (target, payload) = if let Some(role) = batch.snapshot_roles().get(required) {
                     let child = role.interface();
-                    if entry.requirements.binary_search(required).is_ok() {
+                    if is_dependency {
                         users.entry(child).or_default().push(*id);
                     }
-                    (ValueInterfaceTarget::Batch(child), &incoming[&child])
+                    (InterfaceTarget::Batch(child), &incoming[&child])
                 } else {
                     let binding = selected(required)?.ok_or_else(|| {
                         admission_failure(ArtifactInventoryFailure::MissingDependency {
@@ -4814,11 +4798,11 @@ impl ArtifactInventory {
                         .lease
                         .payloads
                         .get(&binding.artifact)
-                        .ok_or_else(|| failure("selected value dependency lacks TYPE custody"))?;
-                    (ValueInterfaceTarget::Selected(binding), payload)
+                        .ok_or_else(|| failure("selected dependency lacks TYPE custody"))?;
+                    (InterfaceTarget::Selected(binding), payload)
                 };
                 entry.validate_interface_seal(required, payload)?;
-                if entry.requirements.binary_search(required).is_ok() {
+                if is_dependency {
                     dependencies.insert(target);
                 }
             }
@@ -4829,14 +4813,14 @@ impl ArtifactInventory {
                     .selection
                     .scopes
                     .get(&binding.selection)
-                    .ok_or_else(|| failure("selected value lacks its issuing scope"))?
+                    .ok_or_else(|| failure("selected interface lacks its issuing scope"))?
                     .proof();
                 let expected = dependencies
                     .iter()
                     .map(|target| {
                         let binding = match target {
-                            ValueInterfaceTarget::Selected(binding) => *binding,
-                            ValueInterfaceTarget::Batch(id) => *reused.get(id)?,
+                            InterfaceTarget::Selected(binding) => *binding,
+                            InterfaceTarget::Batch(id) => *reused.get(id)?,
                         };
                         Some((
                             InventoryNodeKey::Artifact(binding),
@@ -4845,7 +4829,7 @@ impl ArtifactInventory {
                     })
                     .collect::<Option<BTreeSet<_>>>();
                 if proof.nodes.binary_search(&node).is_err() {
-                    return Err(failure("selected value lies outside its issuing scope"));
+                    return Err(failure("selected interface lies outside its issuing scope"));
                 }
                 if !expected.is_some_and(|row| proof.outgoing(node).eq(row)) {
                     changed.push(*id);
@@ -4853,7 +4837,7 @@ impl ArtifactInventory {
             }
             rows.insert(
                 *id,
-                ValueInterfaceRow {
+                InterfaceRow {
                     entry: Arc::clone(entry),
                     dependencies,
                 },
@@ -4868,18 +4852,20 @@ impl ArtifactInventory {
             }
         }
         rows.retain(|id, _| !reused.contains_key(id));
-        for row in rows.values_mut() {
-            row.dependencies = std::mem::take(&mut row.dependencies)
-                .into_iter()
-                .map(|target| match target {
-                    ValueInterfaceTarget::Batch(id) if reused.contains_key(&id) => {
-                        ValueInterfaceTarget::Selected(reused[&id])
-                    }
-                    _ => target,
-                })
-                .collect();
+        if !reused.is_empty() {
+            for row in rows.values_mut() {
+                row.dependencies = std::mem::take(&mut row.dependencies)
+                    .into_iter()
+                    .map(|target| match target {
+                        InterfaceTarget::Batch(id) if reused.contains_key(&id) => {
+                            InterfaceTarget::Selected(reused[&id])
+                        }
+                        _ => target,
+                    })
+                    .collect();
+            }
         }
-        Ok(CheckedValueInterfaceAppend {
+        Ok(CheckedInterfaceAppend {
             parent: parent.clone(),
             changes: rows,
         })
@@ -12067,7 +12053,7 @@ mod tests {
         ));
         ACQUIRED_OWNER_INDEX_QUERIES.with(|count| count.set(0));
         assert!(foreign
-            .prepare_value_interface_append(&source, vec![incoming])
+            .prepare_interface_append(&source, vec![incoming])
             .is_err());
         assert_eq!(ACQUIRED_OWNER_INDEX_QUERIES.with(|count| count.get()), 0);
         ACQUIRED_OWNER_INDEX_UPDATES.with(|count| count.set(0));
@@ -20630,18 +20616,17 @@ mod tests {
                     .map(|entry| entry.descriptor.owner.clone())
                     .collect(),
             ));
-            let issued = CompilerInputProjection::from_issued_entries(&[joined.clone()]).unwrap();
-            let namespace = source_projection.merge(&issued).unwrap();
-            let admitted = view
-                .inventory()
-                .admit_projected_with_native_requirements(
-                    view,
-                    vec![joined],
-                    &namespace.interface_only(),
-                    &[],
-                )
-                .unwrap();
-            admitted.merge_selected(view, &namespace).unwrap()
+            crate::declaration_context::recover_fixture_compiler_support(
+                source_projection,
+                view.clone(),
+                [],
+                &mut Default::default(),
+            )
+            .unwrap()
+            .admit_joined_interfaces(vec![joined])
+            .unwrap()
+            .artifacts()
+            .clone()
         }
 
         fn refuse_conflicting_choice(&self, view: &ArtifactView, empty: bool) {
@@ -20688,12 +20673,36 @@ mod tests {
                 .unwrap();
             let graph = ambiguous.capture_graph_selection();
             let nodes = inventory.node_count();
+            // Projecting TYPE rows can retain competing issued groups. Turning
+            // them into a single choice for one ordinal must be refused.
+            let projected = inventory
+                .admit_projected_with_native_requirements(
+                    &ambiguous,
+                    if empty {
+                        vec![]
+                    } else {
+                        vec![self.originals[0].clone()]
+                    },
+                    &projection,
+                    &requirements,
+                )
+                .unwrap();
+            assert_eq!(
+                projected.capture_graph_selection().native_groups,
+                graph.native_groups
+            );
+            let conflict = crate::declaration_context::issue_fixture_compiler_support(
+                projection,
+                projected,
+                &mut Default::default(),
+            )
+            .map(|_| ());
             assert!(
-                matches!(inventory.admit_projected_with_native_requirements(&ambiguous,
-                if empty { vec![] } else { vec![self.originals[0].clone()] }, &projection, &requirements),
+                matches!(&conflict,
                 Err(CompileError::ArtifactInventory(error))
                     if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }
-                        if artifact == self.originals[0].descriptor.id))
+                        if artifact == self.originals[0].descriptor.id)),
+                "competing choices: {conflict:?}"
             );
             assert_eq!(inventory.node_count(), nodes);
             assert_eq!(ambiguous.capture_graph_selection(), graph);
