@@ -23789,29 +23789,44 @@ mod tests {
                 vec![first.clone(), second.clone(), consumer.clone()],
             )
             .unwrap();
-        let metadata = view.metadata_snapshot();
-        assert_eq!(
-            metadata.ambiguous_native_owners,
-            BTreeSet::from([original_owner.clone()]).into()
-        );
-        assert!(view
-            .entries_for_owners(std::iter::once(original_owner.clone()))
-            .is_err());
-        assert!(metadata.validate_native_selection().is_err());
-        let compiler = CompilerInputProjection::from_issued_entries(&[Arc::new(first.clone())])
-            .unwrap()
-            .project_metadata(Arc::clone(&metadata))
-            .unwrap();
-        assert_eq!(
-            compiler.entries[&original_owner].descriptor.id,
-            first.descriptor.id
-        );
-        assert!(Arc::ptr_eq(&compiler.retained, &metadata));
-        assert!(metadata.validate_native_selection().is_err());
-        assert!(view
-            .metadata_snapshot()
-            .ambiguous_native_owners
-            .contains(&original_owner));
+        let project = |view: &ArtifactView, original: &ArtifactEntry| {
+            let metadata = view.metadata_snapshot();
+            assert_eq!(
+                metadata.ambiguous_native_owners,
+                BTreeSet::from([original_owner.clone()]).into()
+            );
+            for refusal in [
+                view.entries_for_owners(std::iter::once(original_owner.clone()))
+                    .unwrap_err(),
+                metadata.validate_native_selection().unwrap_err(),
+            ] {
+                let CompileError::ArtifactInventory(error) = refusal else {
+                    panic!("expected an inventory refusal, got {refusal:?}");
+                };
+                assert_eq!(
+                    error.failure,
+                    ArtifactInventoryFailure::NativeOwnerAmbiguity {
+                        owner: original_owner.clone(),
+                    }
+                );
+            }
+            let projection =
+                CompilerInputProjection::from_issued_entries(&[Arc::new(original.clone())])
+                    .unwrap();
+            let compiler = projection.project_metadata(Arc::clone(&metadata)).unwrap();
+            assert_eq!(
+                compiler.entries[&original_owner].descriptor.id,
+                original.descriptor.id
+            );
+            assert!(Arc::ptr_eq(&compiler.retained, &metadata));
+            assert!(view
+                .metadata_snapshot()
+                .ambiguous_native_owners
+                .contains(&original_owner));
+            projection
+        };
+        project(&view, &first);
+        project(&view, &second);
         let carrier = match &first.payload {
             ArtifactPayload::Original(product) => {
                 ArtifactEntry::canonical(product.module_interface().clone())
@@ -23845,23 +23860,26 @@ mod tests {
             }
         )));
         let selected = view.select_roots(vec![first.descriptor.id]).unwrap();
-        assert!(selected
-            .metadata_snapshot()
-            .ambiguous_native_owners
-            .is_empty());
+        // Both originals back the same canonical interface. Only the selected
+        // occurrence and its group are roots; the other proof stays in custody.
+        let issued_nodes = |artifact| {
+            view.roots()
+                .iter()
+                .copied()
+                .filter(|node| node.artifact() == artifact)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected.roots(), issued_nodes(first.descriptor.id));
+        assert_eq!(selected.custody_roots(), issued_nodes(second.descriptor.id));
         assert_eq!(
-            selected
-                .entries_for_owners(std::iter::once(original_owner.clone()))
-                .unwrap()[&original_owner]
-                .descriptor
-                .id,
-            first.descriptor.id
+            selected.selected_native_groups(),
+            BTreeSet::from([NativeGroupKey {
+                artifact: first.descriptor.id,
+                original_ordinal: 0,
+            }])
         );
         let types = {
-            let projection =
-                CompilerInputProjection::from_issued_entries(&[Arc::new(first.clone())])
-                    .unwrap()
-                    .interface_only();
+            let projection = project(&selected, &first).interface_only();
             let issued = view
                 .with_compiler_projection(&projection)
                 .map(std::borrow::Cow::into_owned)
@@ -23888,11 +23906,24 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(types.artifact_ids(), vec![carrier]);
+        assert_eq!(
+            types.namespace().keys().copied().collect::<Vec<_>>(),
+            [carrier]
+        );
+        assert_eq!(
+            types.roots(),
+            &[ArtifactBindingNode::Artifact(types.namespace()[&carrier])]
+        );
+        assert!(types.selected_native_groups().is_empty());
+        assert_eq!(
+            types.artifact_ids().into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([first.descriptor.id, second.descriptor.id, carrier])
+        );
         drop(view);
-        assert_eq!(inventory.node_count(), 3);
+        // One canonical interface, two original carriers and their two groups.
+        assert_eq!(inventory.node_count(), 5);
         drop(selected);
-        assert_eq!(inventory.node_count(), 1);
+        assert_eq!(inventory.node_count(), 5);
         drop(types);
         assert_eq!(inventory.node_count(), 0);
     }
@@ -23981,11 +24012,38 @@ mod tests {
             .unwrap();
         assert!(!unavailable.artifact_ids().contains(&old.descriptor.id));
         assert!(!unavailable.artifact_ids().contains(&new.descriptor.id));
-        assert!(matches!(
-            unavailable_inventory.admit_recovery_selection(&unavailable, vec![Arc::new(root.clone())], &BTreeSet::from([early, late, NativeGroupKey {artifact: old.descriptor.id,original_ordinal:7},NativeGroupKey {artifact:leaf.descriptor.id,original_ordinal:7}])),
-            Err(CompileError::ArtifactInventory(error))
-                if matches!(error.failure, ArtifactInventoryFailure::MissingDependency { .. })
-        ));
+        // Demand the edge and the missing roots separately. An unordered
+        // demand containing both has more than one valid first refusal.
+        let refusal = |groups| {
+            let error = unavailable_inventory
+                .admit_recovery_selection(&unavailable, vec![Arc::new(root.clone())], &groups)
+                .unwrap_err();
+            let CompileError::ArtifactInventory(error) = error else {
+                panic!("expected an inventory refusal, got {error:?}");
+            };
+            error.failure
+        };
+        assert_eq!(
+            refusal(BTreeSet::from([early, late])),
+            ArtifactInventoryFailure::MissingDependency {
+                artifact: root.descriptor.id,
+                dependent: root.descriptor.owner.clone(),
+                required: old.descriptor.owner.clone(),
+                dependency: ArtifactDependency::NativeGroup {
+                    dependent_ordinal: 29,
+                    required_ordinal: 7,
+                },
+            }
+        );
+        for artifact in [old.descriptor.id, leaf.descriptor.id] {
+            assert_eq!(
+                refusal(BTreeSet::from([NativeGroupKey {
+                    artifact,
+                    original_ordinal: 7,
+                }])),
+                ArtifactInventoryFailure::NativeRootOutsideView { artifact },
+            );
+        }
         drop(unavailable);
         drop(ambient);
         assert_eq!(unavailable_inventory.node_count(), 0);
