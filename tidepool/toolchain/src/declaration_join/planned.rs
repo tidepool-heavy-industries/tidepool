@@ -129,18 +129,23 @@ impl<'a, 'validation> ValidatedAuthoredClosure<'a, 'validation> {
                 });
                 imports
             } else {
-                context
-                    .and_then(|context| {
-                        context
-                            .interface_owners()
-                            .into_iter()
-                            .find(|entry| entry.owner == identity)
-                    })
-                    .ok_or_else(|| {
-                        contract("certified product absent from source graph and exact context")
-                    })?
-                    .requirements
-                    .clone()
+                let canonical = crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(
+                    product.module_interface(),
+                );
+                let selected = context.and_then(|context| {
+                    context
+                        .compiler_input_projection()
+                        .snapshot_roles()
+                        .get(&identity)
+                });
+                if selected.is_none_or(|role| role.interface() != canonical) {
+                    return Err(contract(
+                        "inherited authored product differs from its selected compiler interface",
+                    ));
+                }
+                // The native receipt authenticates the canonical requirements
+                // below. Only a current source row can add lexical imports.
+                Vec::new()
             };
             requirements.extend(
                 crate::certified_products::original_interface_requirements(product)
@@ -168,10 +173,10 @@ impl<'a, 'validation> ValidatedAuthoredClosure<'a, 'validation> {
             if let Some(context) = context {
                 available_owners.extend(
                     context
-                        .artifact_view()
-                        .descriptors()
-                        .into_iter()
-                        .map(|descriptor| descriptor.owner),
+                        .compiler_input_projection()
+                        .snapshot_roles()
+                        .keys()
+                        .cloned(),
                 );
             }
             merge_admitted_source_imports(
@@ -839,7 +844,7 @@ mod tests {
         let current = product("PublicationType", 2, b"selected canonical");
         let authored = product("AuthoredConsumer", 3, b"authored canonical");
         let inventory = ArtifactInventory::default();
-        let old_entry = Arc::new(ArtifactEntry::original([1; 32], old).unwrap());
+        let old_entry = Arc::new(ArtifactEntry::original([1; 32], old.clone()).unwrap());
         let old_view = inventory
             .admit_shared(&inventory.empty_view(), vec![old_entry.clone()])
             .unwrap();
@@ -883,6 +888,29 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
+        // With no fresh source row the selected canonical input must justify
+        // the inherited product. The old offer has the right name but its
+        // original interface was never selected in this context.
+        let inherited = |product| {
+            let originals = issue_fixture_original_closure(&[product]).unwrap();
+            let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+            ValidatedAuthoredClosure::admit(
+                &originals,
+                [1; 32],
+                &crate::cache::DependencyRows::all(&[]),
+                None,
+                &BTreeMap::new(),
+                Some(&Arc::new(baseline.clone())),
+                &[],
+                &mut validation,
+            )
+            .map(|validated| validated.interfaces)
+        };
+        assert_eq!(inherited(current.clone()).unwrap().len(), 1);
+        assert!(
+            matches!(inherited(old), Err(CompileError::ExtractFailed(_))),
+            "an unselected historical interface cannot define current authored imports"
+        );
         let compiled = crate::declaration_context::certified_product_artifact_view(
             [1; 32],
             &[current.clone(), authored.clone()],
