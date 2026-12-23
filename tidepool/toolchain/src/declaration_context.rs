@@ -15649,7 +15649,8 @@ impl WorldDependencyBase {
             if source.sha256.len() != 64 || !seen.insert(&source.path) {
                 return Err(refused(SourceWitnessFailure::Malformed));
             }
-            let bytes = domain.source_observation(&source.path).map_err(refused)?;
+            let file = domain.source_observation(&source.path).map_err(refused)?;
+            let bytes = file.as_ref();
             if selected && bytes.len() > crate::execution_source::SOURCE_BYTES_LIMIT {
                 return Err(failure("selected source exceeds its bound"));
             }
@@ -15657,7 +15658,7 @@ impl WorldDependencyBase {
                 .charge(bytes.len())
                 .map_err(|e| compiler_evidence_failure(e.into()))?;
             validation_work = validation_work.saturating_add(bytes.len());
-            let actual = hex(&crate::compiler_world::world_digest(bytes));
+            let actual = hex(file.sha256());
             if actual != source.sha256 {
                 return Err(refused(SourceWitnessFailure::Changed {
                     expected: source.sha256.clone(),

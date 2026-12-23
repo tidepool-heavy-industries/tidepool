@@ -32,11 +32,38 @@ pub struct CapturedCompilerSourceRoot {
     pub bodies: BTreeMap<PathBuf, Arc<[u8]>>,
 }
 
+/// Files retained in one root after checking the input manifest. The capture
+/// owner keeps that manifest, so the World need not retain another path index.
+#[derive(Debug)]
+pub struct CompilerSourceFiles {
+    pub bodies: BTreeMap<PathBuf, CapturedCompilerFile>,
+}
+
+/// Inspection receipts and dependency evidence name the same immutable bytes.
+/// Only sources actually used by either consumer need a SHA-256 digest.
+#[derive(Clone, Debug)]
+pub struct CapturedCompilerFile {
+    bytes: Arc<[u8]>,
+    sha256: std::sync::OnceLock<[u8; 32]>,
+}
+
+impl AsRef<[u8]> for CapturedCompilerFile {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl CapturedCompilerFile {
+    pub(crate) fn sha256(&self) -> &[u8; 32] {
+        self.sha256.get_or_init(|| world_digest(&self.bytes))
+    }
+}
+
 /// Immutable input data issued by the configured source capture. It does not
 /// itself select a notebook world or grant an operation.
 #[derive(Clone)]
 pub struct CapturedCompilerSources {
-    roots: Arc<[CapturedCompilerSourceRoot]>,
+    roots: Arc<[CompilerSourceFiles]>,
     origin: Arc<[u8]>,
     _owner: Arc<dyn Any + Send + Sync>,
     encoded: Arc<[u8]>,
@@ -75,11 +102,19 @@ impl CapturedCompilerSources {
             .and_then(|n| n.checked_add(4))
             .ok_or_else(source_size_failure)?;
         let mut ordering_scratch = 0usize;
+        let mut digest_storage = 0usize;
         for root in &roots {
+            let per_file = size_of::<CapturedCompilerFile>() - size_of::<Arc<[u8]>>();
+            digest_storage = root
+                .bodies
+                .len()
+                .checked_mul(per_file)
+                .and_then(|n| digest_storage.checked_add(n))
+                .ok_or_else(source_size_failure)?;
             ordering_scratch = ordering_scratch.max(
                 root.bodies
                     .len()
-                    .checked_mul(std::mem::size_of::<(&PathBuf, &Arc<[u8]>)>())
+                    .checked_mul(size_of::<(PathBuf, Arc<[u8]>)>())
                     .ok_or_else(source_size_failure)?,
             );
             u32::try_from(root.bodies.len()).map_err(|_| source_size_failure())?;
@@ -112,10 +147,11 @@ impl CapturedCompilerSources {
         let allowance = capture_allowance()?;
         let required = encoded_size
             .checked_add(ordering_scratch)
+            .and_then(|n| n.checked_add(digest_storage))
             .ok_or_else(source_size_failure)?;
         if required as u64 > allowance {
             return Err(source_failure(format!(
-                "captured compiler sources require {required} bytes including canonical ordering scratch; request capture allowance is {allowance} bytes")));
+                "captured compiler sources require {required} bytes including source digest storage and canonical ordering scratch; request capture allowance is {allowance} bytes")));
         }
         for root in &roots {
             let actual = SourceRootManifest::from_file_digests(
@@ -139,26 +175,36 @@ impl CapturedCompilerSources {
         encoded.extend_from_slice(b"TPCSRC01");
         source_frame(&mut encoded, &origin)?;
         source_count(&mut encoded, roots.len())?;
-        for root in &roots {
+        let mut captured = Vec::with_capacity(roots.len());
+        for root in roots {
             source_count(&mut encoded, root.bodies.len())?;
             // PathBuf compares components, while the wire compares the complete
-            // UTF-8 relative path. Preserve root precedence and sort only the
-            // borrowed, already validated cold namespace for canonical transfer.
-            let mut ordered = root.bodies.iter().collect::<Vec<_>>();
+            // UTF-8 relative path. Move the validated files through canonical wire
+            // order into the single captured namespace, preserving root precedence.
+            let mut ordered = root.bodies.into_iter().collect::<Vec<_>>();
             ordered.sort_unstable_by(|(left, _), (right, _)| {
                 left.as_os_str()
                     .as_encoded_bytes()
                     .cmp(right.as_os_str().as_encoded_bytes())
             });
-            for (path, body) in ordered {
+            let mut bodies = BTreeMap::new();
+            for (path, bytes) in ordered {
                 crate::host_work::checkpoint()?;
-                source_frame(&mut encoded, relative_source_path(path)?.as_bytes())?;
-                source_frame(&mut encoded, body)?;
+                source_frame(&mut encoded, relative_source_path(&path)?.as_bytes())?;
+                source_frame(&mut encoded, &bytes)?;
+                bodies.insert(
+                    path,
+                    CapturedCompilerFile {
+                        bytes,
+                        sha256: Default::default(),
+                    },
+                );
             }
+            captured.push(CompilerSourceFiles { bodies });
         }
         let seal = world_digest(&encoded);
         Ok(Self {
-            roots: roots.into(),
+            roots: captured.into(),
             origin,
             _owner: owner,
             encoded: encoded.into(),
@@ -166,7 +212,7 @@ impl CapturedCompilerSources {
         })
     }
 
-    pub fn roots(&self) -> &[CapturedCompilerSourceRoot] {
+    pub fn roots(&self) -> &[CompilerSourceFiles] {
         &self.roots
     }
     pub fn origin(&self) -> &[u8] {
@@ -1947,15 +1993,17 @@ impl CapturedCompilerSources {
     }
 
     pub(crate) fn source_body(&self, path: &Path) -> Result<&[u8], CompileError> {
-        self.source_observation(path).map_err(|reason| {
-            source_failure(format!("invalid captured World dependency: {reason:?}"))
-        })
+        self.source_observation(path)
+            .map(AsRef::as_ref)
+            .map_err(|reason| {
+                source_failure(format!("invalid captured World dependency: {reason:?}"))
+            })
     }
 
     pub(crate) fn source_observation(
         &self,
         path: &Path,
-    ) -> Result<&[u8], crate::cache::SourceWitnessFailure> {
+    ) -> Result<&CapturedCompilerFile, crate::cache::SourceWitnessFailure> {
         use crate::cache::SourceWitnessFailure;
         let (index, relative) = self
             .coordinate(path)
@@ -1963,7 +2011,6 @@ impl CapturedCompilerSources {
         self.roots[index]
             .bodies
             .get(relative)
-            .map(AsRef::as_ref)
             .ok_or(SourceWitnessFailure::Unavailable)
     }
 
@@ -10358,7 +10405,7 @@ fn authenticate_module_receipt(
             if !winner.is_some_and(|(slot, suffix)| {
                 slot == *root as usize
                     && suffix.to_str() == Some(path.as_str())
-                    && world_digest(&sources.roots[slot].bodies[suffix]) == *source_sha256
+                    && sources.roots[slot].bodies[suffix].sha256() == source_sha256
             }) {
                 return Err(world_response_error(
                     CompilerResponseRejection::ProvenanceMismatch,
@@ -11385,22 +11432,21 @@ mod answer_tests {
         }
     }
 
+    fn captured_root(files: &[(&str, &[u8])]) -> CapturedCompilerSourceRoot {
+        CapturedCompilerSourceRoot {
+            manifest: SourceRootManifest::from_file_digests(files.iter().map(|(path, body)| {
+                (PathBuf::from(path), blake3::hash(body).to_hex().to_string())
+            }))
+            .unwrap(),
+            bodies: files
+                .iter()
+                .map(|(path, body)| (PathBuf::from(path), Arc::<[u8]>::from(*body)))
+                .collect(),
+        }
+    }
     fn captured_roots<const N: usize>(roots: [&[(&str, &[u8])]; N]) -> CapturedCompilerSources {
-        let roots = roots
-            .into_iter()
-            .map(|files| CapturedCompilerSourceRoot {
-                manifest: SourceRootManifest::from_file_digests(files.iter().map(
-                    |(path, body)| (PathBuf::from(path), blake3::hash(body).to_hex().to_string()),
-                ))
-                .unwrap(),
-                bodies: files
-                    .iter()
-                    .map(|(path, body)| (PathBuf::from(path), Arc::<[u8]>::from(*body)))
-                    .collect(),
-            })
-            .collect();
         CapturedCompilerSources::from_captured_roots(
-            roots,
+            roots.into_iter().map(captured_root).collect(),
             Arc::from(&b"retained-generation"[..]),
             Arc::new(()),
         )
@@ -12524,6 +12570,31 @@ mod answer_tests {
         assert!(descriptor()
             .resolve(&file, input, &other_domain, &operation)
             .is_err());
+        let start = operation.work_usage().unwrap().0;
+        let observed = crate::host_work::HostWorkObservation::new();
+        let hashed = || {
+            observed
+                .snapshot()
+                .get(crate::host_work::HostWorkCounter::SemanticDigestInputByte)
+        };
+        let (evidence, base) = observed
+            .scope(|| descriptor().resolve(&file, input, &domain, &operation))
+            .unwrap();
+        assert_eq!(hashed(), b"first".len() as u64);
+        let work = operation.work_usage().unwrap().0 - start;
+        assert!(base.selected_evidence(&domain).is_err());
+        let receipt = home(0, b"first");
+        observed
+            .scope(|| {
+                authenticate_module_receipt(
+                    &receipt,
+                    &domain,
+                    &[7; 32],
+                    ModuleReceiptUse::Requested,
+                )
+            })
+            .unwrap();
+        assert_eq!(hashed(), b"first".len() as u64);
         // Commit the altered body independently so each refusal has to
         // examine the actual candidate, even with the correct base seal.
         for (path, value) in [
@@ -12600,19 +12671,6 @@ mod answer_tests {
                 }
             }
         }
-        let start = operation.work_usage().unwrap().0;
-        let observed = crate::host_work::HostWorkObservation::new();
-        let hashed = || {
-            observed
-                .snapshot()
-                .get(crate::host_work::HostWorkCounter::SemanticDigestInputByte)
-        };
-        let (evidence, base) = observed
-            .scope(|| descriptor().resolve(&file, input, &domain, &operation))
-            .unwrap();
-        assert_eq!(hashed(), b"first".len() as u64);
-        let work = operation.work_usage().unwrap().0 - start;
-        assert!(base.selected_evidence(&domain).is_err());
         let namespace = Path::new("stage-0");
         let captured_files =
             BTreeMap::from([(namespace.join(descriptor().base_name()), file.clone())]);
@@ -12928,15 +12986,16 @@ mod answer_tests {
     fn world_search_follows_the_regular_winner_for_boot_inspection_and_negative_evidence() {
         use crate::cache::{ImportQualifier, ResolutionEvidence};
         use tidepool_repr::execution_schema::InventoryOperation;
+        let first: &[(&str, &[u8])] = &[
+            ("A.B.hs", b"flat"),
+            ("N.lhs", b"lit"),
+            ("Ω.hs", b"ordinary"),
+            ("Ω.hs-boot", b"boot"),
+            ("D.hs/Unrelated.hs", b"directory"),
+            ("E", b"file"),
+        ];
         let sources = captured_roots([
-            &[
-                ("A.B.hs", b"flat"),
-                ("N.lhs", b"lit"),
-                ("Ω.hs", b"ordinary"),
-                ("Ω.hs-boot", b"boot"),
-                ("D.hs/Unrelated.hs", b"directory"),
-                ("E", b"file"),
-            ],
+            first,
             &[
                 ("A/B.hs", b"nested"),
                 ("N.hs", b"late"),
@@ -12975,7 +13034,7 @@ mod answer_tests {
             };
             4097
         ];
-        roots[0] = sources.roots()[0].clone();
+        roots[0] = captured_root(first);
         let broad = CapturedCompilerSources::from_captured_roots(
             roots,
             Arc::from(&b"broad"[..]),
@@ -13037,6 +13096,51 @@ mod answer_tests {
             ModuleReceiptUse::Defining
         )
         .is_err());
+    }
+
+    #[test]
+    fn world_receipts_share_source_digests_across_reexports_and_direct_queries() {
+        use crate::host_work::{HostWorkCounter, HostWorkObservation};
+        use sha2::{Digest, Sha256};
+
+        let facade = b"module Facade (value) where\nimport Module (value)\n";
+        let definition = b"module Module where\nvalue = True\n";
+        let changed = b"module Module where\nvalue = 1234\n";
+        let domain = captured_roots([&[("Facade.hs", facade), ("Module.hs", definition)]]);
+        let requested = WorldModuleReceipt {
+            unit: "main".into(),
+            module: "Facade".into(),
+            origin: WorldModuleOrigin::Home {
+                root: 0,
+                path: "Facade.hs".into(),
+                source_sha256: Sha256::digest(facade).into(),
+            },
+        };
+        let defining = home(0, definition);
+        let foreign = home(0, changed);
+        let query = |sources: &CapturedCompilerSources, module: &WorldModuleReceipt| {
+            authenticate_module_receipt(module, sources, &[7; 32], ModuleReceiptUse::Requested)
+                .unwrap();
+            authenticate_module_receipt(&defining, sources, &[7; 32], ModuleReceiptUse::Defining)
+                .unwrap();
+        };
+        let work = HostWorkObservation::new();
+        let hashed = || {
+            work.snapshot()
+                .get(HostWorkCounter::SemanticDigestInputByte)
+        };
+        work.scope(|| query(&domain, &requested));
+        assert_eq!(hashed(), (facade.len() + definition.len()) as u64);
+        let held = domain.clone();
+        work.scope(|| {
+            query(&held, &defining);
+            query(&held, &requested);
+            assert_response_rejection(
+                authenticate_module_receipt(&foreign, &held, &[7; 32], ModuleReceiptUse::Defining),
+                CompilerResponseRejection::ProvenanceMismatch,
+            );
+        });
+        assert_eq!(hashed(), (facade.len() + definition.len()) as u64);
     }
 
     #[test]

@@ -344,6 +344,73 @@ fn prepare_checked_value_type_pair(
 
 #[test]
 #[ignore = "requires the declared rooted compiler service"]
+fn public_world_reexport_hashes_each_home_source_only_on_first_use() {
+    use crate::compiler_world::{
+        query_public_module, PublicModuleQuestion, WorldAnswer, WorldModuleOrigin,
+    };
+    use crate::host_work::{HostWorkCounter, HostWorkObservation};
+    use sha2::{Digest, Sha256};
+    use tidepool_extract_cmd::InspectionNamespace;
+
+    let facade = b"module Facade (value) where\nimport Module (value)\n";
+    let definition = b"module Module where\nvalue :: Int\nvalue = 7\n";
+    let ((endpoint, world, _), _) = settle(|| {
+        open_world_with_named_module(
+            None,
+            "Facade.hs",
+            facade,
+            Some(module_source_root("Module.hs", definition)),
+        )
+    });
+    let query = |module: &str, root, body: &[u8]| {
+        let work = HostWorkObservation::new();
+        let question = PublicModuleQuestion::structured_type(
+            module.into(),
+            InspectionNamespace::Value,
+            "value".into(),
+        );
+        let (answer, _) =
+            settle(|| work.scope(|| query_public_module(&endpoint, &world, question)));
+        let WorldAnswer::Type {
+            requested,
+            defining,
+            info,
+        } = answer.answer()
+        else {
+            panic!("expected a type answer, got {:?}", answer.answer());
+        };
+        assert_eq!(info.expression.canonical, "Int");
+        assert_eq!(requested.module, module);
+        assert_eq!(
+            requested.origin,
+            WorldModuleOrigin::Home {
+                root,
+                path: format!("{module}.hs"),
+                source_sha256: Sha256::digest(body).into(),
+            }
+        );
+        assert_eq!(defining.module, "Module");
+        assert_eq!(
+            defining.origin,
+            WorldModuleOrigin::Home {
+                root: 1,
+                path: "Module.hs".into(),
+                source_sha256: Sha256::digest(definition).into(),
+            }
+        );
+        work.snapshot()
+            .get(HostWorkCounter::SemanticDigestInputByte)
+    };
+    assert_eq!(
+        query("Facade", 0, facade),
+        (facade.len() + definition.len()) as u64
+    );
+    assert_eq!(query("Module", 1, definition), 0);
+    assert_eq!(query("Facade", 0, facade), 0);
+}
+
+#[test]
+#[ignore = "requires the declared rooted compiler service"]
 fn execution_evidence_keeps_its_issuing_world_after_source_replacement() {
     // Same requested value, different captured module outside its dependencies.
     let capture = |module: &[u8]| {
@@ -3680,6 +3747,17 @@ fn open_world_with_primary_and_module(
     open_world_with_named_module(primary, "Module.hs", body, scaffold)
 }
 
+fn module_source_root(file: &str, body: &[u8]) -> CapturedCompilerSourceRoot {
+    CapturedCompilerSourceRoot {
+        manifest: crate::cache::SourceRootManifest::from_file_digests([(
+            PathBuf::from(file),
+            blake3::hash(body).to_hex().to_string(),
+        )])
+        .expect("actual captured source manifest"),
+        bodies: BTreeMap::from([(PathBuf::from(file), Arc::<[u8]>::from(body))]),
+    }
+}
+
 fn open_world_with_named_module(
     primary: Option<Arc<crate::declaration_join::ExactDeclarationContext>>,
     file: &str,
@@ -3701,14 +3779,7 @@ fn open_world_with_named_module(
         AdmittedCompilerEndpoint::from_bound(endpoint).expect("admitted compiler endpoint");
     let root = Arc::new(test_support::compiler_input_directory()?);
     std::fs::write(root.path().join(file), body)?;
-    let mut roots = vec![CapturedCompilerSourceRoot {
-        manifest: crate::cache::SourceRootManifest::from_file_digests([(
-            PathBuf::from(file),
-            blake3::hash(body).to_hex().to_string(),
-        )])
-        .expect("actual captured source manifest"),
-        bodies: BTreeMap::from([(PathBuf::from(file), Arc::<[u8]>::from(body))]),
-    }];
+    let mut roots = vec![module_source_root(file, body)];
     roots.extend(scaffold);
     let sources = Arc::new(CapturedCompilerSources::from_captured_roots(
         roots,
