@@ -5,7 +5,6 @@ module Tidepool.StageNativeInventory.Internal where
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
-import qualified Data.ByteString as BS
 import GHC.Types.Name (Name)
 import GHC.Unit.Module (Module)
 import GHC.Unit.Module.ModSummary (ModSummary)
@@ -43,14 +42,13 @@ data AdmittedNativeInput
   | WorldOriginalNativeInput !WorldOriginalReference
   | PriorNativeInput !CertifiedStageNativeStore
 
--- Issued from successful certification. Coordinates and source seals retain
--- their actual versions; World references do not acquire invented group ids.
+-- Issued from successful certification. A borrowed group retains its own
+-- physical carrier. World references have no invented group identity.
 type NativeGroupCoordinate = (T.Text,T.Text,Maybe T.Text,Word)
 data CertifiedStageNativeStore = CertifiedStageNativeStore
   { certifiedNativeBinderOwners :: !(Map.Map SymbolIdentity NativeGroupCoordinate)
   , certifiedNativeGroups :: !(Map.Map NativeGroupCoordinate CertifiedNativeGroup)
   , certifiedNativeReferences :: !(Map.Map SymbolIdentity WorldOriginalReference)
-  , certifiedNativeSourceSeals :: !(Map.Map (T.Text,T.Text,Maybe T.Text) (T.Text,T.Text,T.Text))
   , certifiedNativeModuleOwners :: !(Set.Set (T.Text,T.Text))
   }
 
@@ -79,21 +77,16 @@ data HomeModuleProjectionScope = HomeModuleProjectionScope
 data EmittedModuleOrigin = CurrentHomeModule | RecoveredHomeModule
   deriving (Eq, Ord, Show)
 
--- Admission compares the inputs to version derivation. A closed World
--- support set acquires its own context only after import certification.
-data EmittedVersionBasis = EmittedVersionBasis !BS.ByteString !BS.ByteString !Sha256Hex
-  deriving (Eq, Ord, Show)
-
+-- A local row has no borrowed version. Rust binds the delivered singleton
+-- to its independently authenticated canonical original during admission.
 data EmittedModuleSeals = EmittedModuleSeals
-  { emittedVersionBasis :: !(Maybe EmittedVersionBasis)
-  , emittedInterfaceSeal :: !Sha256Hex
+  { emittedInterfaceSeal :: !Sha256Hex
   , emittedNativeSeal :: !Sha256Hex
   , emittedPackageSeal :: !Sha256Hex
   } deriving (Eq, Ord, Show)
 
 data BorrowedBackingIdentity = BorrowedBackingIdentity
   { borrowedGroupKey :: !NativeGroupKey
-  , borrowedActualVersion :: !(Maybe Sha256Hex)
   , borrowedInterfaceSeal :: !Sha256Hex
   , borrowedNativeSeal :: !Sha256Hex
   } deriving (Eq, Ord, Show)
@@ -103,7 +96,6 @@ data AdmittedEmittedModule = AdmittedEmittedModule
   , emittedModuleOrigin :: !EmittedModuleOrigin
   , emittedModuleEncoding :: !ModuleProductEncoding
   , emittedModuleSeals :: !EmittedModuleSeals
-  , emittedModulePackageBytes :: !BS.ByteString
   , emittedModuleCanonicalProof :: !(Maybe CanonicalInterfaceProof)
   , emittedModuleObservation :: !(Maybe ProjectionObservation)
   }
