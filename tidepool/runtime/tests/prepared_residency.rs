@@ -518,14 +518,18 @@ fn custody_resume_classifies_rejected_frame_and_consumed_failure() {
 /// its exact source installation.
 #[test]
 fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
-    use tidepool_runtime::session::ImageRegistry;
+    use tidepool_repr::native_code::NativeCodeBody;
+    use tidepool_runtime::session::{ImageRegistry, PreparedSourceEntry};
     use tidepool_toolchain::timing::{HostWorkCounter as C, HostWorkObservation};
 
     let registry = Arc::new(ImageRegistry::new());
     let mut left = Notebook::with_images(&[], Arc::clone(&registry));
     let mut right = Notebook::with_images(&[], Arc::clone(&registry));
 
-    let warm = left.prepare_expression("pure (0 :: Int)");
+    // The registry only holds weak references. A completed expression can
+    // be collected as soon as its machine returns to quiescence.
+    let warm = Arc::new(left.prepare_expression("pure (0 :: Int)"));
+    let live = PreparedSourceEntry::prepare(warm.clone(), registry.clone()).unwrap();
     let warm_machine = |machine: &mut Notebook| {
         let work = HostWorkObservation::new();
         work.scope(|| machine.expression(&warm));
@@ -545,12 +549,37 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
         "shared ordinary code and its support images compile once"
     );
 
-    // Share immutable code, but each machine must issue its own binding
-    // reservation. Replaying the first machine's prefix would be invalid.
+    drop(live);
+
+    // Keep the payload in a genuine source group. A literal in the action
+    // can instead allocate a fresh box on the heap of each machine.
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(
+        source.path().join("ParcelSource.hs"),
+        "module ParcelSource where\nimport Prelude (Int)\n{-# NOINLINE payload #-}\npayload :: Int\npayload = 999999\n",
+    )
+    .unwrap();
     let install = |notebook: &mut Notebook| {
+        notebook.include.insert(0, source.path().to_owned());
         let checked = notebook.checked();
-        let (bound, compiled, reservation) =
-            checked.compile(&mut notebook.session, "held <- pure (999999 :: Int)", "");
+        let (bound, compiled, reservation) = checked.compile(
+            &mut notebook.session,
+            "held <- pure ParcelSource.payload",
+            "qualified ParcelSource",
+        );
+        let payload = compiled
+            .certification()
+            .unwrap()
+            .original_output()
+            .unwrap()
+            .linked_native_target()
+            .unwrap()
+            .acquired()
+            .find(|acquired| {
+                matches!(acquired.code().body(), NativeCodeBody::Home(body)
+                if body.owner().module == "ParcelSource")
+            })
+            .expect("the issued item must depend on the original static group");
         assert_eq!(bound.len(), 1);
         assert!(compiled.prepared().globals().iter().all(|global| {
             tidepool_repr::SessionModule::from_module_name(&global.identity.module)
@@ -565,20 +594,23 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
         )
         .unwrap();
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
-        checked
+        (checked, compiled.prepared().clone(), payload.code().id())
     };
     let work = HostWorkObservation::new();
-    let left_checked = work.scope(|| install(&mut left));
+    let (left_checked, left_target, left_payload) = work.scope(|| install(&mut left));
     let before_held = (registry.hits(), registry.misses());
-    let right_checked = work.scope(|| install(&mut right));
+    let (right_checked, right_target, right_payload) = work.scope(|| install(&mut right));
+    assert_eq!(left_payload, right_payload, "same static source group");
     assert!(
         registry.hits() > before_held.0,
         "the independently reserved held binding must reuse compiled code"
     );
+    // Each machine issues its own checked entry. Only the entry can differ,
+    // and equal targets must be shared just like their dependencies.
     assert_eq!(
         registry.misses(),
-        before_held.1,
-        "the sibling's held binding must use the original image"
+        before_held.1 + u64::from(left_target != right_target),
+        "only a different checked entry can require a new image"
     );
     let counts = work.snapshot();
     assert_eq!(counts.get(C::NativeApplySupportPrepared), 0);
