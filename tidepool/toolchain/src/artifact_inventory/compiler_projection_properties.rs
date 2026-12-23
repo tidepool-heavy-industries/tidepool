@@ -1756,7 +1756,8 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             )
                             .unwrap();
                         let receive =
-                            |private: crate::declaration_context::OriginalCompilerInputs| {
+                            |admitted: &CompilerSourceSupport, requested_ordinals: &[u32]| {
+                                let private = crate::declaration_context::OriginalCompilerInputs::from_issued_support(admitted);
                                 let support =
                                     CompilerSourceSupport::close_complete_output(&private)
                                         .unwrap()
@@ -1796,7 +1797,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                     &mut validation,
                                 )?;
                                 assert!(stage.captured_stage().producer_certificates().is_empty());
-                                let targets = ORDINALS
+                                let targets = requested_ordinals
                                     .iter()
                                     .map(|ordinal| {
                                         (catalog.original(module, version).as_ref(), *ordinal)
@@ -1870,12 +1871,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             .artifacts()
                             .entries_for_artifacts(&BTreeSet::from([root_id]))
                             .is_ok());
-                        let empty = receive(
-                            crate::declaration_context::OriginalCompilerInputs::from_issued_support(
-                                &empty_support,
-                            ),
-                        )
-                        .expect_err(
+                        let empty = receive(&empty_support, &ORDINALS).expect_err(
                             "an issued empty native choice must refuse target Original demand",
                         );
                         let CompileError::ArtifactInventory(error) = empty else {
@@ -1888,12 +1884,8 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             ),
                             "the empty continuation must keep its typed root-choice refusal: {error:?}"
                         );
-                        let private =
-                            crate::declaration_context::OriginalCompilerInputs::from_issued_support(
-                                &rooted,
-                            );
                         assert_original(&selected);
-                        let actual = receive(private).unwrap();
+                        let actual = receive(&rooted, &ORDINALS).unwrap();
                         assert_eq!(actual.selected_native_groups(), expected_groups);
                         assert_eq!(
                             actual.capture_graph_selection().native_groups,
@@ -1918,6 +1910,37 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             expected_canonical.is_subset(&actual_edges),
                             "request continuation preserves each issuing canonical binding"
                         );
+
+                        // Restore the same decisions and Full offers against the same
+                        // physical graph. Only the live acquisition is absent.
+                        let facts = rooted.native_fact_owner();
+                        let restored = CompilerSourceSupport::authenticate_recorded_rows(
+                            rooted.artifacts().clone(),
+                            &facts.roles,
+                            &facts.offers,
+                            &facts.native_availability,
+                            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+                        )
+                        .unwrap();
+                        assert_eq!(restored.native_fact_owner(), facts);
+                        for ordinal in ORDINALS {
+                            let candidate = expected_exact
+                                .iter()
+                                .find(|group| {
+                                    group.binding.artifact() == root_id
+                                        && group.original_ordinal == ordinal
+                                })
+                                .copied()
+                                .unwrap();
+                            let target = receive(&restored, &[ordinal]).map(|_| ());
+                            assert!(
+                                matches!(&target, Err(CompileError::ArtifactInventory(error))
+                                if error.failure == ArtifactInventoryFailure::NativeGroupUnavailable {
+                                    artifact: root_id, original_ordinal: ordinal,
+                                } && error.native_refusal == Some(NativeAdmissionRefusal::InputIssuedSupportMissing { candidate })),
+                                "a retained offer cannot replace selected input acquisition for {candidate:?}: {target:?}"
+                            );
+                        }
                     }
                 } else {
                     outcome = Outcome::Absent;
