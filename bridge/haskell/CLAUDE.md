@@ -447,6 +447,10 @@ while retaining previously issued groups and their edges. An existing group
 withheld from the request cannot be prepared again or borrowed from another
 issuance.
 
+Resolve each stored Source edge against its own receipt when decoding.
+Keep the destination's interface and native digests on the edge. Scope
+admission separately checks the available target group and binder.
+
 An Original-binding resolution names its source unit, module, version, ordinal,
 global index, target unit and module, both exact artifact/selection pairs,
 binder, target version and ordinal, then the source artifact ID. Check each

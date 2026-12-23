@@ -919,10 +919,9 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
     selected <- foldM (\known (identity,reference) -> insertStanding known (identity,NativeInventory.NativeWorldBinding reference))
       bindings originalReferences
     groups <- foldM (admitGroup selected) Map.empty (historicalSeeds ++ priorSeeds ++ currentSeeds)
-    candidateSources <- backingResult $ fmap concat $ forM candidates $ \admission ->
-      let census = NativeInventory.admittedCandidateNativeCensus admission
-      in Native.nativeCensusSourceRequirements census (Native.nativeCensusGroupObservations census)
-    let exactSources = concatMap (scopeNativeSourceRequirements . snd) scopes
+    let candidateSources = concatMap
+          (Native.nativeCensusSourceRequirements . NativeInventory.admittedCandidateNativeCensus) candidates
+        exactSources = concatMap (scopeNativeSourceRequirements . snd) scopes
     forM_ (candidateSources ++ exactSources) $ \((unit,name,version,iface,native),ordinal,binder) -> do
       key <- nativeKey (T.pack unit,T.pack name,Just (T.pack version),ordinal)
       expected <- borrowedIdentity key (T.pack iface) (T.pack native)

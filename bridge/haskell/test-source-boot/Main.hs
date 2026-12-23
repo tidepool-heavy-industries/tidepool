@@ -118,6 +118,7 @@ tests = testGroup "source-boot"
   , testCase "original package projection" $ originalPackageProjection
   , testCase "original product projection" $ originalProjectionProducts
   , testCase "native package census follows sealed defining interfaces" nativePackageCensusDecoding
+  , testCase "native source census retains exact carriers on edges" nativeSourceCensusDecoding
   , testCase "native Original binding census decoding" nativeOriginalBindingCensusDecoding
   , testCase "authenticated Original resolution scope admission" nativeOriginalResolutionScopeAdmission
   , testCase "GHC Make joins a blocked module on logger failure" makeLoggerFailure

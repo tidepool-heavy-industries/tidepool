@@ -3733,7 +3733,7 @@ originalNativeAvailabilityChecks environment scope emitted = do
   let dependencies = Map.fromList
         [(Native.nativeGroupOrdinal group, Set.fromList
           [ordinal | global <- Native.nativeGroupGlobals group
-            , Native.NativeSourceImport unit name _ ordinal _ <- [Native.nativeGlobalImport global]
+            , Native.NativeSourceImport (unit,name,_,_,_) ordinal _ <- [Native.nativeGlobalImport global]
             , (unit,name) == owner])
           | (carrier,groups) <- fullObservations, productOwner carrier == owner, group <- groups]
       localTargets group = Set.toList <$> Map.lookup (originalOrdinal group) dependencies
@@ -4127,6 +4127,57 @@ nativePackageCensusDecoding = do
     refused label (current [bad,other])
   forM_ [TNull,seal "0",seal "A",TString "abcd"] $ \bad ->
     refused "invalid matching digests" (certificate 9 id id [TList [unit,name,bad],other] bad)
+
+-- Two versions of one source module share an interface and differ in
+-- native backing. Imports may visit them in either order. The header's
+-- canonical key order must never determine which carrier an edge uses.
+nativeSourceCensusDecoding :: IO ()
+nativeSourceCensusDecoding = do
+  let encode = toStrictByteString . encodeTerm
+      frame = TBytes . encode
+      unit = TString "main"
+      name = TString "Dep"
+      sha x = T.replicate 64 x
+      seal = TString . sha
+      source version iface body = TList [unit,name,seal version,seal iface,seal body]
+      symbol ownerName value = TList [unit,ownerName,TString "value",TString value,TNull]
+      binder = symbol name "f"
+      imports n version destination = TList [TInt n,TList
+        [TList [TString "source",unit,name,version,TInt destination,binder]]]
+      leaf n local = frame $ TList [TInt n,TBytes (BS.replicate 32 7)
+        ,TList [symbol (TString "Client") local]
+        ,TList [TList [binder,TList [TString "lifted",TInt 0],TNull,TBool False]],TNull]
+      decode table links fragments = do
+        let header = TList [TList [unit,TString "Client",seal "3",seal "4",seal "5"]
+              ,TString "selected",TList table,TList [],TNull,TList [],TNull,TList links]
+            bytes = encode (TList [TString "TPHOMEOWNERS",TInt 9,frame header,TList fragments])
+        Native.decodeOriginalNativeCensusBody (digest bytes) (captureArtifactBytes bytes)
+      a = source "1" "4" "5"
+      b = source "2" "4" "6"
+      sources = [a,b]
+      edges = [imports 7 (seal "2") 11,imports 8 (seal "1") 10]
+      leaves = [leaf 7 "x",leaf 8 "y"]
+      refused label attempt = (try attempt :: IO (Either IOException Native.OriginalNativeCensus)) >>= \case
+        Left _ -> pure ()
+        Right _ -> fail ("native source census accepted " ++ label)
+      owner version iface body = ("main","Dep",T.unpack (sha version),T.unpack (sha iface),T.unpack (sha body))
+      target = SymbolIdentity "main" "Dep" "value" "f" Nothing
+      expected iface body = [(owner "2" "4" "6",11,target),(owner "1" iface body,10,target)]
+  census <- decode sources edges leaves
+  unless (Native.nativeCensusSourceRequirements census == expected "4" "5")
+    (fail "native Source imports lost their own carrier identities or order")
+  [first,second] <- pure (Native.nativeCensusGroupObservations census)
+  forM_ [("4","7"),("8","5")] $ \(iface,body) -> do
+    changed <- decode [source "1" iface body,b] edges leaves
+    [same,different] <- pure (Native.nativeCensusGroupObservations changed)
+    unless (Native.nativeCensusSourceRequirements changed == expected iface body
+        && first == same && second /= different)
+      (fail "an observed Source edge failed to distinguish a changed physical backing")
+  forM_ [("missing",[b]),("duplicate",[a,a,b]),("conflicting",[a,source "1" "4" "7",b])
+      ,("unordered",[b,a]),("unused",sources ++ [source "3" "4" "8"])] $ \(label,rows) ->
+    refused (label ++ " carrier") (decode rows edges leaves)
+  refused "unversioned import" (decode sources [imports 7 TNull 11,imports 8 (seal "1") 10] leaves)
+  refused "reordered fragment leaves" (decode sources edges (reverse leaves))
 
 -- Decoder-only DATA exercises the complete pair, without issuing scope authority.
 nativeOriginalBindingCensusDecoding :: IO ()
@@ -5733,24 +5784,19 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
   let descriptor = candidateNativeCensus candidate
   census <- readOriginalNativeCensus (candidateNativeCensusPath descriptor) (candidateNativeCensusSha256 descriptor)
   let groups = Native.nativeCensusGroupObservations census
-      sourceRows = [(unit,name,version,ordinal,binder) | group <- groups
-        , global <- Native.nativeGroupGlobals group
-        , Native.NativeSourceImport unit name version ordinal binder <- [Native.nativeGlobalImport global]
-        , name == child]
+      sourceRows = [row | row@((_,name,_,_,_),_,_) <- Native.nativeCensusSourceRequirements census, name == child]
       childIdentity = (originalUnit childProduct,originalModule childProduct,originalVersion childProduct,
         originalIfaceSha256 childProduct,originalProductSha256 childProduct)
       packageRows = [global | group <- groups,global <- Native.nativeGroupGlobals group
         , Native.NativePackageImport{} <- [Native.nativeGlobalImport global]]
       observedOwner global = case Native.nativeGlobalImport global of
-        Native.NativeSourceImport unit name version ordinal binder ->
+        Native.NativeSourceImport (unit,name,version,_,_) ordinal binder ->
           Right (CodecSourceOwner unit name (Just version) (fromIntegral ordinal) binder)
         Native.NativePackageImport unit name seal binder -> Right (CodecPackageOwner unit name seal binder)
         Native.NativeRetainedImport binder generation -> Right (CodecRetainedOwner binder generation)
         Native.NativeOriginalBindingImport{} -> Left "context-free candidate acquired a direct Original binding"
   unless (not (null sourceRows) && not (null packageRows)
-      && childIdentity `elem` Native.nativeCensusSourceOwners census
-      && all (\(unit,name,version,ordinal,binder) ->
-        (unit,name,version) == (originalUnit childProduct,child,originalVersion childProduct)
+      && all (\(targetOwner,ordinal,binder) -> targetOwner == childIdentity
           && any (\group -> originalOrdinal group == ordinal && binder `elem` originalBinders group)
             (originalGroups childProduct)) sourceRows) $
     fail "candidate source control lacks nonempty exact child and captured package premises"
