@@ -2950,7 +2950,7 @@ impl ArtifactEntry {
         // The canonical compiler interface owns type closure. Source lexical
         // adjacency cannot add or remove its sealed interface requirements.
         let requirements = interface_seals.keys().cloned().collect();
-        let descriptor = Self::original_descriptor(producer, &product);
+        let descriptor = product.original_native().descriptor().clone();
         Ok(Self {
             descriptor,
             facts: ArtifactFactsHandle::Original(Arc::clone(product.facts())),
@@ -2960,11 +2960,12 @@ impl ArtifactEntry {
             native: Some(Arc::clone(product.original_native())),
         })
     }
-    fn original_descriptor(
+    pub(crate) fn original_descriptor(
         producer: [u8; 32],
-        product: &CertifiedRecoveryProduct,
+        owner: &tidepool_repr::execution_schema::CachedHomeOwner,
+        package_imports: &[u8],
+        certification: &[u8],
     ) -> ArtifactDescriptor {
-        let owner = product.owner();
         descriptor(
             ArtifactKind::OriginalModule,
             ExactModuleIdentity {
@@ -2974,15 +2975,25 @@ impl ArtifactEntry {
             producer,
             owner.skinny_iface_sha256,
             Some(owner.product_sha256),
-            digest(product.package_imports_bytes()),
-            Some(digest(product.certification_bytes())),
+            digest(package_imports),
+            Some(digest(certification)),
         )
     }
     pub(crate) fn original_artifact_id(
         producer: [u8; 32],
         product: &CertifiedRecoveryProduct,
     ) -> ArtifactId {
-        Self::original_descriptor(producer, product).id
+        let descriptor = product.original_native().descriptor();
+        if descriptor.producer_sha256 == producer {
+            return descriptor.id;
+        }
+        Self::original_descriptor(
+            producer,
+            product.owner(),
+            product.package_imports_bytes(),
+            product.certification_bytes(),
+        )
+        .id
     }
     fn canonical_descriptor(
         interface: &crate::certified_products::CertifiedModuleInterface,
@@ -11050,7 +11061,10 @@ impl ArtifactView {
         if !native.matches_original(product) {
             return Ok(None);
         }
-        let descriptor = ArtifactEntry::original_descriptor(producer, product);
+        let descriptor = native.descriptor();
+        if descriptor.producer_sha256 != producer {
+            return Ok(None);
+        }
         let existing = {
             let state = self.lease.inventory.0.lock().expect("inventory lock");
             state.view_queries.fetch_add(1, Ordering::Relaxed);
@@ -11074,7 +11088,7 @@ impl ArtifactView {
                 ArtifactMetadataInvariant::OriginalPayloadKind,
             ));
         };
-        if existing.descriptor != descriptor || !previous.same_durable_artifact(product) {
+        if &existing.descriptor != descriptor || !previous.same_durable_artifact(product) {
             return Err(metadata_conflict::invariant(
                 &existing,
                 ArtifactMetadataInvariant::OriginalDurableFacts,

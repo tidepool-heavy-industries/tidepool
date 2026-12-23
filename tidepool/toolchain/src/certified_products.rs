@@ -2786,6 +2786,7 @@ impl AuthenticatedOriginalGroup {
 /// check exact group closure and current package evidence before reuse.
 #[derive(Debug)]
 pub(crate) struct OriginalNativeWitness {
+    descriptor: crate::artifact_inventory::ArtifactDescriptor,
     coverage: ModuleProductCoverage,
     owner: CachedHomeOwner,
     execution_source_sha256: Option<[u8; 32]>,
@@ -2801,6 +2802,10 @@ pub(crate) struct OriginalNativeWitness {
 }
 
 impl OriginalNativeWitness {
+    pub(crate) fn descriptor(&self) -> &crate::artifact_inventory::ArtifactDescriptor {
+        &self.descriptor
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
         self.coverage == ModuleProductCoverage::Complete
     }
@@ -3079,7 +3084,16 @@ fn retain_authenticated_original_native(
         .map(|(owner, witness)| (owner.clone(), witness.sha256))
         .collect();
     let package_interfaces = interfaces.select(&expected, validation)?;
+    let canonical = product
+        .module_interface()
+        .ok_or(CertificationError::Mismatch("original canonical companion"))?;
     let facts = Arc::new(OriginalNativeWitness {
+        descriptor: crate::artifact_inventory::ArtifactEntry::original_descriptor(
+            canonical.producer_sha256(),
+            product.owner(),
+            product.package_imports_bytes(),
+            product.certification_bytes(),
+        ),
         coverage,
         owner: witness.owner,
         execution_source_sha256: witness.execution_source_sha256,
@@ -8700,12 +8714,9 @@ struct SourceGroupMap {
 #[derive(Default)]
 pub(crate) struct AvailableOriginalSources {
     sources: SourceGroupMap,
-    originals: BTreeMap<CachedHomeOwner, AvailableOriginalSource>,
-}
-
-struct AvailableOriginalSource {
-    artifact: crate::artifact_inventory::ArtifactId,
-    witness: Arc<OriginalNativeWitness>,
+    // A physical binder can occur under independent certificates. Only the
+    // issuing certificate can justify a selected binding.
+    originals: BTreeMap<crate::artifact_inventory::ArtifactId, Arc<OriginalNativeWitness>>,
 }
 
 impl AvailableOriginalSources {
@@ -8722,37 +8733,30 @@ impl AvailableOriginalSources {
         products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
         operation: &InventoryOperation,
     ) -> CertResult<()> {
-        operation.reserve::<(&CachedHomeOwner, usize, usize)>(products.len())?;
+        operation
+            .reserve::<(crate::artifact_inventory::ArtifactId, usize, usize)>(products.len())?;
         let failure = |reason| CertificationError::OriginalMembership(Box::new(reason));
         let mut seen = BTreeSet::new();
         for product in products {
-            if !seen.insert(product.owner()) {
+            let artifact = product.original_native().descriptor.id;
+            if !seen.insert(artifact) {
                 return Err(failure(OriginalMembershipFailure::DuplicateOwner(
                     product.owner().clone(),
                 )));
             }
-            let original = self.originals.get(product.owner()).ok_or_else(|| {
+            let original = self.originals.get(&artifact).ok_or_else(|| {
                 failure(OriginalMembershipFailure::UnexpectedOwner(
                     product.owner().clone(),
                 ))
             })?;
-            if original.artifact
-                != crate::artifact_inventory::ArtifactEntry::original_artifact_id(
-                    product.module_interface().producer_sha256(),
-                    product,
-                )
+            if original.owner != *product.owner()
                 || !product.original_native().matches_original(product)
             {
                 return Err(failure(OriginalMembershipFailure::OriginalBytes(
                     product.owner().clone(),
                 )));
             }
-            for (expected, actual) in original
-                .witness
-                .anchors
-                .iter()
-                .zip(product.original_byte_anchors())
-            {
+            for (expected, actual) in original.anchors.iter().zip(product.original_byte_anchors()) {
                 if !Arc::ptr_eq(expected, actual) {
                     operation.charge(actual.len())?;
                     if expected != actual {
@@ -8763,9 +8767,9 @@ impl AvailableOriginalSources {
                 }
             }
         }
-        if let Some(owner) = self.originals.keys().find(|owner| !seen.contains(owner)) {
+        if let Some((_, missing)) = self.originals.iter().find(|(id, _)| !seen.contains(*id)) {
             return Err(failure(OriginalMembershipFailure::MissingOwner(
-                owner.clone(),
+                missing.owner.clone(),
             )));
         }
         Ok(())
@@ -8785,26 +8789,24 @@ impl AvailableOriginalSources {
             operation.charge(1)?;
             let (binding, issued) = row?;
             let group = issued.product();
-            let membership =
-                self.originals
-                    .get(&group.owner)
+            let artifact = binding.binding.artifact();
+            let membership = self
+                .originals
+                .get(&artifact)
+                .ok_or(CertificationError::Mismatch("shared original home groups"))?;
+            let original =
+                membership
+                    .group(binding.original_ordinal)
                     .ok_or(CertificationError::Mismatch(
                         "selected original outside availability",
                     ))?;
-            let original = membership
-                .witness
-                .group(group.group.original_ordinal())
-                .ok_or(CertificationError::Mismatch(
-                    "selected original outside availability",
-                ))?;
-            if membership.artifact != binding.binding.artifact()
-                || original.owner != group.owner
+            if original.owner != group.owner
                 || original.group != group.group
-                || binding.original_ordinal != group.group.original_ordinal()
+                || original.site_metadata != group.site_metadata
             {
                 return Err(CertificationError::Mismatch("shared original home groups"));
             }
-            let key = (membership.artifact, binding.original_ordinal);
+            let key = (artifact, binding.original_ordinal);
             if let Some(previous) = physical.get(&key) {
                 if !PendingCertifiedGroup::same_issuance(previous, group) {
                     return Err(CertificationError::Mismatch(
@@ -8823,7 +8825,13 @@ impl AvailableOriginalSources {
             // from this context-free byte witness would erase that selection.
         }
         let mut sources = SourceGroupMap::new();
+        // All occurrences were authenticated before sharing this physical index.
+        let mut indexed = BTreeSet::new();
+        operation.reserve::<(&CachedHomeOwner, u32, usize, usize)>(physical.len())?;
         for group in physical.values() {
+            if !indexed.insert((&group.owner, group.group.original_ordinal())) {
+                continue;
+            }
             for binder in group.group.binders() {
                 operation.charge(
                     2 * (group.owner.unit.len() + group.owner.module.len())
@@ -10561,6 +10569,7 @@ fn authenticate_original_source_membership(
     let mut sources = SourceGroupMap::new();
     let mut binders = BTreeSet::new();
     let mut originals = BTreeMap::new();
+    let mut indexed = BTreeSet::new();
     for product in products {
         let witness = product.original_native();
         if !witness.matches_original(product) {
@@ -10569,21 +10578,15 @@ fn authenticate_original_source_membership(
             ));
         }
         if originals
-            .insert(
-                witness.owner.clone(),
-                AvailableOriginalSource {
-                    artifact: crate::artifact_inventory::ArtifactEntry::original_artifact_id(
-                        product.module_interface().producer_sha256(),
-                        product,
-                    ),
-                    witness: Arc::clone(witness),
-                },
-            )
+            .insert(witness.descriptor.id, Arc::clone(witness))
             .is_some()
         {
-            return Err(CertificationError::Mismatch(
-                "duplicate available original owner",
-            ));
+            return Err(CertificationError::OriginalMembership(Box::new(
+                OriginalMembershipFailure::DuplicateOwner(witness.owner.clone()),
+            )));
+        }
+        if !indexed.insert(&witness.owner) {
+            continue;
         }
         sources
             .modules
@@ -16727,15 +16730,17 @@ fn certify_products_with_support(
             .collect::<CertResult<BTreeMap<_, _>>>()?
             .into(),
     };
-    if exact.is_some() {
-        for product in &available_originals {
-            if !recovery_products
-                .iter()
-                .any(|current| current.owner() == product.owner())
-            {
-                recovery_products.push(product.clone());
-            }
-        }
+    // Bind only this receipt. Independent historical certificates may share
+    // code with it and must remain available under their own identities.
+    let groups = IssuedGroupCandidates::bind(groups.into(), &recovery_products)?;
+    source_selection.bind_produced_originals(&groups)?;
+    if !available_originals.is_empty() {
+        let current = groups.originals.values().copied().collect::<BTreeSet<_>>();
+        recovery_products.extend(
+            available_originals
+                .into_iter()
+                .filter(|product| !current.contains(&product.original_native().descriptor.id)),
+        );
     }
     crate::timing::record_stage(
         crate::timing::NO_NODE,
@@ -16749,8 +16754,6 @@ fn certify_products_with_support(
         fresh_modules = origin_counts[0][0], fresh_group_rows = origin_counts[0][1], fresh_original_bytes = origin_counts[0][2],
         cached_modules = origin_counts[1][0], cached_group_rows = origin_counts[1][1], cached_original_bytes = origin_counts[1][2],
         retained_core_modules = origin_counts[2][0], retained_core_group_rows = origin_counts[2][1], retained_core_original_bytes = origin_counts[2][2]);
-    let groups = IssuedGroupCandidates::bind(groups.into(), &recovery_products)?;
-    source_selection.bind_produced_originals(&groups)?;
     let home_contracts =
         ValidatedHomeContracts::issue(receipt, &source_selection, &groups, &validation.inventory)?;
     crate::host_work::record_host_work(
@@ -17232,6 +17235,60 @@ pub(crate) mod tests {
     mod native_request_history;
     #[path = "../planned_original_history_tests.rs"]
     mod planned_original_history_tests;
+
+    pub(crate) fn assert_original_return_uses_current_certificate(
+        root: &Path,
+        context: &crate::declaration_context::ExactDeclarationContext,
+        producer: &[u8],
+        child: &crate::recovery_artifacts::CertifiedRecoveryProduct,
+    ) {
+        let context = context
+            .clone()
+            .extend_lexical_joins(
+                &[],
+                &[crate::declaration_join::ExactLexicalNode {
+                    owner: crate::declaration_join::ExactModuleIdentity {
+                        unit: child.owner().unit.clone(),
+                        module: child.owner().module.clone(),
+                    },
+                    imports: vec![],
+                }],
+            )
+            .unwrap();
+        let planned = planned_original_history_tests::issue_planned_original_with_retained_child(
+            root,
+            &context,
+            tidepool_repr::SessionModule::lib(tidepool_repr::Generation(6)),
+            producer,
+            &[root.to_path_buf()],
+            "ancestor_7",
+            child,
+            "entry_7",
+        )
+        .unwrap()
+        .complete_native_availability(producer);
+        let received = planned.request.compiler_original_products().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            received[0].certification_bytes(),
+            child.certification_bytes()
+        );
+        let retained = &planned.certified.data().recovery_products;
+        assert_eq!(
+            retained
+                .iter()
+                .filter(|product| product.owner() == child.owner())
+                .map(|product| product.certification_bytes())
+                .collect::<BTreeSet<_>>(),
+            context
+                .recovery_products()
+                .iter()
+                .filter(|product| product.owner() == child.owner())
+                .map(|product| product.certification_bytes())
+                .collect(),
+        );
+    }
+
     mod promotion_import_history;
     mod publication_request_history;
     mod sparse_interface_selection_properties;

@@ -10986,6 +10986,14 @@ fn compiler_wire_groups_follow_the_selected_certificate_when_native_bytes_repeat
                 BTreeSet::from([previous_key, current_key])
             );
             let scratch = tempfile::tempdir_in(root.path()).unwrap();
+            if selected == 7 {
+                crate::certified_products::tests::assert_original_return_uses_current_certificate(
+                    scratch.path(),
+                    &inputs,
+                    PRODUCER,
+                    &current,
+                );
+            }
             let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = ExactCompileContext::new(Arc::new(inputs))
                 .prepare_compilation(scratch.path(), PRODUCER)
