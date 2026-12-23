@@ -3079,7 +3079,7 @@ fn seal_turn_outputs_with_validation(
             publication_products,
             source,
             version_origin,
-            &certified.data().recovery_products,
+            certified.data().current_products(),
         )
         .map_err(compiler_evidence_failure)?;
         module_candidates::publish_prepared(publication)?;
@@ -4738,7 +4738,7 @@ fn compile_invocation_inner(
                         semantic_sha256: admission.product_context_digest(),
                     },
                 ),
-                &certified.data().recovery_products,
+                certified.data().current_products(),
             )
             .map_err(compiler_evidence_failure)?;
             (products, Some(publication))

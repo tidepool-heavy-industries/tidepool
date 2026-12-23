@@ -22,8 +22,8 @@ pub(crate) mod publication_observer {
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) enum Stage {
         BeforeOwner,
-        BeforeInterface,
-        BeforePackageInterfaces,
+        BeforeDependencies,
+        BeforeRecord,
         Completed,
         ProofEncoded {
             sha256: String,
@@ -79,13 +79,18 @@ use tidepool_repr::execution_schema::{
 };
 
 use crate::cache::{DependencyEvidence, ProductAvailability};
+use crate::certified_products::CurrentProducts;
+use crate::recovery_artifacts::{
+    CertifiedRecoveryProduct, PackageInterfaceValidation, RecoveryArtifactError,
+    RecoveryArtifactRef,
+};
 
 pub(crate) const RECORD_LIMIT: usize = 32 << 20;
 const MANIFEST_LIMIT: usize = 4 << 20;
 const CANDIDATE_LIMIT: usize = 128;
-const RECORD_DIR: &str = "module-candidates-v12";
-const RECORD_MAGIC: &[u8; 8] = b"TPCRE10\n";
-const RECORD_VERSION: u32 = 11;
+const RECORD_DIR: &str = "module-candidates-v13";
+const RECORD_MAGIC: &[u8; 8] = b"TPCRE12\n";
+const RECORD_VERSION: u32 = 12;
 const HEADER_LIMIT: usize = 64 << 10;
 const PAYLOAD_LIMIT: usize = 128 << 20;
 // A measured 33,955,557-byte ordinary resident display graph fits within one
@@ -271,26 +276,8 @@ fn group_inventory(group: &ProjectedGroup) -> Value {
 /// stays with the decoder; later certification borrows this immutable pairing.
 #[derive(Debug)]
 pub(crate) struct CandidateProduct {
-    bytes: CandidateProductBytes,
+    bytes: Arc<[u8]>,
     decoded: Arc<RawModuleProduct>,
-}
-
-#[derive(Debug)]
-enum CandidateProductBytes {
-    Owned(Vec<u8>),
-}
-
-impl CandidateProductBytes {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Owned(bytes) => bytes,
-        }
-    }
-    fn into_vec(self) -> Vec<u8> {
-        match self {
-            Self::Owned(bytes) => bytes,
-        }
-    }
 }
 
 impl CandidateProduct {
@@ -311,11 +298,11 @@ impl CandidateProduct {
     ) -> Result<Option<RawModuleProduct>, tidepool_repr::execution_schema::ParseError> {
         #[cfg(test)]
         product_decode_observer::record();
-        let mut products = operation.parse_module_products(bytes, requirements)?;
-        if products.len() != 1 {
-            return Ok(None);
-        }
-        Ok(products.pop())
+        let (product, coverage) = operation.parse_recovery_module_product(bytes, requirements)?;
+        Ok(
+            (coverage == tidepool_repr::execution_schema::ModuleProductCoverage::Complete)
+                .then_some(product),
+        )
     }
 
     #[cfg(test)]
@@ -323,17 +310,17 @@ impl CandidateProduct {
         let requirements = crate::prepared_artifact::production_requirements().ok()?;
         let decoded = Self::decode_product(&bytes, &requirements)?;
         Some(Self {
-            bytes: CandidateProductBytes::Owned(bytes),
+            bytes: bytes.into(),
             decoded: Arc::new(decoded),
         })
     }
 
     pub(crate) fn into_parts(self) -> (Vec<u8>, Arc<RawModuleProduct>) {
-        (self.bytes.into_vec(), self.decoded)
+        (self.bytes.to_vec(), self.decoded)
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
-        self.bytes.as_slice()
+        &self.bytes
     }
     pub(crate) fn decoded(&self) -> &RawModuleProduct {
         &self.decoded
@@ -349,7 +336,7 @@ impl std::ops::Deref for CandidateProduct {
 
 #[derive(Debug)]
 pub(crate) struct CandidateNativeCensus {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: Arc<[u8]>,
     pub(crate) package_interfaces: crate::certified_products::PackageInterfaceCustody,
 }
 
@@ -367,7 +354,6 @@ pub(crate) struct CandidateBundle {
     pub package_imports_bytes: Vec<u8>,
     pub evidence: shared_evidence::SharedEvidence,
     pub target_source: String,
-    pub origin: CandidateOrigin,
     pub original_execution: Option<OriginalCandidateExecution>,
     pub original_module_interface: crate::certified_products::CertifiedModuleInterface,
     pub(crate) execution_admitted: bool,
@@ -486,195 +472,184 @@ pub(crate) enum CandidateVersionOrigin {
     Exact { semantic_sha256: [u8; 32] },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OriginalOwner {
-    unit: String,
-    module: String,
-    module_version: [u8; 32],
-    skinny_iface_sha256: [u8; 32],
-    product_sha256: [u8; 32],
-}
-impl OriginalOwner {
-    fn from_owner(owner: &CachedHomeOwner) -> Self {
-        Self {
-            unit: owner.unit.clone(),
-            module: owner.module.clone(),
-            module_version: owner.module_version.0,
-            skinny_iface_sha256: owner.skinny_iface_sha256,
-            product_sha256: owner.product_sha256,
-        }
-    }
-    fn owner(&self) -> CachedHomeOwner {
-        CachedHomeOwner {
-            unit: self.unit.clone(),
-            module: self.module.clone(),
-            module_version: ModuleVersion(self.module_version),
-            skinny_iface_sha256: self.skinny_iface_sha256,
-            product_sha256: self.product_sha256,
-        }
-    }
-}
-
 /// Constructed only after the original owner, Home seal and graph are verified.
 #[derive(Clone, Debug)]
 pub(crate) struct OriginalCandidateExecution {
     pub(crate) graph: Arc<crate::execution_source::CertifiedExecutionSourceGraph>,
 }
 
+/// The source lookup recipe is portable across requests. It identifies the
+/// issuing compilation, never a new version for the consumer's include roots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateRecipe {
+    #[serde(with = "opaque_bytes")]
+    endpoint: Vec<u8>,
+    include: Vec<PathBuf>,
+    unit: String,
+    module: String,
+    source: PathBuf,
+    source_sha256: String,
+    target_source: String,
+    version_origin: CandidateVersionOrigin,
+}
+
+impl CandidateRecipe {
+    fn producer(&self) -> [u8; 32] {
+        crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(&self.endpoint)
+            .sha256()
+    }
+
+    fn version(&self, interface: &[u8], products: &[u8], packages: &[u8]) -> Option<ModuleVersion> {
+        Some(match &self.version_origin {
+            CandidateVersionOrigin::Ordinary => module_version_for_product(
+                &self.endpoint,
+                &self.include,
+                &self.source_sha256,
+                interface,
+                products,
+                packages,
+            ),
+            CandidateVersionOrigin::Exact { semantic_sha256 } => exact_module_version_for_product(
+                &self.endpoint,
+                semantic_sha256,
+                &self.unit,
+                &self.module,
+                &parse_sha(&self.source_sha256)?,
+                interface,
+                products,
+                packages,
+            ),
+        })
+    }
+
+    /// Storage authenticates the canonical and native artifacts together.
+    /// Bind that exact delivery to the *original* source recipe as well.
+    fn matches(
+        &self,
+        owner: &CachedHomeOwner,
+        canonical: &crate::certified_products::CertifiedModuleInterface,
+        product: &[u8],
+        graph: Option<&Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
+    ) -> bool {
+        let semantic = match self.version_origin {
+            CandidateVersionOrigin::Ordinary => None,
+            CandidateVersionOrigin::Exact { semantic_sha256 } => Some(semantic_sha256),
+        };
+        owner.unit == self.unit
+            && owner.module == self.module
+            && canonical.producer_sha256() == self.producer()
+            && Some(canonical.source_sha256()) == parse_sha(&self.source_sha256)
+            && graph.is_none_or(|graph| {
+                graph.semantic_sha256() == semantic
+                    && graph.producer_sha256() == canonical.producer_sha256()
+            })
+            && self
+                .version(
+                    canonical.interface_bytes(),
+                    product,
+                    canonical.package_imports_bytes(),
+                )
+                .as_ref()
+                == Some(&owner.module_version)
+    }
+}
+
+/// The only publishable input is an exact current issuance joined with the
+/// dependency proof from that invocation. A custody inventory cannot issue it.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
+struct PreparedRecord {
+    group_rows: usize,
+    recipe: CandidateRecipe,
+    evidence: shared_evidence::SharedEvidence,
+    original: CertifiedRecoveryProduct,
+}
+
+impl PreparedRecord {
+    fn materialize(
+        &self,
+        root: &Path,
+        validation: &mut PackageInterfaceValidation,
+    ) -> Result<Record, RecoveryArtifactError> {
+        let mut references =
+            crate::recovery_artifacts::materialize_certified_products_with_validation(
+                root,
+                self.recipe.producer(),
+                std::slice::from_ref(&self.original),
+                validation,
+                crate::recovery_artifacts::MaterializationMode::Scratch,
+            )?;
+        let original = references.pop().expect("one reference per original");
+        let evidence = self
+            .evidence
+            .reference()
+            .expect("captured dependency proof")
+            .clone();
+        Ok(Record {
+            root: root.to_owned(),
+            data: RecordData {
+                tag: "TPMCAN".into(),
+                version: RECORD_VERSION,
+                recipe: self.recipe.clone(),
+                evidence,
+                original,
+            },
+            evidence: self.evidence.clone(),
+        })
+    }
+}
+
+/// Lookup rows carry references only. Verify the immutable dependencies at
+/// admission, after checking the request and source freshness.
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(test, derive(Clone))]
 #[serde(deny_unknown_fields)]
 struct RecordData {
     tag: String,
     version: u32,
-    #[serde(with = "opaque_bytes::endpoint")]
-    endpoint: Vec<u8>,
-    include: Vec<PathBuf>,
+    recipe: CandidateRecipe,
     evidence: shared_evidence::EvidenceRef,
-    #[serde(with = "opaque_bytes")]
-    products: Vec<u8>,
-    unit: String,
-    module: String,
-    source: PathBuf,
-    source_sha256: String,
-    #[serde(with = "opaque_bytes")]
-    interface: Vec<u8>,
-    #[serde(with = "opaque_bytes::packages")]
-    package_imports: Vec<u8>,
-    target_source: String,
-    version_origin: CandidateVersionOrigin,
-    original_owner: OriginalOwner,
-    #[serde(with = "opaque_bytes::packages")]
-    original_certification: Vec<u8>,
-    module_interface: Option<crate::recovery_artifacts::RecoveryModuleInterfaceRef>,
-    package_interfaces: Vec<crate::certified_products::RecoveryPackageInterfaceRef>,
-    execution_source_sha256: Option<[u8; 32]>,
+    original: RecoveryArtifactRef,
 }
 
-/// The wire record is retained intact from issuance through bounded decoding.
-/// Resolved proofs are a separate projection and never replace stored evidence.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 struct Record {
+    root: PathBuf,
     data: RecordData,
     evidence: shared_evidence::SharedEvidence,
-    module_interface_proof: Option<crate::certified_products::CertifiedModuleInterface>,
-    execution_source: Option<Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
-    package_interfaces: Option<crate::certified_products::PackageInterfaceCustody>,
-}
-
-/// Durable records decode their bounded product at candidate acquisition.
-enum CandidateRecord {
-    Encoded(Record),
-}
-
-impl std::ops::Deref for CandidateRecord {
-    type Target = Record;
-    fn deref(&self) -> &Record {
-        self.record()
-    }
-}
-
-impl CandidateRecord {
-    fn product(&mut self, decoded: Arc<RawModuleProduct>) -> CandidateProduct {
-        let bytes = match self {
-            Self::Encoded(record) => {
-                CandidateProductBytes::Owned(std::mem::take(&mut record.data.products))
-            }
-        };
-        CandidateProduct { bytes, decoded }
-    }
-    fn certification_bytes(&mut self) -> Vec<u8> {
-        match self {
-            Self::Encoded(record) => std::mem::take(&mut record.data.original_certification),
-        }
-    }
-    fn package_bytes(&mut self) -> Vec<u8> {
-        match self {
-            Self::Encoded(record) => std::mem::take(&mut record.data.package_imports),
-        }
-    }
-}
-
-enum CandidateProductInput {
-    Encoded,
-}
-
-impl From<Record> for CandidateRecord {
-    fn from(record: Record) -> Self {
-        Self::Encoded(record)
-    }
-}
-
-impl CandidateRecord {
-    fn record(&self) -> &Record {
-        match self {
-            Self::Encoded(record) => record,
-        }
-    }
-
-    fn into_parts(self) -> (Self, CandidateProductInput) {
-        let product = match &self {
-            Self::Encoded(_) => CandidateProductInput::Encoded,
-        };
-        (self, product)
-    }
 }
 
 impl std::ops::Deref for Record {
-    type Target = RecordData;
+    type Target = CandidateRecipe;
     fn deref(&self) -> &Self::Target {
-        &self.data
+        &self.data.recipe
     }
 }
 
 #[cfg(test)]
 impl std::ops::DerefMut for Record {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.data
+        &mut self.data.recipe
     }
 }
 
-/// Candidate selection has authenticated both canonical and native products.
-/// A selected record cannot lose its canonical interface after admission.
-struct ValidatedRecord {
-    record: CandidateRecord,
+struct ValidatedCandidate {
+    recipe: CandidateRecipe,
+    evidence: shared_evidence::SharedEvidence,
+    owner: CachedHomeOwner,
+    product: CandidateProduct,
+    census: CandidateNativeCensus,
     canonical: crate::certified_products::CertifiedModuleInterface,
     execution_source: Option<Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
+    packages: crate::recovery_artifacts::ValidatedPackageImports,
 }
 
-impl std::ops::Deref for ValidatedRecord {
-    type Target = Record;
+impl std::ops::Deref for ValidatedCandidate {
+    type Target = CandidateRecipe;
     fn deref(&self) -> &Self::Target {
-        &self.record
-    }
-}
-
-impl ValidatedRecord {
-    fn admit(
-        record: CandidateRecord,
-        canonical: crate::certified_products::CertifiedModuleInterface,
-        execution_source: Option<Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
-    ) -> Option<Self> {
-        let unavailable = match record.module_interface.as_ref() {
-            None => Some(CandidateInterfaceUnavailable::MissingCanonicalReference),
-            Some(reference) if !canonical.matches_recovery_reference(reference) => {
-                Some(CandidateInterfaceUnavailable::CanonicalReferenceMismatch)
-            }
-            Some(_) => None,
-        };
-        if let Some(reason) = unavailable {
-            tracing::debug!(target: "tidepool_toolchain::module_candidates",
-                unit = record.unit.as_str(), module = record.module.as_str(), ?reason,
-                "candidate canonical descriptor admission refused");
-            return None;
-        }
-        Some(Self {
-            record,
-            canonical,
-            execution_source,
-        })
+        &self.recipe
     }
 }
 
@@ -721,43 +696,13 @@ mod opaque_bytes {
     }
 
     pub(super) fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_bounded::<S, { super::RECORD_LIMIT }>(value, serializer)
+        serialize_bounded::<S, 4096>(value, serializer)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Vec<u8>, D::Error> {
-        deserializer.deserialize_byte_buf(Bytes::<{ super::RECORD_LIMIT }>)
-    }
-
-    pub(super) mod endpoint {
-        use super::*;
-        pub(in super::super) fn serialize<S: Serializer>(
-            value: &[u8],
-            serializer: S,
-        ) -> Result<S::Ok, S::Error> {
-            serialize_bounded::<S, 4096>(value, serializer)
-        }
-        pub(in super::super) fn deserialize<'de, D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<Vec<u8>, D::Error> {
-            deserializer.deserialize_byte_buf(Bytes::<4096>)
-        }
-    }
-
-    pub(super) mod packages {
-        use super::*;
-        pub(in super::super) fn serialize<S: Serializer>(
-            value: &[u8],
-            serializer: S,
-        ) -> Result<S::Ok, S::Error> {
-            serialize_bounded::<S, { 4 << 20 }>(value, serializer)
-        }
-        pub(in super::super) fn deserialize<'de, D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<Vec<u8>, D::Error> {
-            deserializer.deserialize_byte_buf(Bytes::<{ 4 << 20 }>)
-        }
+        deserializer.deserialize_byte_buf(Bytes::<4096>)
     }
 }
 
@@ -788,7 +733,7 @@ fn record_dir(endpoint_identity: &[u8]) -> PathBuf {
 
 /// This bounded projection is discovery advice, never compilation authority.
 /// The selected payload must authenticate it before ordinary record validation.
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct RecordHeader {
     endpoint: Vec<u8>,
@@ -801,7 +746,7 @@ struct RecordHeader {
 }
 
 impl RecordHeader {
-    fn for_record(record: &RecordData, payload: &[u8]) -> Self {
+    fn for_record(record: &CandidateRecipe, payload: &[u8]) -> Self {
         Self {
             endpoint: record.endpoint.clone(),
             include: record.include.clone(),
@@ -1054,7 +999,7 @@ fn current_source_matches(module: &str, source: &Path, include: &[PathBuf]) -> b
 /// Partition advice by the root that actually selected this ordinary source,
 /// not by the entire invocation's include vector. Unsupported or ambiguous
 /// conventions remain a miss; the original record and version stay intact.
-fn selected_record_root(record: &Record) -> Option<PathBuf> {
+fn selected_record_root(record: &CandidateRecipe) -> Option<PathBuf> {
     let relative = record.module.replace('.', "/");
     for root in &record.include {
         let mut selected = Vec::new();
@@ -1087,8 +1032,6 @@ pub(crate) struct PreparedPublication<'a> {
     include: &'a [PathBuf],
     cohort: shared_evidence::PublicationCohort<'a>,
     pub(super) inventory: Arc<tidepool_repr::execution_schema::InventoryOperation>,
-    group_counts: BTreeMap<(String, String), usize>,
-    graphs: BTreeMap<[u8; 32], Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
 }
 
 pub(crate) fn prepare_publication<'a>(
@@ -1098,7 +1041,7 @@ pub(crate) fn prepare_publication<'a>(
     products: crate::certified_products::ParsedModuleProducts,
     target_source: &str,
     version_origin: CandidateVersionOrigin,
-    certified: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
+    certified: CurrentProducts<'_>,
 ) -> Result<
     (Vec<RawModuleProduct>, PreparedPublication<'a>),
     crate::certified_products::CertificationError,
@@ -1119,21 +1062,6 @@ pub(crate) fn prepare_publication<'a>(
         certified,
         &mut |product, bytes, disposition| diagnostics.report(product, bytes, None, disposition),
     )?;
-    let graphs = cohort
-        .records()
-        .iter()
-        .filter_map(|record| record.execution_source.as_ref())
-        .map(|graph| (graph.digest(), Arc::clone(graph)))
-        .collect();
-    let group_counts = products
-        .iter()
-        .map(|product| {
-            (
-                (product.unit.clone(), product.module.clone()),
-                product.groups.len(),
-            )
-        })
-        .collect();
     crate::timing::record_stage_with_owners(
         crate::timing::NO_NODE,
         crate::timing::NO_ROUND,
@@ -1149,8 +1077,6 @@ pub(crate) fn prepare_publication<'a>(
             include,
             cohort,
             inventory,
-            group_counts,
-            graphs,
         },
     ))
 }
@@ -1162,7 +1088,7 @@ fn eligible_records_with_report(
     parsed: crate::certified_products::ParsedModuleProducts,
     target_source: &str,
     version_origin: &CandidateVersionOrigin,
-    certified: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
+    certified: CurrentProducts<'_>,
     report: &mut impl FnMut(&RawModuleProduct, Option<usize>, PublicationDisposition),
 ) -> Result<Vec<RawModuleProduct>, crate::certified_products::CertificationError> {
     let (inventory, products, package_imports) = parsed.into_publication_parts()?;
@@ -1308,33 +1234,19 @@ fn eligible_records_with_report(
             continue;
         }
         if !cohort.issue_record(
-            |evidence_reference| RecordData {
-                evidence: evidence_reference.clone(),
-                tag: "TPMCAN".into(),
-                version: RECORD_VERSION,
+            CandidateRecipe {
                 endpoint: endpoint_identity.to_vec(),
                 include: include.clone(),
-                products: module_bytes,
                 unit: product.unit.clone(),
                 module: product.module.clone(),
                 source,
                 source_sha256,
-                interface: product.interface.clone(),
-                package_imports: package_imports_bytes,
                 target_source: target_source.to_owned(),
                 version_origin: version_origin.clone(),
-                original_owner: OriginalOwner {
-                    unit: product.unit.clone(),
-                    module: product.module.clone(),
-                    module_version: [0; 32],
-                    skinny_iface_sha256: [0; 32],
-                    product_sha256: [0; 32],
-                },
-                original_certification: Vec::new(),
-                module_interface: None,
-                package_interfaces: Vec::new(),
-                execution_source_sha256: None,
             },
+            product,
+            &module_bytes,
+            &package_imports_bytes,
             certified,
         ) {
             report(
@@ -1349,19 +1261,6 @@ fn eligible_records_with_report(
     Ok(output)
 }
 
-fn materialize_optional_package_interfaces(
-    custody: &crate::certified_products::PackageInterfaceCustody,
-    root: &Path,
-    mode: crate::recovery_artifacts::MaterializationMode,
-    validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
-) -> std::io::Result<Option<Vec<crate::certified_products::RecoveryPackageInterfaceRef>>> {
-    match custody.materialize(root, mode, validation) {
-        Ok(references) => Ok(Some(references)),
-        Err(crate::certified_products::CertificationError::Interrupted(error)) => Err(error),
-        Err(_) => Ok(None),
-    }
-}
-
 /// Persist each eligible ordinary source module in its own bounded record.
 pub(crate) fn publish_prepared(prepared: PreparedPublication<'_>) -> std::io::Result<()> {
     crate::host_work::checkpoint()?;
@@ -1374,39 +1273,23 @@ pub(crate) fn publish_prepared(prepared: PreparedPublication<'_>) -> std::io::Re
     if prepared.cohort.publish_if_records(&producer_dir).is_none() {
         return crate::host_work::checkpoint();
     }
-    if !prepared.graphs.is_empty() {
-        if fs::create_dir_all(&producer_dir).is_err() {
-            return crate::host_work::checkpoint();
-        }
-        for (digest, graph) in &prepared.graphs {
-            crate::host_work::checkpoint()?;
-            if tidepool_atomic_write::write_best_effort(
-                &graph_path(&producer_dir, digest),
-                graph.bytes(),
-            )
-            .is_err()
-            {
-                return crate::host_work::checkpoint();
-            }
-        }
-    }
-    for mut record in prepared.cohort.into_records() {
+    let mut validation = PackageInterfaceValidation::default();
+    for prepared_record in prepared.cohort.into_records() {
         #[cfg(test)]
         publication_observer::observe(publication_observer::Stage::BeforeOwner);
         crate::host_work::checkpoint()?;
-        let group_rows = prepared.group_counts[&(record.unit.clone(), record.module.clone())];
+        let recipe = &prepared_record.recipe;
         let mut report = |encoded_payload_bytes, disposition| {
             diagnostics.report_owner(
-                &record.data.unit,
-                &record.data.module,
-                group_rows,
-                Some(record.data.products.len()),
+                &recipe.unit,
+                &recipe.module,
+                prepared_record.group_rows,
+                Some(prepared_record.original.product_bytes().len()),
                 encoded_payload_bytes,
                 disposition,
             );
         };
-        let producer_dir = record_dir(&record.endpoint);
-        let Some(root) = selected_record_root(&record) else {
+        let Some(root) = selected_record_root(recipe) else {
             report(None, PublicationDisposition::SourceRootUnavailable);
             continue;
         };
@@ -1415,47 +1298,25 @@ pub(crate) fn publish_prepared(prepared: PreparedPublication<'_>) -> std::io::Re
             report(None, PublicationDisposition::DirectoryUnavailable);
             continue;
         }
-        let Some(interface) = record.module_interface_proof.as_ref() else {
-            report(None, PublicationDisposition::ProductOwnerRejected);
-            continue;
-        };
         #[cfg(test)]
-        publication_observer::observe(publication_observer::Stage::BeforeInterface);
-        record.data.module_interface = match crate::recovery_artifacts::materialize_module_interface(
-            &producer_dir,
-            interface,
-            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-            crate::recovery_artifacts::MaterializationMode::Scratch,
-        ) {
-            Ok(interface) => Some(interface),
+        publication_observer::observe(publication_observer::Stage::BeforeDependencies);
+        crate::host_work::checkpoint()?;
+        let record = match prepared_record.materialize(&producer_dir, &mut validation) {
+            Ok(record) => record,
             Err(
-                crate::recovery_artifacts::RecoveryArtifactError::Io(error)
-                | crate::recovery_artifacts::RecoveryArtifactError::Unreadable { error, .. },
+                RecoveryArtifactError::Io(error) | RecoveryArtifactError::Unreadable { error, .. },
             ) if error.kind() == std::io::ErrorKind::Interrupted => return Err(error),
-            Err(_) => None,
-        };
-        if record.module_interface.is_none() {
-            report(None, PublicationDisposition::WriteRejected);
-            continue;
-        }
-        let Some(custody) = record.package_interfaces.as_ref() else {
-            report(None, PublicationDisposition::ProductOwnerRejected);
-            continue;
-        };
-        #[cfg(test)]
-        publication_observer::observe(publication_observer::Stage::BeforePackageInterfaces);
-        record.data.package_interfaces = match materialize_optional_package_interfaces(
-            custody,
-            &producer_dir,
-            crate::recovery_artifacts::MaterializationMode::Scratch,
-            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-        )? {
-            Some(references) => references,
-            None => {
+            Err(error) => {
+                tracing::debug!(target: "tidepool_toolchain::module_candidates",
+                    unit = recipe.unit.as_str(), module = recipe.module.as_str(), ?error,
+                    "optional candidate delivery unavailable");
                 report(None, PublicationDisposition::WriteRejected);
                 continue;
             }
         };
+        #[cfg(test)]
+        publication_observer::observe(publication_observer::Stage::BeforeRecord);
+        crate::host_work::checkpoint()?;
         let bytes = match encode_record_checked(&record) {
             Ok(bytes) => bytes,
             Err(rejection) => {
@@ -1510,35 +1371,6 @@ pub(crate) fn publish_prepared(prepared: PreparedPublication<'_>) -> std::io::Re
     Ok(())
 }
 
-fn version_hash(record: &RecordData) -> [u8; 32] {
-    match &record.version_origin {
-        CandidateVersionOrigin::Ordinary => {
-            module_version_for_product(
-                &record.endpoint,
-                &record.include,
-                &record.source_sha256,
-                &record.interface,
-                &record.products,
-                &record.package_imports,
-            )
-            .0
-        }
-        CandidateVersionOrigin::Exact { semantic_sha256 } => {
-            exact_module_version_for_product(
-                &record.endpoint,
-                semantic_sha256,
-                &record.unit,
-                &record.module,
-                &parse_sha(&record.source_sha256).unwrap_or([0; 32]),
-                &record.interface,
-                &record.products,
-                &record.package_imports,
-            )
-            .0
-        }
-    }
-}
-
 pub(crate) fn exact_module_version_for_product(
     producer: &[u8],
     semantic: &[u8; 32],
@@ -1570,16 +1402,6 @@ pub(crate) fn exact_module_version_for_product(
     ModuleVersion(digest.finalize().into())
 }
 
-fn computed_owner(record: &RecordData) -> CachedHomeOwner {
-    CachedHomeOwner {
-        unit: record.unit.clone(),
-        module: record.module.clone(),
-        module_version: ModuleVersion(version_hash(record)),
-        skinny_iface_sha256: Sha256::digest(&record.interface).into(),
-        product_sha256: Sha256::digest(&record.products).into(),
-    }
-}
-
 fn parse_sha(value: &str) -> Option<[u8; 32]> {
     if value.len() != 64 {
         return None;
@@ -1593,47 +1415,30 @@ fn parse_sha(value: &str) -> Option<[u8; 32]> {
 
 #[cfg(test)]
 pub(crate) fn test_candidate_graph_path(producer: &[u8], digest: [u8; 32]) -> PathBuf {
-    graph_path(&record_dir(producer), &digest)
+    record_dir(producer).join(crate::recovery_artifacts::execution_source_path(&digest))
 }
 
-fn graph_path(root: &Path, digest: &[u8; 32]) -> PathBuf {
-    root.join(format!("execution-{}.cbor", hex(digest)))
-}
-
-fn validate_original_execution(
-    record: &Record,
-    graph: Arc<crate::execution_source::CertifiedExecutionSourceGraph>,
-    sidecar_custody: &crate::certified_products::PackageInterfaceCustody,
-    validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
-) -> Option<OriginalCandidateExecution> {
-    let owner = computed_owner(record);
-    let semantic = match record.version_origin {
-        CandidateVersionOrigin::Ordinary => None,
-        CandidateVersionOrigin::Exact { semantic_sha256 } => Some(semantic_sha256),
+#[cfg(test)]
+pub(crate) fn test_candidate_fragment_paths(
+    producer: &[u8],
+    include: &[PathBuf],
+    owner: &CachedHomeOwner,
+) -> Vec<[PathBuf; 2]> {
+    let records = ordinary_records(producer, include, false).unwrap();
+    let matching = records
+        .iter()
+        .filter(|record| record.verified().certification().owner() == owner)
+        .collect::<Vec<_>>();
+    let [record] = matching.as_slice() else {
+        panic!("exactly one current candidate")
     };
-    if record.original_owner.owner() != owner
-        || record.execution_source_sha256 != Some(graph.digest())
-        || graph.producer_sha256()
-            != crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(
-                &record.endpoint,
-            )
-            .sha256()
-        || graph.semantic_sha256() != semantic
-        || !graph.eligible_source_replay_root(&owner)
-        || crate::certified_products::candidate_execution_source_digest_with_validation(
-            &record.original_certification,
-            &owner,
-            &record.package_imports,
-            record.package_interfaces.as_ref()?,
-            sidecar_custody,
-            validation,
-        )
-        .ok()?
-            != Some(graph.digest())
-    {
-        return None;
-    }
-    Some(OriginalCandidateExecution { graph })
+    record
+        .data
+        .original
+        .fragment_paths()
+        .zip(record.data.original.witness_paths())
+        .map(|(body, witness)| [record.root.join(body), record.root.join(witness)])
+        .collect()
 }
 
 /// The include paths must already be canonicalized by `context_paths`.
@@ -1726,19 +1531,6 @@ impl CacheOfferDiagnostics {
     fn count(&self, reason: CacheOfferOmission) -> usize {
         self.omissions.get(&reason).copied().unwrap_or_default()
     }
-}
-
-/// Ordinary cache rows are optional and can be omitted independently.
-#[track_caller]
-fn omit_or_refuse_candidate(
-    _origin: &CandidateOrigin,
-    diagnostics: &mut CacheOfferDiagnostics,
-    unit: &str,
-    module: &str,
-    reason: CacheOfferOmission,
-) -> bool {
-    diagnostics.omit(unit, module, reason);
-    false
 }
 
 impl CacheOffer {
@@ -1919,11 +1711,6 @@ fn ordinary_records_with_limits(
     Some(offer)
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum CandidateOrigin {
-    Ordinary,
-}
-
 /// Only the exact compiler namespace and lexical context constrain new source
 /// suggestions. A retained native body can be absent from both. Use this same
 /// rule when a worker returns a candidate in a completed receipt.
@@ -2028,11 +1815,8 @@ pub(crate) fn select(
     context: Option<&ExactCandidateContext>,
 ) -> Result<Option<CandidateSet>, crate::CompileError> {
     crate::host_work::checkpoint()?;
-    let records = ordinary_records(endpoint_identity, include, context.is_some())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|record| (CandidateRecord::Encoded(record), CandidateOrigin::Ordinary))
-        .collect();
+    let records =
+        ordinary_records(endpoint_identity, include, context.is_some()).unwrap_or_default();
     let selected = prepare_records(
         endpoint_identity,
         include,
@@ -2053,7 +1837,7 @@ fn select_records(
     endpoint_identity: &[u8],
     include: &[PathBuf],
     scratch: &Path,
-    records: Vec<(Record, CandidateOrigin)>,
+    records: Vec<Record>,
 ) -> Option<CandidateSet> {
     select_records_inner(endpoint_identity, include, scratch, records, None)
 }
@@ -2065,11 +1849,11 @@ enum CandidateInputTransport {
 }
 
 #[cfg(test)]
-fn select_records_inner<R: Into<CandidateRecord>>(
+fn select_records_inner(
     endpoint_identity: &[u8],
     include: &[PathBuf],
     scratch: &Path,
-    records: Vec<(R, CandidateOrigin)>,
+    records: Vec<Record>,
     context: Option<&ExactCandidateContext>,
 ) -> Option<CandidateSet> {
     select_records_inner_with_transport(
@@ -2083,11 +1867,11 @@ fn select_records_inner<R: Into<CandidateRecord>>(
 }
 
 #[cfg(test)]
-fn select_records_inner_with_transport<R: Into<CandidateRecord>>(
+fn select_records_inner_with_transport(
     endpoint_identity: &[u8],
     include: &[PathBuf],
     scratch: &Path,
-    records: Vec<(R, CandidateOrigin)>,
+    records: Vec<Record>,
     context: Option<&ExactCandidateContext>,
     transport: CandidateInputTransport,
 ) -> Option<CandidateSet> {
@@ -2105,568 +1889,273 @@ fn select_records_inner_with_transport<R: Into<CandidateRecord>>(
     .flatten()
 }
 
-fn prepare_records<R: Into<CandidateRecord>>(
+/// The recovery reader verifies and shares graph contents. Reserve the
+/// aggregate graph budget once per digest before it performs any I/O.
+#[derive(Default)]
+struct GraphBudget {
+    bytes: u64,
+    sizes: BTreeMap<[u8; 32], u64>,
+}
+
+impl GraphBudget {
+    fn reserve(
+        &mut self,
+        original: &RecoveryArtifactRef,
+        validation: &PackageInterfaceValidation,
+    ) -> Result<(), CacheOfferOmission> {
+        let Some(graph) = &original.execution_source else {
+            return Ok(());
+        };
+        if let Some(size) = self.sizes.get(&graph.sha256) {
+            return (*size == graph.bytes)
+                .then_some(())
+                .ok_or(CacheOfferOmission::InvalidRecord);
+        }
+        let bytes = self
+            .bytes
+            .checked_add(graph.bytes)
+            .filter(|&total| total <= crate::execution_source::GRAPH_BYTES_LIMIT as u64)
+            .ok_or(CacheOfferOmission::ReadBudget)?;
+        validation.inventory.charge(graph.bytes as usize)?;
+        self.sizes.insert(graph.sha256, graph.bytes);
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+impl From<crate::certified_products::CertificationError> for CacheOfferOmission {
+    fn from(error: crate::certified_products::CertificationError) -> Self {
+        if operation_budget_error(&error) {
+            Self::OperationBudget
+        } else {
+            Self::InvalidRecord
+        }
+    }
+}
+
+impl From<tidepool_repr::execution_schema::ParseError> for CacheOfferOmission {
+    fn from(error: tidepool_repr::execution_schema::ParseError) -> Self {
+        if operation_parse_budget_error(&error) {
+            Self::OperationBudget
+        } else {
+            Self::InvalidRecord
+        }
+    }
+}
+
+impl From<RecoveryArtifactError> for CacheOfferOmission {
+    fn from(error: RecoveryArtifactError) -> Self {
+        if recovery_operation_budget_error(&error) {
+            Self::OperationBudget
+        } else {
+            Self::InvalidRecord
+        }
+    }
+}
+
+/// Restoring a receipt can register captured package bytes under a logical
+/// import path. Those bytes prove the earlier compilation, which alone says
+/// nothing about what an ordinary candidate would import today. Both scopes
+/// charge the same request budget.
+struct CandidateValidation {
+    captured: PackageInterfaceValidation,
+    current: PackageInterfaceValidation,
+    graphs: GraphBudget,
+    sources: shared_evidence::ValidationStage,
+}
+
+impl CandidateValidation {
+    fn new() -> Self {
+        let captured = PackageInterfaceValidation::default();
+        let current = PackageInterfaceValidation::with_inventory(Arc::clone(&captured.inventory));
+        Self {
+            captured,
+            current,
+            graphs: GraphBudget::default(),
+            sources: shared_evidence::ValidationStage::acquisition(),
+        }
+    }
+}
+
+impl Record {
+    fn validate_source(
+        &self,
+        validation: &mut CandidateValidation,
+    ) -> Result<(), CacheOfferOmission> {
+        if self.source.is_relative() || !self.evidence.selection_complete {
+            return Err(CacheOfferOmission::InvalidRecord);
+        }
+        let mut matching = self.evidence.modules.iter().filter(|module| {
+            module.unit == self.unit
+                && module.module == self.module
+                && !module.boot
+                && module.product == ProductAvailability::Ready
+        });
+        if matching
+            .next()
+            .and_then(|module| absolute(&module.source))
+            .as_ref()
+            != Some(&self.source)
+            || matching.next().is_some()
+            || !self.evidence.sources.iter().any(|source| {
+                absolute(&source.path).as_ref() == Some(&self.source)
+                    && source.sha256 == self.source_sha256
+            })
+        {
+            return Err(CacheOfferOmission::InvalidRecord);
+        }
+        let source = crate::certified_products::read_bounded_with_operation(
+            &self.source,
+            RECORD_LIMIT as u64,
+            &validation.current.inventory,
+        )?;
+        if sha(&source) != self.source_sha256
+            || validation
+                .sources
+                .validate(&self.evidence, &self.target_source)
+                .is_err()
+        {
+            return Err(CacheOfferOmission::InvalidRecord);
+        }
+        Ok(())
+    }
+
+    fn admit(
+        self,
+        requirements: &tidepool_repr::execution_schema::ProgramRequirements,
+        validation: &mut CandidateValidation,
+    ) -> Result<ValidatedCandidate, CacheOfferOmission> {
+        validation
+            .graphs
+            .reserve(&self.data.original, &validation.captured)?;
+        // Different captures may refer to different revisions of the same
+        // package path. A stale offer must not veto its current neighbor.
+        let verified = validation
+            .captured
+            .with_isolated_package_observations(|captured| {
+                crate::recovery_artifacts::verify_materialized_ref_with_validation(
+                    &self.root,
+                    &self.data.original,
+                    captured,
+                )
+            })?;
+        let canonical = verified.module_interface().clone();
+        if canonical.core_bytes().is_none() {
+            return Err(CacheOfferOmission::InvalidRecord);
+        }
+        // Recovery authenticates captured package custody. An ordinary offer
+        // must additionally observe the package interfaces *currently* on disk.
+        let packages = crate::recovery_artifacts::validate_package_import_evidence_with_validation(
+            canonical.package_imports_bytes(),
+            &self.unit,
+            &self.module,
+            &canonical.interface_sha256(),
+            Path::new("module-package-imports.cbor"),
+            &mut validation.current,
+        )?;
+        verified
+            .certification()
+            .check_candidate_packages(&packages)?;
+        let package_interfaces = verified.package_interfaces().clone();
+        let (original, _) = verified.into_original()?;
+        if !self.matches(
+            original.owner(),
+            &canonical,
+            original.product_bytes(),
+            original.execution_source(),
+        ) {
+            return Err(CacheOfferOmission::InvalidRecord);
+        }
+        let decoded = CandidateProduct::decode_product_with_operation(
+            original.product_bytes(),
+            requirements,
+            &validation.captured.inventory,
+        )?
+        .ok_or(CacheOfferOmission::InvalidRecord)?;
+        if decoded.unit != self.unit
+            || decoded.module != self.module
+            || decoded.interface != canonical.interface_bytes()
+            || decoded.interface.is_empty()
+            || generation_dependent(&decoded)
+        {
+            return Err(CacheOfferOmission::InvalidRecord);
+        }
+        let [_, product, _, census] = original.original_byte_anchors();
+        Ok(ValidatedCandidate {
+            recipe: self.data.recipe,
+            evidence: self.evidence,
+            owner: original.owner().clone(),
+            product: CandidateProduct {
+                bytes: Arc::clone(product),
+                decoded: Arc::new(decoded),
+            },
+            census: CandidateNativeCensus {
+                bytes: Arc::clone(census),
+                package_interfaces,
+            },
+            canonical,
+            execution_source: original.execution_source().cloned(),
+            packages,
+        })
+    }
+}
+
+fn prepare_records(
     endpoint_identity: &[u8],
     include: &[PathBuf],
     scratch: &Path,
-    records: Vec<(R, CandidateOrigin)>,
+    records: Vec<Record>,
     context: Option<&ExactCandidateContext>,
     transport: CandidateInputTransport,
 ) -> Option<CandidatePreparation> {
     let include = context_paths(include)?;
     let requirements = crate::prepared_artifact::production_requirements().ok()?;
-    let mut evidence_validation = shared_evidence::ValidationStage::acquisition();
+    let mut validation = CandidateValidation::new();
     let mut validated = BTreeMap::new();
-    let mut package_validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
     let mut validation_elapsed = std::time::Duration::ZERO;
     let mut decode_elapsed = std::time::Duration::ZERO;
     let mut decoded_bytes = 0_u64;
     fs::create_dir_all(scratch).ok()?;
     let scratch = absolute(scratch)?;
-    let mut recovered_graphs =
-        BTreeMap::<[u8; 32], Arc<crate::execution_source::CertifiedExecutionSourceGraph>>::new();
-    let mut graph_bytes = 0usize;
     let mut selection_omissions = CacheOfferDiagnostics::default();
-    for (record, origin) in records {
+    for record in records {
         crate::host_work::checkpoint().ok()?;
-        let (record, product_input) = record.into().into_parts();
-        let mut execution_source = record.execution_source.clone();
-        if record.tag != "TPMCAN"
-            || record.version != RECORD_VERSION
-            || record.endpoint != endpoint_identity
-            || (matches!(origin, CandidateOrigin::Ordinary)
-                && context.is_none()
-                && record.include != include)
-            || record.source.is_relative()
-            || context.is_some_and(|e| {
-                e.reserved.contains(&record.module)
-                    || (matches!(origin, CandidateOrigin::Ordinary)
-                        && e.protected
-                            .contains(&(record.unit.clone(), record.module.clone())))
+        let key = (record.unit.clone(), record.module.clone());
+        if record.endpoint != endpoint_identity
+            || (context.is_none() && record.include != include)
+            || context.is_some_and(|context| {
+                context.reserved.contains(&record.module) || context.protected.contains(&key)
             })
         {
             continue;
         }
         let validation_started = std::time::Instant::now();
-        let source_bytes = match crate::certified_products::read_bounded_with_operation(
-            &record.source,
-            RECORD_LIMIT as u64,
-            &package_validation.inventory,
-        ) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let reason = if operation_budget_error(&error) {
-                    CacheOfferOmission::OperationBudget
-                } else {
-                    CacheOfferOmission::InvalidRecord
-                };
-                if omit_or_refuse_candidate(
-                    &origin,
-                    &mut selection_omissions,
-                    &record.unit,
-                    &record.module,
-                    reason,
-                ) {
-                    return None;
-                }
-                continue;
-            }
-        };
-        let valid = sha(&source_bytes) == record.source_sha256
-            && record.evidence.selection_complete
-            && evidence_validation
-                .validate(&record.evidence, &record.target_source)
-                .is_ok();
+        let valid = record.validate_source(&mut validation);
         validation_elapsed += validation_started.elapsed();
-        if !valid {
-            if omit_or_refuse_candidate(
-                &origin,
-                &mut selection_omissions,
-                &record.unit,
-                &record.module,
-                CacheOfferOmission::InvalidRecord,
-            ) {
-                return None;
-            }
+        if let Err(reason) = valid {
+            selection_omissions.omit(&key.0, &key.1, reason);
             continue;
         }
         let decode_started = std::time::Instant::now();
-        let parsed = match product_input {
-            CandidateProductInput::Encoded => {
-                decoded_bytes += record.products.len() as u64;
-                CandidateProduct::decode_product_with_operation(
-                    &record.products,
-                    &requirements,
-                    &package_validation.inventory,
-                )
-                .map(|product| product.map(Arc::new))
-            }
-        };
+        let candidate = record.admit(&requirements, &mut validation);
         decode_elapsed += decode_started.elapsed();
-        let product = match parsed {
-            Ok(Some(product)) => product,
-            Ok(None) => {
-                selection_omissions.omit(
-                    &record.unit,
-                    &record.module,
-                    CacheOfferOmission::InvalidRecord,
-                );
-                continue;
-            }
-            Err(error) => {
-                let reason = if operation_parse_budget_error(&error) {
-                    CacheOfferOmission::OperationBudget
-                } else {
-                    CacheOfferOmission::InvalidRecord
-                };
-                if omit_or_refuse_candidate(
-                    &origin,
-                    &mut selection_omissions,
-                    &record.unit,
-                    &record.module,
-                    reason,
-                ) {
-                    return None;
-                }
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(reason) => {
+                selection_omissions.omit(&key.0, &key.1, reason);
                 continue;
             }
         };
-        if product.unit != record.unit
-            || product.module != record.module
-            || product.interface != record.interface
-            || record.interface.is_empty()
-        {
-            if omit_or_refuse_candidate(
-                &origin,
-                &mut selection_omissions,
-                &record.unit,
-                &record.module,
-                CacheOfferOmission::InvalidRecord,
-            ) {
-                return None;
-            }
-            continue;
-        }
-        let evidence_count = record
-            .evidence
-            .modules
-            .iter()
-            .filter(|m| {
-                m.unit == record.unit
-                    && m.module == record.module
-                    && !m.boot
-                    && m.product == ProductAvailability::Ready
-                    && absolute(&m.source).as_ref() == Some(&record.source)
-            })
-            .count();
-        if evidence_count != 1
-            || !record.evidence.sources.iter().any(|s| {
-                absolute(&s.path).as_ref() == Some(&record.source)
-                    && s.sha256 == record.source_sha256
-            })
-        {
-            if omit_or_refuse_candidate(
-                &origin,
-                &mut selection_omissions,
-                &record.unit,
-                &record.module,
-                CacheOfferOmission::InvalidRecord,
-            ) {
-                return None;
-            }
-            continue;
-        }
-        let canonical = match (&record.module_interface_proof, &record.module_interface) {
-            (Some(interface), _) => interface.clone(),
-            (None, Some(reference)) => match crate::recovery_artifacts::recover_module_interface(
-                &record_dir(endpoint_identity),
-                reference,
-                &mut package_validation,
-            ) {
-                Ok(interface) => interface,
-                Err(_) => {
-                    if omit_or_refuse_candidate(
-                        &origin,
-                        &mut selection_omissions,
-                        &record.unit,
-                        &record.module,
-                        CacheOfferOmission::InvalidRecord,
-                    ) {
-                        return None;
-                    }
-                    continue;
-                }
-            },
-            (None, None) => continue,
-        };
-        let iface_sha_array = Sha256::digest(&record.interface).into();
-        let package_roots = canonical
-            .validate_package_interfaces(&mut package_validation)
-            .and_then(|()| {
-                crate::recovery_artifacts::validate_package_import_evidence_with_validation(
-                    &record.package_imports,
-                    &record.unit,
-                    &record.module,
-                    &iface_sha_array,
-                    Path::new("module-package-imports.cbor"),
-                    &mut package_validation,
-                )
-            });
-        let package_roots = match package_roots {
-            Ok(roots) => roots,
-            Err(error) => {
-                let reason = if recovery_operation_budget_error(&error) {
-                    CacheOfferOmission::OperationBudget
-                } else {
-                    CacheOfferOmission::InvalidRecord
-                };
-                if omit_or_refuse_candidate(
-                    &origin,
-                    &mut selection_omissions,
-                    &record.unit,
-                    &record.module,
-                    reason,
-                ) {
-                    return None;
-                }
-                continue;
-            }
-        };
-        if record.original_owner.owner() != computed_owner(&record) {
-            if omit_or_refuse_candidate(
-                &origin,
-                &mut selection_omissions,
-                &record.unit,
-                &record.module,
-                CacheOfferOmission::InvalidRecord,
-            ) {
-                return None;
-            }
-            continue;
-        }
-        if let Some(digest) = record.execution_source_sha256 {
-            let graph = if let Some(graph) = execution_source.take() {
-                graph
-            } else if let Some(graph) = recovered_graphs.get(&digest) {
-                Arc::clone(graph)
-            } else {
-                let path = graph_path(&record_dir(endpoint_identity), &digest);
-                let metadata_len = match fs::metadata(&path) {
-                    Ok(metadata) if metadata.is_file() => metadata.len(),
-                    _ => {
-                        if omit_or_refuse_candidate(
-                            &origin,
-                            &mut selection_omissions,
-                            &record.unit,
-                            &record.module,
-                            CacheOfferOmission::InvalidRecord,
-                        ) {
-                            return None;
-                        }
-                        continue;
-                    }
-                };
-                let Some(metadata_bytes) = usize::try_from(metadata_len).ok() else {
-                    if omit_or_refuse_candidate(
-                        &origin,
-                        &mut selection_omissions,
-                        &record.unit,
-                        &record.module,
-                        CacheOfferOmission::ReadBudget,
-                    ) {
-                        return None;
-                    }
-                    continue;
-                };
-                let Some(next_graph_bytes) = graph_bytes
-                    .checked_add(metadata_bytes)
-                    .filter(|bytes| *bytes <= crate::execution_source::GRAPH_BYTES_LIMIT)
-                else {
-                    if omit_or_refuse_candidate(
-                        &origin,
-                        &mut selection_omissions,
-                        &record.unit,
-                        &record.module,
-                        CacheOfferOmission::ReadBudget,
-                    ) {
-                        return None;
-                    }
-                    continue;
-                };
-                let bytes = match crate::certified_products::read_bounded_with_operation(
-                    &path,
-                    crate::execution_source::GRAPH_BYTES_LIMIT as u64,
-                    &package_validation.inventory,
-                ) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        let reason = if operation_budget_error(&error) {
-                            CacheOfferOmission::OperationBudget
-                        } else {
-                            CacheOfferOmission::ReadBudget
-                        };
-                        if omit_or_refuse_candidate(
-                            &origin,
-                            &mut selection_omissions,
-                            &record.unit,
-                            &record.module,
-                            reason,
-                        ) {
-                            return None;
-                        }
-                        continue;
-                    }
-                };
-                if bytes.len() as u64 != metadata_len {
-                    if omit_or_refuse_candidate(
-                        &origin,
-                        &mut selection_omissions,
-                        &record.unit,
-                        &record.module,
-                        CacheOfferOmission::InvalidRecord,
-                    ) {
-                        return None;
-                    }
-                    continue;
-                }
-                if <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
-                    if omit_or_refuse_candidate(
-                        &origin,
-                        &mut selection_omissions,
-                        &record.unit,
-                        &record.module,
-                        CacheOfferOmission::InvalidRecord,
-                    ) {
-                        return None;
-                    }
-                    continue;
-                }
-                let wire = match package_validation
-                    .inventory
-                    .decode_value(&bytes, crate::execution_source::GRAPH_BYTES_LIMIT)
-                {
-                    Ok(wire) => wire,
-                    Err(error) => {
-                        let reason = if operation_parse_budget_error(&error) {
-                            CacheOfferOmission::OperationBudget
-                        } else {
-                            CacheOfferOmission::InvalidRecord
-                        };
-                        if omit_or_refuse_candidate(
-                            &origin,
-                            &mut selection_omissions,
-                            &record.unit,
-                            &record.module,
-                            reason,
-                        ) {
-                            return None;
-                        }
-                        continue;
-                    }
-                };
-                if package_validation
-                    .inventory
-                    .charge_value_copies(&wire, 2)
-                    .is_err()
-                {
-                    if omit_or_refuse_candidate(
-                        &origin,
-                        &mut selection_omissions,
-                        &record.unit,
-                        &record.module,
-                        CacheOfferOmission::OperationBudget,
-                    ) {
-                        return None;
-                    }
-                    continue;
-                }
-                drop(wire);
-                let graph =
-                    match crate::execution_source::CertifiedExecutionSourceGraph::recover_verified(
-                        bytes, digest,
-                    ) {
-                        Ok(graph) => graph,
-                        Err(_) => {
-                            if omit_or_refuse_candidate(
-                                &origin,
-                                &mut selection_omissions,
-                                &record.unit,
-                                &record.module,
-                                CacheOfferOmission::InvalidRecord,
-                            ) {
-                                return None;
-                            }
-                            continue;
-                        }
-                    };
-                graph_bytes = next_graph_bytes;
-                graph
-            };
-            if validate_original_execution(
-                &record,
-                Arc::clone(&graph),
-                canonical.package_interfaces(),
-                &mut package_validation,
-            )
-            .is_none()
-            {
-                if omit_or_refuse_candidate(
-                    &origin,
-                    &mut selection_omissions,
-                    &record.unit,
-                    &record.module,
-                    CacheOfferOmission::InvalidRecord,
-                ) {
-                    return None;
-                }
-                continue;
-            }
-            recovered_graphs.insert(digest, Arc::clone(&graph));
-            execution_source = Some(graph);
-        } else if record.execution_source.is_some() {
-            if omit_or_refuse_candidate(
-                &origin,
-                &mut selection_omissions,
-                &record.unit,
-                &record.module,
-                CacheOfferOmission::InvalidRecord,
-            ) {
-                return None;
-            }
-            continue;
-        }
-        let Some(source_sha256) = parse_sha(&record.source_sha256) else {
-            if omit_or_refuse_candidate(
-                &origin,
-                &mut selection_omissions,
-                &record.unit,
-                &record.module,
-                CacheOfferOmission::InvalidRecord,
-            ) {
-                return None;
-            }
-            continue;
-        };
-        if let Err(error) =
-            crate::certified_products::validate_canonical_native_bytes_with_operation(
-                &computed_owner(&record),
-                &record.original_certification,
-                &record.interface,
-                &record.package_imports,
-                Some(source_sha256),
-                &canonical,
-                &package_validation.inventory,
-            )
-        {
-            let reason = if operation_budget_error(&error) {
-                CacheOfferOmission::OperationBudget
-            } else {
-                CacheOfferOmission::InvalidRecord
-            };
-            if omit_or_refuse_candidate(
-                &origin,
-                &mut selection_omissions,
-                &record.unit,
-                &record.module,
-                reason,
-            ) {
-                return None;
-            }
-            continue;
-        }
-        let owner_key = (record.unit.clone(), record.module.clone());
-        let Some(record) = ValidatedRecord::admit(record, canonical, execution_source) else {
-            if omit_or_refuse_candidate(
-                &origin,
-                &mut selection_omissions,
-                &owner_key.0,
-                &owner_key.1,
-                CacheOfferOmission::InvalidRecord,
-            ) {
-                return None;
-            }
-            continue;
-        };
-        if generation_dependent(&product) {
-            continue;
-        }
-        let key = owner_key;
-        if validated
-            .insert(key, (record, origin, product, package_roots))
-            .is_some()
-        {
+        decoded_bytes += candidate.product.bytes().len() as u64;
+        if validated.insert(key, candidate).is_some() {
             return None;
         }
     }
     tracing::info!(target: "tidepool_toolchain::module_candidates",
         phase = "candidate_record_validation", validation_ms = validation_elapsed.as_millis() as u64,
-        product_decode_ms = decode_elapsed.as_millis() as u64, decoded_product_bytes = decoded_bytes,
+        original_admission_ms = decode_elapsed.as_millis() as u64, decoded_product_bytes = decoded_bytes,
         validated = validated.len());
-    // A canonical refusal can invalidate another owner's selected source edge
-    // and vice versa. Both conditions must hold on the same surviving set.
-    loop {
-        if let Some(context) = context {
-            retain_compatible_dependencies(&mut validated, context, &include);
-        }
-        let mut available = context
-            .map(|context| context.interface_seals.clone())
-            .unwrap_or_default();
-        for (key, (record, _, _, _)) in &validated {
-            available
-                .entry(key.clone())
-                .or_insert_with(|| record.canonical.interface_sha256());
-        }
-        let rejected = validated
-            .iter()
-            .filter_map(|(key, (record, _, _, _))| {
-                let canonical = &record.canonical;
-                let expected_producer =
-                    crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(
-                        endpoint_identity,
-                    )
-                    .sha256();
-                let reason = if canonical.producer_sha256() != expected_producer
-                    || hex(&canonical.source_sha256()) != record.source_sha256
-                {
-                    Some(CandidateInterfaceUnavailable::ProducerOrSourceMismatch)
-                } else {
-                    canonical
-                        .requirements()
-                        .iter()
-                        .find_map(|(owner, expected)| {
-                            (available.get(owner) != Some(expected)).then(|| {
-                                CandidateInterfaceUnavailable::RequiredInterface {
-                                    owner: owner.clone(),
-                                    expected: *expected,
-                                    available: available.get(owner).copied(),
-                                }
-                            })
-                        })
-                };
-                reason.map(|reason| (key.clone(), reason))
-            })
-            .collect::<Vec<_>>();
-        if rejected.is_empty() {
-            break;
-        }
-        for (owner, reason) in rejected {
-            selection_omissions.omit(
-                &owner.0,
-                &owner.1,
-                if matches!(
-                    reason,
-                    CandidateInterfaceUnavailable::RequiredInterface { .. }
-                ) {
-                    CacheOfferOmission::RequiredInterfaceUnavailable
-                } else {
-                    CacheOfferOmission::InvalidRecord
-                },
-            );
-            tracing::debug!(target: "tidepool_toolchain::module_candidates", unit = owner.0.as_str(), module = owner.1.as_str(), ?reason,
-                "candidate declined because its canonical interface closure is unavailable");
-            validated.remove(&owner);
-        }
-    }
+    retain_closed_candidates(&mut validated, context, &include, &mut selection_omissions);
     tracing::info!(target: "tidepool_toolchain::module_candidates",
         phase = "candidate_offer_omissions",
         required_interface_unavailable = selection_omissions.omissions.get(&CacheOfferOmission::RequiredInterfaceUnavailable).copied().unwrap_or_default(),
@@ -2675,17 +2164,15 @@ fn prepare_records<R: Into<CandidateRecord>>(
         total = selection_omissions.total(),
         "ordinary optional cache offer omissions");
     tracing::debug!(target: "tidepool_toolchain::module_candidates", phase = "candidate_inventory", owners = validated.len());
-    let inventory =
-        inventory::PreparedInventory::new(validated.into_iter(), |(_, (_, _, product, _))| {
-            Some(product.groups.as_slice())
-        })
-        .ok()?;
+    let inventory = inventory::PreparedInventory::new(validated.into_iter(), |(_, candidate)| {
+        Some(candidate.product.groups.as_slice())
+    })
+    .ok()?;
     let contextual_native_availability = Vec::new();
     let mut by_owner = BTreeMap::new();
-    let manifest = inventory.try_finish(|(key, (mut record, origin, product, _))| {
+    let manifest = inventory.try_finish(|(key, record)| {
         tracing::debug!(target: "tidepool_toolchain::module_candidates", phase = "candidate_manifest_row", unit = %key.0, module = %key.1);
         crate::host_work::checkpoint().ok()?;
-        let product_sha = record.original_owner.product_sha256;
         let Some((evidence_sha, module_evidence)) = inventory::manifest_source_evidence(
             record.evidence.json_sha256().map(|digest| hex(&digest)),
             || record.evidence.modules.iter().find(|module| {
@@ -2716,80 +2203,61 @@ fn prepare_records<R: Into<CandidateRecord>>(
                 ])
             })
             .collect();
-        let owner = record.original_owner.owner();
-        let iface_path = scratch.join(format!(
-            "candidate-{}.hi", sha(format!("{}:{}", record.unit, record.module).as_bytes())
-        ));
-        tidepool_atomic_write::write_best_effort(&iface_path, &record.interface).ok()?;
-        let package_imports_path = PathBuf::from(format!("{}.packages", iface_path.display()));
-        tidepool_atomic_write::write_best_effort(&package_imports_path, &record.package_imports).ok()?;
-        let canonical = &record.canonical;
+        let owner = record.owner;
+        let canonical = record.canonical;
         let reference = crate::recovery_artifacts::materialize_module_interface(
-            &scratch, canonical, &mut package_validation,
+            &scratch, &canonical, &mut validation.captured,
             crate::recovery_artifacts::MaterializationMode::Scratch).ok()?;
+        let iface_path = scratch.join(&reference.interface.interface_path);
+        let package_imports_path = scratch.join(&reference.interface.package_imports_path);
         let core = reference.core.as_ref()?;
         let (certificate_path, certificate_sha256, core_path, core_sha256) =
             (scratch.join(&reference.certificate_path), reference.certificate_sha256,
              scratch.join(&core.path), core.sha256);
-        let native_census = match &mut record.record {
-            CandidateRecord::Encoded(record) => CandidateNativeCensus {
-                bytes: std::mem::take(&mut record.data.original_certification),
-                package_interfaces: record.package_interfaces.take()?,
-            },
-        };
         let census_path = scratch.join(format!("candidate-{}.census", hex(&owner.module_version.0)));
-        tidepool_atomic_write::write_best_effort(&census_path, &native_census.bytes).ok()?;
-        let census_sha256 = Sha256::digest(&native_census.bytes).into();
+        let product_path = scratch.join(format!("candidate-{}.tpmod", hex(&owner.module_version.0)));
+        // The live compiler resolves these aliases from the owned input arena.
+        // Only a standalone packet needs another physical copy of these bytes.
+        #[cfg(test)]
+        if matches!(transport, CandidateInputTransport::DurableFiles) {
+            tidepool_atomic_write::write_best_effort(&census_path, &record.census.bytes).ok()?;
+            tidepool_atomic_write::write_best_effort(&product_path, record.product.bytes()).ok()?;
+        }
+        let census_sha256 = Sha256::digest(&record.census.bytes).into();
         let bundle = CandidateBundle {
-            native_census,
+            native_census: record.census,
             owner: owner.clone(),
-            product: record.record.product(product),
-            source: record.source.clone(),
-            source_sha256: record.source_sha256.clone(),
+            product: record.product,
+            source: record.recipe.source,
+            source_sha256: record.recipe.source_sha256,
             iface_path: iface_path.clone(),
-            iface_sha256: sha(&record.interface),
+            iface_sha256: hex(&canonical.interface_sha256()),
             package_imports_path: package_imports_path.clone(),
-            package_imports_sha256: sha(&record.package_imports),
-            package_imports_bytes: record.record.package_bytes(),
-            evidence: record.evidence.clone(),
-            target_source: record.target_source.clone(),
-            origin,
-            original_module_interface: record.canonical.clone(),
-            original_execution: record.execution_source.as_ref().map(|graph| {
-                OriginalCandidateExecution {
-                    graph: Arc::clone(graph),
-                }
-            }),
+            package_imports_sha256: hex(&canonical.package_imports_sha256()),
+            package_imports_bytes: canonical.package_imports_bytes().to_vec(),
+            evidence: record.evidence,
+            target_source: record.recipe.target_source,
+            original_module_interface: canonical.clone(),
+            original_execution: record.execution_source.map(|graph| OriginalCandidateExecution { graph }),
             execution_admitted: false,
         };
-        if by_owner
-            .insert((owner.unit.clone(), owner.module.clone()), bundle)
-            .is_some()
-        {
+        let std::collections::btree_map::Entry::Vacant(slot) = by_owner.entry(key) else {
             return None;
-        }
-        let selected = &by_owner[&(record.unit.clone(), record.module.clone())];
-        let product_path = match selected.product.bytes {
-            CandidateProductBytes::Owned(_) => {
-                let path =
-                    scratch.join(format!("candidate-{}.tpmod", hex(&owner.module_version.0)));
-                tidepool_atomic_write::write_best_effort(&path, selected.product.bytes()).ok()?;
-                path
-            }
         };
+        let selected = slot.insert(bundle);
         Some(inventory::ManifestDisposition::Emit(inventory::CandidateManifestMetadata {
             unit: owner.unit.clone(),
             module: owner.module.clone(),
-            source: record.source.clone(),
-            source_sha256: record.data.source_sha256.clone(),
+            source: selected.source.clone(),
+            source_sha256: selected.source_sha256.clone(),
             interface: iface_path,
-            interface_sha256: sha(&record.interface),
+            interface_sha256: selected.iface_sha256.clone(),
             module_version: hex(&owner.module_version.0),
-            product_sha256: hex(&product_sha),
+            product_sha256: hex(&owner.product_sha256),
             evidence_sha256: evidence_sha,
             imports,
             packages: package_imports_path,
-            packages_sha256: sha(&selected.package_imports_bytes),
+            packages_sha256: selected.package_imports_sha256.clone(),
             product: product_path,
             canonical_requirements: canonical.requirements().clone(),
             certificate: certificate_path,
@@ -2807,19 +2275,6 @@ fn prepare_records<R: Into<CandidateRecord>>(
         .cloned()
         .collect::<Vec<_>>();
     retain_closed_execution_capabilities(&mut by_owner, &originals);
-    let graph_bytes = by_owner
-        .values()
-        .filter(|bundle| bundle.execution_admitted)
-        .filter_map(|bundle| bundle.original_execution.as_ref())
-        .map(|proof| (proof.graph.digest(), proof.graph.bytes().len()))
-        .collect::<BTreeMap<_, _>>()
-        .into_values()
-        .try_fold(0usize, |total, bytes| total.checked_add(bytes))?;
-    if graph_bytes > crate::execution_source::GRAPH_BYTES_LIMIT {
-        tracing::info!(target: "tidepool_toolchain::module_candidates", reason = ?CandidateExecutionUnavailable::GraphBound,
-            graph_bytes, limit = crate::execution_source::GRAPH_BYTES_LIMIT, "candidate offer omitted because its execution provenance exceeds the retained graph bound");
-        return None;
-    }
     let graph_paths = by_owner
         .values()
         .filter(|bundle| bundle.execution_admitted)
@@ -2920,11 +2375,11 @@ fn candidate_owned_acquisition(
         let mut payloads = canonical.compiler_type_transport(u64::MAX)?;
         payloads.push((
             Kind::Census,
-            OwnedInputPayload::from_bytes(Arc::from(bundle.native_census.bytes.as_slice()))?,
+            OwnedInputPayload::from_bytes(Arc::clone(&bundle.native_census.bytes))?,
         ));
         payloads.push((
             Kind::Native,
-            OwnedInputPayload::from_bytes(Arc::from(bundle.product.bytes()))?,
+            OwnedInputPayload::from_bytes(Arc::clone(&bundle.product.bytes))?,
         ));
         let mut parts = Vec::new();
         for (kind, payload) in payloads {
@@ -2954,9 +2409,9 @@ fn candidate_owned_acquisition(
                 let payload = match graph_payloads.entry(digest) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
                     std::collections::btree_map::Entry::Vacant(entry) => entry
-                        .insert(OwnedInputPayload::from_bytes(Arc::from(
-                            execution.graph.bytes(),
-                        ))?)
+                        .insert(OwnedInputPayload::from_bytes(
+                            execution.graph.bytes_owned(),
+                        )?)
                         .clone(),
                 };
                 parts.push(OriginalInputPart {
@@ -3061,26 +2516,9 @@ fn candidate_manifest_value(
     ])
 }
 
-#[derive(Clone, Debug, thiserror::Error)]
-enum CandidateInterfaceUnavailable {
-    #[error("canonical module recovery descriptor is absent")]
-    MissingCanonicalReference,
-    #[error("canonical module recovery descriptor differs from its admitted proof")]
-    CanonicalReferenceMismatch,
-    #[error("canonical module producer or source differs")]
-    ProducerOrSourceMismatch,
-    #[error("required interface {owner:?} needs {expected:?}; available {available:?}")]
-    RequiredInterface {
-        owner: (String, String),
-        expected: [u8; 32],
-        available: Option<[u8; 32]>,
-    },
-}
-
 #[derive(Clone, Copy, Debug)]
 enum CandidateExecutionUnavailable {
     ManifestBound,
-    GraphBound,
 }
 
 fn retain_closed_execution_capabilities(
@@ -3111,13 +2549,6 @@ fn generation_dependent(product: &RawModuleProduct) -> bool {
             .any(|global| global.required_generation.is_some())
     })
 }
-
-type ValidatedCandidate = (
-    ValidatedRecord,
-    CandidateOrigin,
-    Arc<RawModuleProduct>,
-    crate::recovery_artifacts::ValidatedPackageImports,
-);
 
 /// Authenticated direct package selections and closed compiler-provided
 /// categories alone classify pathless imports. Missing home/Val evidence
@@ -3155,39 +2586,59 @@ pub(crate) fn package_edge_matches(
     }
 }
 
-/// Keep the greatest closed subset whose dependencies are compatible with
-/// either another candidate or an already selected immutable original.
-fn retain_compatible_dependencies(
+/// Candidate, canonical and execution requirements all refer to the same
+/// surviving set. Removing a row for any reason can invalidate another
+/// requirement, including a different kind of edge.
+fn retain_closed_candidates(
     candidates: &mut BTreeMap<(String, String), ValidatedCandidate>,
-    context: &ExactCandidateContext,
+    context: Option<&ExactCandidateContext>,
     include: &[PathBuf],
+    omissions: &mut CacheOfferDiagnostics,
 ) {
     use dependencies::{CandidateDependencyInventory, DependencyKind};
     loop {
-        let inventory = CandidateDependencyInventory::new(
-            candidates
-                .values()
-                .map(|(record, _, _, _)| {
-                    (
-                        record.original_owner.owner(),
-                        record.execution_source.clone(),
-                        DependencyKind::Candidate,
-                    )
-                })
-                .chain(context.originals.iter().map(|original| {
-                    (
-                        original.owner().clone(),
-                        original.execution_source().cloned(),
-                        DependencyKind::Original,
-                    )
-                })),
-        );
+        let inventory = context.map(|context| {
+            CandidateDependencyInventory::new(
+                candidates
+                    .values()
+                    .map(|record| {
+                        (
+                            record.owner.clone(),
+                            record.execution_source.clone(),
+                            DependencyKind::Candidate,
+                        )
+                    })
+                    .chain(context.originals.iter().map(|original| {
+                        (
+                            original.owner().clone(),
+                            original.execution_source().cloned(),
+                            DependencyKind::Original,
+                        )
+                    })),
+            )
+        });
         let rejected: Vec<_> = candidates
             .iter()
-            .filter_map(|(key, (record, _, _, packages))| {
-                let owner = record.original_owner.owner();
+            .filter_map(|(key, record)| {
+                for (owner, expected) in record.canonical.requirements() {
+                    let available = context
+                        .and_then(|ctx| ctx.interface_seals.get(owner))
+                        .copied()
+                        .or_else(|| candidates.get(owner)
+                            .map(|entry| entry.canonical.interface_sha256()));
+                    if available != Some(*expected) {
+                        omissions.omit(&key.0, &key.1, CacheOfferOmission::RequiredInterfaceUnavailable);
+                        tracing::debug!(target: "tidepool_toolchain::module_candidates",
+                            unit = key.0.as_str(), module = key.1.as_str(), ?owner, ?expected, ?available,
+                            "candidate required interface unavailable");
+                        return Some(key.clone());
+                    }
+                }
+                let (context, inventory) = context.zip(inventory.as_ref())?;
+                let owner = &record.owner;
+                let packages = &record.packages;
                 let originals = match &record.execution_source {
-                    Some(graph) => match inventory.direct_originals(&owner, graph) {
+                    Some(graph) => match inventory.direct_originals(owner, graph) {
                         Ok(originals) => originals,
                         Err(reason) => {
                             tracing::debug!(target: "tidepool_toolchain::module_candidates",
@@ -3270,7 +2721,7 @@ fn retain_compatible_dependencies(
                         }
                         candidates
                             .get(&dependency_key)
-                            .is_some_and(|(body, _, _, _)| body.source == selected)
+                            .is_some_and(|body| body.source == selected)
                     })
                 });
                 (!closed).then(|| key.clone())
@@ -3324,17 +2775,20 @@ pub(crate) mod tests {
             assert_eq!(record.module, "Tidepool.Effects.Core");
             let endpoint = record.endpoint.clone();
             let include = record.include.clone();
-            let original_products = record.products.clone();
-            let original_interface = record.interface.clone();
-            let original_packages = record.package_imports.clone();
-            let original_version = version_hash(&record);
+            let verified = record.verified();
+            let original_products = verified.product_bytes();
+            let original_interface = verified.interface_bytes();
+            let original_packages = verified.package_imports_bytes();
+            let original_version = record.data.original.module_version;
             // Ordinary selection exercises the production emitter without asserting
             // that this single vertex closes an exact-context candidate graph.
-            let selected = select_records(
+            let selected = select_records_inner_with_transport(
                 &endpoint,
                 &include,
                 &output,
-                vec![(record, CandidateOrigin::Ordinary)],
+                vec![record],
+                None,
+                CandidateInputTransport::DurableFiles,
             )
             .expect("production candidate selection");
             assert_eq!(selected.by_owner.len(), 1);
@@ -3590,6 +3044,30 @@ pub(crate) mod tests {
         assert_eq!(carrier.decoded().unit, "u");
         assert_eq!(carrier.decoded().module, "Library");
         assert_eq!(carrier.decoded().interface, [0x42]);
+        // A delivery with a single complete carrier can still have a different
+        // purpose. Candidate ingress accepts only the original singleton.
+        use crate::certified_products::tests::{world_module_manifest, world_module_pack};
+        let manifest = world_module_manifest(&[("u", "Library", &bytes)]);
+        let pack = world_module_pack(&[&bytes]);
+        for purpose in ["portable", "preview"] {
+            let archive = Value::Array(vec![
+                Value::Text("TPFRAGARCH".into()),
+                Value::Integer(1.into()),
+                Value::Array(vec![
+                    Value::Text(purpose.into()),
+                    Value::Bytes(manifest.clone()),
+                    Value::Bytes(pack.clone()),
+                ]),
+            ]);
+            let mut wrapped = Vec::new();
+            ciborium::ser::into_writer(&archive, &mut wrapped).unwrap();
+            assert!(CandidateProduct::decode(wrapped).is_none());
+        }
+        let mut sliced: Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
+        sliced.as_array_mut().unwrap()[0] = Value::Text("TPSLICE".into());
+        let mut selected = Vec::new();
+        ciborium::ser::into_writer(&sliced, &mut selected).unwrap();
+        assert!(CandidateProduct::decode(selected).is_none());
         assert!(CandidateProduct::decode(b"corrupt product".to_vec()).is_none());
         let mut trailing = bytes;
         trailing.push(0);
@@ -3602,24 +3080,24 @@ pub(crate) mod tests {
         let (graph, owners) =
             crate::execution_source::test_graph_with_local_source_dependency(root.path());
         let record = candidate_fixture(root.path(), "Unrelated");
+        let verified = record.verified();
         let make_bundle = |owner: CachedHomeOwner, proof: bool| CandidateBundle {
             owner,
-            product: CandidateProduct::decode(record.products.clone()).unwrap(),
+            product: CandidateProduct::decode(verified.product_bytes().to_vec()).unwrap(),
             native_census: CandidateNativeCensus {
-                bytes: record.original_certification.clone(),
-                package_interfaces: record.package_interfaces.as_ref().unwrap().clone(),
+                bytes: verified.certification_bytes().into(),
+                package_interfaces: verified.package_interfaces().clone(),
             },
             source: record.source.clone(),
             source_sha256: record.source_sha256.clone(),
             iface_path: root.path().join("fixture.hi"),
-            iface_sha256: sha(&record.interface),
+            iface_sha256: sha(verified.interface_bytes()),
             package_imports_path: root.path().join("fixture.packages"),
-            package_imports_sha256: sha(&record.package_imports),
-            package_imports_bytes: record.package_imports.clone(),
+            package_imports_sha256: sha(verified.package_imports_bytes()),
+            package_imports_bytes: verified.package_imports_bytes().to_vec(),
             evidence: record.evidence.clone(),
             target_source: record.target_source.clone(),
-            origin: CandidateOrigin::Ordinary,
-            original_module_interface: record.module_interface_proof.as_ref().unwrap().clone(),
+            original_module_interface: verified.module_interface().clone(),
             original_execution: proof.then(|| OriginalCandidateExecution {
                 graph: Arc::clone(&graph),
             }),
@@ -3701,7 +3179,7 @@ pub(crate) mod tests {
         };
         let root = tempfile::tempdir().unwrap();
         let mut record = candidate_fixture(root.path(), "Library");
-        let owner = computed_owner(&record);
+        let owner = record.verified().certification().owner().clone();
         let input = root.path().join("Input.hs");
         fs::write(&input, &record.target_source).unwrap();
         let make_graph = |producer: &[u8], semantic_sha256| {
@@ -3734,49 +3212,48 @@ pub(crate) mod tests {
         let graph = make_graph(&record.endpoint, None);
         let wrong_producer = make_graph(b"another producer", None);
         let wrong_semantic = make_graph(&record.endpoint, Some([8; 32]));
-        let seal = |graph: &crate::execution_source::CertifiedExecutionSourceGraph| {
-            let legacy =
-                crate::certified_products::encode_home_certification(&owner, &[], &BTreeMap::new())
-                    .unwrap();
-            crate::certified_products::bind_home_execution_source(
-                &legacy,
-                &owner,
-                graph.digest(),
-                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+        let original = record.with_graph(Arc::clone(&graph));
+        let matches = |graph: &Arc<_>| {
+            record.matches(
+                original.owner(),
+                original.module_interface(),
+                original.product_bytes(),
+                Some(graph),
             )
-            .unwrap()
         };
-        record.original_certification = seal(&graph);
-        record.execution_source_sha256 = Some(graph.digest());
-        let validate =
-            |record: &Record,
-             graph: Arc<crate::execution_source::CertifiedExecutionSourceGraph>| {
-                validate_original_execution(
-                    record,
-                    graph,
-                    record
-                        .module_interface_proof
-                        .as_ref()
-                        .unwrap()
-                        .package_interfaces(),
-                    &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-                )
-            };
-        assert!(validate(&record, Arc::clone(&graph)).is_some());
+        assert!(matches(&graph));
+        assert!(!matches(&wrong_producer));
+        assert!(!matches(&wrong_semantic));
+        let validate = |record: Record| {
+            record.admit(
+                &crate::prepared_artifact::production_requirements().unwrap(),
+                &mut CandidateValidation::new(),
+            )
+        };
+        let changed_semantic = record.with_graph(wrong_semantic);
+        record = record.with_original_at(original, &record.root);
+        assert_eq!(
+            validate(record.clone())
+                .unwrap()
+                .execution_source
+                .unwrap()
+                .digest(),
+            graph.digest()
+        );
         let mut changed = record.clone();
-        changed.original_owner.module_version = [99; 32];
-        assert!(validate(&changed, Arc::clone(&graph)).is_none());
-        changed = record.clone();
-        changed.original_certification = b"corrupt seal".to_vec();
-        assert!(validate(&changed, Arc::clone(&graph)).is_none());
-        changed = record.clone();
-        changed.execution_source_sha256 = Some(wrong_producer.digest());
-        changed.original_certification = seal(&wrong_producer);
-        assert!(validate(&changed, wrong_producer).is_none());
-        changed = record;
-        changed.execution_source_sha256 = Some(wrong_semantic.digest());
-        changed.original_certification = seal(&wrong_semantic);
-        assert!(validate(&changed, wrong_semantic).is_none());
+        changed.data.original.module_version = [99; 32];
+        assert!(validate(changed).is_err());
+        let mut changed = record.clone();
+        changed.data.original.execution_source = None;
+        assert!(validate(changed).is_err());
+        let changed = record.with_original_at(changed_semantic, &record.root);
+        assert!(validate(changed).is_err());
+        fs::write(
+            record.root.join(record.data.original.header_path()),
+            b"corrupt seal",
+        )
+        .unwrap();
+        assert!(validate(record).is_err());
     }
 
     #[test]
@@ -3830,18 +3307,7 @@ pub(crate) mod tests {
         module: &str,
         interface: &[u8],
         products: Vec<u8>,
-    ) -> crate::recovery_artifacts::RecoveryModuleInterfaceRef {
-        write_record_with_interface(root, source, unit, module, products, interface.to_vec())
-    }
-
-    fn write_record_with_interface(
-        root: &Path,
-        source: &Path,
-        unit: &str,
-        module: &str,
-        products: Vec<u8>,
-        interface: Vec<u8>,
-    ) -> crate::recovery_artifacts::RecoveryModuleInterfaceRef {
+    ) -> Record {
         let source = fs::canonicalize(source).unwrap();
         let source_bytes = fs::read(&source).unwrap();
         let target_source = "target".to_owned();
@@ -3870,90 +3336,144 @@ pub(crate) mod tests {
                 product: ProductAvailability::Ready,
             }],
         };
-        let evidence: shared_evidence::SharedEvidence = evidence.into();
-        let record = Record {
-            evidence: evidence.clone(),
-            module_interface_proof: None,
-            execution_source: None,
-            package_interfaces: None,
-            data: RecordData {
-                evidence: evidence
-                    .reference()
-                    .expect("bounded dependency evidence")
-                    .clone(),
-                tag: "TPMCAN".into(),
-                version: RECORD_VERSION,
-                endpoint: b"endpoint".to_vec(),
-                include: vec![absolute(root).unwrap()],
-                products,
-                unit: unit.into(),
-                module: module.into(),
-                source: source.clone(),
-                source_sha256: digest(&source_bytes),
-                interface: interface.to_vec(),
-                package_imports: package_imports(unit, module, &interface),
-                target_source,
-                version_origin: CandidateVersionOrigin::Ordinary,
-                original_owner: OriginalOwner {
-                    unit: unit.into(),
-                    module: module.into(),
-                    module_version: [0; 32],
-                    skinny_iface_sha256: [0; 32],
-                    product_sha256: [0; 32],
-                },
-                original_certification: Vec::new(),
-                module_interface: None,
-                package_interfaces: Vec::new(),
-                execution_source_sha256: None,
-            },
+        let recipe = CandidateRecipe {
+            endpoint: b"endpoint".to_vec(),
+            include: vec![absolute(root).unwrap()],
+            unit: unit.into(),
+            module: module.into(),
+            source: source.clone(),
+            source_sha256: digest(&source_bytes),
+            target_source,
+            version_origin: CandidateVersionOrigin::Ordinary,
         };
-        let mut record = record;
-        record.original_owner = OriginalOwner::from_owner(&computed_owner(&record));
-        let original = finalized_candidate_fixture(&record);
+        let packages = package_imports(unit, module, interface);
+        let original = issue_fixture_original(&recipe, interface, &products, &packages, None);
         let dir = fixture_record_dir(root);
         fs::create_dir_all(&dir).unwrap();
         let producer_dir = dir.parent().unwrap();
-        record.module_interface = Some(
-            crate::recovery_artifacts::materialize_module_interface(
-                producer_dir,
-                original.module_interface(),
-                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-                crate::recovery_artifacts::MaterializationMode::Durable,
-            )
-            .unwrap(),
-        );
-        let module_interface = record.module_interface.clone().unwrap();
-        record.original_certification = original.certification_bytes().to_vec();
-        let bytes = encode_record(&record).unwrap();
-        shared_evidence::publish(producer_dir, &record.evidence).unwrap();
+        let prepared = PreparedRecord {
+            recipe,
+            group_rows: 0,
+            original,
+            evidence: evidence.into(),
+        };
+        shared_evidence::publish(producer_dir, &prepared.evidence).unwrap();
+        let record = prepared
+            .materialize(producer_dir, &mut PackageInterfaceValidation::default())
+            .expect("materialize genuine fixture dependencies");
         let name = format!(
             "{}.cbor",
             sha(format!("{unit}:{module}:{}", source.display()).as_bytes())
         );
-        fs::write(dir.join(name), bytes).unwrap();
-        module_interface
+        let path = dir.join(name);
+        fs::write(&path, encode_record(&record).unwrap()).unwrap();
+        let restored = read_record_path(&path).expect("lookup row round trip");
+        assert_eq!(restored.data.original, record.data.original);
+        restored
     }
 
-    pub(super) fn finalized_candidate_fixture(
-        record: &Record,
-    ) -> crate::recovery_artifacts::CertifiedRecoveryProduct {
-        let owner = computed_owner(record);
+    fn issue_fixture_original(
+        recipe: &CandidateRecipe,
+        interface: &[u8],
+        products: &[u8],
+        packages: &[u8],
+        requirements: Option<BTreeMap<(String, String), [u8; 32]>>,
+    ) -> CertifiedRecoveryProduct {
+        let owner = CachedHomeOwner {
+            unit: recipe.unit.clone(),
+            module: recipe.module.clone(),
+            module_version: recipe.version(interface, products, packages).unwrap(),
+            skinny_iface_sha256: Sha256::digest(interface).into(),
+            product_sha256: Sha256::digest(products).into(),
+        };
         let original = crate::recovery_artifacts::OriginalDraft::from_certification(
             owner.clone(),
-            record.interface.clone(),
-            record.products.clone(),
-            record.package_imports.clone(),
+            interface.to_vec(),
+            products.to_vec(),
+            packages.to_vec(),
             crate::certified_products::encode_home_certification(&owner, &[], &BTreeMap::new())
                 .unwrap(),
         );
-        crate::certified_products::fixture_finalized_product_with_source(
+        crate::certified_products::fixture_finalized_product_with_requirements_and_source(
             original,
-            crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(
-                &record.endpoint,
-            )
-            .sha256(),
-            parse_sha(&record.source_sha256).unwrap(),
+            recipe.producer(),
+            requirements,
+            parse_sha(&recipe.source_sha256).unwrap(),
         )
+    }
+
+    impl Record {
+        pub(super) fn verified(&self) -> crate::recovery_artifacts::VerifiedRecoveryArtifact {
+            crate::recovery_artifacts::verify_materialized_ref(&self.root, &self.data.original)
+                .expect("fixture original and certificate")
+        }
+
+        pub(super) fn original(&self) -> CertifiedRecoveryProduct {
+            let (draft, _) = self.verified().into_original().unwrap();
+            crate::certified_products::certify_original_draft_with_validation(
+                draft,
+                &mut PackageInterfaceValidation::default(),
+            )
+            .unwrap()
+        }
+
+        pub(super) fn with_original_at(
+            &self,
+            original: CertifiedRecoveryProduct,
+            root: &Path,
+        ) -> Self {
+            PreparedRecord {
+                recipe: self.data.recipe.clone(),
+                group_rows: 0,
+                original,
+                evidence: self.evidence.clone(),
+            }
+            .materialize(root, &mut PackageInterfaceValidation::default())
+            .unwrap()
+        }
+
+        fn with_graph(
+            &self,
+            graph: Arc<crate::execution_source::CertifiedExecutionSourceGraph>,
+        ) -> CertifiedRecoveryProduct {
+            let recovered = self.verified();
+            let owner = recovered.certification().owner();
+            let certificate = crate::certified_products::bind_home_execution_source(
+                recovered.certification_bytes(),
+                owner,
+                graph.digest(),
+                &mut PackageInterfaceValidation::default(),
+            )
+            .unwrap();
+            let draft = crate::recovery_artifacts::OriginalDraft::from_certification(
+                owner.clone(),
+                recovered.interface_bytes().to_vec(),
+                recovered.product_bytes().to_vec(),
+                recovered.package_imports_bytes().to_vec(),
+                certificate,
+            )
+            .with_module_interface(recovered.module_interface().clone())
+            .unwrap()
+            .with_execution_source(graph)
+            .unwrap();
+            crate::certified_products::certify_original_draft_with_validation(
+                draft,
+                &mut PackageInterfaceValidation::default(),
+            )
+            .unwrap()
+        }
+
+        fn reissue(&mut self, requirements: Option<BTreeMap<(String, String), [u8; 32]>>) {
+            let original = self.verified();
+            let issued = issue_fixture_original(
+                self,
+                original.interface_bytes(),
+                original.product_bytes(),
+                original.package_imports_bytes(),
+                requirements,
+            );
+            *self = self.with_original_at(issued, &self.root);
+        }
     }
 
     pub(super) fn candidate_fixture(root: &Path, module: &str) -> Record {
@@ -3963,39 +3483,26 @@ pub(crate) mod tests {
         // contains its owner; sharing one marker across owners fabricates a
         // package-sidecar conflict at the immutable interface-content path.
         let interface = format!("u:{module}").into_bytes();
-        let module_interface = write_record(
+        write_record(
             root,
             &source,
             "u",
             module,
             &interface,
             product_bytes("u", module, &interface),
-        );
-        let mut record = fs::read_dir(fixture_record_dir(root))
-            .unwrap()
-            .map(|entry| read_record_path(&entry.unwrap().path()).unwrap())
-            .find(|r| r.module == module)
-            .unwrap();
-        // The durable record and retained proof select the same authenticated carrier.
-        assert_eq!(record.module_interface.as_ref(), Some(&module_interface));
-        record.module_interface_proof = Some(
-            crate::recovery_artifacts::recover_module_interface(
-                fixture_record_dir(root).parent().unwrap(),
-                record.module_interface.as_ref().unwrap(),
-                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-            )
-            .unwrap(),
-        );
-        record
+        )
     }
 
-    fn publication_fixture_report(record: &Record) -> (Vec<Record>, Vec<PublicationDisposition>) {
+    fn publication_fixture_report(
+        record: &Record,
+    ) -> (Vec<PreparedRecord>, Vec<PublicationDisposition>) {
+        let original = record.original();
         let parsed = crate::certified_products::ParsedModuleProducts::decode(
-            &record.products,
-            &package_bundle(&record.unit, &record.module, &record.interface),
+            original.product_bytes(),
+            &package_bundle(&record.unit, &record.module, original.interface_bytes()),
         )
         .unwrap();
-        let certified = [finalized_candidate_fixture(record)];
+        let certified = [original];
         let mut dispositions = Vec::new();
         let mut cohort = shared_evidence::PublicationCohort::new(&record.evidence);
         eligible_records_with_report(
@@ -4005,7 +3512,7 @@ pub(crate) mod tests {
             parsed,
             &record.target_source,
             &CandidateVersionOrigin::Ordinary,
-            &certified,
+            CurrentProducts::fixture(&certified),
             &mut |_, _, disposition| dispositions.push(disposition),
         )
         .unwrap();
@@ -4019,26 +3526,25 @@ pub(crate) mod tests {
         };
         let root = tempfile::tempdir().unwrap();
         let record = candidate_fixture(root.path(), "Library");
-        let canonical = record.module_interface_proof.as_ref().unwrap().clone();
-        let reference = record.module_interface.as_ref().unwrap();
+        let reference = &record.data.original.module_interface;
         let core = reference.core.as_ref().unwrap();
-        assert!(ValidatedRecord::admit(
-            CandidateRecord::Encoded(record.clone()),
-            canonical.clone(),
-            record.execution_source.clone()
-        )
-        .is_some());
-        let absent = Record {
-            data: RecordData {
-                module_interface: None,
-                ..record.data.clone()
-            },
-            ..record.clone()
+        let admit = |record: Record| {
+            record.admit(
+                &crate::prepared_artifact::production_requirements().unwrap(),
+                &mut CandidateValidation::new(),
+            )
         };
-        assert!(
-            ValidatedRecord::admit(CandidateRecord::Encoded(absent), canonical.clone(), None)
-                .is_none()
+        assert_eq!(
+            admit(record.clone()).unwrap().canonical,
+            *record.verified().module_interface()
         );
+        let Value::Map(mut fields) = Value::serialized(&record.data.original).unwrap() else {
+            panic!("fixture original must be a map");
+        };
+        fields.retain(|(key, _)| key.as_text() != Some("module_interface"));
+        assert!(Value::Map(fields)
+            .deserialized::<RecoveryArtifactRef>()
+            .is_err());
         let mismatches = [
             RecoveryModuleInterfaceRef {
                 interface: RecoveryJoinRef {
@@ -4099,27 +3605,14 @@ pub(crate) mod tests {
             },
         ];
         for reference in mismatches {
-            let inconsistent = Record {
-                data: RecordData {
-                    module_interface: Some(reference),
-                    ..record.data.clone()
-                },
-                ..record.clone()
-            };
-            assert!(ValidatedRecord::admit(
-                CandidateRecord::Encoded(inconsistent),
-                canonical.clone(),
-                None
-            )
-            .is_none());
+            let mut inconsistent = record.clone();
+            inconsistent.data.original.module_interface = reference;
+            assert!(admit(inconsistent).is_err());
         }
         let other = candidate_fixture(root.path(), "Other");
-        assert!(ValidatedRecord::admit(
-            CandidateRecord::Encoded(record),
-            other.module_interface_proof.unwrap(),
-            None
-        )
-        .is_none());
+        let mut substituted = record;
+        substituted.data.original = other.data.original;
+        assert!(admit(substituted).is_err());
     }
 
     #[test]
@@ -4131,11 +3624,13 @@ pub(crate) mod tests {
             root.path().join("original-fixture-records"),
         )
         .unwrap();
-        let certified = [finalized_candidate_fixture(&record)];
-        let package = package_bundle(&record.unit, &record.module, &record.interface);
-        let parsed =
-            crate::certified_products::ParsedModuleProducts::decode(&record.products, &package)
-                .unwrap();
+        let certified = [record.original()];
+        let package = package_bundle(&record.unit, &record.module, certified[0].interface_bytes());
+        let parsed = crate::certified_products::ParsedModuleProducts::decode(
+            certified[0].product_bytes(),
+            &package,
+        )
+        .unwrap();
         let (products, prepared) = prepare_publication(
             &record.endpoint,
             &record.include,
@@ -4143,26 +3638,31 @@ pub(crate) mod tests {
             parsed,
             &record.target_source,
             CandidateVersionOrigin::Ordinary,
-            &certified,
+            CurrentProducts::fixture(&certified),
         )
         .unwrap();
         assert_eq!(products.len(), 1);
         assert_eq!(prepared.cohort.records().len(), 1);
-        assert_eq!(prepared.cohort.records()[0].products, record.products);
-        assert_eq!(
-            prepared.cohort.records()[0].package_imports,
-            record.package_imports
-        );
-        assert_eq!(
-            version_hash(&prepared.cohort.records()[0]),
-            version_hash(&record)
-        );
+        let prepared_original = &prepared.cohort.records()[0].original;
+        assert_eq!(prepared_original.owner(), certified[0].owner());
+        for (held, issued) in prepared_original
+            .original_byte_anchors()
+            .into_iter()
+            .zip(certified[0].original_byte_anchors())
+        {
+            assert!(
+                Arc::ptr_eq(held, issued),
+                "current issuance must retain the exact immutable anchors"
+            );
+        }
         assert!(!fixture_record_dir(root.path()).exists());
         drop(prepared); // Discarding a prepared request has no durable side effects.
         assert!(!fixture_record_dir(root.path()).exists());
-        let parsed =
-            crate::certified_products::ParsedModuleProducts::decode(&record.products, &package)
-                .unwrap();
+        let parsed = crate::certified_products::ParsedModuleProducts::decode(
+            certified[0].product_bytes(),
+            &package,
+        )
+        .unwrap();
         let mut uncertified = shared_evidence::PublicationCohort::new(&record.evidence);
         let mut dispositions = Vec::new();
         eligible_records_with_report(
@@ -4172,7 +3672,7 @@ pub(crate) mod tests {
             parsed,
             &record.target_source,
             &CandidateVersionOrigin::Ordinary,
-            &[],
+            CurrentProducts::fixture(&[]),
             &mut |_, _, disposition| dispositions.push(disposition),
         )
         .unwrap();
@@ -4180,7 +3680,7 @@ pub(crate) mod tests {
         assert_eq!(dispositions, [PublicationDisposition::ProductOwnerRejected]);
         assert!(!fixture_record_dir(root.path()).exists());
         let parsed = crate::certified_products::ParsedModuleProducts::decode(
-            &record.products,
+            certified[0].product_bytes(),
             b"invalid package bundle",
         )
         .unwrap();
@@ -4191,14 +3691,16 @@ pub(crate) mod tests {
             parsed,
             &record.target_source,
             CandidateVersionOrigin::Ordinary,
-            &certified,
+            CurrentProducts::fixture(&certified),
         )
         .unwrap();
         assert!(rejected.cohort.records().is_empty());
         assert!(!fixture_record_dir(root.path()).exists());
-        let parsed =
-            crate::certified_products::ParsedModuleProducts::decode(&record.products, &package)
-                .unwrap();
+        let parsed = crate::certified_products::ParsedModuleProducts::decode(
+            certified[0].product_bytes(),
+            &package,
+        )
+        .unwrap();
         let remaining = parsed.operation().work_usage().unwrap().1;
         parsed.operation().charge(remaining).unwrap();
         let mut cohort = shared_evidence::PublicationCohort::new(&record.evidence);
@@ -4211,7 +3713,7 @@ pub(crate) mod tests {
                 parsed,
                 &record.target_source,
                 &CandidateVersionOrigin::Ordinary,
-                &certified,
+                CurrentProducts::fixture(&certified),
                 &mut |_, _, disposition| dispositions.push(disposition)
             ),
             Err(crate::certified_products::CertificationError::Product(
@@ -4239,7 +3741,10 @@ pub(crate) mod tests {
         let (eligible, dispositions) = publication_fixture_report(&record);
         assert_eq!(dispositions, [PublicationDisposition::Eligible]);
         assert_eq!(eligible.len(), 1);
-        assert_eq!(selected_record_root(&eligible[0]), Some(root.path().into()));
+        assert_eq!(
+            selected_record_root(&eligible[0].recipe),
+            Some(root.path().into())
+        );
 
         record.target_source = fs::read_to_string(&record.source).unwrap();
         record.evidence.make_mut().sources.remove(1);
@@ -4266,7 +3771,7 @@ pub(crate) mod tests {
         );
         record.evidence.make_mut().sources[1].sha256 = sha(&fs::read(&record.source).unwrap());
         let parsed = crate::certified_products::ParsedModuleProducts::decode(
-            &record.products,
+            record.verified().product_bytes(),
             &package_bundle(&record.unit, &record.module, &[0x43]),
         )
         .unwrap();
@@ -4279,7 +3784,7 @@ pub(crate) mod tests {
             parsed,
             &record.target_source,
             &CandidateVersionOrigin::Ordinary,
-            &[],
+            CurrentProducts::fixture(&[]),
             &mut |_, _, disposition| dispositions.push(disposition),
         )
         .unwrap();
@@ -4294,10 +3799,10 @@ pub(crate) mod tests {
     fn publication_payload_limit_reports_actual_encoded_size_with_byte_strings() {
         let root = tempfile::tempdir().unwrap();
         let mut record = candidate_fixture(root.path(), "Library");
-        record.products = vec![0xff; RECORD_LIMIT - 1];
+        record.target_source = "x".repeat(RECORD_LIMIT - 1);
         let rejection = encode_record_checked(&record).unwrap_err();
         assert_eq!(rejection.disposition, PublicationDisposition::PayloadLimit);
-        assert!(record.products.len() < RECORD_LIMIT);
+        assert!(record.target_source.len() < RECORD_LIMIT);
         assert!(rejection.payload_bytes.unwrap() > RECORD_LIMIT);
     }
 
@@ -4318,28 +3823,28 @@ pub(crate) mod tests {
     fn candidate_byte_strings_preserve_opaque_buffers_and_module_identity() {
         let root = tempfile::tempdir().unwrap();
         let record = candidate_fixture(root.path(), "Library");
-        let identity = version_hash(&record);
+        let identity = record.data.original.module_version;
         let framed = encode_record_checked(&record).unwrap();
         let header_len = u32::from_be_bytes(framed[8..12].try_into().unwrap()) as usize;
         let payload = &framed[12 + header_len..];
         let Value::Map(fields) = ciborium::de::from_reader::<Value, _>(payload).unwrap() else {
             panic!("record must be a map")
         };
-        for (name, bytes) in [
-            ("endpoint", &record.endpoint),
-            ("products", &record.products),
-            ("interface", &record.interface),
-            ("package_imports", &record.package_imports),
-        ] {
-            assert_eq!(
-                fields
-                    .iter()
-                    .find(|(key, _)| key.as_text() == Some(name))
-                    .unwrap()
-                    .1,
-                Value::Bytes(bytes.clone())
-            );
-        }
+        let recipe = &fields
+            .iter()
+            .find(|(key, _)| key.as_text() == Some("recipe"))
+            .unwrap()
+            .1;
+        assert_eq!(
+            recipe
+                .as_map()
+                .unwrap()
+                .iter()
+                .find(|(key, _)| key.as_text() == Some("endpoint"))
+                .unwrap()
+                .1,
+            Value::Bytes(record.endpoint.clone())
+        );
         let header = RecordHeader::for_record(&record, payload);
         let decoded = shared_evidence::decode_record(
             payload,
@@ -4349,10 +3854,16 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(decoded.endpoint, record.endpoint);
-        assert_eq!(decoded.products, record.products);
-        assert_eq!(decoded.interface, record.interface);
-        assert_eq!(decoded.package_imports, record.package_imports);
-        assert_eq!(version_hash(&decoded), identity);
+        assert_eq!(decoded.data.original, record.data.original);
+        assert_eq!(decoded.data.original.module_version, identity);
+        let reopened = decoded.verified();
+        let before = record.verified();
+        assert_eq!(reopened.product_bytes(), before.product_bytes());
+        assert_eq!(reopened.interface_bytes(), before.interface_bytes());
+        assert_eq!(
+            reopened.package_imports_bytes(),
+            before.package_imports_bytes()
+        );
         assert_eq!(encode_record_checked(&decoded).unwrap(), framed);
     }
 
@@ -4365,31 +3876,44 @@ pub(crate) mod tests {
         else {
             unreachable!()
         };
-        for name in ["endpoint", "products", "interface", "package_imports"] {
+        let endpoint_values = [
+            Value::Array(
+                record
+                    .endpoint
+                    .iter()
+                    .map(|byte| Value::Integer((*byte).into()))
+                    .collect(),
+            ),
+            Value::Bytes(vec![0; 4097]),
+        ];
+        for invalid in endpoint_values {
             let mut legacy = fields.clone();
-            let field = &mut legacy
+            let Value::Map(recipe) = &mut legacy
                 .iter_mut()
-                .find(|(key, _)| key.as_text() == Some(name))
+                .find(|(key, _)| key.as_text() == Some("recipe"))
                 .unwrap()
-                .1;
-            let Value::Bytes(bytes) = field else {
-                unreachable!()
+                .1
+            else {
+                panic!("recipe map")
             };
-            *field = Value::Array(bytes.iter().map(|b| Value::Integer((*b).into())).collect());
+            recipe
+                .iter_mut()
+                .find(|(key, _)| key.as_text() == Some("endpoint"))
+                .unwrap()
+                .1 = invalid;
             let mut encoded = Vec::new();
             ciborium::ser::into_writer(&Value::Map(legacy), &mut encoded).unwrap();
             assert!(ciborium::de::from_reader::<RecordData, _>(encoded.as_slice()).is_err());
         }
-        for (name, limit) in [("endpoint", 4096), ("package_imports", 4 << 20)] {
-            let mut oversized = fields.clone();
-            oversized
-                .iter_mut()
-                .find(|(key, _)| key.as_text() == Some(name))
-                .unwrap()
-                .1 = Value::Bytes(vec![0; limit + 1]);
-            let mut encoded = Vec::new();
-            ciborium::ser::into_writer(&Value::Map(oversized), &mut encoded).unwrap();
-            assert!(ciborium::de::from_reader::<RecordData, _>(encoded.as_slice()).is_err());
+        for field in [
+            "products",
+            "interface",
+            "package_imports",
+            "original_certification",
+        ] {
+            let mut inline = fields.clone();
+            inline.push((Value::Text(field.into()), Value::Bytes(vec![])));
+            assert!(Value::Map(inline).deserialized::<RecordData>().is_err());
         }
     }
 
@@ -4398,22 +3922,15 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut record = candidate_fixture(root.path(), "Library");
         let mut framed = encode_record_checked(&record).unwrap();
-        framed[..8].copy_from_slice(b"TPCREC9\n");
-        let path = root.path().join("old-framing.cbor");
+        framed[..8].copy_from_slice(b"TPCRE10\n");
+        let path = fixture_record_dir(root.path()).join("old-framing.cbor");
         fs::write(&path, framed).unwrap();
         assert!(read_record_path(&path).is_none());
-        record.version = RECORD_VERSION - 1;
-        let scratch = tempfile::tempdir().unwrap();
-        let include = record.include.clone();
-        assert!(select_records(
-            b"endpoint",
-            &include,
-            scratch.path(),
-            vec![(record, CandidateOrigin::Ordinary)]
-        )
-        .unwrap()
-        .by_owner
-        .is_empty());
+        fs::write(&path, encode_record_checked(&record).unwrap()).unwrap();
+        assert!(read_record_path(&path).is_some());
+        record.data.version = RECORD_VERSION - 1;
+        fs::write(&path, encode_record_checked(&record).unwrap()).unwrap();
+        assert!(read_record_path(&path).is_none());
     }
 
     fn import_candidate(record: &mut Record, dependency: &Record) {
@@ -4464,17 +3981,7 @@ pub(crate) mod tests {
         records: Vec<Record>,
         context: &ExactCandidateContext,
     ) -> CandidateSet {
-        select_records_inner(
-            b"endpoint",
-            &[],
-            scratch,
-            records
-                .into_iter()
-                .map(|r| (r, CandidateOrigin::Ordinary))
-                .collect(),
-            Some(context),
-        )
-        .unwrap()
+        select_records_inner(b"endpoint", &[], scratch, records, Some(context)).unwrap()
     }
 
     #[test]
@@ -4493,8 +4000,9 @@ pub(crate) mod tests {
         let producer = CanonicalProducerIdentity::from_producer_bytes(&record.endpoint).sha256();
         let mut older_record = record.clone();
         older_record.include.push(cache.path().to_owned());
-        let latest = finalized_candidate_fixture(&record);
-        let earlier = finalized_candidate_fixture(&older_record);
+        older_record.reissue(None);
+        let latest = record.original();
+        let earlier = older_record.original();
         assert_eq!(latest.module_interface(), earlier.module_interface());
         assert_ne!(latest.owner(), earlier.owner());
         let entries = [latest.clone(), earlier]
@@ -4552,7 +4060,10 @@ pub(crate) mod tests {
             .get(&key)
             .expect("hidden custody cannot hide an independently issued ordinary candidate");
         assert_eq!(&offered.owner, latest.owner());
-        assert_eq!(offered.native_census.bytes, latest.certification_bytes());
+        assert_eq!(
+            offered.native_census.bytes.as_ref(),
+            latest.certification_bytes()
+        );
         assert!(hidden.compiler_input_roles().is_empty());
         assert!(hidden.artifact_view().selected_native_groups().is_empty());
         assert!(
@@ -4582,13 +4093,22 @@ pub(crate) mod tests {
         let mut b = candidate_fixture(root.path(), "B");
         let c = candidate_fixture(root.path(), "C");
         let d = candidate_fixture(root.path(), "D");
-        let expected_products = d.products.clone();
-        let expected_packages = d.package_imports.clone();
+        let expected = d.verified();
+        let expected_products = expected.product_bytes();
+        let expected_packages = expected.package_imports_bytes();
         import_candidate(&mut b, &c);
         import_candidate(&mut a, &b);
         let context =
             ExactCandidateContext::new(BTreeSet::from([("u".into(), "C".into())]), BTreeSet::new());
-        let selected = select_context_records(scratch.path(), vec![a, b, c, d], &context);
+        let selected = select_records_inner_with_transport(
+            b"endpoint",
+            &[],
+            scratch.path(),
+            vec![a, b, c, d],
+            Some(&context),
+            CandidateInputTransport::DurableFiles,
+        )
+        .unwrap();
         assert_eq!(
             selected.by_owner.keys().cloned().collect::<Vec<_>>(),
             vec![("u".into(), "D".into())]
@@ -4625,64 +4145,42 @@ pub(crate) mod tests {
         use crate::execution_source::{
             CertifiedExecutionSourceGraph, ExecutionSourceAdmission, ExecutionSourceGraphInput,
         };
-        use crate::recovery_artifacts::OriginalDraft;
         let root = tempfile::tempdir().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let mut a = candidate_fixture(root.path(), "A");
         let b = candidate_fixture(root.path(), "B");
-        assert_ne!(a.interface, b.interface);
-        assert_ne!(a.module_interface, b.module_interface);
+        assert_ne!(
+            a.verified().interface_bytes(),
+            b.verified().interface_bytes()
+        );
+        assert_ne!(
+            a.data.original.module_interface,
+            b.data.original.module_interface
+        );
         // Reissue the defining product after its authored dependency changes.
         // The canonical carrier and native seal must name the same exact B.
         fs::write(&a.source, "module A where\nimport B\n").unwrap();
         a.source_sha256 = sha(&fs::read(&a.source).unwrap());
         for source in &mut a.evidence.make_mut().sources {
-            if source.path == a.data.source {
-                source.sha256 = a.data.source_sha256.clone();
+            if source.path == a.data.recipe.source {
+                source.sha256 = a.data.recipe.source_sha256.clone();
             }
         }
         import_candidate(&mut a, &b);
-        let owners = vec![computed_owner(&a), computed_owner(&b)];
-        a.original_owner = OriginalOwner::from_owner(&owners[0]);
+        let original = b.original();
         let canonical_requirements = BTreeMap::from([(
             (b.unit.clone(), b.module.clone()),
-            owners[1].skinny_iface_sha256,
+            original.owner().skinny_iface_sha256,
         )]);
-        let draft_a = OriginalDraft::from_certification(
-            owners[0].clone(),
-            a.interface.clone(),
-            a.products.clone(),
-            a.package_imports.clone(),
-            crate::certified_products::encode_home_certification(&owners[0], &[], &BTreeMap::new())
-                .unwrap(),
-        );
-        let finalized_a =
-            crate::certified_products::fixture_finalized_product_with_requirements_and_source(
-                draft_a,
-                crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(
-                    &a.endpoint,
-                )
-                .sha256(),
-                Some(canonical_requirements.clone()),
-                parse_sha(&a.source_sha256).unwrap(),
-            );
-        let canonical_a = finalized_a.module_interface().clone();
+        a.reissue(Some(canonical_requirements.clone()));
+        let finalized_a = a.original();
+        let canonical_a = finalized_a.module_interface();
         assert_eq!(canonical_a.requirements(), &canonical_requirements);
         assert_eq!(
             canonical_a.source_sha256(),
             parse_sha(&a.source_sha256).unwrap()
         );
-        a.module_interface = Some(
-            crate::recovery_artifacts::materialize_module_interface(
-                fixture_record_dir(root.path()).parent().unwrap(),
-                &canonical_a,
-                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-                crate::recovery_artifacts::MaterializationMode::Durable,
-            )
-            .unwrap(),
-        );
-        a.module_interface_proof = Some(canonical_a);
-        a.original_certification = finalized_a.certification_bytes().to_vec();
+        let owners = vec![finalized_a.owner().clone(), original.owner().clone()];
         let input = root.path().join("Input.hs");
         fs::write(&input, &a.target_source).unwrap();
         let ExecutionSourceAdmission::Available(graph) =
@@ -4711,38 +4209,7 @@ pub(crate) mod tests {
         else {
             panic!("fixture graph unavailable")
         };
-        a.original_certification = crate::certified_products::bind_home_execution_source(
-            &a.original_certification,
-            &owners[0],
-            graph.digest(),
-            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-        )
-        .unwrap();
-        a.execution_source_sha256 = Some(graph.digest());
-        a.execution_source = Some(graph);
-        crate::certified_products::validate_canonical_native_bytes(
-            &owners[0],
-            &a.original_certification,
-            &a.interface,
-            &a.package_imports,
-            Some(parse_sha(&a.source_sha256).unwrap()),
-            a.module_interface_proof.as_ref().unwrap(),
-        )
-        .unwrap();
-        let original = OriginalDraft::from_certification(
-            owners[1].clone(),
-            b.interface.clone(),
-            b.products.clone(),
-            b.package_imports.clone(),
-            b.original_certification.clone(),
-        )
-        .with_module_interface(b.module_interface_proof.as_ref().unwrap().clone())
-        .unwrap();
-        let original = crate::certified_products::certify_original_draft_with_validation(
-            original,
-            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-        )
-        .unwrap();
+        a = a.with_original_at(a.with_graph(Arc::clone(&graph)), &a.root);
         let context =
             ExactCandidateContext::new(BTreeSet::from([("u".into(), "B".into())]), BTreeSet::new())
                 .with_originals(vec![original])
@@ -4754,7 +4221,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             selected.by_owner[&("u".into(), "A".into())].product.bytes(),
-            a.products
+            a.verified().product_bytes()
         );
 
         let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
@@ -4781,7 +4248,7 @@ pub(crate) mod tests {
         );
         let captured = fs::read(graph_path).unwrap();
         assert_eq!(descriptor[0].as_text(), Some(sha(&captured).as_str()));
-        assert_eq!(captured, a.execution_source.as_ref().unwrap().bytes());
+        assert_eq!(captured, graph.bytes());
 
         // Missing original proof retains the old conservative refusal. A
         // same-name candidate cannot replace the protected dependency.
@@ -4882,18 +4349,7 @@ pub(crate) mod tests {
         let producer = root.join(RECORD_DIR).join(sha(b"endpoint"));
         fs::create_dir_all(&producer).unwrap();
         let dir = root_shard(&producer, &selected_record_root(record).unwrap());
-        let mut record = record.clone();
-        if let Some(canonical) = &record.module_interface_proof {
-            record.module_interface = Some(
-                crate::recovery_artifacts::materialize_module_interface(
-                    &producer,
-                    canonical,
-                    &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-                    crate::recovery_artifacts::MaterializationMode::Durable,
-                )
-                .unwrap(),
-            );
-        }
+        let record = record.with_original_at(record.original(), &producer);
         shared_evidence::publish(&producer, &record.evidence).unwrap();
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -4937,28 +4393,19 @@ pub(crate) mod tests {
         assert_eq!(names(&second), vec!["A".to_owned(), "B".to_owned()]);
         assert_eq!(first.diagnostics.count(CacheOfferOmission::OwnerLimit), 1);
 
-        let selected = select_records_inner(
-            b"endpoint",
-            &include,
-            scratch.path(),
-            first
-                .records
-                .into_iter()
-                .map(|record| (record, CandidateOrigin::Ordinary))
-                .collect(),
-            None,
-        )
-        .unwrap();
+        let selected =
+            select_records_inner(b"endpoint", &include, scratch.path(), first.records, None)
+                .unwrap();
         assert_eq!(
             selected.by_owner.keys().cloned().collect::<Vec<_>>(),
             vec![("u".into(), "A".into()), ("u".into(), "B".into())]
         );
         for record in &records[..2] {
             let bundle = &selected.by_owner[&(record.unit.clone(), record.module.clone())];
-            assert_eq!(bundle.product.bytes(), record.products);
+            assert_eq!(bundle.product.bytes(), record.verified().product_bytes());
             assert_eq!(
                 bundle.original_module_interface,
-                record.module_interface_proof.clone().unwrap()
+                *record.verified().module_interface()
             );
         }
     }
@@ -5014,40 +4461,10 @@ pub(crate) mod tests {
         let mut dependent = candidate_fixture(sources.path(), "A");
         let independent = candidate_fixture(sources.path(), "B");
         let beyond_limit = candidate_fixture(sources.path(), "C");
-        let owner = computed_owner(&dependent);
-        let draft = crate::recovery_artifacts::OriginalDraft::from_certification(
-            owner.clone(),
-            dependent.interface.clone(),
-            dependent.products.clone(),
-            dependent.package_imports.clone(),
-            crate::certified_products::encode_home_certification(&owner, &[], &BTreeMap::new())
-                .unwrap(),
-        );
-        let missing_requirement =
-            BTreeMap::from([(("u".to_owned(), "Missing".to_owned()), [0x55; 32])]);
-        let finalized =
-            crate::certified_products::fixture_finalized_product_with_requirements_and_source(
-                draft,
-                crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(
-                    &dependent.endpoint,
-                )
-                .sha256(),
-                Some(missing_requirement),
-                parse_sha(&dependent.source_sha256).unwrap(),
-            );
-        let canonical = finalized.module_interface().clone();
-        dependent.module_interface = Some(
-            crate::recovery_artifacts::materialize_module_interface(
-                fixture_record_dir(sources.path()).parent().unwrap(),
-                &canonical,
-                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-                crate::recovery_artifacts::MaterializationMode::Durable,
-            )
-            .unwrap(),
-        );
-        dependent.module_interface_proof = Some(canonical);
-        dependent.original_certification = finalized.certification_bytes().to_vec();
-        dependent.original_owner = OriginalOwner::from_owner(&owner);
+        dependent.reissue(Some(BTreeMap::from([(
+            ("u".to_owned(), "Missing".to_owned()),
+            [0x55; 32],
+        )])));
         let mut importer = candidate_fixture(sources.path(), "Importer");
         import_candidate(&mut importer, &dependent);
         let select = |context: &ExactCandidateContext| {
@@ -5110,25 +4527,16 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             vec!["A", "B"]
         );
-        let selected = select_records_inner(
-            b"endpoint",
-            &include,
-            scratch.path(),
-            offer
-                .records
-                .into_iter()
-                .map(|record| (record, CandidateOrigin::Ordinary))
-                .collect(),
-            None,
-        )
-        .unwrap();
+        let selected =
+            select_records_inner(b"endpoint", &include, scratch.path(), offer.records, None)
+                .unwrap();
         assert_eq!(
             selected.by_owner.keys().cloned().collect::<Vec<_>>(),
             vec![("u".into(), "B".into())]
         );
         assert_eq!(
             selected.by_owner[&("u".into(), "B".into())].product.bytes(),
-            independent.products
+            independent.verified().product_bytes()
         );
     }
 
@@ -5151,38 +4559,22 @@ pub(crate) mod tests {
         unsafe {
             std::env::set_var("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
         }
-        let publish = |record: &Record| {
-            let parsed = crate::certified_products::ParsedModuleProducts::decode(
-                &record.products,
-                &package_bundle(&record.unit, &record.module, &record.interface),
-            )
-            .unwrap();
-            let certified = [finalized_candidate_fixture(&record)];
-            let (_, publication) = prepare_publication(
-                &record.endpoint,
-                &record.include,
-                &record.evidence,
-                parsed,
-                &record.target_source,
-                CandidateVersionOrigin::Ordinary,
-                &certified,
-            )
-            .unwrap();
-            assert_eq!(publication.cohort.records().len(), 1);
-            publish_prepared(publication).unwrap();
-        };
-        publish(&importer);
+        importer.reissue(None);
+        publish_query_fixture(&importer);
         let mut expected = Vec::new();
         for (include, interface) in [(&full, 0x42), (&narrow, 0x43), (&reversed, 0x44)] {
             let mut record = dependency.clone();
             record.include = include.clone();
-            record.interface = vec![interface];
-            record.products = product_bytes(&record.unit, &record.module, &record.interface);
-            record.package_imports =
-                package_imports(&record.unit, &record.module, &record.interface);
-            record.original_owner = OriginalOwner::from_owner(&computed_owner(&record));
-            expected.push(version_hash(&record));
-            publish(&record);
+            let interface = [interface];
+            let issued = issue_fixture_original(
+                &record,
+                &interface,
+                &product_bytes(&record.unit, &record.module, &interface),
+                &package_imports(&record.unit, &record.module, &interface),
+                None,
+            );
+            expected.push(issued.owner().module_version.0);
+            publish_query_fixture(&record.with_original_at(issued, &record.root));
         }
         let context = ExactCandidateContext::new(BTreeSet::new(), BTreeSet::new());
         for (include, version) in [&full, &narrow, &reversed].into_iter().zip(expected) {
@@ -5192,10 +4584,7 @@ pub(crate) mod tests {
                     b"endpoint",
                     include,
                     scratch.path(),
-                    records
-                        .into_iter()
-                        .map(|record| (record, CandidateOrigin::Ordinary))
-                        .collect(),
+                    records,
                     disjoint.then_some(&context),
                 )
                 .unwrap();
@@ -5223,17 +4612,9 @@ pub(crate) mod tests {
         }
         fs::write(&dependency.source, "module Dependency where\nchanged\n").unwrap();
         let records = ordinary_records(b"endpoint", &full, true).unwrap();
-        let selected = select_records_inner(
-            b"endpoint",
-            &full,
-            scratch.path(),
-            records
-                .into_iter()
-                .map(|record| (record, CandidateOrigin::Ordinary))
-                .collect(),
-            Some(&context),
-        )
-        .unwrap();
+        let selected =
+            select_records_inner(b"endpoint", &full, scratch.path(), records, Some(&context))
+                .unwrap();
         assert!(
             selected.by_owner.is_empty(),
             "changed dependency invalidates its importer"
@@ -5260,11 +4641,8 @@ pub(crate) mod tests {
         record.evidence.make_mut().sources[1].path = record.source.clone();
         record.evidence.make_mut().modules[0].source = record.source.clone();
         record.include = vec![absolute(sources.path()).unwrap()];
-        record.original_owner = OriginalOwner::from_owner(&computed_owner(&record));
-        let original = finalized_candidate_fixture(&record);
-        record.original_certification = original.certification_bytes().to_vec();
-        record.module_interface_proof = Some(original.module_interface().clone());
-        let original_version = version_hash(&record);
+        record.reissue(None);
+        let original_version = record.data.original.module_version;
         store_fixture(cache.path(), &record, "original");
         unsafe {
             std::env::set_var("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
@@ -5275,16 +4653,13 @@ pub(crate) mod tests {
             .is_empty());
         let records = ordinary_records(b"endpoint", &include, true).unwrap();
         assert_eq!(records.len(), 1);
-        assert_eq!(version_hash(&records[0]), original_version);
+        assert_eq!(records[0].data.original.module_version, original_version);
         let context = ExactCandidateContext::new(BTreeSet::new(), BTreeSet::new());
         let selected = select_records_inner(
             b"endpoint",
             &include,
             scratch.path(),
-            records
-                .into_iter()
-                .map(|r| (r, CandidateOrigin::Ordinary))
-                .collect(),
+            records,
             Some(&context),
         )
         .unwrap();
@@ -5323,7 +4698,7 @@ pub(crate) mod tests {
             .is_empty());
         fs::remove_file(dir.join("tampered.cbor")).unwrap();
         let mut legacy = Vec::new();
-        ciborium::ser::into_writer(&record, &mut legacy).unwrap();
+        ciborium::ser::into_writer(&record.data, &mut legacy).unwrap();
         fs::write(dir.join("legacy.cbor"), legacy).unwrap();
         assert!(ordinary_records(b"endpoint", &[root.path().into()], true)
             .unwrap()
@@ -5396,9 +4771,12 @@ pub(crate) mod tests {
         let selected = select_in(root.path(), scratch.path()).unwrap();
         assert_eq!(selected.by_owner.len(), 1);
         let offered = &selected.by_owner[&("u".into(), "Library".into())];
-        assert_eq!(offered.owner, computed_owner(&current));
-        assert_eq!(offered.product.bytes(), current.products);
-        assert_eq!(fs::read(&offered.iface_path).unwrap(), current.interface);
+        assert_eq!(&offered.owner, current.verified().certification().owner());
+        assert_eq!(offered.product.bytes(), current.verified().product_bytes());
+        assert_eq!(
+            fs::read(&offered.iface_path).unwrap(),
+            current.verified().interface_bytes()
+        );
 
         let shadow = tempfile::tempdir().unwrap();
         fs::write(shadow.path().join("Library.hs"), "module Library where\n").unwrap();
@@ -5439,15 +4817,15 @@ pub(crate) mod tests {
         let package = root.path().join("List.hi");
         fs::write(&package, b"package-interface").unwrap();
         let mut sidecar: Value =
-            ciborium::de::from_reader(record.package_imports.as_slice()).unwrap();
+            ciborium::de::from_reader(record.verified().package_imports_bytes()).unwrap();
         sidecar.as_array_mut().unwrap()[3] = Value::Array(vec![Value::Array(vec![
             Value::Text("base".into()),
             Value::Text("Data.List".into()),
             Value::Text(package.to_str().unwrap().into()),
             Value::Text(sha(b"package-interface")),
         ])]);
-        record.package_imports.clear();
-        ciborium::ser::into_writer(&sidecar, &mut record.package_imports).unwrap();
+        let mut package_bytes = Vec::new();
+        ciborium::ser::into_writer(&sidecar, &mut package_bytes).unwrap();
         record.evidence.make_mut().modules[0]
             .imports
             .push(ModuleImportEvidence {
@@ -5467,21 +4845,18 @@ pub(crate) mod tests {
                 selected: None,
                 candidates: vec![root.path().join("Data/List.hs")],
             });
-        record.original_owner = OriginalOwner::from_owner(&computed_owner(&record));
-        let original = finalized_candidate_fixture(&record);
-        let canonical = original.module_interface();
-        record.module_interface = Some(
-            crate::recovery_artifacts::materialize_module_interface(
-                scratch.path(),
-                canonical,
-                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-                crate::recovery_artifacts::MaterializationMode::Scratch,
-            )
-            .unwrap(),
+        let without_package = record.clone();
+        let initial = record.verified();
+        let original = issue_fixture_original(
+            &record,
+            initial.interface_bytes(),
+            initial.product_bytes(),
+            &package_bytes,
+            None,
         );
-        record.module_interface_proof = Some(canonical.clone());
-        record.original_certification = original.certification_bytes().to_vec();
-        let interface_sha256 = Sha256::digest(&record.interface).into();
+        let interface_sha256 = original.owner().skinny_iface_sha256;
+        let package_root = tempfile::tempdir().unwrap();
+        record = record.with_original_at(original, package_root.path());
         let empty = ExactCandidateContext::new(BTreeSet::new(), BTreeSet::new());
         assert_eq!(
             select_context_records(scratch.path(), vec![record.clone()], &empty)
@@ -5489,10 +4864,16 @@ pub(crate) mod tests {
                 .len(),
             1
         );
-        record.package_imports = package_imports("u", "Library", &[0x42]);
+        fs::write(&package, b"changed package").unwrap();
         assert!(select_context_records(scratch.path(), vec![record], &empty)
             .by_owner
             .is_empty());
+        fs::write(&package, b"package-interface").unwrap();
+        assert!(
+            select_context_records(scratch.path(), vec![without_package], &empty)
+                .by_owner
+                .is_empty()
+        );
         let rows = sidecar.as_array_mut().unwrap()[3].as_array_mut().unwrap();
         let mut other = rows[0].clone();
         other.as_array_mut().unwrap()[0] = Value::Text("other".into());
@@ -5568,27 +4949,38 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let mut record = candidate_fixture(root.path(), "A");
-        record.version = 5;
-        let empty = ExactCandidateContext::new(BTreeSet::new(), BTreeSet::new());
+        let path = fixture_record_dir(root.path()).join("stale.cbor");
+        record.data.version = RECORD_VERSION - 1;
+        fs::write(&path, encode_record(&record).unwrap()).unwrap();
+        assert!(read_record_path(&path).is_none());
+        // Check the singleton parser independently so a stale header cannot
+        // be the reason a second unrelated owner was refused.
+        let original = record.verified();
+        assert!(CandidateProduct::decode(original.product_bytes().to_vec()).is_some());
+        let mut value: Value = ciborium::de::from_reader(original.product_bytes()).unwrap();
+        let extra: Value =
+            ciborium::de::from_reader(product_bytes("u", "Hidden", &[0x42]).as_slice()).unwrap();
+        value.as_array_mut().unwrap()[2]
+            .as_array_mut()
+            .unwrap()
+            .push(extra.as_array().unwrap()[2].as_array().unwrap()[0].clone());
+        let mut invalid = Vec::new();
+        ciborium::ser::into_writer(&value, &mut invalid).unwrap();
+        assert!(CandidateProduct::decode(invalid.clone()).is_none());
+        let context = ExactCandidateContext::new(BTreeSet::new(), BTreeSet::new());
+        record.data.version = RECORD_VERSION;
+        assert_eq!(
+            select_context_records(scratch.path(), vec![record.clone()], &context)
+                .by_owner
+                .len(),
+            1
+        );
+        record.data.original.product_sha256 = Sha256::digest(&invalid).into();
         assert!(
-            select_context_records(scratch.path(), vec![record.clone()], &empty)
+            select_context_records(scratch.path(), vec![record], &context)
                 .by_owner
                 .is_empty()
         );
-        record.version = 6;
-        let mut value: Value = ciborium::de::from_reader(record.products.as_slice()).unwrap();
-        let extra: Value =
-            ciborium::de::from_reader(product_bytes("u", "Hidden", &[0x42]).as_slice()).unwrap();
-        if let Value::Array(fields) = &mut value {
-            if let Value::Array(rows) = &mut fields[2] {
-                rows.push(extra.as_array().unwrap()[2].as_array().unwrap()[0].clone());
-            }
-        }
-        record.products.clear();
-        ciborium::ser::into_writer(&value, &mut record.products).unwrap();
-        assert!(select_context_records(scratch.path(), vec![record], &empty)
-            .by_owner
-            .is_empty());
     }
 
     fn select_in(root: &Path, scratch: &Path) -> Option<CandidateSet> {
@@ -5765,19 +5157,22 @@ pub(crate) mod tests {
             .is_empty());
 
         fs::write(&source, "module Library where").unwrap();
-        let dir = fixture_record_dir(root.path());
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            fs::remove_file(path).unwrap();
-        }
-        write_record(
-            root.path(),
-            &source,
-            "u",
-            "Library",
-            &[0x42],
-            b"broken cbor".to_vec(),
+        assert_eq!(
+            select_in(root.path(), scratch.path())
+                .unwrap()
+                .by_owner
+                .len(),
+            1
         );
+        let path = fs::read_dir(fixture_record_dir(root.path()))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut record = read_record_path(&path).unwrap();
+        record.data.original.product_bytes += 1;
+        fs::write(path, encode_record(&record).unwrap()).unwrap();
         assert!(select_in(root.path(), scratch.path())
             .unwrap()
             .by_owner
@@ -5804,9 +5199,16 @@ pub(crate) mod tests {
         }
         let dir = fixture_record_dir(root.path());
         let path = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
-        let mut record: Record = read_record_path(&path).unwrap();
-        record.package_imports = package_imports("u", "Other", &[0x42]);
-        fs::write(path, encode_record(&record).unwrap()).unwrap();
+        let record = read_record_path(&path).unwrap();
+        assert_eq!(
+            select_in(root.path(), scratch.path())
+                .unwrap()
+                .by_owner
+                .len(),
+            1
+        );
+        let packages = record.verified().package_imports_path().to_owned();
+        fs::write(packages, package_imports("u", "Other", &[0x42])).unwrap();
         assert!(select_in(root.path(), scratch.path())
             .unwrap()
             .by_owner
@@ -5837,7 +5239,7 @@ pub(crate) mod tests {
         record.evidence.make_mut().sources[1].path = equivalent.clone();
         record.evidence.make_mut().modules[0].source = equivalent;
         let parsed = crate::certified_products::ParsedModuleProducts::decode(
-            &record.products,
+            record.verified().product_bytes(),
             &package_bundle("u", "Library", &[0x42]),
         )
         .unwrap();
@@ -5845,7 +5247,7 @@ pub(crate) mod tests {
             std::env::set_var("TIDEPOOL_COMPILE_CACHE_DIR", root.path());
         }
         let include = [root.path().into()];
-        let certified = [finalized_candidate_fixture(&record)];
+        let certified = [record.original()];
         let (_, publication) = prepare_publication(
             b"endpoint",
             &include,
@@ -5853,7 +5255,7 @@ pub(crate) mod tests {
             parsed,
             &record.target_source,
             CandidateVersionOrigin::Ordinary,
-            &certified,
+            CurrentProducts::fixture(&certified),
         )
         .unwrap();
         publish_prepared(publication).unwrap();
@@ -5972,49 +5374,25 @@ pub(crate) mod tests {
         let source = root.join(format!("{module}.hs"));
         fs::write(&source, query_source(module, revision)).unwrap();
         let interface = format!("u:{module}").into_bytes();
-        let module_interface = write_record(
+        write_record(
             root,
             &source,
             "u",
             module,
             &interface,
             product_bytes("u", module, &interface),
-        );
-        let mut record = fs::read_dir(fixture_record_dir(root))
-            .unwrap()
-            .map(|entry| read_record_path(&entry.unwrap().path()).unwrap())
-            .find(|record| record.module == module)
-            .unwrap();
-        assert_eq!(record.module_interface.as_ref(), Some(&module_interface));
-        record.module_interface_proof = Some(
-            crate::recovery_artifacts::recover_module_interface(
-                fixture_record_dir(root).parent().unwrap(),
-                record.module_interface.as_ref().unwrap(),
-                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-            )
-            .unwrap(),
-        );
-        record
+        )
     }
 
     fn prepare_query_fixture(record: &Record) -> PreparedPublication<'_> {
-        let draft = crate::recovery_artifacts::OriginalDraft::from_certification(
-            computed_owner(record),
-            record.interface.clone(),
-            record.products.clone(),
-            record.package_imports.clone(),
-            record.original_certification.clone(),
-        )
-        .with_module_interface(record.module_interface_proof.as_ref().unwrap().clone())
-        .unwrap();
-        let certified = crate::certified_products::certify_original_draft_with_validation(
-            draft,
-            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-        )
-        .unwrap();
+        let certified = record.original();
         let parsed = crate::certified_products::ParsedModuleProducts::decode(
-            &record.products,
-            &package_bundle(&record.unit, &record.module, &record.interface),
+            certified.product_bytes(),
+            &package_bundle_with_sidecars(vec![(
+                record.unit.clone(),
+                record.module.clone(),
+                certified.package_imports_bytes().to_vec(),
+            )]),
         )
         .unwrap();
         let (_, prepared) = prepare_publication(
@@ -6024,7 +5402,7 @@ pub(crate) mod tests {
             parsed,
             &record.target_source,
             CandidateVersionOrigin::Ordinary,
-            &[certified],
+            CurrentProducts::fixture(&[certified]),
         )
         .unwrap();
         assert_eq!(prepared.cohort.records().len(), 1);
@@ -6037,51 +5415,156 @@ pub(crate) mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn candidate_record_reopens_an_exact_original_reference_and_refuses_missing_evidence() {
+        let sources = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let record = query_fixture_record(sources.path(), "Library", 0);
+        std::env::set_var("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
+        publish_query_fixture(&record);
+        let acquire = || {
+            select_configured(&record.endpoint, &record.include, scratch.path())
+                .unwrap()
+                .expect("candidate manifest within budget")
+        };
+        let offered = acquire();
+        assert_eq!(offered.by_owner.len(), 1);
+        let current = &offered.by_owner[&(record.unit.clone(), record.module.clone())];
+        let producer = record_dir(&record.endpoint);
+        let dir = root_shard(&producer, &record.include[0]);
+        let mut records = fs::read_dir(dir).unwrap();
+        let path = records.next().unwrap().unwrap().path();
+        assert!(records.next().is_none());
+        let mut file = fs::File::open(path).unwrap();
+        let header = read_header(&mut file).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(header.payload_sha256, sha(&bytes));
+        let Value::Map(fields) = ciborium::de::from_reader(bytes.as_slice()).unwrap() else {
+            panic!("candidate map")
+        };
+        assert!(
+            fields.iter().all(|(name, _)| !matches!(
+                name.as_text(),
+                Some("products" | "package_imports" | "interface" | "original_certification")
+            )),
+            "lookup rows cannot own a second copy of the native delivery"
+        );
+        let reference = fields
+            .into_iter()
+            .find(|(name, _)| name.as_text() == Some("original"))
+            .unwrap()
+            .1;
+        let reference: crate::recovery_artifacts::RecoveryArtifactRef =
+            reference.deserialized().unwrap();
+        let verified =
+            crate::recovery_artifacts::verify_materialized_ref(&producer, &reference).unwrap();
+        assert_eq!(verified.product_bytes(), current.product.bytes());
+        assert_eq!(
+            verified.certification_bytes(),
+            &current.native_census.bytes[..]
+        );
+        assert_eq!(
+            verified.module_interface(),
+            &current.original_module_interface
+        );
+        fs::remove_file(producer.join(reference.header_path())).unwrap();
+        assert!(acquire().by_owner.is_empty());
+        assert_eq!(
+            verified.certification_bytes(),
+            &current.native_census.bytes[..]
+        );
+    }
+
+    fn package_candidate(source: &Path, holding: &Path, module: &str, bytes: &[u8]) -> Record {
+        let fixture = candidate_fixture(source, module);
+        let seal: [u8; 32] = Sha256::digest(bytes).into();
+        let path = source.join("Library.hi");
+        fs::write(&path, bytes).unwrap();
+        let raw = fixture.verified();
+        let packages = package_imports_with_roots(
+            &fixture.unit,
+            &fixture.module,
+            raw.interface_bytes(),
+            vec![Value::Array(vec![
+                Value::Text("package".into()),
+                Value::Text("Package.Module".into()),
+                Value::Text(path.to_string_lossy().into_owned()),
+                Value::Text(hex(&seal)),
+            ])],
+        );
+        let original = issue_fixture_original(
+            &fixture,
+            raw.interface_bytes(),
+            raw.product_bytes(),
+            &packages,
+            None,
+        );
+        fixture.with_original_at(original, holding)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stale_package_observations_cannot_veto_an_independent_current_candidate() {
+        let source = tempfile::tempdir().unwrap();
+        let holding = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        std::env::set_var("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
+        let select = || {
+            let scratch = tempfile::tempdir().unwrap();
+            let offer = select_configured(b"endpoint", &[source.path().into()], scratch.path())
+                .unwrap()
+                .unwrap();
+            offer
+                .by_owner
+                .keys()
+                .map(|(_, module)| module.clone())
+                .collect::<Vec<_>>()
+        };
+        let earlier = package_candidate(source.path(), holding.path(), "Alpha", b"old package");
+        publish_query_fixture(&earlier);
+        assert_eq!(select(), ["Alpha"]);
+        let later = package_candidate(source.path(), holding.path(), "Beta", b"new package");
+        publish_query_fixture(&later);
+        assert_eq!(
+            ordinary_records(b"endpoint", &later.include, false)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(select(), ["Beta"]);
+        fs::write(source.path().join("Library.hi"), b"old package").unwrap();
+        assert_eq!(select(), ["Alpha"]);
+        fs::remove_file(source.path().join("Library.hi")).unwrap();
+        assert!(select().is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn optional_package_custody_publication_preserves_refusal_and_cancellation_policy() {
-        use crate::certified_products::{PackageInterfaceCustody, RecoveryPackageInterfaceRef};
-        use crate::recovery_artifacts::{MaterializationMode, PackageInterfaceValidation};
         use tidepool_extract_cmd::{
             with_compiler_transaction_cancellable, CompilerTransactionCancellation,
             CompilerTransactionClose,
         };
 
-        // Representation-only custody enters through the strict production
-        // reference reader; it issues no compiler role or native product.
         let source = tempfile::tempdir().unwrap();
-        let bytes = b"package interface custody";
-        let seal: [u8; 32] = Sha256::digest(bytes).into();
-        let relative = PathBuf::from("package-code").join(format!("{}.hi", hex(&seal)));
-        fs::create_dir_all(source.path().join("package-code")).unwrap();
-        fs::write(source.path().join(&relative), bytes).unwrap();
-        let owner = ("package".to_owned(), "Package.Module".to_owned());
-        let reference = RecoveryPackageInterfaceRef {
-            unit: owner.0.clone(),
-            module: owner.1.clone(),
-            path: relative.clone(),
-            sha256: seal,
-        };
-        let custody = PackageInterfaceCustody::restore(
-            source.path(),
-            &[reference],
-            &BTreeMap::from([(owner, seal)]),
-            &mut PackageInterfaceValidation::default(),
-        )
-        .unwrap();
-        assert!(!custody.is_empty());
+        let holding = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
-        fs::create_dir_all(target.path().join("package-code")).unwrap();
-        let destination = target.path().join(&relative);
+        let bytes = b"package interface custody";
+        let record = package_candidate(source.path(), holding.path(), "PackageConsumer", bytes);
+        let seal: [u8; 32] = Sha256::digest(bytes).into();
+        let package = &record.data.original.module_interface.package_interfaces[0];
+        assert_eq!(package.sha256, seal);
+        std::env::set_var("TIDEPOOL_COMPILE_CACHE_DIR", target.path());
+        let root = record_dir(&record.endpoint);
+        let destination = root.join(&package.path);
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
         fs::write(&destination, b"changed existing cache artifact").unwrap();
+        let offered = || ordinary_records(&record.endpoint, &record.include, false).unwrap();
+        publish_query_fixture(&record);
         assert!(
-            materialize_optional_package_interfaces(
-                &custody,
-                target.path(),
-                MaterializationMode::Scratch,
-                &mut PackageInterfaceValidation::default()
-            )
-            .unwrap()
-            .is_none(),
-            "an optional cache write refusal cannot replace the completed compiler result"
+            offered().is_empty(),
+            "an optional write refusal must withhold the lookup row"
         );
         assert_eq!(
             fs::read(&destination).unwrap(),
@@ -6089,17 +5572,13 @@ pub(crate) mod tests {
         );
         let cancellation = CompilerTransactionCancellation::new();
         let stop = cancellation.clone();
+        let prepared = prepare_query_fixture(&record);
         let result = with_compiler_transaction_cancellable(
             cancellation,
             |_| {},
             || {
                 stop.cancel();
-                materialize_optional_package_interfaces(
-                    &custody,
-                    target.path(),
-                    MaterializationMode::Scratch,
-                    &mut PackageInterfaceValidation::default(),
-                )
+                publish_prepared(prepared)
             },
         );
         assert_eq!(
@@ -6107,19 +5586,11 @@ pub(crate) mod tests {
             std::io::ErrorKind::Interrupted
         );
         assert_eq!(result.close, CompilerTransactionClose::NotStarted);
-        fs::remove_file(destination).unwrap();
-        assert_eq!(
-            materialize_optional_package_interfaces(
-                &custody,
-                target.path(),
-                MaterializationMode::Scratch,
-                &mut PackageInterfaceValidation::default()
-            )
-            .unwrap()
-            .unwrap()
-            .len(),
-            1
-        );
+        assert!(offered().is_empty());
+        fs::remove_file(&destination).unwrap();
+        publish_query_fixture(&record);
+        assert_eq!(offered().len(), 1);
+        assert_eq!(fs::read(destination).unwrap(), bytes);
     }
 
     #[test]
@@ -6132,8 +5603,9 @@ pub(crate) mod tests {
             CompilerTransactionClose,
         };
         for stage in [
-            Stage::BeforeInterface,
-            Stage::BeforePackageInterfaces,
+            Stage::BeforeOwner,
+            Stage::BeforeDependencies,
+            Stage::BeforeRecord,
             Stage::Completed,
         ] {
             let root = tempfile::tempdir().unwrap();
@@ -6181,8 +5653,11 @@ pub(crate) mod tests {
                     1,
                     "final cancellation preserves the atomic write"
                 );
-                assert_eq!(computed_owner(&written[0]), computed_owner(&record));
-                assert_eq!(written[0].products, record.products);
+                assert_eq!(written[0].data.original, record.data.original);
+                assert_eq!(
+                    written[0].verified().product_bytes(),
+                    record.verified().product_bytes()
+                );
             } else {
                 assert!(
                     written.is_empty(),
@@ -6288,8 +5763,7 @@ pub(crate) mod tests {
             );
             prop_assert_eq!(&actual.source, &expected.source);
             prop_assert_eq!(&actual.source_sha256, &expected.source_sha256);
-            prop_assert_eq!(&actual.interface, &expected.interface);
-            prop_assert_eq!(&actual.products, &expected.products);
+            prop_assert_eq!(&actual.data.original, &expected.data.original);
         }
         Ok(())
     }

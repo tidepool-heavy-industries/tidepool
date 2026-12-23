@@ -82,7 +82,7 @@ enum PublicationCohortState<'a> {
     Captured {
         shared: SharedEvidence,
         bytes: Vec<u8>,
-        records: Vec<Record>,
+        records: Vec<PreparedRecord>,
     },
 }
 
@@ -115,14 +115,14 @@ impl<'a> PublicationCohort<'a> {
         Some(())
     }
 
-    pub(super) fn records(&self) -> &[Record] {
+    pub(super) fn records(&self) -> &[PreparedRecord] {
         match &self.0 {
             PublicationCohortState::Uncaptured(_) => &[],
             PublicationCohortState::Captured { records, .. } => records,
         }
     }
 
-    pub(super) fn into_records(self) -> Vec<Record> {
+    pub(super) fn into_records(self) -> Vec<PreparedRecord> {
         match self.0 {
             PublicationCohortState::Uncaptured(_) => Vec::new(),
             PublicationCohortState::Captured { records, .. } => records,
@@ -131,8 +131,11 @@ impl<'a> PublicationCohort<'a> {
 
     pub(super) fn issue_record(
         &mut self,
-        data: impl FnOnce(&EvidenceRef) -> RecordData,
-        certified: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
+        recipe: CandidateRecipe,
+        product: &RawModuleProduct,
+        module_bytes: &[u8],
+        package_imports: &[u8],
+        current: CurrentProducts<'_>,
     ) -> bool {
         let PublicationCohortState::Captured {
             shared, records, ..
@@ -140,43 +143,28 @@ impl<'a> PublicationCohort<'a> {
         else {
             return false;
         };
-        let reference = shared
-            .0
-            .reference
-            .get()
-            .and_then(Option::as_ref)
-            .expect("captured proof has its issued reference");
-        let mut data = data(reference);
-        if &data.evidence != reference {
-            data.evidence = reference.clone();
-        }
-        let owner = computed_owner(&data);
-        data.original_owner = OriginalOwner::from_owner(&owner);
-        let Some(original) = certified.iter().find(|original| {
-            original.owner().unit == data.unit && original.owner().module == data.module
-        }) else {
+        let Some(original) = current.get(&product.unit, &product.module) else {
             return false;
         };
-        if original.owner() != &owner
-            || original.interface_bytes() != data.interface
-            || original.product_bytes() != data.products
-            || original.package_imports_bytes() != data.package_imports
+        if !original.original_native().is_complete()
+            || original.interface_bytes() != product.interface
+            || original.product_bytes() != module_bytes
+            || original.package_imports_bytes() != package_imports
+            || !recipe.matches(
+                original.owner(),
+                original.module_interface(),
+                module_bytes,
+                original.execution_source(),
+            )
         {
             return false;
         }
-        let canonical = original.module_interface();
-        let native = original.original_native();
-        data.original_certification = original.certification_bytes().to_vec();
-        let execution_source = original.execution_source().cloned();
-        data.execution_source_sha256 = execution_source.as_ref().map(|graph| graph.digest());
-        let record = Record {
+        records.push(PreparedRecord {
+            recipe,
+            group_rows: product.groups.len(),
             evidence: shared.clone(),
-            module_interface_proof: Some(canonical.clone()),
-            execution_source,
-            package_interfaces: Some(native.package_interfaces().clone()),
-            data,
-        };
-        records.push(record);
+            original: original.clone(),
+        });
         true
     }
 
@@ -333,10 +321,7 @@ pub(super) fn publish(root: &Path, evidence: &DependencyEvidence) -> Option<()> 
 
 pub(super) fn encode_record(record: &Record) -> Option<Vec<u8>> {
     // The resolved dependency proof must authenticate the retained wire reference.
-    if record.evidence.reference()? != &record.data.evidence
-        || record.module_interface.is_none()
-        || record.original_certification.is_empty()
-    {
+    if record.evidence.reference()? != &record.data.evidence {
         return None;
     }
     let mut bytes = Vec::new();
@@ -350,7 +335,6 @@ pub(super) struct ReadBudget {
     pub(super) exhausted: bool,
     pub(super) evidence_bytes: u64,
     evidence: BTreeMap<String, (u64, SharedEvidence)>,
-    package_validation: crate::recovery_artifacts::PackageInterfaceValidation,
 }
 
 impl ReadBudget {
@@ -438,34 +422,27 @@ pub(super) fn decode_record(
     if cursor.position() != payload.len() as u64
         || data.tag != "TPMCAN"
         || data.version != RECORD_VERSION
-        || data.module_interface.is_none()
-        || data.original_certification.is_empty()
-        || RecordHeader::for_record(&data, payload) != *header
+        || RecordHeader::for_record(&data.recipe, payload) != *header
+        || data.original.interface().unit != data.recipe.unit
+        || data.original.interface().module != data.recipe.module
+        || data.original.interface().toolchain_identity_sha256 != data.recipe.producer()
     {
         return None;
     }
+    // Moving payloads into shared custody cannot evade the aggregate read
+    // budget. Recovery preflights the same lengths against the actual files.
+    let original = &data.original;
+    let bytes = original
+        .product_bytes
+        .checked_add(original.certification_bytes)?
+        .checked_add(original.interface().interface_bytes)?
+        .checked_add(original.interface().package_imports_bytes)?;
+    budget.charge(bytes)?;
     let evidence = budget.resolve(root, &data.evidence)?;
-    let validation = &mut budget.package_validation;
-    let owner = data.original_owner.owner();
-    let expected = crate::certified_products::home_package_interface_seals(
-        &data.original_certification,
-        &owner,
-        validation,
-    )
-    .ok()?;
-    let package_interfaces = crate::certified_products::PackageInterfaceCustody::restore(
-        root,
-        &data.package_interfaces,
-        &expected,
-        validation,
-    )
-    .ok()?;
     Some(Record {
+        root: root.to_owned(),
         data,
         evidence,
-        module_interface_proof: None,
-        execution_source: None,
-        package_interfaces: Some(package_interfaces),
     })
 }
 
@@ -476,9 +453,18 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Record, Vec<u8>) {
         let root = tempfile::tempdir().unwrap();
         let record = super::super::tests::candidate_fixture(root.path(), "Library");
+        let record = record.with_original_at(record.original(), root.path());
         publish(root.path(), &record.evidence).unwrap();
         let payload = encode_record(&record).unwrap();
         (root, record, payload)
+    }
+
+    fn delivery_bytes(record: &Record) -> u64 {
+        let original = record.verified();
+        (original.interface_bytes().len()
+            + original.product_bytes().len()
+            + original.package_imports_bytes().len()
+            + original.certification_bytes().len()) as u64
     }
 
     fn decode(
@@ -513,12 +499,22 @@ mod tests {
         assert!(publication.records().is_empty());
         assert_eq!(publication.publish_if_records(&output), Some(()));
         assert!(!output.exists(), "captured empty cohorts publish no proof");
-        assert!(!publication.issue_record(|_| record.data.clone(), &[]));
+        let original = record.original();
+        let raw = CandidateProduct::decode(original.product_bytes().to_vec()).unwrap();
+        let issue = |cohort: &mut PublicationCohort<'_>, current: &[CertifiedRecoveryProduct]| {
+            cohort.issue_record(
+                record.data.recipe.clone(),
+                &raw,
+                original.product_bytes(),
+                original.package_imports_bytes(),
+                CurrentProducts::fixture(current),
+            )
+        };
+        assert!(!issue(&mut publication, &[]));
         assert!(publication.records().is_empty());
-        let original = super::super::tests::finalized_candidate_fixture(&record);
-        assert!(publication.issue_record(|_| record.data.clone(), std::slice::from_ref(&original)));
+        assert!(issue(&mut publication, std::slice::from_ref(&original)));
         let retained = publication.records()[0].evidence.clone();
-        let reference = publication.records()[0].data.evidence.clone();
+        let reference = retained.reference().unwrap().clone();
         assert_eq!(reference.sha256, sha(&expected));
         assert_eq!(reference.encoded_len, expected.len() as u64);
         assert_eq!(retained.reference(), Some(&reference));
@@ -527,20 +523,19 @@ mod tests {
             &publication.records()[0].evidence.0,
             &retained.0
         ));
-        assert_eq!(publication.records()[0].data.evidence, reference);
+        assert_eq!(
+            publication.records()[0].evidence.reference(),
+            Some(&reference)
+        );
         let mut replacement = retained.clone();
         replacement.make_mut().sources[0].sha256 = sha(b"replacement input");
         assert_ne!(&*replacement, publication.evidence());
         assert_eq!(publication.evidence(), &*record.evidence);
-        assert!(publication.issue_record(
-            |_| {
-                let mut data = record.data.clone();
-                data.evidence.sha256 = "not the captured proof".into();
-                data
-            },
-            std::slice::from_ref(&original)
-        ));
-        assert_eq!(publication.records()[1].data.evidence, reference);
+        assert!(issue(&mut publication, std::slice::from_ref(&original)));
+        assert_eq!(
+            publication.records()[1].evidence.reference(),
+            Some(&reference)
+        );
         assert!(Arc::ptr_eq(
             &publication.records()[1].evidence.0,
             &retained.0
@@ -665,41 +660,36 @@ mod tests {
         assert!(Arc::ptr_eq(&first.evidence.0, &second.evidence.0));
         assert_eq!(budget.evidence_count(), 1);
         let (_, proof) = encode_evidence(&record.evidence).unwrap();
-        assert_eq!(budget.bytes, 2 * payload.len() as u64 + proof.len() as u64);
+        assert_eq!(
+            budget.bytes,
+            2 * (payload.len() as u64 + delivery_bytes(&record)) + proof.len() as u64
+        );
         assert_eq!(
             serde_json::to_vec(&first.evidence).unwrap(),
             serde_json::to_vec(&record.evidence).unwrap()
         );
-        assert_eq!(version_hash(&first), version_hash(&record));
-        assert_eq!(first.products, record.products);
-        assert_eq!(first.interface, record.interface);
-        assert_eq!(first.package_imports, record.package_imports);
-        assert_eq!(first.original_certification, record.original_certification);
-        assert!(record.module_interface.is_some());
-        assert_eq!(first.module_interface, record.module_interface);
-        assert_eq!(second.module_interface, record.module_interface);
-        assert!(first.module_interface_proof.is_none());
-        // A descriptor survives serialization, but durable proof still requires
-        // the canonical recovery owner to authenticate its certificate and Core.
-        let recovered = crate::recovery_artifacts::recover_module_interface(
-            root.path()
-                .join(RECORD_DIR)
-                .join(sha(b"endpoint"))
-                .as_path(),
-            first.module_interface.as_ref().unwrap(),
-            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-        )
-        .unwrap();
-        let original = record.module_interface_proof.as_ref().unwrap();
-        assert_eq!(recovered.certificate_bytes(), original.certificate_bytes());
-        assert_eq!(recovered.core_bytes(), original.core_bytes());
+        assert_eq!(first.data.original, record.data.original);
+        assert_eq!(second.data.original, record.data.original);
+        let recovered = first.verified();
+        let original = record.verified();
+        assert_eq!(recovered.product_bytes(), original.product_bytes());
+        assert_eq!(
+            recovered.certification_bytes(),
+            original.certification_bytes()
+        );
+        assert_eq!(recovered.module_interface(), original.module_interface());
         assert_eq!(encode_record(&first), Some(payload));
     }
 
     #[test]
     fn durable_projection_roundtrips_complete_canonical_and_native_evidence() {
         let (root, mut record, _) = fixture();
-        record.execution_source_sha256 = Some([91; 32]);
+        record.data.original.execution_source =
+            Some(crate::recovery_artifacts::RecoveryExecutionSourceRef {
+                path: crate::recovery_artifacts::execution_source_path(&[91; 32]),
+                sha256: [91; 32],
+                bytes: 17,
+            });
         let payload = encode_record(&record).unwrap();
         let decoded = decode(&payload, &record, root.path(), &mut ReadBudget::default()).unwrap();
         let mut original_data = Vec::new();
@@ -708,11 +698,17 @@ mod tests {
         ciborium::ser::into_writer(&decoded.data, &mut decoded_data).unwrap();
         assert_eq!(original_data, payload);
         assert_eq!(decoded_data, payload);
-        assert_eq!(decoded.execution_source_sha256, Some([91; 32]));
-        assert!(decoded.module_interface.as_ref().unwrap().core.is_some());
-        assert!(!decoded.original_certification.is_empty());
-        assert!(decoded.module_interface_proof.is_none());
-        assert!(decoded.execution_source.is_none());
+        assert_eq!(decoded.data.original, record.data.original);
+        assert!(decoded.data.original.module_interface.core.is_some());
+        assert!(decoded.data.original.certification_bytes > 0);
+        assert!(
+            crate::recovery_artifacts::verify_materialized_ref(
+                &decoded.root,
+                &decoded.data.original,
+            )
+            .is_err(),
+            "a decoded graph reference alone is insufficient"
+        );
     }
 
     #[test]
@@ -725,18 +721,29 @@ mod tests {
     #[test]
     fn durable_records_require_canonical_and_native_certificates() {
         let (root, record, _) = fixture();
-        for missing_canonical in [true, false] {
-            let mut incomplete = record.clone();
-            if missing_canonical {
-                incomplete.module_interface = None;
-            } else {
-                incomplete.original_certification.clear();
-            }
-            assert!(encode_record(&incomplete).is_none());
+        for missing in [
+            "module_interface",
+            "header_sha256",
+            "fragments",
+            "certification_sha256",
+            "certification_bytes",
+        ] {
+            let Value::Map(mut fields) = Value::serialized(&record.data).unwrap() else {
+                panic!("record map")
+            };
+            let Value::Map(original) = &mut fields
+                .iter_mut()
+                .find(|(key, _)| key.as_text() == Some("original"))
+                .unwrap()
+                .1
+            else {
+                panic!("original map")
+            };
+            original.retain(|(key, _)| key.as_text() != Some(missing));
             let mut payload = Vec::new();
-            ciborium::ser::into_writer(&incomplete.data, &mut payload).unwrap();
+            ciborium::ser::into_writer(&Value::Map(fields), &mut payload).unwrap();
             let mut budget = ReadBudget::default();
-            assert!(decode(&payload, &incomplete, root.path(), &mut budget).is_none());
+            assert!(decode(&payload, &record, root.path(), &mut budget).is_none());
             assert_eq!(budget.evidence_count(), 0);
         }
     }
@@ -760,9 +767,17 @@ mod tests {
     fn storage_format_refuses_inline_proof_and_previous_version() {
         let (root, mut record, _) = fixture();
         let mut inline = Vec::new();
-        ciborium::ser::into_writer(&record, &mut inline).unwrap();
+        let Value::Map(mut fields) = Value::serialized(&record.data).unwrap() else {
+            panic!("record map")
+        };
+        fields
+            .iter_mut()
+            .find(|(key, _)| key.as_text() == Some("evidence"))
+            .unwrap()
+            .1 = Value::serialized(&record.evidence).unwrap();
+        ciborium::ser::into_writer(&Value::Map(fields), &mut inline).unwrap();
         assert!(decode(&inline, &record, root.path(), &mut ReadBudget::default()).is_none());
-        record.version = RECORD_VERSION - 1;
+        record.data.version = RECORD_VERSION - 1;
         let previous = encode_record(&record).unwrap();
         assert!(decode(&previous, &record, root.path(), &mut ReadBudget::default()).is_none());
     }
@@ -785,11 +800,14 @@ mod tests {
         assert_eq!(
             budget.bytes,
             (payload.len() + second_payload.len() + proof.len() + different_proof.len()) as u64
+                + delivery_bytes(&record)
+                + delivery_bytes(&different)
         );
 
         let mut budget = ReadBudget::default();
         decode(&payload, &record, root.path(), &mut budget).unwrap();
-        budget.bytes = PAYLOAD_LIMIT as u64 - second_payload.len() as u64;
+        budget.bytes =
+            PAYLOAD_LIMIT as u64 - second_payload.len() as u64 - delivery_bytes(&different);
         assert!(decode(&second_payload, &different, root.path(), &mut budget).is_none());
         assert!(budget.exhausted);
     }
@@ -844,7 +862,7 @@ mod tests {
             assert!(decode(&changed, &record, root.path(), &mut ReadBudget::default()).is_none());
         }
         let mut budget = ReadBudget {
-            bytes: PAYLOAD_LIMIT as u64 - payload.len() as u64,
+            bytes: PAYLOAD_LIMIT as u64 - payload.len() as u64 - delivery_bytes(&record),
             ..Default::default()
         };
         assert!(decode(&payload, &record, root.path(), &mut budget).is_none());

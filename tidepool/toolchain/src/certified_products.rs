@@ -10409,6 +10409,13 @@ fn check_direct_package_roots(
         validation,
     )
     .map_err(package_validation_error)?;
+    check_package_selection_agreement(&roots, packages)
+}
+
+fn check_package_selection_agreement(
+    roots: &crate::recovery_artifacts::ValidatedPackageImports,
+    packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
+) -> CertResult<()> {
     for (key, (_, digest)) in roots.roots() {
         if packages
             .get(key)
@@ -11959,30 +11966,6 @@ fn verify_home_witness_with_custody(
     Ok(witness)
 }
 
-pub(crate) fn home_package_interface_seals(
-    bytes: &[u8],
-    owner: &CachedHomeOwner,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<BTreeMap<(String, String), [u8; 32]>> {
-    let witness = decode_home_witness_with_operation(bytes, &validation.inventory)?;
-    if &witness.owner != owner {
-        return Err(CertificationError::Mismatch("home certification owner"));
-    }
-    validation
-        .inventory
-        .reserve::<((String, String), [u8; 32])>(witness.packages.len())?;
-    for key in witness.packages.keys() {
-        validation
-            .inventory
-            .charge(key.0.len().saturating_add(key.1.len()))?;
-    }
-    Ok(witness
-        .packages
-        .into_iter()
-        .map(|(key, witness)| (key, witness.sha256))
-        .collect())
-}
-
 #[cfg(test)]
 pub(crate) fn bind_home_execution_source(
     bytes: &[u8],
@@ -12093,6 +12076,13 @@ impl VerifiedHomeCertification {
         self.witness.coverage
     }
 
+    pub(crate) fn check_candidate_packages(
+        &self,
+        direct: &crate::recovery_artifacts::ValidatedPackageImports,
+    ) -> CertResult<()> {
+        check_package_selection_agreement(direct, &self.witness.packages)
+    }
+
     pub(crate) fn capture_with_custody(
         bytes: Vec<u8>,
         owner: &CachedHomeOwner,
@@ -12153,26 +12143,6 @@ pub(crate) fn home_execution_source_digest_with_validation(
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<Option<[u8; 32]>> {
     Ok(verify_home_witness_with_validation(bytes, owner, validation)?.execution_source_sha256)
-}
-
-pub(crate) fn candidate_execution_source_digest_with_validation(
-    bytes: &[u8],
-    owner: &CachedHomeOwner,
-    package_imports: &[u8],
-    custody: &PackageInterfaceCustody,
-    sidecar_custody: &PackageInterfaceCustody,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<Option<[u8; 32]>> {
-    let witness = verify_home_witness_with_custody(bytes, owner, custody, validation)?;
-    check_direct_package_agreement_with_custody(
-        package_imports,
-        owner,
-        &witness.packages,
-        custody,
-        sidecar_custody,
-        validation,
-    )?;
-    Ok(witness.execution_source_sha256)
 }
 
 /// Exact nominal members already authenticated by receipt normalization or an
@@ -35573,7 +35543,7 @@ pub(crate) mod tests {
                 owner,
                 product: crate::module_candidates::CandidateProduct::decode(product_bytes).unwrap(),
                 native_census: crate::module_candidates::CandidateNativeCensus {
-                    bytes: recovery.certification_bytes().to_vec(),
+                    bytes: Arc::clone(recovery.original_byte_anchors()[3]),
                     package_interfaces: recovery.original_native().package_interfaces().clone(),
                 },
                 source,
@@ -35585,7 +35555,6 @@ pub(crate) mod tests {
                 package_imports_bytes: package_bytes,
                 evidence: evidence.into(),
                 target_source: "target".into(),
-                origin: crate::module_candidates::CandidateOrigin::Ordinary,
                 original_module_interface: recovery.module_interface().clone(),
                 original_execution: None,
                 execution_admitted: false,
@@ -36470,7 +36439,7 @@ pub(crate) mod tests {
             parsed,
             source,
             version_origin,
-            &original.data().recovery_products,
+            original.data().current_products(),
         )
         .unwrap();
         publish_prepared(publication).unwrap();
@@ -36806,7 +36775,7 @@ pub(crate) mod tests {
                     parsed_for_publication,
                     source,
                     CandidateVersionOrigin::Ordinary,
-                    &issued.data().recovery_products,
+                    issued.data().current_products(),
                 )
                 .unwrap();
                 publish_prepared(publication).unwrap();
@@ -38924,7 +38893,7 @@ pub(crate) mod tests {
                     CandidateVersionOrigin::Exact {
                         semantic_sha256: request.semantic_sha256,
                     },
-                    &certified.data().recovery_products,
+                    certified.data().current_products(),
                 )
                 .unwrap();
                 publish_prepared(publication).unwrap();
@@ -38934,6 +38903,35 @@ pub(crate) mod tests {
                         .unwrap();
                 let bundle = &candidate.by_owner[&("main".into(), "Fresh".into())];
                 assert_eq!(bundle.owner, owner);
+                let leaves = crate::module_candidates::test_candidate_fragment_paths(
+                    &producer, &include, &owner,
+                );
+                assert_eq!(leaves.len(), 2);
+                let reopen = || {
+                    select_configured(&producer, &include, &directory.join("fragment-reopen"))
+                        .unwrap()
+                        .unwrap()
+                };
+                for leaf in &leaves[1] {
+                    let bytes = std::fs::read(leaf).unwrap();
+                    std::fs::remove_file(leaf).unwrap();
+                    assert!(
+                        reopen().by_owner.is_empty(),
+                        "each fragment requires both its body and its own witness"
+                    );
+                    assert_eq!(
+                        bundle.product.groups.len(),
+                        2,
+                        "an acquired offer owns its bytes"
+                    );
+                    std::fs::write(leaf, bytes).unwrap();
+                    assert_eq!(
+                        reopen().by_owner[&("main".into(), "Fresh".into())]
+                            .product
+                            .bytes(),
+                        bundle.product.bytes(),
+                    );
+                }
                 let cached_support = current_support
                     .retain_custody(context.artifact_view())
                     .unwrap();

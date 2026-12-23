@@ -286,7 +286,7 @@ fn admit_fixture_scope(
             )
             .unwrap();
         let native = certified
-            .recovery_products
+            .current_products()
             .iter()
             .filter(|product| {
                 native_owners.iter().any(|owner| {
@@ -422,7 +422,7 @@ fn publish_fixture_candidates(
     delivery: &Path,
 ) -> PathBuf {
     let native_owners = certified
-        .recovery_products
+        .current_products()
         .iter()
         .map(|product| product.owner().module.clone())
         .collect::<BTreeSet<_>>();
@@ -437,7 +437,7 @@ fn publish_fixture_candidates(
         parsed,
         source,
         CandidateVersionOrigin::Ordinary,
-        &certified.recovery_products,
+        certified.current_products(),
     )
     .unwrap();
     let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
@@ -445,31 +445,17 @@ fn publish_fixture_candidates(
         .cohort
         .into_records()
         .into_iter()
-        .filter(|record| requested.contains(&record.module))
-        .map(|mut record| {
-            let canonical = record
-                .module_interface_proof
-                .as_ref()
-                .expect("publication requires the genuinely issued canonical interface");
-            // Publication normally creates this descriptor before a
-            // durable record becomes selectable. Keep the fixture's
-            // real proof and descriptor together in its own delivery.
-            record.data.module_interface = Some(
-                crate::recovery_artifacts::materialize_module_interface(
-                    delivery,
-                    canonical,
-                    &mut validation,
-                    crate::recovery_artifacts::MaterializationMode::Scratch,
-                )
-                .expect("genuine publication canonical descriptor materialization"),
-            );
-            (record, CandidateOrigin::Ordinary)
+        .filter(|record| requested.contains(&record.recipe.module))
+        .map(|record| {
+            record
+                .materialize(delivery, &mut validation)
+                .expect("genuine publication original materialization")
         })
         .collect::<Vec<_>>();
     assert_eq!(
         records
             .iter()
-            .map(|(record, _)| record.module.clone())
+            .map(|record| record.module.clone())
             .collect::<BTreeSet<_>>(),
         *requested,
         "genuine publication omitted a requested owner before candidate selection"

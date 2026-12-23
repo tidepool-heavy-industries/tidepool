@@ -89,13 +89,7 @@ mod tests {
         let original = serde_json::to_vec(&record.evidence).unwrap();
         let original_target = record.target_source.clone();
         let include = record.include.clone();
-        let selected = select_records(
-            b"endpoint",
-            &include,
-            scratch.path(),
-            vec![(record, CandidateOrigin::Ordinary)],
-        )
-        .unwrap();
+        let selected = select_records(b"endpoint", &include, scratch.path(), vec![record]).unwrap();
         assert_eq!(selected.by_owner.len(), 1);
         let bundle = selected.by_owner.values().next().unwrap();
         assert!(bundle.evidence.valid(&bundle.target_source));

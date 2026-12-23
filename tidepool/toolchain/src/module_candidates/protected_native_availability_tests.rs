@@ -13,7 +13,7 @@ fn protected_ordinary_record_remains_excluded_before_source_preflight() {
         b"endpoint",
         &[],
         scratch.path(),
-        vec![(record, CandidateOrigin::Ordinary)],
+        vec![record],
         Some(&context),
     )
     .unwrap();

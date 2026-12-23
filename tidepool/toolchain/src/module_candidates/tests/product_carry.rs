@@ -8,8 +8,9 @@ fn ordinary_selection_decodes_once_and_refuses_corrupt_products() {
     let scratch = tempfile::tempdir().unwrap();
     let record = candidate_fixture(root.path(), "Library");
     let include = record.include.clone();
-    let bytes = record.products.clone();
-    let owner = record.original_owner.owner();
+    let original = record.verified();
+    let bytes = original.product_bytes();
+    let owner = original.certification().owner().clone();
     let expected = RawModuleProduct {
         unit: "u".into(),
         module: "Library".into(),
@@ -17,13 +18,8 @@ fn ordinary_selection_decodes_once_and_refuses_corrupt_products() {
         groups: vec![],
     };
     let counter = DecodeCounter::new();
-    let selected = select_records(
-        b"endpoint",
-        &include,
-        scratch.path(),
-        vec![(record.clone(), CandidateOrigin::Ordinary)],
-    )
-    .unwrap();
+    let selected =
+        select_records(b"endpoint", &include, scratch.path(), vec![record.clone()]).unwrap();
     assert_eq!(counter.count(), 1);
     assert_eq!(selected.by_owner.len(), 1);
     let bundle = &selected.by_owner[&("u".into(), "Library".into())];
@@ -32,15 +28,13 @@ fn ordinary_selection_decodes_once_and_refuses_corrupt_products() {
     assert_eq!(bundle.owner, owner);
 
     let mut invalid = record;
-    invalid.products = b"not CBOR".to_vec();
-    let omitted = select_records(
-        b"endpoint",
-        &include,
-        scratch.path(),
-        vec![(invalid, CandidateOrigin::Ordinary)],
-    )
-    .unwrap();
-    assert_eq!(counter.count(), 2);
+    invalid.data.original.product_sha256[0] ^= 0xff;
+    let omitted = select_records(b"endpoint", &include, scratch.path(), vec![invalid]).unwrap();
+    assert_eq!(
+        counter.count(),
+        1,
+        "a corrupt content address must fail before native decoding"
+    );
     assert!(omitted.by_owner.is_empty());
 }
 
@@ -135,14 +129,15 @@ fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
         let root = tempfile::tempdir().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let record = candidate_fixture(root.path(), "Library");
-        let expected = record.original_certification.clone();
+        let original = record.verified();
+        let expected = original.certification_bytes();
         let expected_sha: [u8; 32] = Sha256::digest(&expected).into();
         let include = record.include.clone();
         let selected = select_records_inner_with_transport(
             b"endpoint",
             &include,
             scratch.path(),
-            vec![(record, CandidateOrigin::Ordinary)],
+            vec![record],
             None,
             transport,
         )
@@ -161,9 +156,11 @@ fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
         assert_eq!(census[0].as_text(), Some("native-census"));
         assert_eq!(census[2].as_text(), Some(sha(&expected).as_str()));
         let path = PathBuf::from(census[1].as_text().unwrap());
-        assert_eq!(fs::read(&path).unwrap(), expected);
+        let product = PathBuf::from(row[13].as_text().unwrap());
         let acquisition = fields[7].as_array().unwrap();
         let captured = if acquisition[0].as_text() == Some("fresh-files") {
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            assert_eq!(fs::read(&product).unwrap(), original.product_bytes());
             let mut builder =
                 crate::owned_input_arena::OwnedInputArenaBuilder::new(32 << 20).unwrap();
             let pending = builder.append(&fs::read(&path).unwrap()).unwrap();
@@ -176,6 +173,12 @@ fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
             )
         } else {
             assert_eq!(acquisition[0].as_text(), Some("continue-originals"));
+            for alias in [&path, &product] {
+                assert_eq!(
+                    fs::metadata(alias).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            }
             let images = acquisition[2].as_array().unwrap();
             let parts = images[0].as_array().unwrap()[4].as_array().unwrap();
             let part = parts
@@ -223,7 +226,8 @@ fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
         assert_eq!(
             selected.by_owner[&("u".into(), "Library".into())]
                 .native_census
-                .bytes,
+                .bytes
+                .as_ref(),
             expected
         );
     }
