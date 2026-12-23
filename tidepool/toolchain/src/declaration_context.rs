@@ -28422,18 +28422,9 @@ mod tests {
             CertifiedModuleReceipt, CertifiedReceipt, FinalizationEnvelope, ParsedModuleProducts,
             ProductOrigin, WorkerExecutionSource,
         };
-        let output = Value::Array(vec![
-            text("TPMOD"),
-            Value::Integer(1.into()),
-            Value::Array(vec![Value::Array(vec![
-                text("fixture"),
-                text("Joined"),
-                Value::Bytes(vec![1]),
-                Value::Array(vec![]),
-            ])]),
+        let bytes = crate::certified_products::tests::portable_module_archive(&[
+            crate::certified_products::tests::empty_original("fixture", "Joined", &[1]),
         ]);
-        let mut bytes = Vec::new();
-        ciborium::ser::into_writer(&output, &mut bytes).unwrap();
         let products = ParsedModuleProducts::decode(&bytes, b"").unwrap();
         for origin in [
             ProductOrigin::Fresh,
@@ -38543,18 +38534,9 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(producer)
                 .sha256();
         let interface = b"interface".to_vec();
-        let value = Value::Array(vec![
-            text("TPMOD"),
-            Value::Integer(1.into()),
-            Value::Array(vec![Value::Array(vec![
-                text("fixture"),
-                text("Support"),
-                Value::Bytes(interface.clone()),
-                Value::Array(vec![]),
-            ])]),
+        let product_bytes = tidepool_test_data::prepared_encode::encode_module_products(&[
+            crate::certified_products::tests::empty_original("fixture", "Support", &interface),
         ]);
-        let mut product_bytes = Vec::new();
-        ciborium::ser::into_writer(&value, &mut product_bytes).unwrap();
         let owner = CachedHomeOwner {
             unit: "fixture".into(),
             module: "Support".into(),

@@ -112,7 +112,7 @@ fn planned_product_sidecar(module: &str, body_tag: u8, ordinals: &[u32]) -> Vec<
             testing::projected_group(wire, ordinal).unwrap()
         })
         .collect();
-    tidepool_test_data::prepared_encode::encode_module_products(&[RawModuleProduct {
+    portable_module_archive(&[RawModuleProduct {
         unit: "main".into(),
         module: module.into(),
         interface: planned_interface(module),
@@ -172,7 +172,7 @@ pub(super) fn planned_product_sidecar_with_historical_child(
             testing::projected_group(wire, ordinal).unwrap()
         })
         .collect();
-    tidepool_test_data::prepared_encode::encode_module_products(&[RawModuleProduct {
+    portable_module_archive(&[RawModuleProduct {
         unit: "main".into(),
         module: module.into(),
         interface: planned_interface(module),

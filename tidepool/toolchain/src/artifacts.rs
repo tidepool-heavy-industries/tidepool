@@ -7298,32 +7298,15 @@ mod module_product_tests {
             )?)
         }
         let rows = |names: &[&str]| {
-            Value::Array(vec![
-                Value::Text("TPMOD".into()),
-                Value::Integer(1.into()),
-                Value::Array(
-                    names
-                        .iter()
-                        .map(|name| {
-                            Value::Array(vec![
-                                Value::Text("main".into()),
-                                Value::Text((*name).into()),
-                                Value::Bytes(vec![1]),
-                                Value::Array(Vec::new()),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ])
-        };
-        let encode = |value| {
-            let mut bytes = Vec::new();
-            ciborium::ser::into_writer(&value, &mut bytes).unwrap();
-            bytes
+            let products: Vec<_> = names
+                .iter()
+                .map(|name| certified_products::tests::empty_original("main", name, &[1]))
+                .collect();
+            certified_products::tests::portable_module_archive(&products)
         };
         assert!(decode_fresh_products(b"malformed product").is_err());
-        assert!(decode_fresh_products(&encode(rows(&["Duplicate", "Duplicate"]))).is_err());
-        let fresh = decode_fresh_products(&encode(rows(&["First", "Second"]))).unwrap();
+        assert!(decode_fresh_products(&rows(&["Duplicate", "Duplicate"])).is_err());
+        let fresh = decode_fresh_products(&rows(&["First", "Second"])).unwrap();
         let allocation = fresh.as_ptr();
         let artifacts = assemble_with_products(
             &product_metadata(),
@@ -7337,9 +7320,7 @@ mod module_product_tests {
         )
         .unwrap();
         assert_eq!(artifacts.module_products.as_ptr(), allocation);
-        assert!(decode_fresh_products(&encode(rows(&[])))
-            .unwrap()
-            .is_empty());
+        assert!(decode_fresh_products(&rows(&[])).unwrap().is_empty());
     }
 
     #[test]

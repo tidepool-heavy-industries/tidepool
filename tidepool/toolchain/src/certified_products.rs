@@ -19153,19 +19153,10 @@ pub(crate) mod tests {
                 fallback.package_imports_bytes(),
             ),
         ];
-        let manifest = world_module_manifest(
+        let bytes = fixture_fragment_archive(
+            "preview",
             &members.map(|(owner, body, _)| (owner.unit.as_str(), owner.module.as_str(), body)),
         );
-        let pack = world_module_pack(&members.map(|(_, body, _)| body));
-        let bytes = receipt_bytes(&value_array([
-            value_text("TPFRAGARCH"),
-            Value::Integer(1.into()),
-            value_array([
-                value_text("preview"),
-                Value::Bytes(manifest),
-                Value::Bytes(pack),
-            ]),
-        ]));
         let packages = crate::module_candidates::tests::package_bundle_with_sidecars(
             members
                 .iter()
@@ -34762,7 +34753,7 @@ pub(crate) mod tests {
 
     #[test]
     fn inherited_empty_product_requires_canonical_exact_seal_and_bytes() {
-        let bytes = sidecar();
+        let bytes = empty_singleton("main", "Fresh");
         let owner = CachedHomeOwner {
             unit: "main".into(),
             module: "Fresh".into(),
@@ -34942,23 +34933,74 @@ pub(crate) mod tests {
         assert!(crate::recovery_artifacts::verify_materialized_ref(run.path(), &refs[0]).is_ok());
     }
 
-    fn sidecar() -> Vec<u8> {
-        let value = Value::Array(vec![
-            Value::Text("TPMOD".into()),
+    pub(crate) fn empty_original(unit: &str, module: &str, interface: &[u8]) -> RawModuleProduct {
+        RawModuleProduct {
+            unit: unit.into(),
+            module: module.into(),
+            interface: interface.to_vec(),
+            groups: vec![],
+        }
+    }
+
+    fn empty_singleton(unit: &str, module: &str) -> Vec<u8> {
+        tidepool_test_data::prepared_encode::encode_module_products(&[empty_original(
+            unit,
+            module,
+            &[0x42],
+        )])
+    }
+
+    fn empty_fresh_archive(module: &str) -> Vec<u8> {
+        portable_module_archive(&[empty_original("main", module, &[0x42])])
+    }
+
+    // A candidate or recovered owner retains its own normalized singleton.
+    // Fresh certificates cover the physical archive, even for a single row.
+    pub(crate) fn portable_module_archive(products: &[RawModuleProduct]) -> Vec<u8> {
+        let singletons: Vec<_> = products
+            .iter()
+            .map(|product| {
+                tidepool_test_data::prepared_encode::encode_module_products(std::slice::from_ref(
+                    product,
+                ))
+            })
+            .collect();
+        let rows: Vec<_> = products
+            .iter()
+            .zip(&singletons)
+            .map(|(product, bytes)| {
+                (
+                    product.unit.as_str(),
+                    product.module.as_str(),
+                    bytes.as_slice(),
+                )
+            })
+            .collect();
+        fixture_fragment_archive("portable", &rows)
+    }
+
+    fn fixture_fragment_archive(mode: &str, rows: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        let bodies: Vec<_> = rows.iter().map(|(_, _, body)| *body).collect();
+        receipt_bytes(&value_array([
+            value_text("TPFRAGARCH"),
             Value::Integer(1.into()),
-            Value::Array(vec![Value::Array(vec![
-                Value::Text("main".into()),
-                Value::Text("Fresh".into()),
-                Value::Bytes(vec![0x42]),
-                Value::Array(vec![]),
-            ])]),
-        ]);
-        let mut bytes = Vec::new();
-        ciborium::ser::into_writer(&value, &mut bytes).unwrap();
-        bytes
+            value_array([
+                value_text(mode),
+                Value::Bytes(world_module_manifest(rows)),
+                Value::Bytes(world_module_pack(&bodies)),
+            ]),
+        ]))
     }
 
     fn nonempty_sidecar(body_tag: u8) -> Vec<u8> {
+        tidepool_test_data::prepared_encode::encode_module_products(&[nonempty_original(body_tag)])
+    }
+
+    fn nonempty_archive(body_tag: u8) -> Vec<u8> {
+        portable_module_archive(&[nonempty_original(body_tag)])
+    }
+
+    fn nonempty_original(body_tag: u8) -> RawModuleProduct {
         let groups = [7, 11]
             .into_iter()
             .map(|ordinal| {
@@ -34984,12 +35026,12 @@ pub(crate) mod tests {
                 testing::projected_group(wire, ordinal).unwrap()
             })
             .collect();
-        tidepool_test_data::prepared_encode::encode_module_products(&[RawModuleProduct {
+        RawModuleProduct {
             unit: "main".into(),
             module: "Fresh".into(),
             interface: vec![0x42],
             groups,
-        }])
+        }
     }
 
     fn world_fixture_fragments(bytes: &[u8]) -> (Value, Vec<Vec<u8>>) {
@@ -35066,7 +35108,7 @@ pub(crate) mod tests {
         empty_package_bundle_for_interface(module, &[0x42])
     }
 
-    fn empty_package_bundle_for_interface(module: &str, interface: &[u8]) -> Vec<u8> {
+    fn empty_package_roots(module: &str, interface: &[u8]) -> Vec<u8> {
         let roots = Value::Array(vec![
             Value::Text("TPPKGROOTS".into()),
             Value::Text("2".into()),
@@ -35078,8 +35120,11 @@ pub(crate) mod tests {
             Value::Array(vec![]),
             Value::Array(vec![]),
         ]);
-        let mut sidecar = Vec::new();
-        ciborium::ser::into_writer(&roots, &mut sidecar).unwrap();
+        receipt_bytes(&roots)
+    }
+
+    fn empty_package_bundle_for_interface(module: &str, interface: &[u8]) -> Vec<u8> {
+        let sidecar = empty_package_roots(module, interface);
         let bundle = Value::Array(vec![
             Value::Text("TPPKGBUNDLES".into()),
             Value::Integer(1.into()),
@@ -35449,33 +35494,11 @@ pub(crate) mod tests {
         let source = root.join(format!("{module}.hs"));
         let source_text = format!("module {module} where\n");
         std::fs::write(&source, &source_text).unwrap();
-        let mut value: Value = ciborium::de::from_reader(sidecar().as_slice()).unwrap();
-        let Value::Array(header) = &mut value else {
-            unreachable!()
-        };
-        let Value::Array(rows) = &mut header[2] else {
-            unreachable!()
-        };
-        let Value::Array(row) = &mut rows[0] else {
-            unreachable!()
-        };
-        row[1] = value_text(module);
-        let mut product_bytes = Vec::new();
-        ciborium::ser::into_writer(&value, &mut product_bytes).unwrap();
-        let parsed = ParsedModuleProducts::decode(&product_bytes, b"").unwrap();
-        let product = parsed.products()[0].product().clone();
-        let mut roots: Value =
-            ciborium::de::from_reader(empty_package_bundle().as_slice()).unwrap();
-        let roots = roots.as_array_mut().unwrap()[2].as_array_mut().unwrap()[0]
-            .as_array_mut()
-            .unwrap()[2]
-            .as_bytes()
-            .unwrap()
-            .to_vec();
-        let mut roots: Value = ciborium::de::from_reader(roots.as_slice()).unwrap();
-        roots.as_array_mut().unwrap()[2].as_array_mut().unwrap()[1] = value_text(module);
-        let mut package_bytes = Vec::new();
-        ciborium::ser::into_writer(&roots, &mut package_bytes).unwrap();
+        let product = empty_original("main", module, &[0x42]);
+        let product_bytes = tidepool_test_data::prepared_encode::encode_module_products(
+            std::slice::from_ref(&product),
+        );
+        let package_bytes = empty_package_roots(module, &product.interface);
         let owner = CachedHomeOwner {
             unit: "main".into(),
             module: module.into(),
@@ -36199,7 +36222,7 @@ pub(crate) mod tests {
         let mut worker = admitted.clone();
         worker.sources[1].path = input.clone();
         let mut evidence_bytes = serde_json::to_vec(&worker).unwrap();
-        let bytes = sidecar();
+        let bytes = empty_fresh_archive("Fresh");
         let packages = empty_package_bundle();
         let producer = [3; 32];
         let include = [root.path().to_owned()];
@@ -36550,9 +36573,7 @@ pub(crate) mod tests {
             targets: BTreeMap::new(),
             packages: BTreeMap::new(),
         };
-        let mut empty_bytes = Vec::new();
-        ciborium::ser::into_writer(&("TPMOD", 1u64, Vec::<Value>::new()), &mut empty_bytes)
-            .unwrap();
+        let empty_bytes = portable_module_archive(&[]);
         let mut empty_packages = Vec::new();
         ciborium::ser::into_writer(
             &("TPPKGBUNDLES", 1u64, Vec::<Value>::new()),
@@ -36674,42 +36695,8 @@ pub(crate) mod tests {
                 .unwrap()
                 .path = input.clone();
             let current_bytes = serde_json::to_vec(&worker).unwrap();
-            let mut value: Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
-            let Value::Array(header) = &mut value else {
-                unreachable!()
-            };
-            let Value::Array(rows) = &mut header[2] else {
-                unreachable!()
-            };
-            let Value::Array(row) = &mut rows[0] else {
-                unreachable!()
-            };
-            row[1] = Value::Text("Quoter".into());
-            let mut quoter_bytes = Vec::new();
-            ciborium::ser::into_writer(&value, &mut quoter_bytes).unwrap();
-            let roots = Value::Array(vec![
-                Value::Text("TPPKGROOTS".into()),
-                Value::Text("2".into()),
-                Value::Array(vec![
-                    Value::Text("main".into()),
-                    Value::Text("Quoter".into()),
-                    Value::Text(hex(&sha(&[0x42]))),
-                ]),
-                Value::Array(vec![]),
-                Value::Array(vec![]),
-            ]);
-            let mut roots_bytes = Vec::new();
-            ciborium::ser::into_writer(&roots, &mut roots_bytes).unwrap();
-            let mut package_bytes = Vec::new();
-            ciborium::ser::into_writer(
-                &(
-                    "TPPKGBUNDLES",
-                    1u64,
-                    vec![("main", "Quoter", Value::Bytes(roots_bytes))],
-                ),
-                &mut package_bytes,
-            )
-            .unwrap();
+            let quoter_bytes = empty_fresh_archive("Quoter");
+            let package_bytes = empty_package_bundle_for("Quoter");
             let parsed = ParsedModuleProducts::decode(&quoter_bytes, &package_bytes).unwrap();
             let mut quoter_receipt = receipt(&quoter_bytes, &current, quoter_source);
             quoter_receipt.module = "Quoter".into();
@@ -37121,7 +37108,7 @@ pub(crate) mod tests {
         // The first collided binder can agree while a later group's body or
         // import history differs. Sharing requires the entire native witness.
         let changed =
-            ParsedModuleProducts::decode(&nonempty_sidecar(1), &empty_package_bundle()).unwrap();
+            ParsedModuleProducts::decode(&nonempty_archive(1), &empty_package_bundle()).unwrap();
         let mut wrong_body = valid.clone();
         wrong_body[1].0 = &changed.products()[0].groups[1];
         assert!(matches!(native.validate_promoted_groups(&wrong_body),
@@ -37277,7 +37264,7 @@ pub(crate) mod tests {
                 .modules
                 .iter()
                 .all(|module| module.module != "Fresh"));
-            let bytes = nonempty_sidecar(body_tag);
+            let bytes = nonempty_archive(body_tag);
             let parsed = ParsedModuleProducts::decode(&bytes, &empty_package_bundle()).unwrap();
             packet.modules[0].product_sha256 = sha(&bytes);
             // This is a delivery of the same canonical input even when the
@@ -38246,9 +38233,9 @@ pub(crate) mod tests {
         let canonical_producer = CanonicalProducerIdentity::from_producer_bytes(&producer).sha256();
         let include = [root.path().to_path_buf()];
         let bytes = if nonempty {
-            nonempty_sidecar(0)
+            nonempty_archive(0)
         } else {
-            sidecar()
+            empty_fresh_archive("Fresh")
         };
         let parsed = ParsedModuleProducts::decode(&bytes, &empty_package_bundle()).unwrap();
         let initial_input = root.path().join("Target.hs");
@@ -38351,12 +38338,7 @@ pub(crate) mod tests {
             let marker_interface = marker.as_bytes().to_vec();
             assert_ne!(marker_interface, parsed.products()[0].interface);
             let marker_bytes =
-                tidepool_test_data::prepared_encode::encode_module_products(&[RawModuleProduct {
-                    unit: "main".into(),
-                    module: marker.clone(),
-                    interface: marker_interface.clone(),
-                    groups: vec![],
-                }]);
+                portable_module_archive(&[empty_original("main", &marker, &marker_interface)]);
             let marker_parsed = ParsedModuleProducts::decode(
                 &marker_bytes,
                 &empty_package_bundle_for_interface(&marker, &marker_interface),
@@ -38862,7 +38844,7 @@ pub(crate) mod tests {
                     );
                 }
                 let substituted =
-                    ParsedModuleProducts::decode(&nonempty_sidecar(1), &empty_package_bundle())
+                    ParsedModuleProducts::decode(&nonempty_archive(1), &empty_package_bundle())
                         .unwrap();
                 let mut wrong = certified.data().groups[0].clone();
                 Arc::make_mut(&mut wrong).group =
@@ -38987,11 +38969,7 @@ pub(crate) mod tests {
                 cached_packet.finalization =
                     fixture_finalization(Some(root.path()), &cached_packet.modules);
                 let empty = ParsedModuleProducts::decode(
-                    &receipt_bytes(&value_array([
-                        value_text("TPMOD"),
-                        Value::Integer(1.into()),
-                        value_array([]),
-                    ])),
+                    &portable_module_archive(&[]),
                     &receipt_bytes(&value_array([
                         value_text("TPPKGBUNDLES"),
                         Value::Integer(1.into()),
@@ -39105,7 +39083,7 @@ pub(crate) mod tests {
         let mut worker_evidence = admitted.clone();
         worker_evidence.sources[1].path = input.clone();
         let raw_evidence = serde_json::to_vec(&worker_evidence).unwrap();
-        let bytes = sidecar();
+        let bytes = empty_fresh_archive("Fresh");
         let parsed = ParsedModuleProducts::decode(&bytes, &empty_package_bundle()).unwrap();
         // The endpoint supplies a stable 32-byte producer identity. Exact
         // artifacts bind its canonical SHA-256, as prepare_compilation does.
@@ -39320,7 +39298,7 @@ pub(crate) mod tests {
         worker_evidence.sources[0].path = input.clone();
         worker_evidence.modules[0].source = input.clone();
         let raw_evidence = serde_json::to_vec(&worker_evidence).unwrap();
-        let bytes = sidecar();
+        let bytes = empty_fresh_archive("Fresh");
         let parsed = ParsedModuleProducts::decode(&bytes, &empty_package_bundle()).unwrap();
         let mut accepted = receipt(&bytes, &evidence, source);
         accepted.dependency_witness_sha256 = sha(&raw_evidence);
@@ -39432,7 +39410,7 @@ pub(crate) mod tests {
 
     #[test]
     fn shared_product_publication_copies_are_charged_to_the_same_operation() {
-        let body = sidecar();
+        let body = empty_fresh_archive("Fresh");
         let packages = empty_package_bundle();
         let parsed = ParsedModuleProducts::decode(&body, &packages).unwrap();
         let spent = parsed.operation.work_usage().unwrap().0;
@@ -39492,7 +39470,7 @@ pub(crate) mod tests {
             sha256: hex(&sha(original.as_bytes())),
         });
         let raw_evidence = serde_json::to_vec(&worker).unwrap();
-        let body = sidecar();
+        let body = empty_fresh_archive("Fresh");
         let parsed = ParsedModuleProducts::decode(&body, &empty_package_bundle()).unwrap();
         let admitted = crate::artifacts::admit_compiler_source(
             parsed.operation(),
@@ -39561,7 +39539,7 @@ pub(crate) mod tests {
     #[test]
     fn fresh_product_requires_exact_sidecar_and_evidence() {
         let source = "module Fresh where";
-        let bytes = sidecar();
+        let bytes = empty_fresh_archive("Fresh");
         let package_bytes = empty_package_bundle();
         let evidence = evidence(source);
         let directory = tempfile::tempdir().unwrap();
@@ -39642,7 +39620,12 @@ pub(crate) mod tests {
         .unwrap();
         let verified =
             crate::recovery_artifacts::verify_materialized_ref(directory.path(), &refs[0]).unwrap();
-        assert_eq!(verified.product_bytes(), bytes);
+        assert_eq!(verified.product_bytes(), empty_singleton("main", "Fresh"));
+        assert_ne!(
+            sha(verified.product_bytes()),
+            accepted.product_sha256,
+            "the physical archive and normalized singleton are different commitments"
+        );
         assert!(!verified.package_imports_bytes().is_empty());
         assert_eq!(
             verified.reference().certification_path.extension().unwrap(),
@@ -39687,7 +39670,7 @@ pub(crate) mod tests {
             ))
         ));
         let mut changed = accepted.clone();
-        changed.product_sha256 = [9; 32];
+        changed.product_sha256 = sha(verified.product_bytes());
         assert!(matches!(
             certify_products(
                 None,
@@ -41149,7 +41132,7 @@ pub(crate) mod tests {
     #[test]
     fn receipt_decoder_requires_bounded_exact_tuple() {
         let source = "module Fresh where";
-        let bytes = sidecar();
+        let bytes = empty_fresh_archive("Fresh");
         let source_evidence = evidence(source);
         let accepted = receipt(&bytes, &source_evidence, source);
         let value = Value::Array(vec![
@@ -41261,20 +41244,8 @@ pub(crate) mod tests {
                     };
                     let module = format!("Module{index}");
                     let source = format!("module {module} where");
-                    let mut module_bytes: Value =
-                        ciborium::de::from_reader(sidecar().as_slice()).unwrap();
-                    let Value::Array(header) = &mut module_bytes else {
-                        unreachable!()
-                    };
-                    let Value::Array(rows) = &mut header[2] else {
-                        unreachable!()
-                    };
-                    let Value::Array(row) = &mut rows[0] else {
-                        unreachable!()
-                    };
-                    row[0] = value_text(&unit);
-                    row[1] = value_text(&module);
-                    let module_bytes = receipt_bytes(&module_bytes);
+                    let module_bytes =
+                        portable_module_archive(&[empty_original(&unit, &module, &[0x42])]);
                     let mut module_evidence = evidence(&source);
                     module_evidence.modules[0].unit = unit.clone();
                     module_evidence.modules[0].module = module.clone();

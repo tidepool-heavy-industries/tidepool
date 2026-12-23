@@ -11,12 +11,7 @@ pub(super) fn issued_original(
     let source = format!("module {module} where");
     let input = root.join(format!("{module}.hs"));
     std::fs::write(&input, &source).unwrap();
-    let bytes = tidepool_test_data::prepared_encode::encode_module_products(&[RawModuleProduct {
-        unit: "main".into(),
-        module: module.into(),
-        interface: vec![interface],
-        groups: vec![],
-    }]);
+    let bytes = portable_module_archive(&[empty_original("main", module, &[interface])]);
     let packages = receipt_bytes(&value_array([
         value_text("TPPKGROOTS"),
         value_text("2"),

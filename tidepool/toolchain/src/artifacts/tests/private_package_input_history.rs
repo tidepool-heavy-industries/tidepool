@@ -108,13 +108,12 @@ fn issue_original_with_extra_group(
         })
         .collect();
     let interface = b"private reader interface".to_vec();
-    let products =
-        tidepool_test_data::prepared_encode::encode_module_products(&[RawModuleProduct {
-            unit: "main".into(),
-            module: MODULE.into(),
-            interface: interface.clone(),
-            groups,
-        }]);
+    let products = certified_products::tests::portable_module_archive(&[RawModuleProduct {
+        unit: "main".into(),
+        module: MODULE.into(),
+        interface: interface.clone(),
+        groups,
+    }]);
     let package_roots = encode(&array([
         text("TPPKGROOTS"),
         text("2"),
