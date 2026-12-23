@@ -10592,6 +10592,65 @@ struct CompiledPublicationFixture {
     second: u32,
 }
 
+impl CompiledPublicationFixture {
+    /// Reopen the compiler's own offer before narrowing demand. A passive TYPE
+    /// view retains payloads, but cannot resolve the root's helper groups.
+    fn select_groups(
+        &self,
+        source: &ExactDeclarationContext,
+        types: &ArtifactView,
+        ordinals: &[u32],
+    ) -> ArtifactView {
+        let id = self.original.descriptor.id;
+        let mut offers = source
+            .compiler_source_support()
+            .native_offers()
+            .iter()
+            .filter(|offer| offer.original() == id && offer.is_full());
+        let offer = offers
+            .next()
+            .expect("the completed source issued its own full offer");
+        assert!(
+            offers.next().is_none(),
+            "the fixture has one full source issuer"
+        );
+        let issued = offer
+            .produced_publication_view(source.artifact_view())
+            .unwrap();
+        let mut namespace = types
+            .selection_snapshot()
+            .namespace
+            .iter()
+            .map(|(id, binding)| (*id, *binding))
+            .collect::<BTreeMap<_, _>>();
+        namespace.insert(id, issued.selection_snapshot().namespace[&id]);
+        let groups = issued
+            .selection_snapshot()
+            .roots
+            .keys()
+            .filter_map(|root| match root {
+                ArtifactBindingNode::Group(group)
+                    if group.binding.artifact() == id
+                        && ordinals.contains(&group.original_ordinal) =>
+                {
+                    Some(*group)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(groups.len(), ordinals.len());
+        types
+            .retain_custody(&issued)
+            .unwrap()
+            .select_acquired_compiler_bindings(
+                &namespace,
+                groups.into_iter(),
+                &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
+            )
+            .unwrap()
+    }
+}
+
 fn compiled_publication_fixture() -> CompiledPublicationFixture {
     let fixture = crate::artifacts::test_support::prepare_source_publication_entry_fixture()
         .expect("the real completed entry retains source and native admission");
@@ -10672,7 +10731,6 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
             } else {
                 &fixture.source
             };
-            let inventory = source.artifact_view().inventory();
             assert_eq!(
                 source
                     .compiler_input_roles()
@@ -10680,8 +10738,21 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
                     .any(CompilerInputRole::is_published_source_original),
                 published,
             );
-            // The receiving TYPE owner retains the source's exact byte/proof
-            // custody without acquiring its compiler Original or SOURCE roles.
+            // Keep the same payloads without the offer's group proofs. The
+            // producer itself can retain those proofs even without demand.
+            let physical = source.artifact_view();
+            let carriers = physical
+                .select_acquired_compiler_bindings(
+                    &physical
+                        .selection_snapshot()
+                        .namespace
+                        .iter()
+                        .map(|(id, binding)| (*id, *binding))
+                        .collect(),
+                    std::iter::empty(),
+                    &offer_validation.inventory,
+                )
+                .unwrap();
             let baseline = source
                 .compiler_source_support()
                 .selected_interfaces()
@@ -10695,7 +10766,7 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
                         .collect(),
                 )
                 .unwrap()
-                .retain_custody(source.artifact_view())
+                .retain_custody(&carriers)
                 .unwrap();
             let initial = baseline.artifacts();
             let interface =
@@ -10706,20 +10777,7 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
                 .roots
                 .iter()
                 .all(|root| { !matches!(root, ArtifactBindingNode::Group(_)) }));
-            let full = inventory
-                .admit_recovery_selection(
-                    initial,
-                    vec![],
-                    &fixture
-                        .own_ordinals
-                        .iter()
-                        .map(|ordinal| NativeGroupKey {
-                            artifact: id,
-                            original_ordinal: *ordinal,
-                        })
-                        .collect(),
-                )
-                .unwrap();
+            let full = fixture.select_groups(source, initial, &fixture.own_ordinals);
             let projection = baseline.projection().clone();
             let full_offer = source
                 .compiler_source_support()
@@ -10746,19 +10804,7 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
                     .any(|(group, carrier)| group.binding.selection() != carrier.selection),
                 "the fixture must issue a native group separately from its carrier"
             );
-            let chosen = inventory
-                .admit_recovery_selection(
-                    initial,
-                    vec![entry.clone()],
-                    &ordinals
-                        .iter()
-                        .map(|ordinal| NativeGroupKey {
-                            artifact: id,
-                            original_ordinal: *ordinal,
-                        })
-                        .collect(),
-                )
-                .unwrap();
+            let chosen = fixture.select_groups(source, initial, &ordinals);
             let available_offer = source
                 .compiler_source_support()
                 .retain_custody(&chosen)
@@ -10878,13 +10924,17 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
                 reopened_custody.selection_snapshot(),
                 custody_only.snapshot()
             ));
+            let missing = baseline
+                .artifacts()
+                .select_issued(vec![interface], &selection);
             assert!(
                 matches!(
-                    baseline.artifacts().select_issued(vec![interface], &selection),
+                    &missing,
                     Err(CompileError::ExtractFailed(detail))
                         if detail == "artifact inventory: issued selection scope is outside acquisition custody"
                 ),
-                "available equal payloads cannot replace an unacquired proof scope"
+                "available equal payloads cannot replace an unacquired proof scope: {:?}",
+                missing.map(|_| ())
             );
             let proof_scope = carriers
                 .keys()
@@ -12751,18 +12801,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
         .retain_custody(published.artifact_view())
         .unwrap();
     for selected in [fixture.own_ordinals.clone(), vec![]] {
-        let selected = selected
-            .into_iter()
-            .map(|original_ordinal| NativeGroupKey {
-                artifact: entry.descriptor.id,
-                original_ordinal,
-            })
-            .collect();
-        let view = type_baseline
-            .artifacts()
-            .inventory()
-            .admit_recovery_selection(type_baseline.artifacts(), vec![entry.clone()], &selected)
-            .unwrap();
+        let view = fixture.select_groups(&published, type_baseline.artifacts(), &selected);
         let mut projection = type_baseline.projection().clone();
         projection
             .admit_role(
@@ -15145,7 +15184,6 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
     assert!(baseline.source_scope().rows().is_empty());
     assert!(baseline.lexical_graph().is_empty());
     let initial = baseline.artifact_view();
-    let inventory = initial.inventory();
     let projection = baseline.compiler_input_projection().clone();
     assert_eq!(
         projection.roles().len(),
@@ -15171,16 +15209,7 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
         vec![fixture.second],
         vec![],
     ] {
-        let selected = ordinals
-            .iter()
-            .map(|ordinal| NativeGroupKey {
-                artifact: entry.descriptor.id,
-                original_ordinal: *ordinal,
-            })
-            .collect();
-        let chosen = inventory
-            .admit_recovery_selection(initial, vec![entry.clone()], &selected)
-            .unwrap();
+        let chosen = fixture.select_groups(source, initial, &ordinals);
         let mut issuer_projection = projection.clone();
         issuer_projection
             .admit_role(
