@@ -2219,7 +2219,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
                 &recovered[1].product.owner().module,
             )),
             crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices)
-                if choices.values().copied().collect::<BTreeSet<_>>() == BTreeSet::from([selected_b7])
+                if choices.bindings().collect::<BTreeSet<_>>() == BTreeSet::from([selected_b7])
         ));
         assert!(
             source
@@ -12878,7 +12878,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
         assert!(matches!(
             support.checked_native_input_decision(entry.descriptor.id, canonical, native.owner()).unwrap(),
             crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices)
-                if choices == &expected_choices
+                if choices.recorded() == expected_choices
         ));
         let context = if role.is_published_source_original() {
             published
@@ -12991,9 +12991,9 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                     .unwrap();
                 assert_eq!(reused_role, &role);
                 assert!(matches!(
-                    reused.issued_input_decisions().unwrap().for_role(&entry.descriptor.owner, reused_role),
+                    reused.compiler_roles().native_decision(&entry.descriptor.owner),
                     crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices)
-                        if choices == &expected_choices
+                        if choices.recorded() == expected_choices
                 ));
                 let directory = tempfile::tempdir().unwrap();
                 let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
@@ -13023,7 +13023,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                         .checked_native_input_decision(entry.descriptor.id, canonical, native.owner())
                         .unwrap(),
                     crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices)
-                        if choices == &expected_choices
+                        if choices.recorded() == expected_choices
                 ));
                 let mut validation = PackageInterfaceValidation::default();
                 let selection =

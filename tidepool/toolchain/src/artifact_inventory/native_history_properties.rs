@@ -2044,7 +2044,7 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
         };
         let root_id = root_entry.descriptor.id;
         assert!(
-            matches!(empty_choices.checked_native_input_decision(root_id, ArtifactEntry::canonical_artifact_id(root_product.module_interface()), root_product.owner()).unwrap(), super::InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
+            matches!(empty_choices.checked_native_input_decision(root_id, ArtifactEntry::canonical_artifact_id(root_product.module_interface()), root_product.owner()).unwrap(), super::InputNativeDecision::IssuedChoices(choices) if choices.recorded().is_empty())
         );
         let availability = empty_choices
             .native_availability()

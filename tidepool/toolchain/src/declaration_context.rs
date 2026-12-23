@@ -25557,7 +25557,7 @@ mod tests {
             .descriptor
             .id;
         assert!(
-            matches!(empty_support.checked_native_input_decision(original_id, ArtifactEntry::canonical_artifact_id(consumer.module_interface()), consumer.owner()).unwrap(), crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
+            matches!(empty_support.checked_native_input_decision(original_id, ArtifactEntry::canonical_artifact_id(consumer.module_interface()), consumer.owner()).unwrap(), crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.recorded().is_empty())
         );
         let availability = empty_support
             .native_availability()

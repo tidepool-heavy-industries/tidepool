@@ -419,10 +419,7 @@ thread_local! {
 enum NativeSourceCause {
     Current,
     PriorProgram,
-    Historical {
-        selected_at: NativeGroupBinding,
-        support: compiler_projection::SelectedNativeSupport,
-    },
+    Historical(compiler_projection::SelectedNativeGroup),
     Unwitnessed,
 }
 
@@ -458,8 +455,8 @@ impl NativeSourceReceipts {
                         NativeSourceCause::PriorProgram
                     )
                     | (
-                        NativeSourceCause::Historical { .. },
-                        NativeSourceCause::Historical { .. }
+                        NativeSourceCause::Historical(_),
+                        NativeSourceCause::Historical(_)
                     )
                     | (
                         NativeSourceCause::Unwitnessed,
@@ -487,42 +484,21 @@ impl NativeSourceReceipts {
             self.0.insert(key, Arc::from([cause]));
             return true;
         };
-        let mut held = held.to_vec();
-        match cause {
-            NativeSourceCause::Current => {
-                if held
-                    .iter()
-                    .any(|cause| matches!(cause, NativeSourceCause::Current))
-                {
-                    return false;
-                }
-                held.push(NativeSourceCause::Current);
+        // Retain separate historical acquisitions. A missing contribution is
+        // never filled in by another one with an equal recorded binding.
+        if held.iter().any(|existing| match (existing, &cause) {
+            (NativeSourceCause::Historical(left), NativeSourceCause::Historical(right)) => {
+                left.same_acquisition(right)
             }
-            NativeSourceCause::PriorProgram => {
-                if held.iter().any(|cause| matches!(cause, NativeSourceCause::PriorProgram)) {
-                    return false;
-                }
-                held.push(NativeSourceCause::PriorProgram);
-            }
-            NativeSourceCause::Historical { selected_at, support: incoming } => {
-                if let Some(NativeSourceCause::Historical { support: prior, .. }) = held
-                    .iter_mut()
-                    .find(|cause| matches!(cause, NativeSourceCause::Historical { selected_at: prior, .. } if *prior == selected_at))
-                {
-                    if !prior.merge(&incoming) {
-                        return false;
-                    }
-                } else {
-                    held.push(NativeSourceCause::Historical { selected_at, support: incoming });
-                }
-            }
-            NativeSourceCause::Unwitnessed => {
-                if held.iter().any(|cause| matches!(cause, NativeSourceCause::Unwitnessed)) {
-                    return false;
-                }
-                held.push(NativeSourceCause::Unwitnessed);
-            }
+            (NativeSourceCause::Current, NativeSourceCause::Current)
+            | (NativeSourceCause::PriorProgram, NativeSourceCause::PriorProgram)
+            | (NativeSourceCause::Unwitnessed, NativeSourceCause::Unwitnessed) => true,
+            _ => false,
+        }) {
+            return false;
         }
+        let mut held = held.to_vec();
+        held.push(cause);
         self.0.insert(key, held.into());
         true
     }
@@ -980,7 +956,7 @@ impl ResolvedNativeTarget<'_> {
             Ok(ResolvedSourceAssociation::PriorProgram)
         } else if causes
             .iter()
-            .all(|cause| matches!(cause, NativeSourceCause::Historical { .. }))
+            .all(|cause| matches!(cause, NativeSourceCause::Historical(_)))
         {
             Ok(ResolvedSourceAssociation::Historical)
         } else {
@@ -6535,7 +6511,7 @@ fn native_groups_in_custody(
                                         child_causes.push(NativeSourceCause::Unwitnessed);
                                     }
                                 }
-                                NativeSourceCause::Historical { .. }
+                                NativeSourceCause::Historical(_)
                                 | NativeSourceCause::Unwitnessed => {
                                     child_causes.push(cause.clone())
                                 }
@@ -10290,7 +10266,7 @@ impl ArtifactView {
                         continue;
                     }
                     InputNativeDecision::IssuedChoices(groups) => {
-                        vec![groups.values().copied().collect::<Vec<_>>()]
+                        vec![groups.bindings().collect::<Vec<_>>()]
                     }
                 }
             } else {
@@ -14581,7 +14557,7 @@ mod tests {
             else {
                 panic!("the request must preserve its issued decision");
             };
-            let chosen = choices.get(&key.original_ordinal).copied();
+            let chosen = choices.binding(key.original_ordinal);
             if physical_choice {
                 assert!(chosen.is_some());
                 assert!(matches!(
@@ -14592,7 +14568,7 @@ mod tests {
                     })
                 ));
             } else {
-                assert!(choices.is_empty());
+                assert!(choices.recorded().is_empty());
             }
             let owner = inputs.artifacts().inventory();
             let fixed = owner
@@ -16233,7 +16209,7 @@ mod tests {
                     .unwrap();
                 let state = offer.custody_lease().inventory.0.lock().unwrap();
                 let mut bindings = state
-                    .outgoing(InventoryNodeKey::Group(groups[&1]))
+                    .outgoing(InventoryNodeKey::Group(groups.binding(1).unwrap()))
                     .filter_map(|(target, edge)| match (target, edge) {
                         (
                             InventoryNodeKey::Artifact(binding),

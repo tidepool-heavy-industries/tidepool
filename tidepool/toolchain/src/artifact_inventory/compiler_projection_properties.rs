@@ -775,7 +775,10 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
             panic!("completed original records its exact choices")
         };
         assert_eq!(
-            expected_choices.keys().copied().collect::<BTreeSet<_>>(),
+            expected_choices
+                .bindings()
+                .map(|group| group.original_ordinal)
+                .collect::<BTreeSet<_>>(),
             BTreeSet::from(ORDINALS)
         );
         for support in [&empty, &unchanged] {
@@ -788,7 +791,7 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
                 .unwrap()
             {
                 InputNativeDecision::IssuedChoices(choices) => {
-                    assert_eq!(choices, expected_choices)
+                    assert_eq!(choices.recorded(), expected_choices.recorded())
                 }
                 InputNativeDecision::UnissuedPolicy => {
                     panic!("closing a request cannot erase its issued choices")
@@ -1837,7 +1840,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             ArtifactEntry::canonical_artifact_id(product.module_interface());
                         assert!(
                             matches!(full.checked_native_input_decision(root_id, canonical, product.owner()).unwrap(),
-                            InputNativeDecision::IssuedChoices(choices) if choices.len() == ORDINALS.len())
+                            InputNativeDecision::IssuedChoices(choices) if choices.bindings().count() == ORDINALS.len())
                         );
                         let empty_support =
                             crate::declaration_context::issue_fixture_compiler_support(
@@ -1853,7 +1856,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             .unwrap();
                         assert!(
                             matches!(empty_support.checked_native_input_decision(root_id, canonical, product.owner()).unwrap(),
-                            InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
+                            InputNativeDecision::IssuedChoices(choices) if choices.recorded().is_empty())
                         );
                         for ordinal in ORDINALS {
                             let availability = empty_support

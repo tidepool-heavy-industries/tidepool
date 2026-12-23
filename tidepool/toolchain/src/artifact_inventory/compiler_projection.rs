@@ -384,24 +384,24 @@ impl<'a> AdmittedCompilerRoles<'a> {
         self.selected.rows.get(owner)
     }
 
-    pub(crate) fn native_decision(self, owner: &ExactModuleIdentity) -> InputNativeDecision<'a> {
-        self.selected
-            .rows
-            .get(owner)
-            .map_or(InputNativeDecision::UnissuedPolicy, |row| {
-                row.native_decision()
-            })
+    pub(crate) fn native_decision(self, owner: &ExactModuleIdentity) -> &'a InputNativeDecision {
+        self.selected.rows.get(owner).map_or(
+            &InputNativeDecision::UnissuedPolicy,
+            ResolvedCompilerRole::native_decision,
+        )
     }
 
-    pub(super) fn selected_native_support(
+    pub(super) fn selected_native_group(
         self,
         owner: &ExactModuleIdentity,
         group: NativeGroupBinding,
-    ) -> Option<&'a SelectedNativeSupport> {
-        self.selected
-            .rows
-            .get(owner)?
-            .selected_native_support(group)
+    ) -> Option<&'a SelectedNativeGroup> {
+        let InputNativeDecision::IssuedChoices(choices) = self.native_decision(owner) else {
+            return None;
+        };
+        choices
+            .selected(group.original_ordinal)
+            .filter(|choice| choice.binding() == group)
     }
 
     pub(crate) fn selects_native_root_from(
@@ -410,19 +410,8 @@ impl<'a> AdmittedCompilerRoles<'a> {
         group: NativeGroupBinding,
         offer: &IssuedNativeOffer,
     ) -> bool {
-        matches!(self.native_decision(owner), InputNativeDecision::IssuedChoices(groups)
-            if groups.get(&group.original_ordinal) == Some(&group))
-            && self
-                .selected_native_support(owner, group)
-                .is_some_and(|support| match support {
-                    SelectedNativeSupport::Acquired(_) => support
-                        .checked_acquisitions(group)
-                        .any(|selected| selected.same_issuance(offer)),
-                    SelectedNativeSupport::Missing(missing) => missing
-                        .restored_permission
-                        .as_ref()
-                        .is_some_and(|row| row.grants_from(group, offer)),
-                })
+        self.selected_native_group(owner, group)
+            .is_some_and(|choice| choice.grants_from(offer))
     }
 
     pub fn get(self, owner: &ExactModuleIdentity) -> Option<CompilerRoleFacts<'a>> {
@@ -2391,113 +2380,130 @@ pub(crate) struct RecordedInputNativeDecisions {
     pub(super) facts: imbl::OrdMap<ExactModuleIdentity, RecordedInputNativeDecision>,
 }
 
-/// Live acquisitions of actually selected support are separate from graph facts.
-/// Missing support is sticky even when another selected source supplies a live owner.
+/// A recovered grant proves past use. Only a live choice can supply code
+/// for a new native root.
 #[derive(Clone, Debug)]
-pub(super) enum SelectedNativeSupport {
-    Acquired(Arc<[IssuedNativeOffer]>),
-    Missing(MissingNativeIssuance),
+pub(super) enum SelectedNativeGroup {
+    Acquired(AcquiredNativeGroup),
+    Recovered {
+        binding: NativeGroupBinding,
+        permission: Arc<crate::declaration_context::NativeTransportAvailability>,
+    },
+    Missing(NativeGroupBinding),
 }
 
+/// The offer and its exact group are inseparable after admission.
 #[derive(Clone, Debug)]
-pub(super) struct MissingNativeIssuance {
-    acquisitions: Arc<[IssuedNativeOffer]>,
-    // Recovery authenticates the historical permission of this exact persisted
-    // row. It cannot reissue live support for a new physical root acquisition.
-    restored_permission: Option<Arc<crate::declaration_context::NativeTransportAvailability>>,
+pub(super) struct AcquiredNativeGroup {
+    binding: NativeGroupBinding,
+    offer: IssuedNativeOffer,
 }
 
-impl SelectedNativeSupport {
-    pub(super) fn missing() -> Self {
-        Self::Missing(MissingNativeIssuance {
-            acquisitions: Arc::from([]),
-            restored_permission: None,
-        })
+impl AcquiredNativeGroup {
+    pub(super) fn binding(&self) -> NativeGroupBinding {
+        self.binding
+    }
+    pub(super) fn offer(&self) -> &IssuedNativeOffer {
+        &self.offer
+    }
+}
+
+impl SelectedNativeGroup {
+    pub(super) fn acquire(
+        binding: NativeGroupBinding,
+        offer: &IssuedNativeOffer,
+    ) -> Result<Self, CompileError> {
+        if !offer.contains_checked_group(binding) {
+            return Err(native_admission_failure(
+                NativeGroupKey {
+                    artifact: binding.binding.artifact(),
+                    original_ordinal: binding.original_ordinal,
+                },
+                NativeAdmissionRefusal::InputIssuedSupportMissing { candidate: binding },
+            ));
+        }
+        Ok(Self::Acquired(AcquiredNativeGroup {
+            binding,
+            offer: offer.clone(),
+        }))
     }
 
-    pub(super) fn acquisitions(&self) -> &[IssuedNativeOffer] {
+    pub(super) fn binding(&self) -> NativeGroupBinding {
         match self {
-            Self::Acquired(offers) => offers,
-            Self::Missing(missing) => &missing.acquisitions,
+            Self::Acquired(issued) => issued.binding,
+            Self::Recovered { binding, .. } | Self::Missing(binding) => *binding,
         }
     }
 
-    pub(super) fn checked_acquisitions(
-        &self,
-        group: NativeGroupBinding,
-    ) -> impl Iterator<Item = &IssuedNativeOffer> {
-        self.acquisitions()
-            .iter()
-            .filter(move |offer| offer.contains_checked_group(group))
-    }
-
-    fn restored_permission(
-        &self,
-    ) -> Option<&Arc<crate::declaration_context::NativeTransportAvailability>> {
+    pub(super) fn acquired(&self) -> Option<&AcquiredNativeGroup> {
         match self {
-            Self::Missing(missing) => missing.restored_permission.as_ref(),
-            Self::Acquired(_) => None,
+            Self::Acquired(issued) => Some(issued),
+            Self::Recovered { .. } | Self::Missing(_) => None,
         }
     }
 
-    fn same_acquisition(&self, other: &Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Missing(_), Self::Missing(_)) | (Self::Acquired(_), Self::Acquired(_))
-        ) && match (self.restored_permission(), other.restored_permission()) {
-            (None, None) => true,
-            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-            _ => false,
-        } && self.acquisitions().len() == other.acquisitions().len()
-            && self
-                .acquisitions()
-                .iter()
-                .zip(other.acquisitions())
-                .all(|(left, right)| left.same_issuance(right))
+    fn grants_from(&self, offer: &IssuedNativeOffer) -> bool {
+        match self {
+            Self::Acquired(issued) => issued.offer.same_issuance(offer),
+            Self::Recovered {
+                binding,
+                permission,
+            } => permission.grants_from(*binding, offer),
+            Self::Missing(_) => false,
+        }
     }
 
-    pub(super) fn merge(&mut self, other: &Self) -> bool {
-        let missing = matches!(self, Self::Missing(_)) || matches!(other, Self::Missing(_));
-        let mut acquired = self.acquisitions().to_vec();
-        let mut changed = false;
-        for offer in other.acquisitions() {
-            if !acquired.iter().any(|prior| prior.same_issuance(offer)) {
-                acquired.push(offer.clone());
-                changed = true;
+    pub(super) fn same_acquisition(&self, other: &Self) -> bool {
+        self.binding() == other.binding()
+            && match (self, other) {
+                (Self::Acquired(a), Self::Acquired(b)) => a.offer.same_issuance(&b.offer),
+                (Self::Recovered { permission: a, .. }, Self::Recovered { permission: b, .. }) => {
+                    Arc::ptr_eq(a, b)
+                }
+                (Self::Missing(_), Self::Missing(_)) => true,
+                _ => false,
             }
-        }
-        let restored_permission = self
-            .restored_permission()
-            .filter(|prior| {
-                other
-                    .restored_permission()
-                    .is_some_and(|incoming| Arc::ptr_eq(prior, incoming))
-            })
-            .cloned();
-        let lost_restored_permission =
-            self.restored_permission().is_some() && restored_permission.is_none();
-        if changed || lost_restored_permission || missing != matches!(self, Self::Missing(_)) {
-            *self = if missing {
-                // A combined historical cause cannot supply another input's
-                // facade-reprojection proof.
-                Self::Missing(MissingNativeIssuance {
-                    acquisitions: acquired.into(),
-                    restored_permission,
-                })
-            } else {
-                Self::Acquired(acquired.into())
-            };
-            true
-        } else {
-            false
-        }
     }
 }
 
-/// This is a carried choice constraint, never native availability or demand.
-pub(crate) enum InputNativeDecision<'a> {
+#[derive(Clone, Debug)]
+pub(crate) enum InputNativeDecision {
     UnissuedPolicy,
-    IssuedChoices(&'a imbl::OrdMap<u32, NativeGroupBinding>),
+    IssuedChoices(IssuedNativeChoices),
+}
+
+/// An explicit empty selection withholds every group. Each selected ordinal
+/// carries one binding and the evidence from that same choice.
+#[derive(Clone, Debug)]
+pub(crate) struct IssuedNativeChoices(imbl::OrdMap<u32, SelectedNativeGroup>);
+
+impl IssuedNativeChoices {
+    pub(crate) fn binding(&self, ordinal: u32) -> Option<NativeGroupBinding> {
+        self.selected(ordinal).map(SelectedNativeGroup::binding)
+    }
+
+    pub(super) fn selected(&self, ordinal: u32) -> Option<&SelectedNativeGroup> {
+        self.0.get(&ordinal)
+    }
+
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = NativeGroupBinding> + '_ {
+        self.0.values().map(SelectedNativeGroup::binding)
+    }
+
+    pub(crate) fn recorded(&self) -> imbl::OrdMap<u32, NativeGroupBinding> {
+        self.bindings()
+            .map(|group| (group.original_ordinal, group))
+            .collect()
+    }
+
+    fn same_acquisitions(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .values()
+                .zip(other.0.values())
+                .all(|(a, b)| a.same_acquisition(b))
+    }
 }
 
 impl RecordedInputNativeDecisions {
@@ -2506,17 +2512,6 @@ impl RecordedInputNativeDecisions {
         facts: imbl::OrdMap<ExactModuleIdentity, RecordedInputNativeDecision>,
     ) -> Self {
         Self { facts }
-    }
-
-    pub(crate) fn for_role(
-        &self,
-        owner: &ExactModuleIdentity,
-        role: &CompilerInputRole,
-    ) -> InputNativeDecision<'_> {
-        match self.facts.get(owner).filter(|fact| &fact.role == role) {
-            Some(fact) => InputNativeDecision::IssuedChoices(&fact.groups),
-            None => InputNativeDecision::UnissuedPolicy,
-        }
     }
 
     pub(crate) fn recorded_facts(
@@ -2538,17 +2533,6 @@ impl RecordedInputNativeDecisions {
         }
         self.with_recorded_facts(facts)
     }
-}
-
-/// Native permission belongs to the selected Original row, including an issued
-/// empty choice and missing acquisition evidence after recorded recovery.
-#[derive(Clone, Debug)]
-enum SelectedInputNativeChoice {
-    Unissued,
-    Issued {
-        groups: imbl::OrdMap<u32, NativeGroupBinding>,
-        support: imbl::OrdMap<NativeGroupBinding, SelectedNativeSupport>,
-    },
 }
 
 /// The private checked relation between one selected Original and its birth.
@@ -2624,7 +2608,7 @@ enum SelectedCompilerRow {
         interface: AcquiredCompilerBinding,
         original: AcquiredCompilerBinding,
         provenance: OriginalProvenance,
-        native_choice: SelectedInputNativeChoice,
+        native_choice: InputNativeDecision,
     },
 }
 
@@ -2667,7 +2651,7 @@ impl ResolvedCompilerRole {
             *native_choices = match self.native_decision() {
                 InputNativeDecision::UnissuedPolicy => RecordedNativeChoices::Unissued,
                 InputNativeDecision::IssuedChoices(groups) => RecordedNativeChoices::Issued {
-                    groups: groups.clone(),
+                    groups: groups.recorded(),
                 },
             };
         }
@@ -2683,7 +2667,7 @@ impl ResolvedCompilerRole {
                 (
                     InputNativeDecision::IssuedChoices(left),
                     InputNativeDecision::IssuedChoices(right),
-                ) => left == right,
+                ) => left.bindings().eq(right.bindings()),
                 _ => false,
             }
             && match (self.publication(), other.publication()) {
@@ -2759,7 +2743,7 @@ impl ResolvedCompilerRole {
                 interface,
                 original,
                 provenance: OriginalProvenance::Reusable,
-                native_choice: SelectedInputNativeChoice::Unissued,
+                native_choice: InputNativeDecision::UnissuedPolicy,
             },
             None => SelectedCompilerRow::InterfaceOnly { interface },
         })
@@ -2770,47 +2754,53 @@ impl ResolvedCompilerRole {
             InputNativeDecision::UnissuedPolicy => None,
             InputNativeDecision::IssuedChoices(groups) => Some(RecordedInputNativeDecision {
                 role: self.assembly_role().recorded_fact(),
-                groups: groups.clone(),
+                groups: groups.recorded(),
             }),
         }
     }
 
-    pub(super) fn native_decision(&self) -> InputNativeDecision<'_> {
+    pub(super) fn native_decision(&self) -> &InputNativeDecision {
         match &self.0 {
-            SelectedCompilerRow::Original {
-                native_choice: SelectedInputNativeChoice::Issued { groups, .. },
-                ..
-            } => InputNativeDecision::IssuedChoices(groups),
-            _ => InputNativeDecision::UnissuedPolicy,
+            SelectedCompilerRow::Original { native_choice, .. } => native_choice,
+            SelectedCompilerRow::InterfaceOnly { .. } => &InputNativeDecision::UnissuedPolicy,
         }
     }
 
-    fn selected_native_support(&self, group: NativeGroupBinding) -> Option<&SelectedNativeSupport> {
-        match &self.0 {
-            SelectedCompilerRow::Original {
-                native_choice: SelectedInputNativeChoice::Issued { support, .. },
-                ..
-            } => support.get(&group),
-            _ => None,
-        }
-    }
-
-    /// Only an actual issuer or recorded authentication may install a choice.
-    /// General custody attachment never calls this operation.
-    fn with_native_choice(
+    fn with_native_choices(
         mut self,
-        groups: imbl::OrdMap<u32, NativeGroupBinding>,
-        acquire: impl Fn(NativeGroupBinding) -> SelectedNativeSupport,
-    ) -> Self {
-        if let SelectedCompilerRow::Original { native_choice, .. } = &mut self.0 {
-            let support = groups
-                .values()
-                .copied()
-                .map(|group| (group, acquire(group)))
-                .collect();
-            *native_choice = SelectedInputNativeChoice::Issued { groups, support };
+        groups: impl IntoIterator<Item = Result<SelectedNativeGroup, CompileError>>,
+    ) -> Result<Self, CompileError> {
+        let SelectedCompilerRow::Original {
+            original,
+            native_choice,
+            ..
+        } = &mut self.0
+        else {
+            return Err(failure(
+                "interface-only compiler row cannot select native groups",
+            ));
+        };
+        let mut selected = imbl::OrdMap::<u32, SelectedNativeGroup>::new();
+        for group in groups {
+            let group = group?;
+            let binding = group.binding();
+            if binding.binding.artifact() != original.0.artifact {
+                return Err(failure("input decision group differs from its original"));
+            }
+            if let Some(prior) = selected.get(&binding.original_ordinal) {
+                if !prior.same_acquisition(&group) {
+                    return Err(admission_failure(
+                        ArtifactInventoryFailure::BindingAmbiguity {
+                            artifact: original.0.artifact,
+                        },
+                    ));
+                }
+            } else {
+                selected.insert(binding.original_ordinal, group);
+            }
         }
-        self
+        *native_choice = InputNativeDecision::IssuedChoices(IssuedNativeChoices(selected));
+        Ok(self)
     }
 
     fn same_selected_acquisition(&self, other: &Self) -> bool {
@@ -2847,26 +2837,13 @@ impl ResolvedCompilerRole {
                     provenance
                         && match (left, right) {
                             (
-                                SelectedInputNativeChoice::Unissued,
-                                SelectedInputNativeChoice::Unissued,
+                                InputNativeDecision::UnissuedPolicy,
+                                InputNativeDecision::UnissuedPolicy,
                             ) => true,
                             (
-                                SelectedInputNativeChoice::Issued {
-                                    groups: left_groups,
-                                    support: left,
-                                },
-                                SelectedInputNativeChoice::Issued {
-                                    groups: right_groups,
-                                    support: right,
-                                },
-                            ) => {
-                                left_groups == right_groups
-                                    && left.iter().all(|(group, selected)| {
-                                        right
-                                            .get(group)
-                                            .is_some_and(|other| selected.same_acquisition(other))
-                                    })
-                            }
+                                InputNativeDecision::IssuedChoices(left),
+                                InputNativeDecision::IssuedChoices(right),
+                            ) => left.same_acquisitions(right),
                             _ => false,
                         }
                 }
@@ -4139,9 +4116,12 @@ impl CompilerSourceSupport {
                     (canonical.binding, Arc::clone(&canonical.entry)),
                     Some((original.binding, Arc::clone(offer.original_acquisition()))),
                 )
-                .with_native_choice(groups, |_| {
-                    SelectedNativeSupport::Acquired(Arc::from([offer.clone()]))
-                })
+                .with_native_choices(
+                    groups
+                        .values()
+                        .copied()
+                        .map(|group| SelectedNativeGroup::acquire(group, &offer)),
+                )?
             } else {
                 ResolvedCompilerRole::from_issued_bindings(
                     (canonical.binding, Arc::clone(&canonical.entry)),
@@ -5269,20 +5249,20 @@ impl CompilerSourceSupport {
                     ));
                 }
             }
-            let row = row.clone().with_native_choice(fact.groups, |group| {
-                let mut offers = self.native_offers.iter().filter(|offer| {
-                    offer
-                        .original_acquisition()
-                        .same_issuing_authority(&original.1)
-                        && offer.contains_checked_group(group)
-                });
-                match (offers.next(), offers.next()) {
-                    (Some(offer), None) => {
-                        SelectedNativeSupport::Acquired(Arc::from([offer.clone()]))
+            let row = row
+                .clone()
+                .with_native_choices(fact.groups.values().copied().map(|group| {
+                    let mut offers = self.native_offers.iter().filter(|offer| {
+                        offer
+                            .original_acquisition()
+                            .same_issuing_authority(&original.1)
+                            && offer.contains_checked_group(group)
+                    });
+                    match (offers.next(), offers.next()) {
+                        (Some(offer), None) => SelectedNativeGroup::acquire(group, offer),
+                        _ => Ok(SelectedNativeGroup::Missing(group)),
                     }
-                    _ => SelectedNativeSupport::missing(),
-                }
-            });
+                }))?;
             selected.changed_owners.insert(owner.clone());
             selected.rows.insert(owner, row);
         }
@@ -5348,9 +5328,12 @@ impl CompilerSourceSupport {
                 let row = selected.remove(owner).expect("issued compiler row");
                 selected.insert(
                     owner.clone(),
-                    row.with_native_choice(groups.clone(), |_| {
-                        SelectedNativeSupport::Acquired(Arc::from([offer.clone()]))
-                    }),
+                    row.with_native_choices(
+                        groups
+                            .values()
+                            .copied()
+                            .map(|group| SelectedNativeGroup::acquire(group, &offer)),
+                    )?,
                 );
                 input_decisions.facts.insert(
                     owner.clone(),
@@ -5952,7 +5935,7 @@ impl CompilerSourceSupport {
         original: ArtifactId,
         canonical: ArtifactId,
         native_owner: &tidepool_repr::execution_schema::CachedHomeOwner,
-    ) -> Result<InputNativeDecision<'_>, crate::certified_products::InputDecisionRefusal> {
+    ) -> Result<&InputNativeDecision, crate::certified_products::InputDecisionRefusal> {
         use crate::certified_products::{
             ArtifactIdentityMismatch, ArtifactIdentityStage, InputDecisionRefusal,
         };
@@ -5961,10 +5944,10 @@ impl CompilerSourceSupport {
             module: native_owner.module.clone(),
         };
         let Some(role) = self.projection.roles.get(&owner) else {
-            return Ok(InputNativeDecision::UnissuedPolicy);
+            return Ok(&InputNativeDecision::UnissuedPolicy);
         };
         let Some(selected_original) = role.original() else {
-            return Ok(InputNativeDecision::UnissuedPolicy);
+            return Ok(&InputNativeDecision::UnissuedPolicy);
         };
         let admitted = self.selected.get(&owner).ok_or_else(|| {
             InputDecisionRefusal::ArtifactIdentityMismatch(ArtifactIdentityMismatch {
@@ -6502,13 +6485,18 @@ impl CompilerSourceSupport {
                 .expect("authenticated recorded Original")
                 .0
                 .artifact;
-            let missing = SelectedNativeSupport::Missing(MissingNativeIssuance {
-                acquisitions: Arc::from([]),
-                restored_permission: restored.native_availability.issued_row(original).cloned(),
-            });
+            let permission = restored.native_availability.issued_row(original);
             let row = row
                 .clone()
-                .with_native_choice(fact.groups, |_| missing.clone());
+                .with_native_choices(fact.groups.values().map(|&binding| {
+                    Ok(match permission {
+                        Some(permission) => SelectedNativeGroup::Recovered {
+                            binding,
+                            permission: permission.clone(),
+                        },
+                        None => SelectedNativeGroup::Missing(binding),
+                    })
+                }))?;
             selected.changed_owners.insert(owner.clone());
             selected.rows.insert(owner, row);
         }
@@ -6949,28 +6937,31 @@ impl CompilerSourceSupport {
                 ));
             }
             let mut projected = row.clone();
-            let mut narrowed = imbl::OrdMap::new();
-            if let InputNativeDecision::IssuedChoices(groups) = row.native_decision() {
-                for (ordinal, binding) in groups {
-                    if witness.group(*ordinal).is_some_and(|issued| {
-                        issued
-                            .group()
-                            .binders()
-                            .iter()
-                            .any(|binder| names.contains(binder))
-                    }) {
-                        narrowed.insert(*ordinal, *binding);
+            match row.native_decision() {
+                InputNativeDecision::UnissuedPolicy => projected.select_type_only(),
+                InputNativeDecision::IssuedChoices(groups) => {
+                    let mut selected_groups = groups
+                        .0
+                        .iter()
+                        .filter_map(|(ordinal, group)| {
+                            witness
+                                .group(*ordinal)
+                                .is_some_and(|issued| {
+                                    issued
+                                        .group()
+                                        .binders()
+                                        .iter()
+                                        .any(|binder| names.contains(binder))
+                                })
+                                .then_some(Ok(group.clone()))
+                        })
+                        .peekable();
+                    if selected_groups.peek().is_none() {
+                        projected.select_type_only();
+                    } else {
+                        projected = projected.with_native_choices(selected_groups)?;
                     }
                 }
-            }
-            if narrowed.is_empty() {
-                projected.select_type_only();
-            } else {
-                projected = projected.with_native_choice(narrowed, |group| {
-                    row.selected_native_support(group)
-                        .expect("existing issued native choice")
-                        .clone()
-                });
             }
             selected.rows.insert(owner.clone(), projected);
             selected.changed_owners.insert(owner.clone());
@@ -7015,7 +7006,7 @@ impl CompilerSourceSupport {
                     _ => None,
                 }),
             )?;
-            let mut supports = imbl::OrdMap::new();
+            let mut acquired = Vec::new();
             for group in groups.values().copied() {
                 let key = NativeGroupKey {
                     artifact: original.0.artifact,
@@ -7044,14 +7035,11 @@ impl CompilerSourceSupport {
                         "selected original closure crossed acquired output owners",
                     ));
                 }
-                supports.insert(
-                    group,
-                    SelectedNativeSupport::Acquired(Arc::from([offer.clone()])),
-                );
+                acquired.push(SelectedNativeGroup::acquire(group, offer)?);
             }
             let row = row
                 .clone()
-                .with_native_choice(groups, |group| supports[&group].clone());
+                .with_native_choices(acquired.into_iter().map(Ok))?;
             selected.changed_owners.insert(owner.clone());
             selected.rows.insert(owner.clone(), row);
         }
@@ -12444,10 +12432,8 @@ mod tests {
         );
         let group = actual.recorded_input_decisions()[owner].groups[&9];
         assert!(matches!(
-            actual
-                .compiler_roles()
-                .selected_native_support(owner, group),
-            Some(SelectedNativeSupport::Acquired(_))
+            actual.compiler_roles().selected_native_group(owner, group),
+            Some(SelectedNativeGroup::Acquired(_))
         ));
         let facts = actual.native_fact_owner();
         let missing = actual
@@ -12459,10 +12445,8 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            missing
-                .compiler_roles()
-                .selected_native_support(owner, group),
-            Some(SelectedNativeSupport::Missing(_))
+            missing.compiler_roles().selected_native_group(owner, group),
+            Some(SelectedNativeGroup::Recovered { .. })
         ));
         let owners = BTreeSet::from([owner.clone()]);
         let generated = ExactModuleIdentity {
@@ -12629,7 +12613,7 @@ mod tests {
         else {
             panic!("the actual request issuer resolves its selected graph");
         };
-        assert_eq!(groups.values().copied().collect::<Vec<_>>(), expected);
+        assert_eq!(groups.bindings().collect::<Vec<_>>(), expected);
         assert_eq!(explicit(&closed), expected);
         let receiving_types = unissued
             .select_support_roots(vec![canonical])
@@ -12688,9 +12672,11 @@ mod tests {
         let selected = |source: &CompilerSourceSupport| {
             source
                 .compiler_roles()
-                .selected_native_support(owner, group)
+                .selected_native_group(owner, group)
                 .unwrap()
-                .acquisitions()[0]
+                .acquired()
+                .unwrap()
+                .offer()
                 .clone()
         };
         let issuer_a = selected(&a);
@@ -12717,8 +12703,8 @@ mod tests {
         assert!(matches!(
             recovered
                 .compiler_roles()
-                .selected_native_support(owner, group),
-            Some(SelectedNativeSupport::Missing(_))
+                .selected_native_group(owner, group),
+            Some(SelectedNativeGroup::Recovered { .. })
         ));
         let attached = recovered
             .retain_custody(&a.artifacts)
@@ -12728,16 +12714,16 @@ mod tests {
         assert!(matches!(
             attached
                 .compiler_roles()
-                .selected_native_support(owner, group),
-            Some(SelectedNativeSupport::Missing(_))
+                .selected_native_group(owner, group),
+            Some(SelectedNativeGroup::Recovered { .. })
         ));
         assert!(matches!(
             recovered
                 .merge(&a)
                 .unwrap()
                 .compiler_roles()
-                .selected_native_support(owner, group),
-            Some(SelectedNativeSupport::Missing(_))
+                .selected_native_group(owner, group),
+            Some(SelectedNativeGroup::Recovered { .. })
         ));
         assert!(selected(&a.merge(&recovered).unwrap()).same_issuance(&issuer_a));
     }

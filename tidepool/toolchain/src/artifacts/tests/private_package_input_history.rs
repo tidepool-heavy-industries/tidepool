@@ -417,7 +417,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     let canonical = ArtifactEntry::canonical_artifact_id(original.module_interface());
     assert!(
         matches!(full_support.checked_native_input_decision(original_id, canonical, original.owner()).unwrap(),
-        crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.contains_key(&ORDINAL))
+        crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.binding(ORDINAL).is_some())
     );
     let empty_support = crate::declaration_context::issue_fixture_compiler_support(
         full_support.projection().clone(),
@@ -431,7 +431,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     .unwrap();
     assert!(
         matches!(empty_support.checked_native_input_decision(original_id, canonical, original.owner()).unwrap(),
-        crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
+        crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.recorded().is_empty())
     );
     let availability = empty_support
         .native_availability()
@@ -526,7 +526,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         .unwrap();
     assert!(
         matches!(choice, crate::artifact_inventory::InputNativeDecision::IssuedChoices(groups)
-        if groups.get(&ORDINAL) == Some(&initial_binding))
+        if groups.binding(ORDINAL) == Some(initial_binding))
     );
     let selection =
         CertifiedSourceSelection::from_compiler_inputs(effective, &target_validation.inventory)

@@ -6687,23 +6687,23 @@ pub(crate) fn select_input_native_group_candidates(
     identity: &crate::declaration_join::ExactModuleIdentity,
     mut candidates: BTreeSet<crate::artifact_inventory::NativeGroupBinding>,
 ) -> CertResult<BTreeSet<crate::artifact_inventory::NativeGroupBinding>> {
-    use crate::artifact_inventory::InputNativeDecision;
-    let decision = source
+    let choices = source
         .checked_native_input_decision(key.artifact, canonical, owner)
         .map_err(|reason| CertificationError::InputDecision {
             owner: identity.clone(),
             reason,
         })?;
-    if let InputNativeDecision::IssuedChoices(choices) = decision {
-        if let Some(chosen) = choices.get(&key.original_ordinal) {
-            if !candidates.contains(chosen) {
-                return Err(CertificationError::InputDecision {
-                    owner: identity.clone(),
-                    reason: InputDecisionRefusal::UnavailableChosenBinding,
-                });
-            }
-            candidates.retain(|candidate| candidate == chosen);
+    let crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) = choices else {
+        return Ok(candidates);
+    };
+    if let Some(chosen) = choices.binding(key.original_ordinal) {
+        if !candidates.contains(&chosen) {
+            return Err(CertificationError::InputDecision {
+                owner: identity.clone(),
+                reason: InputDecisionRefusal::UnavailableChosenBinding,
+            });
         }
+        candidates.retain(|candidate| *candidate == chosen);
     }
     Ok(candidates)
 }
@@ -22742,10 +22742,14 @@ pub(crate) mod tests {
             panic!("publication records its exact future input choices")
         };
         assert_eq!(
-            choices.keys().copied().collect::<BTreeSet<_>>(),
+            choices
+                .bindings()
+                .map(|group| group.original_ordinal)
+                .collect::<BTreeSet<_>>(),
             BTreeSet::from([2, 4, 5])
         );
-        for (&ordinal, &binding) in choices {
+        for binding in choices.bindings() {
+            let ordinal = binding.original_ordinal;
             assert_eq!(
                 receipt
                     .groups(NativeGroupKey {
@@ -22897,7 +22901,7 @@ pub(crate) mod tests {
         else {
             panic!("empty publication records an explicit empty choice")
         };
-        assert!(choices.is_empty());
+        assert!(choices.recorded().is_empty());
         assert!(!empty_support
             .native_availability()
             .issued_row(empty_id)

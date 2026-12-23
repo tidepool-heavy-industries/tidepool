@@ -5478,7 +5478,7 @@ mod authored_tests {
         let grants = |context: &ExactDeclarationContext, ordinal| {
             matches!(
                 context.compiler_roles().native_decision(&original_owner),
-                crate::artifact_inventory::InputNativeDecision::IssuedChoices(groups) if groups.contains_key(&ordinal)
+                crate::artifact_inventory::InputNativeDecision::IssuedChoices(groups) if groups.binding(ordinal).is_some()
             )
         };
         let narrowed_storage = tempfile::tempdir().unwrap();

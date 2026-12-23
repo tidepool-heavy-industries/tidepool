@@ -139,7 +139,7 @@ fn authored_promotion_preserves_actual_offered_acquisition() {
             let InputNativeDecision::IssuedChoices(groups) = decision else {
                 panic!("the checked input issuer records explicit native choices");
             };
-            assert_eq!(groups.is_empty(), nonempty == 0,
+            assert_eq!(groups.recorded().is_empty(), nonempty == 0,
                 "actual ScopeInterfaces and AllGroups ingress distinguish issued-empty from nonempty");
             let mut wrong_owner = product.owner().clone();
             wrong_owner.product_sha256[0] ^= 1;
@@ -415,32 +415,11 @@ fn assert_same_native_decision(
             InputNativeDecision::IssuedChoices(expected_groups),
             InputNativeDecision::IssuedChoices(actual_groups),
         ) => {
-            assert_eq!(actual_groups, expected_groups);
-            for group in expected_groups.values() {
-                let expected_support = expected
-                    .compiler_roles()
-                    .selected_native_support(owner, *group)
-                    .expect("the issuing selected row records its native support");
-                let actual_support = actual
-                    .compiler_roles()
-                    .selected_native_support(owner, *group)
-                    .expect("the chosen row retains native support with its native decision");
-                assert_eq!(
-                    matches!(expected_support, SelectedNativeSupport::Missing(_)),
-                    matches!(actual_support, SelectedNativeSupport::Missing(_)),
-                    "missing native permission cannot be filled by the losing row"
-                );
-                let expected_offers = expected_support.acquisitions();
-                let actual_offers = actual_support.acquisitions();
-                assert_eq!(actual_offers.len(), expected_offers.len());
-                assert!(
-                    actual_offers
-                        .iter()
-                        .zip(expected_offers)
-                        .all(|(actual, expected)| actual.same_issuance(expected)),
-                    "equal native facts cannot replace the selected actual contribution"
-                );
-            }
+            assert_eq!(actual_groups.recorded(), expected_groups.recorded());
+            assert!(
+                actual_groups.same_acquisitions(expected_groups),
+                "the winning row must retain its actual contribution, including missing groups"
+            );
         }
         _ => panic!("a whole-row operation changed whether a native choice was issued"),
     }
@@ -581,7 +560,7 @@ fn assert_fresh_dependency_permission_boundary(
     else {
         panic!("the selected input explicitly issues no root choices")
     };
-    assert!(choices.is_empty());
+    assert!(choices.recorded().is_empty());
     let ArtifactPayload::Original(product) = &helper.payload else {
         unreachable!()
     };
@@ -605,7 +584,7 @@ fn assert_fresh_dependency_permission_boundary(
     else {
         panic!("actual Full selected ingress carries exact group choices")
     };
-    let expected_group = full_choices[&ordinal];
+    let expected_group = full_choices.binding(ordinal).unwrap();
     let context = crate::declaration_context::ExactDeclarationContext::new(&[], &[], vec![])
         .unwrap()
         .extend_issued_compiler_support(&available)
@@ -651,8 +630,8 @@ fn assert_fresh_dependency_permission_boundary(
     assert!(matches!(
         missing
             .compiler_roles()
-            .selected_native_support(owner, expected_group),
-        Some(SelectedNativeSupport::Missing(_))
+            .selected_native_group(owner, expected_group),
+        Some(SelectedNativeGroup::Recovered { .. })
     ));
     let expected_offers = full
         .native_offers()
@@ -1367,14 +1346,14 @@ fn assert_fresh_world_original_selection(
     else {
         panic!("fresh capture issues its exact completed own-offer choices")
     };
-    assert_eq!(groups, &expected_groups);
-    for group in groups.values() {
+    assert_eq!(groups.recorded(), expected_groups);
+    for group in groups.bindings() {
         let support = selected
             .compiler_roles()
-            .selected_native_support(owner, *group)
+            .selected_native_group(owner, group)
+            .and_then(SelectedNativeGroup::acquired)
             .expect("the fresh selected group keeps its actual acquisition");
-        assert_eq!(support.acquisitions().len(), 1);
-        assert!(support.acquisitions()[0].same_issuance(offer));
+        assert!(support.offer().same_issuance(offer));
     }
 }
 

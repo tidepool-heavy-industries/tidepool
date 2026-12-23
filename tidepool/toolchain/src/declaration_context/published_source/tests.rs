@@ -1718,7 +1718,7 @@ impl ExactDeclarationContext {
                 assert_acquisition(support);
                 assert!(matches!(
                 support.compiler_roles().native_decision(owner),
-                crate::artifact_inventory::InputNativeDecision::IssuedChoices(groups) if groups.is_empty(),
+                crate::artifact_inventory::InputNativeDecision::IssuedChoices(groups) if groups.recorded().is_empty(),
             ), "request construction issues an explicit empty choice without demanding retained availability");
             };
         let context = self
@@ -1932,8 +1932,8 @@ impl ExactDeclarationContext {
             .compiler_roles()
             .native_decision(&helper.descriptor.owner)
         {
-            if let Some(chosen) = choices.get(&expected_ordinal) {
-                assert_eq!(*chosen, expected_group);
+            if let Some(chosen) = choices.binding(expected_ordinal) {
+                assert_eq!(chosen, expected_group);
             }
         }
         let directory = crate::artifacts::test_support::compiler_input_directory().unwrap();
