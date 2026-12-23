@@ -3,6 +3,7 @@
 //! dependency witnesses remain independent inputs to this check.
 
 use crate::artifact_inventory::SelectedOriginalGroupScope;
+use crate::recovery_artifacts::CertifiedRecoveryProduct;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1485,17 +1486,32 @@ pub(crate) struct IssuedGroupCandidates {
 }
 
 impl IssuedGroupCandidates {
+    /// Bind each receipt row before admitting historical custody. The one-to-one
+    /// binding fixes the boundary of the current cohort, including empty modules.
+    fn issue(
+        groups: Arc<[Arc<AuthenticatedOriginalGroup>]>,
+        mut current: Vec<CertifiedRecoveryProduct>,
+        historical: Vec<CertifiedRecoveryProduct>,
+    ) -> CertResult<(Self, Arc<[CertifiedRecoveryProduct]>)> {
+        let issued = Self::bind(groups, &current)?;
+        if !historical.is_empty() {
+            let mut known: BTreeSet<_> = issued.originals.values().copied().collect();
+            current.extend(
+                historical
+                    .into_iter()
+                    .filter(|product| known.insert(product.original_native().descriptor().id)),
+            );
+        }
+        Ok((issued, current.into()))
+    }
+
     fn bind(
         groups: Arc<[Arc<AuthenticatedOriginalGroup>]>,
         products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
     ) -> CertResult<Self> {
         let mut originals = BTreeMap::new();
         for product in products {
-            let canonical = product.module_interface();
-            let artifact = crate::artifact_inventory::ArtifactEntry::original_artifact_id(
-                canonical.producer_sha256(),
-                product,
-            );
+            let artifact = product.original_native().descriptor().id;
             if originals
                 .insert(product.owner().clone(), artifact)
                 .is_some()
@@ -1564,6 +1580,37 @@ pub(crate) struct CertifiedProducts {
     pub value_interfaces: Arc<[crate::recovery_artifacts::CertifiedValueInterface]>,
     pub retained_core_products: CertifiedRetainedCoreProducts,
     pub(crate) home_contracts: Option<Arc<ValidatedHomeContracts>>,
+}
+
+/// Exactly the products selected by this receipt. Publication must never
+/// search retained history for an original sharing a name or body.
+#[derive(Clone, Copy)]
+pub(crate) struct CurrentProducts<'a>(&'a [CertifiedRecoveryProduct]);
+
+impl CertifiedProducts {
+    pub(crate) fn current_products(&self) -> CurrentProducts<'_> {
+        CurrentProducts(&self.recovery_products[..self.groups.originals.len()])
+    }
+}
+
+impl<'a> CurrentProducts<'a> {
+    #[cfg(test)]
+    pub(crate) fn fixture(products: &'a [CertifiedRecoveryProduct]) -> Self {
+        Self(products)
+    }
+
+    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = &'a CertifiedRecoveryProduct> {
+        self.0.iter()
+    }
+
+    pub(crate) fn get(self, unit: &str, module: &str) -> Option<&'a CertifiedRecoveryProduct> {
+        let mut matches = self.iter().filter(|product| {
+            let owner = product.owner();
+            owner.unit == unit && owner.module == module
+        });
+        let product = matches.next()?;
+        matches.next().is_none().then_some(product)
+    }
 }
 
 /// A certificate draft can be completed only by consuming its physical capture.
@@ -14443,9 +14490,27 @@ impl ParsedModuleProducts {
     }
 }
 
-/// A shared offer outlives individual program slots. Recheck its accepted
-/// cached subgraph against this slot's growing exact context before inherited
-/// groups can participate in global-owner resolution.
+/// Each cached receipt may select at most one physical output per owner.
+/// Other certificates for the same bytes remain independent history.
+#[derive(Default)]
+struct CachedReoffers<'a>(BTreeMap<&'a CachedHomeOwner, &'a CertifiedRecoveryProduct>);
+
+impl<'a> CachedReoffers<'a> {
+    fn get(&self, owner: &CachedHomeOwner) -> Option<&'a CertifiedRecoveryProduct> {
+        self.0.get(owner).copied()
+    }
+}
+
+fn cached_original<'a>(
+    available: &'a [CertifiedRecoveryProduct],
+    owner: &CachedHomeOwner,
+    certificate: &[u8],
+) -> Option<&'a CertifiedRecoveryProduct> {
+    available
+        .iter()
+        .find(|product| product.owner() == owner && product.certification_bytes() == certificate)
+}
+
 fn matches_cached_original_reoffer(
     product: &crate::recovery_artifacts::CertifiedRecoveryProduct,
     owner: &CachedHomeOwner,
@@ -14497,29 +14562,43 @@ fn validate_exact_cached_closure(
     let metadata = context
         .compiler_metadata_snapshot()
         .map_err(|_| CertificationError::Mismatch("compiler original projection"))?;
+    let originals: Vec<_> = metadata
+        .retained
+        .artifacts
+        .values()
+        .filter_map(|entry| match &entry.payload {
+            crate::artifact_inventory::ArtifactPayload::Original(product) => Some(product.clone()),
+            _ => None,
+        })
+        .collect();
     validate_exact_cached_closure_with_validation(
         candidates,
         receipt,
         context,
         &metadata,
+        &originals,
         &evidence.view(),
         exact_imports,
         &mut PackageInterfaceValidation::default(),
     )
+    .map(drop)
 }
 
-fn validate_exact_cached_closure_with_validation(
+/// Recheck the accepted cached subgraph against this slot's exact context.
+/// Retain the selected handles so issuance cannot resolve them a second time.
+fn validate_exact_cached_closure_with_validation<'a>(
     candidates: Option<&CandidateInventory>,
     receipt: &CertifiedReceipt,
     context: &crate::declaration_context::ExactDeclarationContext,
     metadata: &crate::artifact_inventory::CompilerArtifactMetadata,
+    originals: &'a [CertifiedRecoveryProduct],
     evidence: &crate::cache::DependencyView<'_>,
     exact_imports: &BTreeMap<
         crate::declaration_join::ExactModuleIdentity,
         Vec<crate::declaration_join::ExactModuleIdentity>,
     >,
     package_validation: &mut PackageInterfaceValidation,
-) -> CertResult<()> {
+) -> CertResult<CachedReoffers<'a>> {
     use crate::cache::ImportQualifier;
     use crate::module_candidates::dependencies::CandidateDependencyInventory;
     let accepted = receipt_module_index(receipt)?;
@@ -14527,7 +14606,7 @@ fn validate_exact_cached_closure_with_validation(
         .values()
         .all(|module| module.origin != ProductOrigin::Cached)
     {
-        return Ok(());
+        return Ok(CachedReoffers::default());
     }
     let mut protected = crate::module_candidates::protected_candidate_owners(context, metadata);
     // The current generated owner is not yet part of the admitted context.
@@ -14539,15 +14618,6 @@ fn validate_exact_cached_closure_with_validation(
             .map(|row| (row.unit.clone(), row.module.clone())),
     );
     // An offered dependency rejected by the worker cannot satisfy this receipt.
-    let originals = metadata
-        .retained
-        .artifacts
-        .values()
-        .filter_map(|entry| match &entry.payload {
-            crate::artifact_inventory::ArtifactPayload::Original(product) => Some(product.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
     let projected_originals = metadata
         .entries
         .values()
@@ -14556,7 +14626,7 @@ fn validate_exact_cached_closure_with_validation(
             _ => None,
         })
         .collect::<Vec<_>>();
-    let mut reoffers = BTreeMap::new();
+    let mut reoffers = CachedReoffers::default();
     let mut accepted_candidates = BTreeMap::new();
     for (key, module) in &accepted {
         if module.origin != ProductOrigin::Cached {
@@ -14575,39 +14645,25 @@ fn validate_exact_cached_closure_with_validation(
                 "cached candidate dependency body/version",
             ));
         }
-        let matching = originals
-            .iter()
-            .filter(|product| product.owner() == &bundle.owner)
-            .collect::<Vec<_>>();
-        let original = match matching.as_slice() {
-            [] => None,
-            [product] => {
-                if !matches_cached_original_reoffer(
-                    product,
-                    &bundle.owner,
-                    bundle.product.bytes(),
-                    &bundle.package_imports_bytes,
-                    &bundle.original_module_interface,
-                ) {
-                    return Err(CertificationError::Mismatch(
-                        "cached original reoffer bytes",
-                    ));
-                }
-                Some(*product)
-            }
-            _ => {
+        if let Some(product) =
+            cached_original(originals, &bundle.owner, &bundle.native_census.bytes)
+        {
+            if !matches_cached_original_reoffer(
+                product,
+                &bundle.owner,
+                bundle.product.bytes(),
+                &bundle.package_imports_bytes,
+                &bundle.original_module_interface,
+            ) {
                 return Err(CertificationError::Mismatch(
-                    "duplicate available original owner",
-                ))
+                    "cached original reoffer bytes",
+                ));
             }
-        };
-        if protected.contains(key) && original.is_none() {
+            reoffers.0.insert(product.owner(), product);
+        } else if protected.contains(key) {
             return Err(CertificationError::Mismatch(
                 "cached candidate overlaps exact owner",
             ));
-        }
-        if let Some(original) = original {
-            reoffers.insert(key.clone(), original);
         }
         accepted_candidates.insert(key.clone(), bundle);
     }
@@ -14620,7 +14676,7 @@ fn validate_exact_cached_closure_with_validation(
             unit: key.0.clone(),
             module: key.1.clone(),
         };
-        let original_dependencies: BTreeSet<_> = match reoffers.get(key) {
+        let original_dependencies: BTreeSet<_> = match reoffers.get(&bundle.owner) {
             Some(product) => {
                 let native = product.original_native();
                 native
@@ -14812,7 +14868,7 @@ fn validate_exact_cached_closure_with_validation(
             return Err(CertificationError::Mismatch("candidate direct imports"));
         }
     }
-    Ok(())
+    Ok(reoffers)
 }
 
 /// Recheck original/fresh sidecars and dependency bytes against a worker
@@ -15105,18 +15161,22 @@ fn certify_products_with_support(
     }
     let parsed_fresh = fresh_products.products();
     let fresh_product_bytes_len = fresh_products.aggregate_bytes_len();
-    if let Some(admission) = exact {
+    let available_originals = inherited_products;
+    let reoffers = if let Some(admission) = exact {
         validate_exact_cached_closure_with_validation(
             candidates,
             receipt,
             admission.context(),
             projected_metadata
                 .ok_or(CertificationError::Mismatch("compiler original projection"))?,
+            &available_originals,
             final_evidence,
             admission.source().exact_imports(),
             validation,
-        )?;
-    }
+        )?
+    } else {
+        CachedReoffers::default()
+    };
     let ownership_start = std::time::Instant::now();
     let fresh_package_imports = fresh_products
         .package_imports
@@ -15829,7 +15889,6 @@ fn certify_products_with_support(
         )?;
         source_selection.admit_current(owner, *origin, canonical, &validation.inventory)?;
     }
-    let available_originals = inherited_products;
     let mut source_groups = match exact {
         Some(admission) => admission
             .available_original_sources(&available_originals, &validation.inventory)?
@@ -15937,9 +15996,27 @@ fn certify_products_with_support(
                     &validation.inventory,
                 )?
             }
-            ProductOrigin::Cached => available_originals
-                .iter()
-                .find(|product| product.owner() == owner),
+            ProductOrigin::Cached => {
+                let original = reoffers.get(owner);
+                if let Some(product) = original {
+                    let native = product.original_native();
+                    if native.coverage != module.coverage
+                        || native.interface_requirements != module.receipt.interface_requirements
+                        || !retained_core::matches_groups(
+                            native,
+                            &module.groups,
+                            &source_metadata,
+                            &receipt.packages,
+                            &validation.inventory,
+                        )?
+                    {
+                        return Err(CertificationError::Mismatch(
+                            "cached original group selection",
+                        ));
+                    }
+                }
+                original
+            }
             ProductOrigin::Fresh => None,
         };
         let native = inherited.map(|product| product.original_native());
@@ -16217,7 +16294,7 @@ fn certify_products_with_support(
     };
     let mut issuance_work = OriginalIssuanceWork::default();
     let issuance_start = validation.inventory.work_usage()?.0;
-    let mut recovery_products: Vec<_> = authenticated
+    let recovery_products: Vec<_> = authenticated
         .into_iter()
         .enumerate()
         .map(
@@ -16355,37 +16432,20 @@ fn certify_products_with_support(
         products: receipt
             .modules
             .iter()
-            .filter(|module| module.origin == ProductOrigin::RetainedCore)
-            .map(|module| {
-                let product = recovery_products
-                    .iter()
-                    .find(|product| {
-                        product.owner().unit == module.unit
-                            && product.owner().module == module.module
-                    })
-                    .ok_or(CertificationError::Mismatch(
-                        "certified retained assembly owner",
-                    ))?;
-                Ok((
+            .zip(&recovery_products)
+            .filter(|(module, _)| module.origin == ProductOrigin::RetainedCore)
+            .map(|(module, product)| {
+                (
                     (module.unit.clone(), module.module.clone()),
                     product.clone(),
-                ))
+                )
             })
-            .collect::<CertResult<BTreeMap<_, _>>>()?
+            .collect::<BTreeMap<_, _>>()
             .into(),
     };
-    // Bind only this receipt. Independent historical certificates may share
-    // code with it and must remain available under their own identities.
-    let groups = IssuedGroupCandidates::bind(groups.into(), &recovery_products)?;
+    let (groups, recovery_products) =
+        IssuedGroupCandidates::issue(groups.into(), recovery_products, available_originals)?;
     source_selection.bind_produced_originals(&groups)?;
-    if !available_originals.is_empty() {
-        let current = groups.originals.values().copied().collect::<BTreeSet<_>>();
-        recovery_products.extend(
-            available_originals
-                .into_iter()
-                .filter(|product| !current.contains(&product.original_native().descriptor.id)),
-        );
-    }
     crate::timing::record_stage(
         crate::timing::NO_NODE,
         crate::timing::NO_ROUND,
@@ -16447,7 +16507,7 @@ fn certify_products_with_support(
         data: CertifiedProducts {
             home_contracts: Some(home_contracts),
             groups,
-            recovery_products: recovery_products.into(),
+            recovery_products,
             module_interfaces: module_interfaces.into(),
             value_interfaces: value_interfaces.into(),
             retained_core_products,
@@ -16922,6 +16982,19 @@ pub(crate) mod tests {
             received[0].certification_bytes(),
             child.certification_bytes()
         );
+        let current = planned.certified.data().current_products();
+        assert_eq!(current.iter().len(), 1);
+        let parent = current.iter().next().unwrap();
+        assert_eq!(
+            current
+                .get(&parent.owner().unit, &parent.owner().module)
+                .unwrap()
+                .certification_bytes(),
+            parent.certification_bytes()
+        );
+        assert!(current
+            .get(&child.owner().unit, &child.owner().module)
+            .is_none());
         let retained = &planned.certified.data().recovery_products;
         assert_eq!(
             retained
@@ -27533,6 +27606,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn disjoint_parent_groups_keep_their_own_version_of_one_source() {
+        use crate::artifact_inventory::{ArtifactDependency, NativeOwnerKey};
+        let children =
+            [1, 2].map(|version| full_native_fixture("SharedHelper", vec![(5, vec![])], version));
+        let imports = |index: usize| PendingImportOwner::Source {
+            owner: children[index].owner().clone(),
+            original_ordinal: 5,
+            binder: testing::identity("SharedHelper", "entry_5"),
+        };
+        let parent = full_native_fixture(
+            "SharedParent",
+            vec![(11, vec![imports(0)]), (13, vec![imports(1)])],
+            9,
+        );
+        let mut witness = decode_home_witness(parent.certification_bytes()).unwrap();
+        let adjacency = native_adjacency(&witness).unwrap();
+        assert_eq!(adjacency.native_owners.len(), 2);
+        for (index, dependent_ordinal) in [11, 13].into_iter().enumerate() {
+            let child = children[index].owner();
+            let edge = (
+                crate::declaration_join::ExactModuleIdentity {
+                    unit: child.unit.clone(),
+                    module: child.module.clone(),
+                },
+                ArtifactDependency::NativeGroup {
+                    dependent_ordinal,
+                    required_ordinal: 5,
+                },
+            );
+            assert_eq!(
+                adjacency.native_owners[&edge],
+                NativeOwnerKey::from_owner(child)
+            );
+        }
+        let second = witness.groups[1].globals[0].clone();
+        witness.groups[0].globals.push(second);
+        assert!(matches!(
+            native_adjacency(&witness),
+            Err(CertificationError::Mismatch("competing native source edge"))
+        ));
+    }
+
+    #[test]
+    fn cached_reoffers_resolve_equal_parent_bytes_by_the_issued_receipt() {
+        let issue = |version| {
+            let child = full_native_fixture("SharedHelper", vec![(3, vec![])], version);
+            let import = PendingImportOwner::Source {
+                owner: child.owner().clone(),
+                original_ordinal: 3,
+                binder: testing::identity("SharedHelper", "entry_3"),
+            };
+            full_native_fixture("SharedParent", vec![(7, vec![import])], 9)
+        };
+        let [a, b, missing] = [1, 2, 3].map(issue);
+        assert_eq!(a.owner(), b.owner());
+        assert_eq!(a.product_bytes(), b.product_bytes());
+        assert_ne!(a.certification_bytes(), b.certification_bytes());
+        for history in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+            for selected in [&a, &b] {
+                let actual =
+                    cached_original(&history, selected.owner(), selected.certification_bytes())
+                        .unwrap();
+                assert_eq!(
+                    actual.original_native().descriptor().id,
+                    selected.original_native().descriptor().id
+                );
+            }
+            assert!(
+                cached_original(&history, missing.owner(), missing.certification_bytes()).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn cached_reoffer_keeps_original_source_domain_and_byte_anchors() {
         let retained = |generation| PendingImportOwner::Retained {
             identity: testing::identity("Val.G1", "captured"),
@@ -35763,6 +35910,26 @@ pub(crate) mod tests {
         assert!(context.recovery_products()[0]
             .original_native()
             .matches_original(&context.recovery_products()[0]));
+        // Sealing the execution graph changed B's receipt without changing its
+        // module bytes. The earlier offer cannot borrow the graph retroactively.
+        assert!(matches!(
+            validate_exact_cached_closure(
+                Some(&candidates),
+                &receipt,
+                &context,
+                &current,
+                &imports
+            ),
+            Err(CertificationError::Mismatch(
+                "cached candidate overlaps exact owner"
+            ))
+        ));
+        candidates
+            .by_owner
+            .get_mut(&b_key)
+            .unwrap()
+            .native_census
+            .bytes = b.certification_bytes().into();
         let refused = validate_exact_cached_closure(
             Some(&candidates),
             &receipt,
