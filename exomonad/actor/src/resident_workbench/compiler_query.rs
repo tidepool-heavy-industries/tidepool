@@ -822,7 +822,6 @@ pub(super) fn finish_scoped_world_inspection<H, O>(
     session: &mut ResidentSession<H, O>,
     context: &crate::ActorSessionContext,
     source: &ActorWorkbenchSource,
-    request_scope: Option<&RequestWorkbenchScope>,
     inspected: ScopedWorldInspection,
 ) -> Result<FinishedScopedWorldInspection, ResidentActorWorkbenchError>
 where
@@ -839,11 +838,10 @@ where
         }
         ScopedWorldInspection::Completed(completed) => completed,
     };
-    let current =
-        match source.inspection_provenance(session, context, request_scope, NameScope::Current) {
-            Ok(current) => current,
-            Err(error) => return Ok(F::QueryError(unobserved_inspection_source(error)?)),
-        };
+    let current = match source.inspection_provenance(session, context, NameScope::Current) {
+        Ok(current) => current,
+        Err(error) => return Ok(F::QueryError(unobserved_inspection_source(error)?)),
+    };
     if !completed.provenance().same_view(&current) {
         return Ok(F::ScopeChanged {
             before: completed.provenance().clone(),
@@ -900,16 +898,11 @@ where
         if let Some(expected) = expected.as_ref() {
             let expected = expected.clone();
             let view_source = self.access.source.config.clone();
-            let request_scope = self.request_scope.clone();
             let refusal = self
                 .access
                 .with_machine(context.clone(), move |session, context, _| {
-                    let current = view_source.inspection_provenance(
-                        session,
-                        context,
-                        request_scope.as_ref(),
-                        NameScope::Current,
-                    )?;
+                    let current =
+                        view_source.inspection_provenance(session, context, NameScope::Current)?;
                     Ok((!expected.same_view(&current)).then_some(
                         ScopedWorldInspection::ScopeChanged {
                             before: expected,
@@ -935,11 +928,8 @@ where
                 ));
             }
         }
-        let current_context = PrivateInspectionContext::capture(
-            &self.access.source.config,
-            &context,
-            self.request_scope.as_ref(),
-        )?;
+        let current_context =
+            PrivateInspectionContext::capture(&self.access.source.config, &context)?;
         let scaffold = match &self.private_execution {
             Some(execution)
                 if !execution
@@ -958,7 +948,6 @@ where
         };
         let snapshot_source = source.clone();
         let view_source = self.access.source.config.clone();
-        let request_scope = self.request_scope.clone();
         let captured = self
             .access
             .with_machine(context.clone(), move |session, context, _| {
@@ -972,12 +961,7 @@ where
                     .source_lease()?
                     .original_source()
                     .clone();
-                let pin = view_source.inspection_scope(
-                    session,
-                    context,
-                    request_scope.as_ref(),
-                    NameScope::Current,
-                )?;
+                let pin = view_source.inspection_scope(session, context, NameScope::Current)?;
                 if let Some(expected) = expected {
                     let current = pin.provenance();
                     if !expected.same_view(&current) {
@@ -1051,30 +1035,26 @@ where
             .query_scoped_world(context.clone(), question, None)
             .await;
         let source = self.access.source.config.clone();
-        let request_scope = self.request_scope.clone();
         self.access
             .with_compiler_machine(context, move |session, context, _, settlement| {
                 let answer = match inspected {
-                    Ok(inspected) => match finish_scoped_world_inspection(
-                        session,
-                        context,
-                        &source,
-                        request_scope.as_ref(),
-                        inspected,
-                    )? {
-                        FinishedScopedWorldInspection::ScopeChanged { before, after } => {
-                            StructuredIntrospectionAnswer::ScopeChanged { before, after }
+                    Ok(inspected) => {
+                        match finish_scoped_world_inspection(session, context, &source, inspected)?
+                        {
+                            FinishedScopedWorldInspection::ScopeChanged { before, after } => {
+                                StructuredIntrospectionAnswer::ScopeChanged { before, after }
+                            }
+                            FinishedScopedWorldInspection::QueryError(error) => {
+                                StructuredIntrospectionAnswer::QueryError(error)
+                            }
+                            FinishedScopedWorldInspection::CompilerUnavailable(detail) => {
+                                StructuredIntrospectionAnswer::CompilerUnavailable(detail)
+                            }
+                            FinishedScopedWorldInspection::Answer { outcome, .. } => {
+                                scoped_structured_answer(kind, &outcome)
+                            }
                         }
-                        FinishedScopedWorldInspection::QueryError(error) => {
-                            StructuredIntrospectionAnswer::QueryError(error)
-                        }
-                        FinishedScopedWorldInspection::CompilerUnavailable(detail) => {
-                            StructuredIntrospectionAnswer::CompilerUnavailable(detail)
-                        }
-                        FinishedScopedWorldInspection::Answer { outcome, .. } => {
-                            scoped_structured_answer(kind, &outcome)
-                        }
-                    },
+                    }
                     Err(
                         error @ ResidentActorWorkbenchError::CompileView(
                             ActorCompileViewError::UnobservedSourceIdentity,
@@ -1102,22 +1082,17 @@ where
         query: CompilerQuery,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         let source = self.access.source.config.clone();
-        let request_scope = self.request_scope.clone();
         let Some(question) = query.world_question() else {
             return self
                 .access
                 .with_continuation_machine(context, move |session, context, _, settlement| {
-                    let answer = match source.inspection_provenance(
-                        session,
-                        context,
-                        request_scope.as_ref(),
-                        NameScope::Current,
-                    ) {
-                        Ok(provenance) => CompilerQueryAnswer::ScopeView(provenance),
-                        Err(error) => {
-                            CompilerQueryAnswer::QueryError(unobserved_inspection_source(error)?)
-                        }
-                    };
+                    let answer =
+                        match source.inspection_provenance(session, context, NameScope::Current) {
+                            Ok(provenance) => CompilerQueryAnswer::ScopeView(provenance),
+                            Err(error) => CompilerQueryAnswer::QueryError(
+                                unobserved_inspection_source(error)?,
+                            ),
+                        };
                     session
                         .resume_classified(hole, answer, settlement)
                         .map_err(classify_resumption)
@@ -1130,28 +1105,25 @@ where
         self.access
             .with_compiler_machine(context, move |session, context, _, settlement| {
                 let answer = match inspected {
-                    Ok(inspected) => match finish_scoped_world_inspection(
-                        session,
-                        context,
-                        &source,
-                        request_scope.as_ref(),
-                        inspected,
-                    )? {
-                        FinishedScopedWorldInspection::ScopeChanged { before, after } => {
-                            CompilerQueryAnswer::ScopeChanged { before, after }
+                    Ok(inspected) => {
+                        match finish_scoped_world_inspection(session, context, &source, inspected)?
+                        {
+                            FinishedScopedWorldInspection::ScopeChanged { before, after } => {
+                                CompilerQueryAnswer::ScopeChanged { before, after }
+                            }
+                            FinishedScopedWorldInspection::QueryError(error) => {
+                                CompilerQueryAnswer::QueryError(error)
+                            }
+                            FinishedScopedWorldInspection::CompilerUnavailable(detail) => {
+                                CompilerQueryAnswer::CompilerUnavailable(detail)
+                            }
+                            FinishedScopedWorldInspection::Answer {
+                                before,
+                                current,
+                                outcome,
+                            } => compiler_query_answer(&query, before, current, Ok(outcome)),
                         }
-                        FinishedScopedWorldInspection::QueryError(error) => {
-                            CompilerQueryAnswer::QueryError(error)
-                        }
-                        FinishedScopedWorldInspection::CompilerUnavailable(detail) => {
-                            CompilerQueryAnswer::CompilerUnavailable(detail)
-                        }
-                        FinishedScopedWorldInspection::Answer {
-                            before,
-                            current,
-                            outcome,
-                        } => compiler_query_answer(&query, before, current, Ok(outcome)),
-                    },
+                    }
                     Err(
                         error @ ResidentActorWorkbenchError::CompileView(
                             ActorCompileViewError::UnobservedSourceIdentity,

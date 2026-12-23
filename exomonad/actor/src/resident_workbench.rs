@@ -74,7 +74,7 @@ use crate::request_effect::{
     RequestReservation, RequestSubmission, ResponseAbandonment, ResponseForget, ResponsePoll,
     WatchForget, WatchPoll, WatchRegistration, WatchesReq,
 };
-use crate::{ActorCompileViewError, ResponseExpectation};
+use crate::ActorCompileViewError;
 
 tokio::task_local! {
     static SLOT_CONTINUATION_OWNER: ParkedHoleAbortRegistration;
@@ -289,7 +289,7 @@ impl ActorWorkbenchSource {
         context: &crate::ActorSessionContext,
     ) -> Result<tidepool_runtime::session::RuntimeCompileInputs, ResidentActorWorkbenchError> {
         tidepool_runtime::session::RuntimeCompileInputs::new(
-            self.request_annotations.clone(),
+            self.request.as_ref().map(SourceRequest::annotations),
             context.source_imports.declaration_projections()?,
         )
         .map_err(ResidentActorWorkbenchError::Compile)
@@ -299,7 +299,6 @@ impl ActorWorkbenchSource {
         &self,
         session: &ResidentSession<H, O>,
         context: &crate::ActorSessionContext,
-        request_scope: Option<&RequestWorkbenchScope>,
         label: tidepool_runtime::session::NameScope,
     ) -> Result<tidepool_runtime::session::InspectionScopeSnapshot, ResidentActorWorkbenchError>
     where
@@ -313,7 +312,8 @@ impl ActorWorkbenchSource {
         .filter(|revision| !revision.is_empty())
         .ok_or(ActorCompileViewError::UnobservedSourceIdentity)?;
         let inputs = self.compile_inputs(context)?;
-        let actor = Self::inspection_actor(context, request_scope);
+        let actor =
+            Self::inspection_actor(context, self.invocation().map(RequestWorkbenchScope::id));
         let mut imports = context.selected_source_imports();
         imports.extend(&self.workbench_imports);
         session
@@ -332,26 +332,25 @@ impl ActorWorkbenchSource {
         &self,
         session: &ResidentSession<H, O>,
         context: &crate::ActorSessionContext,
-        request_scope: Option<&RequestWorkbenchScope>,
         label: tidepool_runtime::session::NameScope,
     ) -> Result<tidepool_runtime::session::ScopeProvenance, ResidentActorWorkbenchError>
     where
         H: DispatchEffect<O> + Send,
         O: OutputSink + Sync,
     {
-        self.inspection_scope(session, context, request_scope, label)
+        self.inspection_scope(session, context, label)
             .map(|snapshot| snapshot.provenance())
     }
 
     fn inspection_actor(
         context: &crate::ActorSessionContext,
-        request_scope: Option<&RequestWorkbenchScope>,
+        request: Option<crate::RequestId>,
     ) -> tidepool_runtime::session::InspectionActorObservation {
         use tidepool_runtime::session::{InspectionActorObservation, InspectionRequestIdentity};
         InspectionActorObservation::new(
             tidepool_repr::PrincipalId::from(context.actor),
             context.haskell_effects_alias.clone(),
-            request_scope.map(|scope| InspectionRequestIdentity::new(scope.request.0)),
+            request.map(|request| InspectionRequestIdentity::new(request.0)),
             context
                 .current_model
                 .as_ref()
@@ -367,9 +366,8 @@ impl ActorWorkbenchSource {
     ) -> String {
         let preamble = &self.preamble;
         let signatures = self
-            .request_annotations
-            .as_ref()
-            .map(|annotations| annotations.evidence().request_types().signatures());
+            .invocation()
+            .map(|scope| scope.evidence.request_types().signatures());
         let mut preamble = insert_preamble_imports(
             preamble,
             "qualified Tidepool.Agent.Reply.Internal as TidepoolReplies",
@@ -543,7 +541,7 @@ pub struct ActorWorkbenchSource {
     installed_effect_support: Arc<[exomonad_tool::ToolEffectKey]>,
     tool_surface_validator:
         Option<Arc<dyn Fn(&[exomonad_tool::HostedTool]) -> Result<(), String> + Send + Sync>>,
-    request_annotations: Option<tidepool_runtime::session::RequestCompileAnnotations>,
+    request: Option<SourceRequest>,
     toolset_support: Arc<[PathBuf]>,
     toolset_support_manifests:
         Arc<std::sync::OnceLock<Vec<tidepool_toolchain::cache::SourceRootManifest>>>,
@@ -1030,7 +1028,7 @@ impl ActorWorkbenchSource {
             workspace_modules: Arc::from([]),
             installed_effect_support: Arc::from([]),
             tool_surface_validator: None,
-            request_annotations: None,
+            request: None,
             prepared_toolset: None,
         }
     }
@@ -5838,7 +5836,7 @@ enum HostInputCustody {
 /// Keeps an original host binding leased until its consumer accepts or abandons it.
 /// Private abandonment transfers the original receipt to resident cleanup.
 struct HostInputRetirement {
-    input: MountedHostInput,
+    input: BoundBinder,
     _lease: tidepool_runtime::session::resident::BindingLease,
     custody: HostInputCustody,
 }
@@ -5847,7 +5845,7 @@ impl HostInputRetirement {
     fn new<H, O>(
         access: &ResidentMachineAccess<H, O>,
         context: crate::ActorSessionContext,
-        input: MountedHostInput,
+        input: BoundBinder,
         lease: tidepool_runtime::session::resident::BindingLease,
         mount: HostInputMount,
     ) -> Self
@@ -5860,7 +5858,7 @@ impl HostInputRetirement {
                 let machines = Arc::clone(&access.machines);
                 let source = access.source.clone();
                 let context = context.clone();
-                let binder = input.binder.clone();
+                let binder = input.clone();
                 HostInputCustody::Public {
                     write: Some(write),
                     background_retire: Some(Box::new(move || {
@@ -5950,7 +5948,7 @@ impl HostInputRetirement {
         Ok(())
     }
 
-    fn mounted_input(&self) -> &MountedHostInput {
+    fn mounted_input(&self) -> &BoundBinder {
         &self.input
     }
 }
@@ -6517,7 +6515,6 @@ pub(crate) type ActivationPublicationObserver = Arc<
 /// Concrete resident workbench for one typed agent-session obligation.
 pub struct ResidentActorWorkbench<H, O> {
     access: ResidentMachineAccess<H, O>,
-    request_scope: Option<RequestWorkbenchScope>,
     json_input: Option<serde_json::Value>,
     compilation_authority: Option<Arc<crate::resident_actor::WorkbenchCompilationAuthority>>,
     private_execution: Option<Arc<ExecutionPrivateScope>>,
@@ -6673,51 +6670,86 @@ enum WorkbenchDisplay {
     ToolDispatch,
 }
 
-/// One typed response obligation and the request identity it belongs to.
+/// An invocation's request identity and the compiler evidence for its live input.
 #[derive(Clone)]
 pub struct RequestWorkbenchScope {
-    pub response: ResponseExpectation,
-    pub request: crate::RequestId,
+    request: crate::RequestId,
+    evidence: Arc<tidepool_runtime::session::AuthenticatedSiteTypes>,
+}
+
+impl RequestWorkbenchScope {
+    pub(crate) fn from_request(
+        request: &crate::interactive_session::InteractiveSessionRequest,
+    ) -> Self {
+        Self {
+            request: request.request,
+            evidence: request.type_evidence.clone(),
+        }
+    }
+
+    pub(crate) fn id(&self) -> crate::RequestId {
+        self.request
+    }
+
+    pub(crate) fn site_graph(&self) -> &Arc<tidepool_runtime::session::SiteTypeEvidence> {
+        self.evidence.site_graph()
+    }
+}
+
+/// Inspection captures an invocation before helper installation. A prepared
+/// preamble carries exactly the annotation recipe used to construct it.
+#[derive(Clone)]
+enum SourceRequest {
+    Invocation(RequestWorkbenchScope),
+    Prepared(tidepool_runtime::session::RequestCompileAnnotations),
+}
+
+impl SourceRequest {
+    fn annotations(&self) -> tidepool_runtime::session::RequestCompileAnnotations {
+        match self {
+            Self::Invocation(invocation) => invocation
+                .evidence
+                .annotations(tidepool_toolchain::declaration_join::RequestHelperRecipe::None),
+            Self::Prepared(annotations) => annotations.clone(),
+        }
+    }
 }
 
 impl ActorWorkbenchSource {
+    fn invocation(&self) -> Option<&RequestWorkbenchScope> {
+        match &self.request {
+            Some(SourceRequest::Invocation(scope)) => Some(scope),
+            _ => None,
+        }
+    }
+
     fn for_activation(
         mut self,
         context: &crate::ActorSessionContext,
         evidence: &Arc<tidepool_runtime::session::AuthenticatedSiteTypes>,
     ) -> Self {
         // Pure previews retain the request types but install no reply helpers.
-        self.request_annotations = Some(
-            evidence.annotations(tidepool_toolchain::declaration_join::RequestHelperRecipe::None),
-        );
+        self.request = Some(SourceRequest::Prepared(evidence.annotations(
+            tidepool_toolchain::declaration_join::RequestHelperRecipe::None,
+        )));
         self.preamble =
             actor_preamble_for(&self.preamble, context, PreambleBindings::Runtime).into();
         self
     }
 
-    fn for_workbench(
-        self,
-        context: &crate::ActorSessionContext,
-        request_scope: Option<&RequestWorkbenchScope>,
-    ) -> Result<Self, ResidentActorWorkbenchError> {
-        self.with_helpers(context, request_scope, PreambleBindings::Runtime)
+    fn for_workbench(self, context: &crate::ActorSessionContext) -> Self {
+        self.with_helpers(context, PreambleBindings::Runtime)
     }
 
     fn with_helpers(
         mut self,
         context: &crate::ActorSessionContext,
-        request_scope: Option<&RequestWorkbenchScope>,
         bindings: PreambleBindings,
-    ) -> Result<Self, ResidentActorWorkbenchError> {
-        if let Some(scope) = request_scope {
-            let request = self.request_annotations.as_ref().ok_or_else(|| {
-                ResidentActorWorkbenchError::ActorProtocol(
-                    "actor reply helpers require authenticated request evidence".into(),
-                )
-            })?;
-            self.request_annotations = Some(request.evidence().annotations(
-                tidepool_toolchain::declaration_join::RequestHelperRecipe::ActorReply,
-            ));
+    ) -> Self {
+        if let Some(scope) = self.invocation() {
+            let annotations = scope
+                .evidence
+                .annotations(tidepool_toolchain::declaration_join::RequestHelperRecipe::ActorReply);
             self.preamble = self
                 .request_preamble_for(
                     scope.request,
@@ -6725,9 +6757,10 @@ impl ActorWorkbenchSource {
                     bindings,
                 )
                 .into();
+            self.request = Some(SourceRequest::Prepared(annotations));
         }
         self.preamble = actor_preamble_for(&self.preamble, context, bindings).into();
-        Ok(self)
+        self
     }
 
     fn template_imports(
@@ -6741,7 +6774,6 @@ impl ActorWorkbenchSource {
 
     fn observation_scaffold(
         self,
-        request: Option<&RequestWorkbenchScope>,
         context: &crate::ActorSessionContext,
         profile: tidepool_toolchain::compiler_world::WorldObservationProfile,
         input: Option<&HostInputType>,
@@ -6752,7 +6784,7 @@ impl ActorWorkbenchSource {
         use tidepool_toolchain::compiler_world::{
             WorldObservationProfile, WorldObservationScaffold,
         };
-        let source = self.with_helpers(context, request, PreambleBindings::TypeObservation)?;
+        let source = self.with_helpers(context, PreambleBindings::TypeObservation);
         let mut fragment = cell_module_preamble(
             &hide_preamble_exports(
                 &source.preamble,
@@ -6769,9 +6801,9 @@ impl ActorWorkbenchSource {
         let inert = PreambleBindings::TypeObservation.body(String::new);
         fragment.push_str(&format!("\n__tidepool_inspection_row :: Eff {effects} ()\n__tidepool_inspection_row = {inert}\n"));
         let request = source
-            .request_annotations
+            .request
             .as_ref()
-            .map(tidepool_runtime::session::RequestCompileAnnotations::compiler_annotations);
+            .map(|request| request.annotations().compiler_annotations());
         let input = input.map(|input| {
             fragment.push_str(&format!(
                 "\n{binding} :: TidepoolActivationInput\n{binding} = {inert}\n",
@@ -7030,10 +7062,12 @@ impl PrivateInspectionContext {
     fn capture(
         source: &ActorWorkbenchSource,
         context: &crate::ActorSessionContext,
-        request: Option<&RequestWorkbenchScope>,
     ) -> Result<Self, ResidentActorWorkbenchError> {
         Ok(Self {
-            actor: ActorWorkbenchSource::inspection_actor(context, request),
+            actor: ActorWorkbenchSource::inspection_actor(
+                context,
+                source.invocation().map(RequestWorkbenchScope::id),
+            ),
             imports: source.template_imports(context),
             preamble: source.preamble.clone(),
             inputs: source.compile_inputs(context)?,
@@ -8619,18 +8653,9 @@ impl<H, O> ResidentActorRunner<H, O> {
 
     pub(crate) fn workbench(
         &self,
-        response: ResponseExpectation,
-        request: crate::RequestId,
-        evidence: Arc<tidepool_runtime::session::AuthenticatedSiteTypes>,
+        invocation: RequestWorkbenchScope,
     ) -> ResidentActorWorkbench<H, O> {
-        let mut access = self.access.sharing();
-        access.source.config.request_annotations = Some(
-            evidence.annotations(tidepool_toolchain::declaration_join::RequestHelperRecipe::None),
-        );
-        ResidentActorWorkbench::from_access(
-            access,
-            Some(RequestWorkbenchScope { response, request }),
-        )
+        ResidentActorWorkbench::from_access(self.access.sharing(), Some(invocation))
     }
 
     pub(crate) fn application_workbench(&self) -> ResidentActorWorkbench<H, O> {
@@ -8654,7 +8679,6 @@ impl<H, O> ResidentActorWorkbench<H, O> {
     pub(crate) fn shared_view(&self) -> Self {
         Self {
             access: self.access.sharing(),
-            request_scope: self.request_scope.clone(),
             json_input: self.json_input.clone(),
             compilation_authority: self.compilation_authority.clone(),
             private_execution: self.private_execution.clone(),
@@ -8673,12 +8697,12 @@ impl<H, O> ResidentActorWorkbench<H, O> {
     }
 
     fn from_access(
-        access: ResidentMachineAccess<H, O>,
+        mut access: ResidentMachineAccess<H, O>,
         request_scope: Option<RequestWorkbenchScope>,
     ) -> Self {
+        access.source.config.request = request_scope.map(SourceRequest::Invocation);
         Self {
             access,
-            request_scope,
             json_input: None,
             compilation_authority: None,
             private_execution: None,
@@ -10909,7 +10933,13 @@ where
     ) -> Result<PreparedActivationInput, ResidentActorWorkbenchError> {
         if let Some(origin) = origin {
             if origin.target != context.actor
-                || self.request_scope.as_ref().map(|scope| scope.request) != Some(origin.request)
+                || self
+                    .access
+                    .source
+                    .config
+                    .invocation()
+                    .map(RequestWorkbenchScope::id)
+                    != Some(origin.request)
             {
                 return Err(ResidentActorWorkbenchError::ActorProtocol(
                     "activation origin differs from its exact request target".into(),
@@ -11273,18 +11303,13 @@ where
     ) -> Result<CapturedObservationScaffold, ResidentActorWorkbenchError> {
         let input = self.capture_cell_input_type(context).await?;
         let scaffold = self.access.source.config.clone().observation_scaffold(
-            self.request_scope.as_ref(),
             context,
             tidepool_toolchain::compiler_world::WorldObservationProfile::Workbench,
             input.as_ref(),
         )?;
         Ok(CapturedObservationScaffold {
             scaffold,
-            inspection: PrivateInspectionContext::capture(
-                &self.access.source.config,
-                context,
-                self.request_scope.as_ref(),
-            )?,
+            inspection: PrivateInspectionContext::capture(&self.access.source.config, context)?,
         })
     }
 
@@ -11298,18 +11323,13 @@ where
             prototype: input.type_prototype().clone(),
         };
         let scaffold = self.access.source.config.clone().observation_scaffold(
-            self.request_scope.as_ref(),
             context,
             tidepool_toolchain::compiler_world::WorldObservationProfile::Workbench,
             Some(&input),
         )?;
         Ok(CapturedObservationScaffold {
             scaffold,
-            inspection: PrivateInspectionContext::capture(
-                &self.access.source.config,
-                context,
-                self.request_scope.as_ref(),
-            )?,
+            inspection: PrivateInspectionContext::capture(&self.access.source.config, context)?,
         })
     }
 
@@ -11409,14 +11429,10 @@ where
             .map(|scope| scope.admission.clone());
         self.access
             .with_compiler_machine(context.clone(), move |session, context, _, settlement| {
-                let prototype = carrier
-                    .type_owner()
+                let binder = carrier
+                    .binding()
                     .map_err(ResidentActorWorkbenchError::Resident)?
                     .clone();
-                let original_binder = carrier
-                    .binding()
-                    .map_err(ResidentActorWorkbenchError::Resident)?;
-                let binder = original_binder.clone();
                 let session_root = carrier
                     .session_root()
                     .map_err(ResidentActorWorkbenchError::Resident)?
@@ -11468,19 +11484,10 @@ where
                     return Err(ResidentActorWorkbenchError::Resident(error));
                 }
                 let lease = session.lease_bindings(&[tidepool_repr::VarId(binder.var_id)]);
-                let mounted = MountedHostInput {
-                    module: binder.module.clone(),
-                    name: binder.name.clone(),
-                    binder,
-                    type_evidence: Some(HostInputType {
-                        binding: HostInputBinding::CellJson,
-                        prototype,
-                    }),
-                };
                 Ok(HostInputRetirement::new(
                     &mount_access,
                     guard_context,
-                    mounted,
+                    binder,
                     lease,
                     mount,
                 ))
@@ -11614,7 +11621,6 @@ where
         );
         let mut installer = Self::from_access(self.access.sharing(), None);
         installer.access.source.config.workbench_imports = json_input_carrier_imports();
-        installer.access.source.config.request_annotations = None;
         let (checked, prepared) = Box::pin(installer.prepare_checked_host_cell(
             context.clone(),
             cell,
@@ -11713,16 +11719,12 @@ where
         context: &crate::ActorSessionContext,
         cell_source: String,
         purpose: &CellPreparationPurpose,
-        input: Option<&MountedHostInput>,
+        input: Option<&HostInputRetirement>,
     ) -> Result<Arc<tidepool_extract_cmd::WorldCellRecipe>, ResidentActorWorkbenchError> {
         let pure_host_carrier = matches!(purpose, CellPreparationPurpose::HostCarrier { .. });
-        let mut source = self
-            .access
-            .source
-            .config
-            .clone()
-            .for_workbench(&context, self.request_scope.as_ref())?;
-        if let Some(input) = input {
+        let mut source = self.access.source.config.clone().for_workbench(context);
+        if let Some(lease) = input {
+            let input = lease.mounted_input();
             source
                 .workbench_imports
                 .extend_text(&format!("qualified {} as TidepoolHostInput", input.module));
@@ -11777,12 +11779,8 @@ where
                 "checked cell preparation requires its admitted context and source revision".into(),
             ));
         }
-        let specification = self.world_cell_recipe(
-            &context,
-            cell_source,
-            &purpose,
-            leased_input.as_ref().map(|guard| guard.mounted_input()),
-        )?;
+        let specification =
+            self.world_cell_recipe(&context, cell_source, &purpose, leased_input.as_ref())?;
         let (custody, cell_operand, leased_input) = match purpose {
             CellPreparationPurpose::PrivateExecution(execution) => {
                 let runtime_execution = execution.admission.clone();
@@ -12086,8 +12084,6 @@ where
 
         let source = self.access.source.config.clone();
         let snapshot_source = source.clone();
-        let request_scope = self.request_scope.clone();
-        let snapshot_request = request_scope.clone();
         let (mut bindings, expected) = self
             .access
             .with_machine(context.clone(), move |session, context, _| {
@@ -12099,7 +12095,6 @@ where
                     match snapshot_source.inspection_provenance(
                         session,
                         context,
-                        snapshot_request.as_ref(),
                         tidepool_runtime::session::NameScope::Current,
                     ) {
                         Ok(provenance) => Some(provenance),
@@ -12142,7 +12137,6 @@ where
                 let current = source.inspection_provenance(
                     session,
                     context,
-                    request_scope.as_ref(),
                     tidepool_runtime::session::NameScope::Current,
                 )?;
                 if !expected.same_view(&current) {
@@ -12154,11 +12148,7 @@ where
                 let mut retained = Vec::new();
                 for (index, expression, inspected) in observations {
                     let display = match compiler_query::finish_scoped_world_inspection(
-                        session,
-                        context,
-                        &source,
-                        request_scope.as_ref(),
-                        inspected,
+                        session, context, &source, inspected,
                     )? {
                         F::ScopeChanged { before, after } => {
                             return Err(ResidentActorWorkbenchError::InspectionScopeChanged {
@@ -12340,7 +12330,6 @@ where
         let snapshot_source = source.clone();
         let snapshot_observation = observation.clone();
         let view_source = self.access.source.config.clone();
-        let request_scope = self.request_scope.clone();
         let query_scope = query.scope.clone();
         let (admitted, observation_pin) = self
             .access
@@ -12356,12 +12345,8 @@ where
                         .source_lease()?
                         .original_source()
                         .clone();
-                    let observation_pin = view_source.inspection_scope(
-                        session,
-                        context,
-                        request_scope.as_ref(),
-                        query_scope,
-                    )?;
+                    let observation_pin =
+                        view_source.inspection_scope(session, context, query_scope)?;
                     let admitted = session
                         .capture_inspection_world_in(
                             context.placement.lexical_scope,
@@ -12437,7 +12422,6 @@ where
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         let query_scope = query.scope.clone();
         let view_source = self.access.source.config.clone();
-        let request_scope = self.request_scope.clone();
         let inspected = self
             .query_public_module_world(context.clone(), query, kind, observation.clone())
             .await;
@@ -12455,7 +12439,7 @@ where
                                 )
                             })?;
                             let original_source = context.source_dependency().source_lease()?.original_source().clone();
-                            match view_source.inspection_provenance(session, context, request_scope.as_ref(), query_scope) {
+                            match view_source.inspection_provenance(session, context, query_scope) {
                                 Err(error) => StructuredIntrospectionAnswer::QueryError(
                                     unobserved_inspection_source(error)?,
                                 ),
@@ -13570,7 +13554,7 @@ where
         let (observation, inspection) = match observation {
             Some(captured) => {
                 let current =
-                    PrivateInspectionContext::capture(&self.access.source.config, &context, None)?;
+                    PrivateInspectionContext::capture(&self.access.source.config, &context)?;
                 if !captured.inspection.actor.same_actor_context(&current.actor)
                     || !captured.inspection.same_environment(&current)
                 {
@@ -17752,67 +17736,6 @@ enum CompiledBlock {
     Rejected(tidepool_runtime::session::CompileRejection),
 }
 
-/// The admitted source view and next declaration owner for protected setup.
-#[cfg(test)]
-struct CellProgramSnapshot {
-    view: crate::ActorCompileView,
-    candidate_module: tidepool_repr::SessionModule,
-}
-
-#[cfg(test)]
-fn snapshot_cell_program<H, O>(
-    session: &mut ResidentSession<H, O>,
-    context: &crate::ActorSessionContext,
-    mut source: ActorWorkbenchSource,
-    request_scope: Option<&RequestWorkbenchScope>,
-    mounted_input: Option<&MountedHostInput>,
-) -> Result<(ActorWorkbenchSource, CellProgramSnapshot), ResidentActorWorkbenchError>
-where
-    H: DispatchEffect<O> + Send,
-    O: OutputSink + Sync,
-{
-    if let Some(input) = mounted_input {
-        source
-            .workbench_imports
-            .extend_text(&format!("qualified {} as TidepoolHostInput", input.module));
-        source.preamble = format!(
-            "{}\ninput = TidepoolHostInput.{}\n",
-            source.preamble, input.name
-        )
-        .into();
-    }
-    if session.machine_disposition()
-        == Some(tidepool_codegen::machine::MachineDisposition::Unavailable)
-    {
-        return Err(ResidentActorWorkbenchError::MachineLost);
-    }
-    let candidate_module = session.next_declaration_module().ok_or_else(|| {
-        ResidentActorWorkbenchError::CompileInfrastructure(
-            "resident cell session has no declaration plane".into(),
-        )
-    })?;
-    let source = source.for_workbench(context, request_scope)?;
-    let inputs = source.compile_inputs(context)?;
-    let session_view = session
-        .compile_view_in(context.placement.lexical_scope)
-        .ok_or(ResidentActorWorkbenchError::Resident(
-            ResidentError::Session(tidepool_runtime::session::SessionError::DeadScope(
-                context.placement.lexical_scope,
-            )),
-        ))?
-        .with_scoped_injection();
-    let view = context
-        .compile_view_with_inputs(session_view, inputs)?
-        .with_workbench_imports(&source.workbench_imports);
-    Ok((
-        source,
-        CellProgramSnapshot {
-            view,
-            candidate_module,
-        },
-    ))
-}
-
 fn consume_admitted_cell_item(
     reservation: Arc<tidepool_runtime::session::RuntimeCheckedItemAdmission>,
     block: &ParsedBlock,
@@ -17878,14 +17801,6 @@ where
     Ok(context
         .compile_view_with_inputs(session_view, inputs)?
         .with_workbench_imports(&source.workbench_imports))
-}
-
-#[derive(Clone)]
-struct MountedHostInput {
-    binder: BoundBinder,
-    module: String,
-    name: String,
-    type_evidence: Option<HostInputType>,
 }
 
 #[derive(Clone, Copy)]
@@ -18289,14 +18204,10 @@ pub(crate) mod request_tests {
             },
         );
         let context = descriptor.session_context(crate::ActorRef::first(crate::ActorId(7)));
-        let request = |id| RequestWorkbenchScope {
-            request: crate::RequestId(id),
-            response: ResponseExpectation::new("Int"),
-        };
-        let first = request(41);
-        let next = request(42);
-        let observe = |context: &crate::ActorSessionContext, request: &RequestWorkbenchScope| {
-            ActorWorkbenchSource::inspection_actor(context, Some(request))
+        let first = crate::RequestId(41);
+        let next = crate::RequestId(42);
+        let observe = |context: &crate::ActorSessionContext, request: &crate::RequestId| {
+            ActorWorkbenchSource::inspection_actor(context, Some(*request))
         };
         let original = observe(&context, &first);
         assert_eq!(original, observe(&context.clone(), &first));
@@ -18347,35 +18258,23 @@ pub(crate) mod request_tests {
         );
         let context = descriptor.session_context(crate::ActorRef::first(crate::ActorId(7)));
         let source = ActorWorkbenchSource::new("module Expr where\n", Vec::new());
-        let request = |id| RequestWorkbenchScope {
-            request: crate::RequestId(id),
-            response: ResponseExpectation::new("Int"),
-        };
-        let first = request(41);
-        let original = PrivateInspectionContext::capture(&source, &context, Some(&first)).unwrap();
+        let original = PrivateInspectionContext::capture(&source, &context).unwrap();
         assert!(original.matches(
-            &PrivateInspectionContext::capture(&source.clone(), &context.clone(), Some(&first))
-                .unwrap()
-        ));
-        assert!(!original.matches(
-            &PrivateInspectionContext::capture(&source, &context, Some(&request(42))).unwrap()
+            &PrivateInspectionContext::capture(&source.clone(), &context.clone()).unwrap()
         ));
         let mut changed = context.clone();
         changed.haskell_effects_alias = "'[OtherEffect]".into();
-        assert!(!original
-            .matches(&PrivateInspectionContext::capture(&source, &changed, Some(&first)).unwrap()));
+        assert!(!original.matches(&PrivateInspectionContext::capture(&source, &changed).unwrap()));
         let mut changed_source = source.clone();
         changed_source.preamble = "module Expr where\nchanged :: Int\nchanged = 1\n".into();
-        assert!(!original.matches(
-            &PrivateInspectionContext::capture(&changed_source, &context, Some(&first)).unwrap()
-        ));
+        assert!(!original
+            .matches(&PrivateInspectionContext::capture(&changed_source, &context).unwrap()));
         changed_source = source.clone();
         changed_source
             .workbench_imports
             .extend_text("qualified Data.Maybe");
-        assert!(!original.matches(
-            &PrivateInspectionContext::capture(&changed_source, &context, Some(&first)).unwrap()
-        ));
+        assert!(!original
+            .matches(&PrivateInspectionContext::capture(&changed_source, &context).unwrap()));
     }
 
     #[test]
@@ -22164,7 +22063,7 @@ pub(crate) mod request_tests {
                 .await
                 .unwrap();
             let input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
-            let name = input.mounted_input().binder.name.clone();
+            let name = input.mounted_input().name.clone();
             let (plan, input) = plan_actual_world_input(
                 &frontend,
                 &context,
@@ -22351,8 +22250,8 @@ pub(crate) mod request_tests {
             let public_scope = fixture.public.placement.lexical_scope;
             let mut explicit = frontend.lease_cell_input(&context).await.unwrap().unwrap();
             let queued = frontend.lease_cell_input(&context).await.unwrap().unwrap();
-            let explicit_binding = explicit.mounted_input().binder.name.clone();
-            let queued_binding = queued.mounted_input().binder.name.clone();
+            let explicit_binding = explicit.mounted_input().name.clone();
+            let queued_binding = queued.mounted_input().name.clone();
             assert_ne!(explicit_binding, queued_binding);
             assert_eq!(execution.pending_host_count(), 2);
             let before = frontend
@@ -22897,7 +22796,7 @@ pub(crate) mod request_tests {
                 context,
                 source.into(),
                 &CellPreparationPurpose::PrivateExecution(execution.clone()),
-                Some(input.mounted_input()),
+                Some(&input),
             )
             .unwrap();
         let expected_close = match &boundary {
@@ -23132,8 +23031,8 @@ pub(crate) mod request_tests {
             for (used, correct) in [(false, true), (true, true), (true, false)] {
                 let (frontend, context, _frontend_cleanup) = fixture.private().await;
                 let input = frontend.lease_cell_input(&context).await.unwrap().expect("real JSON input owner");
-                let input_id = tidepool_repr::SessionVarId::from_extract(input.mounted_input().binder.var_id);
-                let input_name = input.mounted_input().binder.name.clone();
+                let input_id = tidepool_repr::SessionVarId::from_extract(input.mounted_input().var_id);
+                let input_name = input.mounted_input().name.clone();
                 let expected_scope = context.placement.lexical_scope;
                 let execution = frontend.private_execution.as_ref().unwrap().admission.clone();
                 let input = frontend.access.with_machine(context.clone(), move |session, _, _| {
@@ -23231,7 +23130,7 @@ pub(crate) mod request_tests {
                     session.declaration_generation_high_water().unwrap(), session.scope_binding_count(scope)));
                 Ok(other_input)
             }).await.unwrap();
-            let other_name = other_input.mounted_input().binder.name.clone();
+            let other_name = other_input.mounted_input().name.clone();
             drop(other_input);
             other.wait_for_host_input_retirement_for_test(other_context, other_name).await;
 
@@ -23249,7 +23148,7 @@ pub(crate) mod request_tests {
                     .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
                 Ok((preparation.snapshot().clone(), input))
             }).await.unwrap();
-            let input_name = input.mounted_input().binder.name.clone();
+            let input_name = input.mounted_input().name.clone();
             let roots_with_input = frontend.access.with_machine(context.clone(), |session, _, _| Ok(session.persistent_roots_count())).await.unwrap();
             input.retire_for_publication().await.unwrap();
             frontend.wait_for_host_input_retirement_for_test(context.clone(), input_name.clone()).await;
@@ -23299,7 +23198,7 @@ pub(crate) mod request_tests {
             let foreign_world = foreign_frontend.private_execution.as_ref().unwrap().admission.compiler_world().unwrap().clone();
             let (frontend, context, _frontend_cleanup) = fixture.private().await;
             let input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
-            let name = input.mounted_input().binder.name.clone();
+            let name = input.mounted_input().name.clone();
             let (refused, input) = plan_actual_world_input(&frontend, &context, input, "seen <- pure input", WorldInputPlanBoundary::ForeignWorld(foreign_world)).await;
             assert!(matches!(refused, Err(tidepool_runtime::session::WorldInspectionError::Runtime(
                 tidepool_runtime::RuntimeError::Session(tidepool_runtime::session::SessionError::SourceAdmission(
@@ -23309,7 +23208,7 @@ pub(crate) mod request_tests {
 
             let (frontend, context, _frontend_cleanup) = fixture.private().await;
             let input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
-            let name = input.mounted_input().binder.name.clone();
+            let name = input.mounted_input().name.clone();
             let (refused, input) = plan_actual_world_input(&frontend, &context, input, "seen <- pure input",
                 WorldInputPlanBoundary::ForeignOriginal(foreign_context.source_dependency().clone())).await;
             assert!(matches!(refused, Err(tidepool_runtime::session::WorldInspectionError::Runtime(
@@ -24031,7 +23930,7 @@ let private = Arc::new(private);
                     let mut calibration = context.clone();
                     calibration.placement.lexical_scope = session.mint_scope(context.placement.lexical_scope).unwrap();
                     let view = actor_compile_view(session, &calibration, source)?;
-                    let _ = source.inspection_provenance(session, context, None, tidepool_runtime::session::NameScope::Current);
+                    let _ = source.inspection_provenance(session, context, tidepool_runtime::session::NameScope::Current);
                     session.capture_inspection_inputs(view.session_view())
                         .map_err(|error| ResidentActorWorkbenchError::Resident(ResidentError::Session(error)))?;
                     Ok(())
@@ -24392,7 +24291,6 @@ let private = Arc::new(private);
             writer.execute_cell_for_test(writer_context.clone(), "let statusRace = (9 :: Int)").await.unwrap();
             writer.publish_completed_cell_for_test(writer_context).await.unwrap();
             let source = fixture.workbench.access.source.config.clone();
-            let request_scope = fixture.workbench.request_scope.clone();
             fixture.workbench.access.with_machine(fixture.public.clone(), move |session, context, _| {
                 let before = session.workbench_bindings_in(context.placement.lexical_scope);
                 assert!(before.iter().any(|binding| binding.name == "statusRace"));
@@ -24400,7 +24298,7 @@ let private = Arc::new(private);
                     (binding.name.clone(), binding.defining_generation(), binding.type_display.clone())
                 ).collect::<Vec<_>>();
                 let checked = compiler_query::finish_scoped_world_inspection(
-                    session, context, &source, request_scope.as_ref(), completed,
+                    session, context, &source, completed,
                 )?;
                 assert!(matches!(checked, F::ScopeChanged { before, after } if !before.same_view(&after)));
                 let after_metadata = session.workbench_bindings_in(context.placement.lexical_scope).iter().map(|binding|
@@ -35065,10 +34963,10 @@ let execution = Arc::new(execution);
                 activation_input_fixture(|_| {});
             let evidence = inputs[0].type_evidence().clone();
             let signatures = evidence.request_types().signatures().clone();
-            source.request_annotations = Some(
-                evidence
-                    .annotations(tidepool_toolchain::declaration_join::RequestHelperRecipe::None),
-            );
+            source.request = Some(SourceRequest::Invocation(RequestWorkbenchScope {
+                request: crate::RequestId(41),
+                evidence: evidence.clone(),
+            }));
             let issuer_view = actor_compile_view(&session, &public_context, &source).unwrap();
             let issuer = issuer_view.session_view().exact_compile_context().unwrap();
             let producer = issuer.declarations().toolchain_identity_sha256();
@@ -35325,7 +35223,6 @@ let execution = Arc::new(execution);
             .as_ref()
             .unwrap()
             .mounted_input()
-            .binder
             .name
             .clone();
         for (index, (observed, item)) in checked.items.iter().zip(items).enumerate() {
@@ -36580,10 +36477,7 @@ let execution = Arc::new(execution);
             &execution.original_source().unwrap(),
             fixture_source.original_source(),
         ));
-        let receiver_source = source
-            .clone()
-            .for_workbench(&private_context, None)
-            .unwrap();
+        let receiver_source = source.clone().for_workbench(&private_context);
         let preamble = cell_module_preamble(
             &hide_preamble_exports(
                 &receiver_source.preamble,
@@ -37056,7 +36950,7 @@ let execution = Arc::new(execution);
 
     #[tokio::test]
     async fn request_annotations_survive_actor_compile_view() {
-        with_test_compiler_owner(|_| async {
+        with_test_compiler_owner(|client| async move {
             use tidepool_toolchain::declaration_join::RequestHelperRecipe;
             let (session, context, source, inputs, _root) = activation_input_fixture(|_| {});
             let evidence = inputs[0].type_evidence().clone();
@@ -37075,14 +36969,40 @@ let execution = Arc::new(execution);
                 assert!(Arc::ptr_eq(annotations.signatures(), &signatures));
                 assert_eq!(annotations.helper_recipe(), helper);
             }
-            let scope = RequestWorkbenchScope {
-                request: crate::RequestId(1),
-                response: ResponseExpectation::new("()"),
+            let runner = workbench_runner_for_test(&ResidentActorWorkbench::new(
+                Arc::new(ActorMachineRegistry::new()),
+                source.bind_preparation(client),
+                None,
+            ));
+            let invocation = |id| {
+                runner.workbench(RequestWorkbenchScope {
+                    request: crate::RequestId(id),
+                    evidence: evidence.clone(),
+                })
             };
-            assert!(source
+            let active = invocation(41);
+            let initialized = active.access.source.config.clone();
+            let inspection = initialized.compile_inputs(&context).unwrap();
+            assert_eq!(
+                inspection.annotations().unwrap().helper_recipe(),
+                RequestHelperRecipe::None
+            );
+            let workbench = initialized.for_workbench(&context);
+            let helpers = workbench.compile_inputs(&context).unwrap();
+            let reply = helpers.annotations().unwrap();
+            assert_eq!(reply.helper_recipe(), RequestHelperRecipe::ActorReply);
+            assert!(Arc::ptr_eq(reply.evidence(), &evidence));
+            let application = active.boundary_runner().application_workbench();
+            assert!(application
+                .access
+                .source
+                .config
                 .clone()
-                .for_workbench(&context, Some(&scope))
-                .is_err());
+                .for_workbench(&context)
+                .compile_inputs(&context)
+                .unwrap()
+                .annotations()
+                .is_none());
 
             // Equal text and signature bytes do not transfer the original
             // prototype's authority to a separately admitted host input.
@@ -37097,29 +37017,30 @@ let execution = Arc::new(execution);
                 first.type_prototype(),
                 second.type_prototype()
             ));
-            let observation = |input: &tidepool_runtime::session::RuntimeActivationInput,
-                               request: bool| {
-                let mut source = source.clone();
-                if request {
-                    source.request_annotations =
-                        Some(evidence.annotations(RequestHelperRecipe::None));
-                }
-                source
-                    .observation_scaffold(
-                        None,
-                        &context,
-                        tidepool_toolchain::compiler_world::WorldObservationProfile::Workbench,
-                        Some(&HostInputType {
-                            binding: HostInputBinding::Activation,
-                            prototype: input.type_prototype().clone(),
-                        }),
-                    )
-                    .unwrap()
-            };
-            let original = observation(first, true);
-            assert_eq!(original, observation(first, true));
-            assert_ne!(original, observation(second, true));
-            assert_ne!(original, observation(first, false));
+            let original = active
+                .capture_activation_observation_scaffold(&context, first)
+                .unwrap();
+            let repeated = invocation(41)
+                .capture_activation_observation_scaffold(&context, first)
+                .unwrap();
+            assert!(original.inspection.matches(&repeated.inspection));
+            assert_eq!(original.scaffold, repeated.scaffold);
+            let other_id = invocation(42)
+                .capture_activation_observation_scaffold(&context, first)
+                .unwrap();
+            assert!(!original.inspection.matches(&other_id.inspection));
+            assert_eq!(
+                original.scaffold, other_id.scaffold,
+                "the protected source omits live request IDs"
+            );
+            let other_owner = active
+                .capture_activation_observation_scaffold(&context, second)
+                .unwrap();
+            assert_ne!(original.scaffold, other_owner.scaffold);
+            let ordinary = application
+                .capture_activation_observation_scaffold(&context, first)
+                .unwrap();
+            assert_ne!(original.scaffold, ordinary.scaffold);
         })
         .await;
     }
@@ -37328,7 +37249,7 @@ let execution = Arc::new(execution);
                 );
             }
             let reply = reply.presentation().to_owned();
-            let frontend = runner.workbench(ResponseExpectation::new(&reply), request, evidence);
+            let frontend = runner.workbench(RequestWorkbenchScope { request, evidence });
             let pending = frontend.shared_view();
             let (frontend, private, _frontend_cleanup) = frontend
                 .admit_private_source_for_test(

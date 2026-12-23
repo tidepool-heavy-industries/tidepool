@@ -2390,14 +2390,6 @@ enum ResidentBoot {
     Entry(RootCustody),
 }
 
-/// A lightweight, cloneable record of a typed request presented to this
-/// actor and not yet settled by a reply or cancellation acknowledgement.
-/// Tracked independently of `standing` (which owns the actual suspended
-/// continuation, in `ResidentStanding::Interactive`) so workbench selection
-/// can keep serving `respond`/`sessionReply`/`sessionInput`
-/// bindings for the request even if `standing` itself has moved on to
-/// `Receiving` — the receive loop's own next-message wait does not by
-/// itself mean the earlier request was answered.
 #[derive(Clone)]
 enum InitialActorConfiguration {
     Unselected,
@@ -2410,31 +2402,13 @@ enum InitialActorConfiguration {
     },
 }
 
+/// Keep the invocation's helpers and input available until settlement.
+/// The actor can start receiving again while a reply is still outstanding.
 struct OutstandingInteractive {
-    response: crate::ResponseExpectation,
-    request: crate::RequestId,
-    type_evidence: Arc<tidepool_runtime::session::AuthenticatedSiteTypes>,
+    invocation: crate::RequestWorkbenchScope,
     facades: Option<Arc<[tidepool_runtime::session::MaterializedFacade]>>,
     input_binding: tidepool_repr::SessionVarId,
     input_scope: tidepool_codegen::scope::ScopeId,
-}
-
-impl OutstandingInteractive {
-    fn new(
-        request: &crate::interactive_session::InteractiveSessionRequest,
-        facades: Option<Arc<[tidepool_runtime::session::MaterializedFacade]>>,
-        input_binding: tidepool_repr::SessionVarId,
-        input_scope: tidepool_codegen::scope::ScopeId,
-    ) -> Self {
-        Self {
-            response: request.response.clone(),
-            request: request.request,
-            type_evidence: request.type_evidence.clone(),
-            facades,
-            input_binding,
-            input_scope,
-        }
-    }
 }
 
 enum ResidentStanding {
@@ -4641,7 +4615,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             let current_request = self
                 .outstanding_interactive
                 .as_ref()
-                .map(|active| active.request);
+                .map(|active| active.invocation.id());
             // A closed capability may decode a distinct duplicate so the exact
             // settlement owner can return AlreadySettled. It cannot enter a
             // successor activation, even when their schemas happen to match.
@@ -5072,7 +5046,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
                 "receiving",
                 self.outstanding_interactive
                     .as_ref()
-                    .map(|outstanding| outstanding.request),
+                    .map(|outstanding| outstanding.invocation.id()),
             ),
             ResidentStanding::Tools(_) => ("awaiting-tool", None),
             ResidentStanding::Interactive(awaiting) => {
@@ -5715,11 +5689,10 @@ where
             .as_ref()
             .filter(|_| live_standing)
         {
-            return Some(self.environment.request_workbench(
-                outstanding.response.clone(),
-                outstanding.request,
-                outstanding.type_evidence.clone(),
-            ));
+            return Some(
+                self.environment
+                    .request_workbench(outstanding.invocation.clone()),
+            );
         }
         match &self.standing {
             ResidentStanding::Workbench | ResidentStanding::Receiving(_)
@@ -7377,8 +7350,8 @@ where
             ResidentActorBoundary::CurrentRequest { continuation, site } => {
                 let current = self.outstanding_interactive.as_ref().map(|active| {
                     (
-                        active.request,
-                        active.type_evidence.site_graph().clone(),
+                        active.invocation.id(),
+                        active.invocation.site_graph().clone(),
                         active.input_scope,
                         active.input_binding,
                     )
@@ -8011,7 +7984,7 @@ where
                             // until it settles, whatever `standing` reads.
                             tracing::info!(
                                 actor = ?context.actor,
-                                request = ?outstanding.request,
+                                request = ?outstanding.invocation.id(),
                                 "resident actor receive loop advanced with an interactive request still outstanding"
                             );
                         }
@@ -8246,13 +8219,10 @@ where
             self.environment.source_layers.as_ref(),
         )
         .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(error.to_string()))?;
+        let invocation = crate::RequestWorkbenchScope::from_request(&request);
         let workbench = self
             .environment
-            .request_workbench(
-                request.response.clone(),
-                request.request,
-                request.type_evidence.clone(),
-            )
+            .request_workbench(invocation.clone())
             .with_compilation_authority(public_authority);
         let observation =
             workbench.capture_activation_observation_scaffold(&public_compile_context, &input)?;
@@ -8440,12 +8410,12 @@ where
                                 return false;
                             }
                             self.assignment_base = assignment_base;
-                            self.outstanding_interactive = Some(OutstandingInteractive::new(
-                                &request,
-                                presentation.facades,
+                            self.outstanding_interactive = Some(OutstandingInteractive {
+                                invocation,
+                                facades: presentation.facades,
                                 input_binding,
-                                context.placement.lexical_scope,
-                            ));
+                                input_scope: context.placement.lexical_scope,
+                            });
                             self.set_standing(
                                 context.actor,
                                 ResidentStanding::Interactive(

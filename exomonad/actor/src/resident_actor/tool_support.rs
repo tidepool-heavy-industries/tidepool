@@ -45,12 +45,10 @@ impl<H, O> ResidentEnvironment<H, O> {
     /// the request contributes its scope and compiler-issued type evidence.
     pub(super) fn request_workbench(
         &self,
-        response: crate::ResponseExpectation,
-        request: crate::RequestId,
-        evidence: std::sync::Arc<tidepool_runtime::session::AuthenticatedSiteTypes>,
+        invocation: crate::RequestWorkbenchScope,
     ) -> crate::ResidentActorWorkbench<H, O> {
         self.runner
-            .workbench(response, request, evidence)
+            .workbench(invocation)
             .with_intrinsic_effect_support(self.intrinsic_effect_support())
     }
 
