@@ -15299,7 +15299,6 @@ fn certify_products_with_support(
                 .any(|row| row.coverage() == ModuleProductCoverage::Selected) =>
         {
             if world_support.is_none()
-                || authored.is_some()
                 || !matches!(
                     receipt.source_recipe,
                     WorkerExecutionSource::WorldUnavailable { .. }

@@ -946,7 +946,7 @@ impl<'a> FinalizationSource<'a> {
     ) -> CertResult<crate::declaration_join::ExactModuleIdentity> {
         let (Some(world), Some(exact)) = (&self.world, source.exact()) else {
             return Err(CertificationError::Mismatch(
-                "selected World executable stage",
+                "selected World support stage",
             ));
         };
         self.validate_selected_support_stage(rows)?;
@@ -956,87 +956,28 @@ impl<'a> FinalizationSource<'a> {
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
         {
             return Err(CertificationError::Mismatch(
-                "selected World executable stage",
+                "selected World support stage",
             ));
         }
         Ok(exact.source().generated_source_owner())
     }
 
-    /// Only an import prologue can precede the executable segment. Every
-    /// executable root must be known before selecting the support groups.
+    /// Program admission already checked the item sequence and stage proofs.
+    /// A slice can supply support to any such stage, never its authored root.
     pub(crate) fn validate_selected_support_stage(
         &self,
         rows: &Arc<WorldModuleProducts>,
     ) -> CertResult<()> {
-        use crate::checked_cell::CheckedPlannedCellSlot as Slot;
-        use crate::compiler_world::{WorldCellStageIdentity as Stage, WorldItemProofKind};
-
-        let mismatch = || CertificationError::Mismatch("selected World executable stage");
+        let mismatch = || CertificationError::Mismatch("selected World support stage");
         let world = self.world.as_ref().ok_or_else(mismatch)?;
-        let items = world.program.items();
-        let mut slots = world.program.reservation().slots();
-        if items.len() != slots.len() || !Arc::ptr_eq(rows, world.stage.module_products()) {
-            return Err(mismatch());
-        }
-        let (first, stage) = match world.program.stages() {
-            [stage] => (0, stage),
-            [prior, stage] => {
-                let item = items.first().ok_or_else(mismatch)?;
-                let (
-                    Stage::Prologue { ordinal: 0, owner },
-                    WorldItemProofKind::Prologue(proof),
-                    Some(Slot::Prologue { declaration }),
-                ) = (prior.identity(), item.kind(), slots.next())
-                else {
-                    return Err(mismatch());
-                };
-                if prior.index() != 0
-                    || prior.ordinals() != [0]
-                    || item.ordinal() != 0
-                    || item.proof().ordinal() != 0
-                    || item.generation() != Some(declaration)
-                    || !Arc::ptr_eq(prior, item.proof().stage())
-                    || proof.owner() != owner
-                    || rows.products().iter().any(|row| {
-                        row.coverage() == ModuleProductCoverage::Selected
-                            && row.unit == owner.unit
-                            && row.module == owner.module
-                    })
-                {
-                    return Err(mismatch());
-                }
-                (1, stage)
-            }
-            _ => return Err(mismatch()),
-        };
-        let Stage::Executable { typed_digest } = stage.identity() else {
-            return Err(mismatch());
-        };
-        if !std::ptr::eq(world.stage, stage.as_ref())
-            || stage.index() != first
-            || items.len() <= first
-            || stage.ordinals().iter().copied().ne(first..items.len())
-            || items
-                .iter()
-                .enumerate()
-                .skip(first)
-                .zip(slots)
-                .any(|((index, item), slot)| {
-                    !matches!(slot, Slot::Bind { .. } | Slot::Expression)
-                        || slot.generation() != item.generation()
-                        || item.ordinal() != index
-                        || item.proof().ordinal() != index as u64
-                        || !Arc::ptr_eq(stage, item.proof().stage())
-                        || match item.kind() {
-                            WorldItemProofKind::Executable(proof) => {
-                                proof.segment_digest() != typed_digest
-                            }
-                            WorldItemProofKind::PureDiscard { segment_digest, .. } => {
-                                !matches!(slot, Slot::Expression) || segment_digest != typed_digest
-                            }
-                            _ => true,
-                        }
+        if !Arc::ptr_eq(rows, world.stage.module_products())
+            || world.stage.identity().original_owner().is_some_and(|owner| {
+                rows.products().iter().any(|row| {
+                    row.coverage() == ModuleProductCoverage::Selected
+                        && row.unit == owner.unit
+                        && row.module == owner.module
                 })
+            })
         {
             return Err(mismatch());
         }
