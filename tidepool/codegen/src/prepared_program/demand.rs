@@ -1834,7 +1834,7 @@ mod tests {
                 groups[installed.len()].original_ordinal()
             );
             let programs = machine
-                .install_shared_batch(vec![BatchProgram {
+                .install_shared_batch(vec![BatchProgram::Standalone {
                     image: Arc::clone(images[0].image()),
                     imports: vec![],
                 }])
@@ -2133,8 +2133,8 @@ mod selection_tests {
             );
             let receipt = machine
                 .install_shared_batch_with_leases(
-                    vec![BatchProgram {
-                        image: Arc::clone(code.image()),
+                    vec![BatchProgram::Linked {
+                        code: code.clone(),
                         imports: vec![],
                     }],
                     vec![BatchLeaseRequest::new(

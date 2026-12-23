@@ -9,6 +9,7 @@ use tidepool_repr::execution_schema::{
     GlobalDecl, Group, HeapBinding, HeapRhs, HomeCertificate, HomeCodeOwner, ResultContract,
     Signature, SignatureId, TopBinding, ValueId, ValueRef, WireProgram,
 };
+use tidepool_repr::native_code::NativeCodeImport;
 
 const DIGEST: [u8; 32] = [7; 32];
 const BYTES: &[u8] = b"True\0tail";
@@ -260,14 +261,14 @@ fn install(
     target: &Arc<CompiledProgram>,
 ) -> Result<Vec<crate::prepared_program::ProgramId>, ExecutionError> {
     machine.install_shared_batch(vec![
-        BatchProgram {
+        BatchProgram::Standalone {
             image: Arc::clone(image),
             imports: vec![BatchImport::Source {
                 group: 1,
                 binding: ValueId(1),
             }],
         },
-        BatchProgram {
+        BatchProgram::Standalone {
             image: Arc::clone(target),
             imports: vec![],
         },
@@ -446,7 +447,7 @@ fn package_literal_batch_rejects_managed_source_and_existing_handle() {
     assert!(install(&mut machine, demanded.image(), &managed).is_err());
     assert_eq!(machine.residency(), before);
     let ids = machine
-        .install_shared_batch(vec![BatchProgram {
+        .install_shared_batch(vec![BatchProgram::Standalone {
             image: managed,
             imports: vec![],
         }])
@@ -454,9 +455,9 @@ fn package_literal_batch_rejects_managed_source_and_existing_handle() {
     let handle = machine.retain_top(ids[0], ValueId(1)).unwrap();
     let before = machine.residency();
     assert!(matches!(
-        machine.install_shared_batch(vec![BatchProgram {
+        machine.install_shared_batch(vec![BatchProgram::Standalone {
             image: Arc::clone(demanded.image()),
-            imports: vec![BatchImport::Existing {
+            imports: vec![BatchImport::Retained {
                 handle,
                 entry_signature: None
             }],
@@ -559,7 +560,7 @@ fn package_literal_parcel_keeps_image_bytes_after_sender_drop() {
     drop(target);
     let mut receiver = machine();
     let ids = receiver
-        .install_shared_batch(vec![BatchProgram {
+        .install_shared_batch(vec![BatchProgram::Standalone {
             image: closure_caller(vec![RuntimeRep::Address]),
             imports: vec![],
         }])
@@ -653,7 +654,7 @@ fn mixed_imports_share_bytes_but_only_trace_and_transfer_the_managed_slot() {
             .binder,
         binder
     );
-    let mut batch = vec![BatchProgram {
+    let mut batch = vec![BatchProgram::Standalone {
         image: target.clone(),
         imports: vec![
             BatchImport::Source {
@@ -671,7 +672,7 @@ fn mixed_imports_share_bytes_but_only_trace_and_transfer_the_managed_slot() {
         ],
     }];
     for image in [package, managed, source.image().clone()] {
-        batch.push(BatchProgram {
+        batch.push(BatchProgram::Standalone {
             image,
             imports: vec![],
         });
@@ -790,14 +791,14 @@ fn install_source_literal(
     producer: &DemandedImage,
 ) -> Result<Vec<crate::prepared_program::ProgramId>, ExecutionError> {
     machine.install_shared_batch(vec![
-        BatchProgram {
+        BatchProgram::Standalone {
             image: Arc::clone(consumer.image()),
             imports: vec![BatchImport::Source {
                 group: 1,
                 binding: ValueId(0),
             }],
         },
-        BatchProgram {
+        BatchProgram::Standalone {
             image: Arc::clone(producer.image()),
             imports: vec![],
         },
@@ -1111,14 +1112,14 @@ fn source_literal_target_executes_with_exact_batch_producer_and_no_managed_addre
         assert_eq!(target.authenticated_source_literal(GlobalId(0)), Some(&key));
         let install = |machine: &mut PreparedMachine<'_>, producer: &DemandedImage| {
             machine.install_shared_batch(vec![
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(&target),
                     imports: vec![BatchImport::Source {
                         group: 1,
                         binding: ValueId(0),
                     }],
                 },
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(producer.image()),
                     imports: vec![],
                 },
@@ -1296,7 +1297,7 @@ fn code_only_literal_preparation_matches_scoped_native_keys() {
             &prepared, &owners, &literals, &registry,
         )
         .unwrap();
-        let linked = CompiledProgram::prepare_linked_target(
+        let linked = crate::prepared_program::PreparedNativeTarget::prepare(
             &prepared,
             std::iter::once(NativeCodeImport::Code {
                 code: selected.code().clone(),
@@ -1306,8 +1307,8 @@ fn code_only_literal_preparation_matches_scoped_native_keys() {
             &registry,
         )
         .unwrap();
-        assert!(Arc::ptr_eq(&linked, &scoped));
-        let weak = Arc::downgrade(&linked);
+        assert!(Arc::ptr_eq(linked.image(), &scoped));
+        let weak = Arc::downgrade(linked.image());
         drop(linked);
         drop(scoped);
         assert!(
@@ -1336,7 +1337,7 @@ fn linked_literal_rechecks_exact_producer_and_value_before_warm_lookup() {
     let other_issuance = producer(2, 0);
     let other_ordinal = producer(1, 1);
     let lookup = |image: &Arc<PreparedNativeCode>, value| {
-        CompiledProgram::prepare_linked_target(
+        crate::prepared_program::PreparedNativeTarget::prepare(
             &target,
             std::iter::once(NativeCodeImport::Code {
                 code: actual.code().clone(),
@@ -1353,20 +1354,23 @@ fn linked_literal_rechecks_exact_producer_and_value_before_warm_lookup() {
         assert!(lookup(other, ValueId(0)).is_err());
     }
     assert_eq!(registry.misses(), before);
-    assert!(Arc::ptr_eq(&reader, &lookup(&actual, ValueId(0)).unwrap()));
+    assert!(Arc::ptr_eq(
+        reader.image(),
+        lookup(&actual, ValueId(0)).unwrap().image()
+    ));
 
     let mut machine = machine();
     let installed = machine
         .install_shared_batch(vec![
-            BatchProgram {
-                image: reader,
+            BatchProgram::Target {
+                target: reader,
                 imports: vec![BatchImport::Source {
                     group: 1,
                     binding: ValueId(0),
                 }],
             },
-            BatchProgram {
-                image: Arc::clone(actual.image()),
+            BatchProgram::Linked {
+                code: actual.clone(),
                 imports: vec![],
             },
         ])
@@ -1611,14 +1615,14 @@ fn paired_package_local_bytes_keep_exact_export_and_storage() {
     .unwrap();
     let batch = |source: &PreparedNativeCode, value| {
         vec![
-            BatchProgram {
+            BatchProgram::Standalone {
                 image: Arc::clone(&reader),
                 imports: vec![BatchImport::Source {
                     group: 1,
                     binding: value,
                 }],
             },
-            BatchProgram {
+            BatchProgram::Standalone {
                 image: Arc::clone(source.image()),
                 imports: vec![],
             },

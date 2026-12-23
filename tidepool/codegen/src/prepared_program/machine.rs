@@ -220,18 +220,6 @@ impl<'code> Installations<'code> {
         program.require_attachment(id)?;
         Ok(program)
     }
-
-    fn attached_mut(
-        &mut self,
-        id: ProgramId,
-    ) -> Result<&mut InstalledProgram<'code>, ExecutionError> {
-        let program = self
-            .retained
-            .get_mut(&id)
-            .ok_or(ExecutionError::UnknownProgram(id))?;
-        program.require_attachment(id)?;
-        Ok(program)
-    }
 }
 
 /// One installation's code custody, instance identity, machine-local roots,
@@ -3902,11 +3890,11 @@ mod tests {
             .unwrap();
         let batch = machine
             .install_shared_batch(vec![
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(&image),
                     imports: Vec::new(),
                 },
-                BatchProgram {
+                BatchProgram::Standalone {
                     image,
                     imports: Vec::new(),
                 },
@@ -3941,7 +3929,7 @@ mod tests {
         };
         let a = image(0);
         let b = image(1);
-        let member = |image: &Arc<CompiledProgram>| BatchProgram {
+        let member = |image: &Arc<CompiledProgram>| BatchProgram::Standalone {
             image: Arc::clone(image),
             imports: Vec::new(),
         };

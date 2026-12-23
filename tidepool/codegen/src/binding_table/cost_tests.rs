@@ -423,8 +423,8 @@ impl Scenario {
         self.machine
             .install_shared_batch_with_leases(
                 (0..count)
-                    .map(|_| BatchProgram {
-                        image: Arc::clone(code.image()),
+                    .map(|_| BatchProgram::Linked {
+                        code: code.clone(),
                         imports: vec![],
                     })
                     .collect(),
