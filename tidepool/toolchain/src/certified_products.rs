@@ -914,7 +914,6 @@ impl CertifiedSourceSelection {
                 }
                 None => return Ok(None),
             };
-        let source = &request.source;
         let entry = row
             .target_original(owner)
             .ok_or(CertificationError::Mismatch("HOME input Original custody"))?;
@@ -935,17 +934,9 @@ impl CertifiedSourceSelection {
             .original_native()
             .group(key.original_ordinal)
             .ok_or(CertificationError::Mismatch("HOME input original ordinal"))?;
-        let support = row
-            .choose_group(
-                source,
-                crate::artifact_inventory::NativeGroupKey {
-                    artifact: original,
-                    original_ordinal: key.original_ordinal,
-                },
-                crate::declaration_context::NativeGroupChoiceIdentity::CompilerRole(interface),
-                owner,
-                operation,
-            )
+        let support = request
+            .native
+            .source_dependency(&request.source, row, key.original_ordinal, operation)
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
             .ok_or(CertificationError::Mismatch(
                 "HOME input ordinal permission",
@@ -5909,7 +5900,7 @@ impl<'a> CurrentProductRef<'a> {
         >,
         operation: &InventoryOperation,
     ) -> Result<CurrentSourceDependency<'a>, crate::CompileError> {
-        use crate::artifact_inventory::{ArtifactPayload, NativeGroupKey};
+        use crate::artifact_inventory::NativeGroupKey;
         let evidence = |error| crate::CompileError::CompilerEvidence(Box::new(error));
         let query = SourceReceiptQuery::from_import(reference).map_err(evidence)?;
         let resolved = self
@@ -5968,33 +5959,21 @@ impl<'a> CurrentProductRef<'a> {
                 "Source availability exact owner",
             ))
         })?;
-        let ArtifactPayload::Original(product) = &entry.payload else {
-            return Err(evidence(CertificationError::Mismatch(
-                "Source availability payload kind",
-            )));
-        };
         if !source_entry_contains(entry, owner, query.ordinal, query.binder) {
             return Err(evidence(CertificationError::Mismatch(
                 "Source availability binder membership",
             )));
         }
-        let source = self.request_inputs().ok_or_else(|| {
+        let request = self.selection.request.as_ref().ok_or_else(|| {
             evidence(CertificationError::Mismatch(
                 "Source availability lacks its request input owner",
             ))
         })?;
-        let canonical = crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(
-            product.module_interface(),
-        );
         Ok(
-            match row.choose_group(
-                source,
-                NativeGroupKey {
-                    artifact: entry.descriptor.id,
-                    original_ordinal: query.ordinal,
-                },
-                crate::declaration_context::NativeGroupChoiceIdentity::CompilerRole(canonical),
-                owner,
+            match request.native.source_dependency(
+                &request.source,
+                row,
+                query.ordinal,
                 operation,
             )? {
                 Some(support) => CurrentSourceDependency::External {

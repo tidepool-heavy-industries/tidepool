@@ -5154,6 +5154,48 @@ impl SelectedNativeInputs {
             .selected_original(&self.availability, unit, module)
     }
 
+    fn launch_row(
+        &self,
+        row: &NativeTransportAvailability,
+    ) -> Result<&NativeCensusRow, CompileError> {
+        self.census
+            .0
+            .get(&row.original_artifact_id())
+            .filter(|body| std::ptr::eq(body.input.as_ref(), row))
+            .ok_or_else(|| failure("native input differs from its compiler launch"))
+    }
+
+    /// Finite launches already chose the direct groups made visible to GHC.
+    /// A World or candidate replay instead resolves its demanded input lazily.
+    pub(crate) fn source_dependency(
+        &self,
+        source: &crate::artifact_inventory::CompilerSourceSupport,
+        row: &NativeTransportAvailability,
+        ordinal: u32,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<Option<ChosenNativeGroupSupport>, CompileError> {
+        let artifact = row.original_artifact_id();
+        match self.private_targets {
+            PrivateTargetUse::DependenciesOnly => row.choose_group(
+                source,
+                NativeGroupKey {
+                    artifact,
+                    original_ordinal: ordinal,
+                },
+                NativeGroupChoiceIdentity::CompilerRole(row.canonical),
+                row.original_owner(),
+                operation,
+            ),
+            PrivateTargetUse::Compilation | PrivateTargetUse::ActivationPreview { .. } => {
+                NativeDemandBudget(Some(operation)).checkpoint()?;
+                let Some(group) = self.launch_row(row)?.groups.get(&ordinal) else {
+                    return Ok(None);
+                };
+                Ok(group.direct.resolve(artifact)?.cloned())
+            }
+        }
+    }
+
     pub(crate) fn advertised_group(
         &self,
         unit: &str,
@@ -5169,11 +5211,7 @@ impl SelectedNativeInputs {
             }
             PrivateTargetUse::DependenciesOnly => AdvertisedGrant::Unavailable,
             purpose => {
-                let body = self
-                    .census
-                    .0
-                    .get(&row.original_artifact_id())
-                    .ok_or_else(|| failure("advertised compiler input lacks its launch census"))?;
+                let body = self.launch_row(row)?;
                 match body.groups.get(&ordinal) {
                     Some(group) if !group.historical() => {
                         AdvertisedGrant::Direct { purpose, group }
@@ -5231,14 +5269,7 @@ impl<'a> AdvertisedGroup<'a> {
         if !eligible {
             return Ok(None);
         }
-        let [issuer] = group.direct.issuers() else {
-            return Err(admission_failure(
-                ArtifactInventoryFailure::BindingAmbiguity {
-                    artifact: self.row.original_artifact_id(),
-                },
-            ));
-        };
-        Ok(Some(issuer))
+        group.direct.resolve(self.row.original_artifact_id())
     }
 }
 
@@ -5257,6 +5288,19 @@ impl Default for DirectNativeGroup {
 }
 
 impl DirectNativeGroup {
+    fn resolve(
+        &self,
+        artifact: ArtifactId,
+    ) -> Result<Option<&ChosenNativeGroupSupport>, CompileError> {
+        match self.issuers() {
+            [] => Ok(None),
+            [issuer] => Ok(Some(issuer)),
+            _ => Err(admission_failure(
+                ArtifactInventoryFailure::BindingAmbiguity { artifact },
+            )),
+        }
+    }
+
     fn issuers(&self) -> &[ChosenNativeGroupSupport] {
         match self {
             Self::Offered(offers) => offers,
