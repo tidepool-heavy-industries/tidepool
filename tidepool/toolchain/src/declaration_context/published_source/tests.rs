@@ -1782,6 +1782,15 @@ impl ExactDeclarationContext {
         // Cold capture installs the request's selected input in its World context.
         assert_empty_request_choice(world.context().compiler_source_support());
         assert_empty_request_choice(world.inputs().compiler_source_support());
+        let context_metadata = context.compiler_metadata_snapshot().unwrap();
+        assert_eq!(
+            [
+                Arc::ptr_eq(&context_metadata.entries[owner], expected),
+                Arc::ptr_eq(&world.inputs().metadata().entries[owner], expected),
+            ],
+            [true, true],
+            "context and World metadata must preserve the exact selected Original",
+        );
         let catalog_entry = &world.inputs().metadata().retained.artifacts[&expected.descriptor.id];
         let incoming_entry = incoming
             .compiler_roles()

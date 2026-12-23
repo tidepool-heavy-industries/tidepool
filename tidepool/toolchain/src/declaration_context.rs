@@ -6838,9 +6838,7 @@ impl ProtectedScaffoldRequirements {
             "request_after_private_composition",
             Some(support.projection()),
         );
-        let metadata = support
-            .projection()
-            .project_metadata(support.artifacts().metadata_snapshot())?;
+        let metadata = support.closed_compiler_metadata()?;
         let native_selection = NativeInputSelection::receive(
             support.compiler_roles(),
             &metadata,
@@ -16921,17 +16919,7 @@ impl ExactDeclarationContext {
         );
         #[cfg(test)]
         COMPILER_METADATA_SNAPSHOTS.with(|count| count.set(count.get() + 1));
-        self.owner
-            .facts
-            .compiler_support
-            .projection()
-            .project_metadata(
-                self.owner
-                    .facts
-                    .compiler_support
-                    .artifacts()
-                    .metadata_snapshot(),
-            )
+        self.compiler_source_support().closed_compiler_metadata()
     }
     /// Carry a compiler issuer's exact role selection without deriving roles
     /// from the broader artifact custody retained by its view.

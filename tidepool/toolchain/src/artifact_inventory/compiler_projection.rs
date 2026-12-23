@@ -4158,6 +4158,23 @@ impl CompilerSourceSupport {
         }
     }
 
+    /// A complete compiler namespace must also supply every required TYPE
+    /// dependency. Resolve those edges against the same acquired rows.
+    pub(crate) fn closed_compiler_metadata(
+        &self,
+    ) -> Result<CompilerArtifactMetadata, CompileError> {
+        let metadata = self.compiler_metadata();
+        self.projection.validate_requirements(
+            metadata.entries.values().map(Arc::as_ref),
+            |owner| {
+                self.selected
+                    .get(owner)
+                    .map(|row| row.interface().1.as_ref())
+            },
+        )?;
+        Ok(metadata)
+    }
+
     /// A completed output authenticates each selected row here. Required TYPE
     /// dependencies may belong to the receiving baseline; request closure is
     /// checked when that baseline and this fragment are composed.
