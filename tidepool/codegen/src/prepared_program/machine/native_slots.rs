@@ -1,7 +1,10 @@
 use super::*;
 use crate::binding_table::source_selections::WorldNativeDomainOwner;
-use crate::binding_table::{WorldNativeDomainRetirement, WorldNativeSlotPermit};
-use crate::prepared_program::{NativeInstanceAttachment, NativeInstanceLease};
+use crate::binding_table::{
+    BindingTable, SourceScopeAdmission, WorldNativeDomainRetirement, WorldNativeSlotPermit,
+};
+use crate::prepared_program::{NativeInstanceAttachment, NativeInstanceLease, ScopedNativeExport};
+use crate::scope::{ScopeId, ScopeTree};
 use std::sync::Weak;
 use tidepool_repr::native_code::NativeCodeId;
 
@@ -36,7 +39,12 @@ impl WorldNativeInstanceWitness {
     }
 }
 
-pub struct PreparedWorldNativeSlots {
+/// An exclusive reservation for this machine. Dropping it cancels the
+/// publication. No other installation or slot update can intervene between
+/// checking occupancy and admitting the corresponding source roots.
+#[must_use]
+pub struct PreparedWorldNativeSlots<'machine, 'code> {
+    machine: &'machine mut PreparedMachine<'code>,
     entries: Vec<(WorldNativeSlotPermit, GroupInstanceId)>,
     domains: HashMap<usize, NativeDomainSlots>,
     groups: HashMap<GroupInstanceId, HashSet<(usize, NativeCodeId)>>,
@@ -47,7 +55,73 @@ pub(super) struct NativeDomainSlots {
     entries: HashMap<NativeCodeId, GroupInstanceId>,
 }
 
-impl PreparedMachine<'_> {
+impl PreparedWorldNativeSlots<'_, '_> {
+    /// A literal has a slot but no mutable lease. Every managed export must
+    /// enter this scope through its selected installation in this same step.
+    pub fn admit(
+        self,
+        table: &mut BindingTable,
+        tree: &ScopeTree,
+        scope: ScopeId,
+        attachments: Vec<NativeInstanceAttachment>,
+    ) -> Result<SourceScopeAdmission, Vec<NativeInstanceAttachment>> {
+        let mut expected = HashMap::with_capacity(attachments.len());
+        for (permit, instance) in &self.entries {
+            if !table.validate_native_slot_permit(tree, scope, permit) {
+                return Err(attachments);
+            }
+            let request = permit.request();
+            if !request
+                .code()
+                .image()
+                .byte_tops
+                .contains_key(&request.value())
+            {
+                expected.insert(
+                    ScopedNativeExport {
+                        domain: permit.domain(),
+                        binding: request.binding_key(),
+                        value: request.value(),
+                    },
+                    *instance,
+                );
+            }
+        }
+        for attachment in &attachments {
+            let lease = attachment.lease();
+            let export = ScopedNativeExport {
+                domain: attachment.domain(),
+                binding: lease.binding_key(),
+                value: lease.value(),
+            };
+            if expected.remove(&export) != Some(lease.instance()) {
+                return Err(attachments);
+            }
+        }
+        if !expected.is_empty() {
+            return Err(attachments);
+        }
+        let admission =
+            table.register_source_instances_in_domains(tree, scope, attachments, self.machine)?;
+        for (key, domain) in self.domains {
+            if let Some(existing) = self.machine.native_domains.get_mut(&key) {
+                existing.entries.extend(domain.entries);
+            } else {
+                self.machine.native_domains.insert(key, domain);
+            }
+        }
+        for (group, aliases) in self.groups {
+            if let Some(existing) = self.machine.native_groups.get_mut(&group) {
+                existing.extend(aliases);
+            } else {
+                self.machine.native_groups.insert(group, aliases);
+            }
+        }
+        Ok(admission)
+    }
+}
+
+impl<'code> PreparedMachine<'code> {
     pub(super) fn native_request_error(permit: &WorldNativeSlotPermit) -> ExecutionError {
         ExecutionError::BatchSourceContract(Box::new(
             permit.request.code().image().top_exports[&permit.request.value()]
@@ -86,7 +160,7 @@ impl PreparedMachine<'_> {
     /// Reconcile an actual selected anchor before considering lazy occupancy.
     /// Lookup issues no root and publishes no choice; native commit does both.
     pub fn lookup_world_native_slot(
-        &mut self,
+        &self,
         permit: &WorldNativeSlotPermit,
         selected: Option<&NativeInstanceLease>,
     ) -> Result<Option<WorldNativeInstanceWitness>, ExecutionError> {
@@ -145,7 +219,7 @@ impl PreparedMachine<'_> {
     pub fn prepare_world_native_slot_publication(
         &mut self,
         entries: Vec<(WorldNativeSlotPermit, GroupInstanceId)>,
-    ) -> Result<PreparedWorldNativeSlots, ExecutionError> {
+    ) -> Result<PreparedWorldNativeSlots<'_, 'code>, ExecutionError> {
         let mut domains = HashMap::<usize, NativeDomainSlots>::new();
         let mut groups = HashMap::<GroupInstanceId, HashSet<(usize, NativeCodeId)>>::new();
         for (permit, instance) in &entries {
@@ -187,36 +261,11 @@ impl PreparedMachine<'_> {
             }
         }
         Ok(PreparedWorldNativeSlots {
+            machine: self,
             entries,
             domains,
             groups,
         })
-    }
-
-    pub fn commit_world_native_slots(&mut self, prepared: PreparedWorldNativeSlots) {
-        for (permit, instance) in &prepared.entries {
-            assert!(
-                self.programs
-                    .attached(instance.program())
-                    .and_then(|installed| Self::check_world_native_group(installed, permit))
-                    .is_ok(),
-                "exclusive native commit remains current"
-            );
-        }
-        for (key, domain) in prepared.domains {
-            if let Some(existing) = self.native_domains.get_mut(&key) {
-                existing.entries.extend(domain.entries);
-            } else {
-                self.native_domains.insert(key, domain);
-            }
-        }
-        for (group, aliases) in prepared.groups {
-            if let Some(existing) = self.native_groups.get_mut(&group) {
-                existing.extend(aliases);
-            } else {
-                self.native_groups.insert(group, aliases);
-            }
-        }
     }
 
     pub fn retire_world_native_domains(
@@ -324,12 +373,10 @@ impl PreparedMachine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binding_table::BindingTable;
     use crate::prepared_program::{
         BatchImport, BatchLeaseRequest, BatchProgram, ImageRegistry, PreparedCallOptions,
         PreparedNativeCode, PreparedResult,
     };
-    use crate::scope::{ScopeId, ScopeTree};
     use crate::suspension::RealmId;
     use tidepool_repr::execution_schema::{
         testing, Atom, CertifiedGroup, ExprFrame, GlobalDecl, GlobalId, Group, HeapBinding,
@@ -640,11 +687,10 @@ mod tests {
         let staged = machine
             .prepare_world_native_slot_publication(vec![(first.clone(), group)])
             .unwrap();
-        let admission = table
-            .register_source_instances_in_domains(&tree, a, receipt.source_attachments, &machine)
+        let admission = staged
+            .admit(&mut table, &tree, a, receipt.source_attachments)
             .ok()
             .unwrap();
-        machine.commit_world_native_slots(staged);
         let result = machine
             .run_entry_retained(
                 receipt.programs[0],
@@ -717,11 +763,10 @@ mod tests {
         let staged = machine
             .prepare_world_native_slot_publication(vec![(sibling.clone(), group)])
             .unwrap();
-        table
-            .register_source_instances_in_domains(&tree, b, vec![attachment], &machine)
+        staged
+            .admit(&mut table, &tree, b, vec![attachment])
             .ok()
             .unwrap();
-        machine.commit_world_native_slots(staged);
         let caf = permit(&mut table, &tree, b, &product, 0);
         let caf_witness = machine
             .lookup_world_native_slot(&caf, None)
@@ -757,17 +802,16 @@ mod tests {
             group,
             "forked domain first honors inherited physical anchor"
         );
-        let fork_publication = machine
-            .prepare_world_native_slot_publication(vec![(fork_permit.clone(), group)])
-            .unwrap();
         let fork_root = machine
             .retain_world_native_export(&fork_witness, &fork_permit)
             .unwrap();
-        table
-            .register_source_instances_in_domains(&tree, fork, vec![fork_root], &machine)
+        let fork_publication = machine
+            .prepare_world_native_slot_publication(vec![(fork_permit.clone(), group)])
+            .unwrap();
+        fork_publication
+            .admit(&mut table, &tree, fork, vec![fork_root])
             .ok()
             .unwrap();
-        machine.commit_world_native_slots(fork_publication);
         let independent = tree.mint_isolated();
         let independent_permit = permit(&mut table, &tree, independent, &product, 0);
         assert!(
@@ -804,16 +848,10 @@ mod tests {
                 fresh.leases[0].instance(),
             )])
             .unwrap();
-        table
-            .register_source_instances_in_domains(
-                &tree,
-                independent,
-                fresh.source_attachments,
-                &machine,
-            )
+        fresh_slots
+            .admit(&mut table, &tree, independent, fresh.source_attachments)
             .ok()
             .unwrap();
-        machine.commit_world_native_slots(fresh_slots);
         let different_product = fixture_bytes(b"different-closed-code").0;
         let different = permit(&mut table, &tree, b, &different_product, 0);
         assert!(
@@ -1085,19 +1123,25 @@ mod tests {
                 .is_err(),
             "a first publication must not relabel a newly installed graph through its shared image",
         );
+        assert!(
+            machine
+                .prepare_world_native_slot_publication(vec![(initial.clone(), instance)])
+                .unwrap()
+                .admit(&mut table, &tree, scope, vec![])
+                .is_err(),
+            "a managed slot needs its actual source root"
+        );
+        assert!(machine
+            .lookup_world_native_slot(&initial, None)
+            .unwrap()
+            .is_none());
         let staged = machine
             .prepare_world_native_slot_publication(vec![(initial.clone(), instance)])
             .unwrap();
-        table
-            .register_source_instances_in_domains(
-                &tree,
-                scope,
-                installed.source_attachments,
-                &machine,
-            )
+        staged
+            .admit(&mut table, &tree, scope, installed.source_attachments)
             .ok()
             .unwrap();
-        machine.commit_world_native_slots(staged);
         let repeated_permit = permit(&mut table, &tree, scope, &repeated, 0);
         assert_eq!(
             machine
@@ -1114,17 +1158,26 @@ mod tests {
             .is_none());
         let next = install(&mut machine, &changed, &next_provider, &changed).unwrap();
         assert_ne!(next.leases[0].instance(), instance);
+        let returned = machine
+            .prepare_world_native_slot_publication(vec![(repeated_permit.clone(), instance)])
+            .unwrap()
+            .admit(&mut table, &tree, scope, next.source_attachments)
+            .err()
+            .expect("a live attachment for another graph must be returned");
+        assert!(machine
+            .lookup_world_native_slot(&changed_permit, None)
+            .unwrap()
+            .is_none());
         let staged = machine
             .prepare_world_native_slot_publication(vec![(
                 changed_permit.clone(),
                 next.leases[0].instance(),
             )])
             .unwrap();
-        table
-            .register_source_instances_in_domains(&tree, scope, next.source_attachments, &machine)
+        staged
+            .admit(&mut table, &tree, scope, returned)
             .ok()
             .unwrap();
-        machine.commit_world_native_slots(staged);
         assert_eq!(
             machine
                 .lookup_world_native_slot(&repeated_permit, None)
@@ -1315,11 +1368,7 @@ mod tests {
         let staged = machine
             .prepare_world_native_slot_publication(vec![(address.clone(), group)])
             .unwrap();
-        table
-            .register_source_instances_in_domains(&tree, scope, vec![], &machine)
-            .ok()
-            .unwrap();
-        machine.commit_world_native_slots(staged);
+        staged.admit(&mut table, &tree, scope, vec![]).ok().unwrap();
         let literal_witness = machine
             .lookup_world_native_slot(&address, None)
             .unwrap()
@@ -1494,22 +1543,37 @@ mod tests {
         for &program in &installed {
             machine.pin(program).unwrap();
         }
-        let publication = machine
-            .prepare_world_native_slot_publication(
-                permits
-                    .iter()
-                    .cloned()
-                    .zip(installed.iter().copied().map(GroupInstanceId::from))
-                    .collect(),
-            )
+        let pairs = || {
+            permits
+                .iter()
+                .cloned()
+                .zip(installed.iter().copied().map(GroupInstanceId::from))
+        };
+        let crossed = machine
+            .prepare_world_native_slot_publication(pairs().collect())
             .unwrap();
+        assert!(
+            crossed.admit(&mut table, &tree, left, vec![]).is_err(),
+            "a single scope cannot publish another caller's literal permit"
+        );
+        for permit in &permits {
+            assert!(machine
+                .lookup_world_native_slot(permit, None)
+                .unwrap()
+                .is_none());
+        }
         for scope in [left, right] {
-            table
-                .register_source_instances_in_domains(&tree, scope, vec![], &machine)
+            let selected = pairs()
+                .zip(slots)
+                .filter_map(|(row, (owner, _))| (owner == scope).then_some(row))
+                .collect();
+            machine
+                .prepare_world_native_slot_publication(selected)
+                .unwrap()
+                .admit(&mut table, &tree, scope, vec![])
                 .ok()
                 .unwrap();
         }
-        machine.commit_world_native_slots(publication);
         for (index, selected) in permits.iter().enumerate() {
             let witness = machine
                 .lookup_world_native_slot(selected, None)
@@ -1578,11 +1642,7 @@ mod tests {
         let staged = machine
             .prepare_world_native_slot_publication(vec![(permit.clone(), group)])
             .unwrap();
-        table
-            .register_source_instances_in_domains(&tree, scope, vec![], &machine)
-            .ok()
-            .unwrap();
-        machine.commit_world_native_slots(staged);
+        staged.admit(&mut table, &tree, scope, vec![]).ok().unwrap();
         let witness = machine
             .lookup_world_native_slot(&permit, None)
             .unwrap()

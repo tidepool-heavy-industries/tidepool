@@ -1555,7 +1555,6 @@ impl PreparedEngine {
             let target = programs.pop().expect("target follows dependency groups");
             attachments.extend(installed.source_attachments);
             Ok(CertifiedTurnInstall {
-                native_sources: target.admitted.facts.native_sources.clone(),
                 target,
                 groups: programs,
                 leases: installed.leases,

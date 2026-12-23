@@ -2043,11 +2043,10 @@ mod tests {
             .unwrap();
         assert_eq!(sibling.lease().instance(), anchor.instance());
         let sibling_handle = sibling.lease().handle();
-        let sibling_admission = table
-            .register_source_instances_in_domains(&tree, scopes[0], vec![sibling], &machine)
+        let sibling_admission = slots
+            .admit(&mut table, &tree, scopes[0], vec![sibling])
             .ok()
             .unwrap();
-        machine.commit_world_native_slots(slots);
         let reused = table
             .retained_world_native_attachment(&permit, &witness)
             .unwrap();
@@ -2357,16 +2356,15 @@ mod tests {
         let sibling_handle = sibling.lease().handle();
         let sibling_signature = sibling.lease().entry_signature().cloned();
         assert_eq!(sibling.lease().instance(), anchor.instance());
-        let sibling_admission = table
-            .register_source_instances_in_domains(
+        let sibling_admission = slots
+            .admit(
+                &mut table,
                 &tree,
                 crate::scope::ScopeId::ROOT,
                 vec![sibling],
-                &machine,
             )
             .ok()
             .unwrap();
-        machine.commit_world_native_slots(slots);
         let sibling_consumer = machine
             .install_shared_batch(vec![BatchProgram::Standalone {
                 image: consumer("sibling"),

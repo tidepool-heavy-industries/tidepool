@@ -1245,7 +1245,7 @@ impl PersistentSession {
         &mut self,
         scope: ScopeId,
         mut bootstrap: Option<PreparedEngine>,
-        mut staged: super::prepared::CertifiedTurnInstall,
+        staged: super::prepared::CertifiedTurnInstall,
         admitted_metadata: DataConTable,
         snapshot: tidepool_codegen::binding_table::BindingScopeSnapshot,
     ) -> Result<InstalledCertifiedTurn, PreparedRuntimeError> {
@@ -1253,61 +1253,24 @@ impl PersistentSession {
             .as_mut()
             .or(self.machine.as_mut())
             .expect("staged machine remains installed");
-        // The staged groups exist and remain pinned. Reserve weak occupancy
-        // metadata now; publish it only after the exact source tokens enter
-        // this scope's custody.
-        let native_slots = match engine.prepare_native_slot_publication(&mut staged) {
-            Ok(prepared) => prepared,
-            Err(primary) => {
-                let tokens = std::mem::take(&mut staged.leases);
-                return Err(
-                    primary.after_install_abort(engine.abort_certified_turn(staged, tokens))
-                );
-            }
-        };
-        let tokens = std::mem::take(&mut staged.leases);
-        let admitted = engine
-            .admit_source_instances(
-                &mut self.bindings,
-                &self.scopes,
-                scope,
-                std::mem::take(&mut staged.domain_leases),
-            )
-            .map_err(|_| tokens.clone());
-        match admitted {
-            Ok(keys) => {
-                let binding_snapshot =
-                    Arc::new(keys.scope_snapshot_after_registration(scope, snapshot));
-                let engine = bootstrap
-                    .as_mut()
-                    .or(self.machine.as_mut())
-                    .expect("certified machine remains installed");
-                let native_sources = staged.native_sources.clone();
-                let target = engine.commit_certified_turn(staged, native_slots);
-                self.session_table = admitted_metadata;
-                if let Some(engine) = bootstrap {
-                    self.machine = Some(engine);
-                    self.ensure_machine_incarnation();
-                }
-                if !keys.is_empty() {
-                    self.advance_public_visibility(scope);
-                }
-                Ok(InstalledCertifiedTurn {
-                    program: target,
-                    source_keys: keys,
-                    native_sources,
-                    binding_snapshot,
-                })
-            }
-            Err(tokens) => {
-                let engine = bootstrap
-                    .as_mut()
-                    .or(self.machine.as_mut())
-                    .expect("certified machine remains installed");
-                Err(PreparedRuntimeError::SourceScopeAdmission
-                    .after_install_abort(engine.abort_certified_turn(staged, tokens)))
-            }
+        let native_sources = staged.native_sources().clone();
+        let (target, keys) =
+            engine.commit_certified_turn(&mut self.bindings, &self.scopes, scope, staged)?;
+        let binding_snapshot = Arc::new(keys.scope_snapshot_after_registration(scope, snapshot));
+        self.session_table = admitted_metadata;
+        if let Some(engine) = bootstrap {
+            self.machine = Some(engine);
+            self.ensure_machine_incarnation();
         }
+        if !keys.is_empty() {
+            self.advance_public_visibility(scope);
+        }
+        Ok(InstalledCertifiedTurn {
+            program: target,
+            source_keys: keys,
+            native_sources,
+            binding_snapshot,
+        })
     }
 
     /// Release only the source roots first introduced by a failed turn.
@@ -7886,7 +7849,7 @@ pub(super) mod checkpoint_scope_tests {
                         .unwrap();
                     assert!(
                         staged
-                            .domain_leases
+                            .domain_leases()
                             .iter()
                             .any(|attachment| attachment.lease().handle() == stale.handle()),
                         "actual production stage retains the already-owned sibling descriptor"

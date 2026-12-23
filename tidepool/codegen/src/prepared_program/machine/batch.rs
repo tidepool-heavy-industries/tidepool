@@ -4,8 +4,8 @@ use super::super::native_code::{NativeInput, PreparedNativeTarget};
 use super::super::plan::{ImportSlot, ManagedImport, ManagedRep};
 use super::super::static_bytes::PinnedBytesAbsorption;
 use super::super::{
-    InheritedSourceDemand, NativeInstanceLease, PackageInstanceLease, PreparedNativeCode,
-    SourceBinder, SourceInstanceLease,
+    NativeInstanceLease, PackageInstanceLease, PreparedNativeCode, SourceBinder,
+    SourceInstanceLease,
 };
 use super::*;
 use tidepool_repr::execution_schema::Signature;
@@ -587,99 +587,6 @@ struct PublishedBatch<T> {
 }
 
 impl<'code> PreparedMachine<'code> {
-    /// Root a newly demanded sibling binder from an exact lexical group
-    /// instance already held by `anchor`. The original program's CAFs stay
-    /// shared; this creates one new scoped handle without reinstalling code.
-    pub fn retain_certified_source_top(
-        &mut self,
-        requested: &InheritedSourceDemand,
-    ) -> Result<SourceInstanceLease, ExecutionError> {
-        let anchor = requested.anchor();
-        let binder = requested.binder();
-        let mismatch = || ExecutionError::BatchSourceContract(Box::new(binder.binder.clone()));
-        if anchor.owner() != requested.owner()
-            || anchor.original_ordinal() != requested.original_ordinal()
-            || binder.certificate != requested.owner().certificate
-        {
-            return Err(mismatch());
-        }
-        let value = requested.value();
-        let installed = self.programs.attached(anchor.instance().program())?;
-        let image = installed.program.get();
-        if image.certified_source() != Some((requested.owner(), requested.original_ordinal()))
-            || image
-                .top_exports
-                .get(&anchor.value())
-                .map(|top| &top.identity)
-                != Some(&anchor.binder().binder)
-            || image.top_exports.get(&value).map(|top| &top.identity) != Some(&binder.binder)
-        {
-            return Err(mismatch());
-        }
-        let entry_signature = image.top_exports[&value].entry_signature.clone();
-        self.handle_is_evaluated(anchor.handle())?;
-        let handle = self.retain_top(anchor.instance().program(), value)?;
-        self.handles
-            .retain_native_instance(handle.raw, anchor.instance().program(), value);
-        Ok(SourceInstanceLease::new(
-            anchor.instance(),
-            anchor.binding(),
-            requested.owner().clone(),
-            requested.original_ordinal(),
-            binder.clone(),
-            value,
-            handle,
-            entry_signature,
-        ))
-    }
-
-    /// Issue a sibling attachment only from this machine's fresh rooted lease.
-    pub fn retain_certified_source_attachment(
-        &mut self,
-        requested: &InheritedSourceDemand,
-    ) -> Result<super::super::NativeInstanceAttachment, ExecutionError> {
-        let lease = self.retain_certified_source_top(requested)?;
-        Ok(
-            super::super::NativeInstanceAttachment::inherited(requested, lease)
-                .expect("machine validated exact sibling provenance"),
-        )
-    }
-
-    /// Attach one staged physical sibling to another exact selected domain.
-    pub fn share_certified_source_attachment(
-        &self,
-        requested: &InheritedSourceDemand,
-        staged: &super::super::NativeInstanceAttachment,
-    ) -> Result<super::super::NativeInstanceAttachment, ExecutionError> {
-        let token = staged.lease();
-        self.handle_is_evaluated(token.handle())?;
-        self.handle_is_evaluated(requested.anchor().handle())?;
-        let image = self
-            .programs
-            .attached(requested.anchor().instance().program())?
-            .program
-            .get();
-        if image.certified_source() != Some((requested.owner(), requested.original_ordinal()))
-            || image
-                .top_exports
-                .get(&requested.value())
-                .map(|top| &top.identity)
-                != Some(&requested.binder().binder)
-        {
-            return Err(ExecutionError::BatchSourceContract(Box::new(
-                requested.binder().binder.clone(),
-            )));
-        }
-        let NativeInstanceLease::Home(token) = token else {
-            return Err(ExecutionError::BatchSourceContract(Box::new(
-                requested.binder().binder.clone(),
-            )));
-        };
-        super::super::NativeInstanceAttachment::inherited(requested, token.clone()).map_err(|_| {
-            ExecutionError::BatchSourceContract(Box::new(requested.binder().binder.clone()))
-        })
-    }
-
     /// Validate a one-shot source attachment against this still-live machine.
     pub fn validate_source_attachment(
         &self,

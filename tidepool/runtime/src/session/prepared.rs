@@ -1155,11 +1155,10 @@ fn target_owners_match(prepared: &PreparedProgram, owners: &[ImportOwner]) -> bo
 }
 
 pub(crate) struct CertifiedTurnInstall {
-    pub(super) native_sources: NativeSourceCustody,
     target: AdmittedInstalledProgram,
     groups: Vec<AdmittedInstalledProgram>,
-    pub leases: Vec<NativeInstanceLease>,
-    pub domain_leases: Vec<NativeInstanceAttachment>,
+    leases: Vec<NativeInstanceLease>,
+    domain_leases: Vec<NativeInstanceAttachment>,
     native_slots: Vec<(
         tidepool_codegen::binding_table::WorldNativeSlotPermit,
         tidepool_codegen::prepared_program::GroupInstanceId,
@@ -1168,6 +1167,15 @@ pub(crate) struct CertifiedTurnInstall {
 }
 
 impl CertifiedTurnInstall {
+    #[cfg(test)]
+    pub(in crate::session) fn domain_leases(&self) -> &[NativeInstanceAttachment] {
+        &self.domain_leases
+    }
+
+    pub(in crate::session) fn native_sources(&self) -> &NativeSourceCustody {
+        &self.target.admitted.facts.native_sources
+    }
+
     fn programs(&self) -> impl Iterator<Item = &AdmittedInstalledProgram> {
         self.groups
             .iter()
@@ -3533,19 +3541,27 @@ impl PreparedEngine {
         Ok((values, imports, sources))
     }
 
-    pub(crate) fn admit_source_instances(
-        &self,
+    fn admit_source_instances(
+        &mut self,
         bindings: &mut BindingTable,
         scopes: &tidepool_codegen::scope::ScopeTree,
         scope: tidepool_codegen::scope::ScopeId,
-        attachments: Vec<NativeInstanceAttachment>,
-    ) -> Result<tidepool_codegen::binding_table::SourceScopeAdmission, Vec<NativeInstanceAttachment>>
-    {
-        bindings.register_source_instances_in_domains(scopes, scope, attachments, &self.machine)
+        staged: &mut CertifiedTurnInstall,
+    ) -> Result<tidepool_codegen::binding_table::SourceScopeAdmission, PreparedRuntimeError> {
+        self.machine
+            .prepare_world_native_slot_publication(std::mem::take(&mut staged.native_slots))
+            .map_err(PreparedRuntimeError::Install)?
+            .admit(
+                bindings,
+                scopes,
+                scope,
+                std::mem::take(&mut staged.domain_leases),
+            )
+            .map_err(|_| PreparedRuntimeError::SourceScopeAdmission)
     }
 
     pub(in crate::session) fn lookup_world_native_slot(
-        &mut self,
+        &self,
         permit: &tidepool_codegen::binding_table::WorldNativeSlotPermit,
         selected: Option<&NativeInstanceLease>,
     ) -> Result<
@@ -3557,16 +3573,6 @@ impl PreparedEngine {
             .map_err(PreparedRuntimeError::Install)
     }
 
-    pub(in crate::session) fn prepare_native_slot_publication(
-        &mut self,
-        staged: &mut CertifiedTurnInstall,
-    ) -> Result<tidepool_codegen::prepared_program::PreparedWorldNativeSlots, PreparedRuntimeError>
-    {
-        self.machine
-            .prepare_world_native_slot_publication(std::mem::take(&mut staged.native_slots))
-            .map_err(PreparedRuntimeError::Install)
-    }
-
     pub(in crate::session) fn retire_world_native_domains(
         &mut self,
         retired: impl IntoIterator<Item = tidepool_codegen::binding_table::WorldNativeDomainRetirement>,
@@ -3574,18 +3580,28 @@ impl PreparedEngine {
         self.machine.retire_world_native_domains(retired);
     }
 
-    /// Publish the staged native batch only after scope custody accepted all
-    /// source lease tokens. Its machine programs are pinned but invisible to
-    /// the session's facts, site ledgers until this call.
-    pub(crate) fn commit_certified_turn(
+    /// Consume one pinned batch. Failed slot or source admission releases
+    /// exactly its provisional roots. A successful admission leaves no
+    /// fallible step before the installed programs become visible.
+    pub(in crate::session) fn commit_certified_turn(
         &mut self,
-        staged: CertifiedTurnInstall,
-        native_slots: tidepool_codegen::prepared_program::PreparedWorldNativeSlots,
-    ) -> ProgramId {
-        assert!(
-            staged.leases.is_empty(),
-            "source leases must enter scope custody"
-        );
+        bindings: &mut BindingTable,
+        scopes: &tidepool_codegen::scope::ScopeTree,
+        scope: tidepool_codegen::scope::ScopeId,
+        mut staged: CertifiedTurnInstall,
+    ) -> Result<
+        (
+            ProgramId,
+            tidepool_codegen::binding_table::SourceScopeAdmission,
+        ),
+        PreparedRuntimeError,
+    > {
+        let keys = match self.admit_source_instances(bindings, scopes, scope, &mut staged) {
+            Ok(keys) => keys,
+            Err(primary) => {
+                return Err(primary.after_install_abort(self.abort_certified_turn(staged)))
+            }
+        };
         let groups = staged
             .groups
             .into_iter()
@@ -3609,26 +3625,20 @@ impl PreparedEngine {
                 );
             }
         }
-        self.machine.commit_world_native_slots(native_slots);
         for group in groups {
             assert!(self.unpin(group), "scoped source root replaces install pin");
         }
-        staged.target.program
+        Ok((staged.target.program, keys))
     }
 
     /// Discard an unpublished native batch after scope admission refuses its
     /// tokens. No session metadata or native choices were committed, so once
     /// these exact machine handles/pins release, collection retires the batch.
-    pub(crate) fn abort_certified_turn(
+    fn abort_certified_turn(
         &mut self,
         staged: CertifiedTurnInstall,
-        tokens: Vec<NativeInstanceLease>,
     ) -> Result<(), PreparedRuntimeError> {
-        assert!(
-            staged.leases.is_empty(),
-            "returned tokens are passed separately"
-        );
-        for token in tokens {
+        for token in &staged.leases {
             assert!(
                 self.release(token.handle()),
                 "rejected source token remains rooted"
