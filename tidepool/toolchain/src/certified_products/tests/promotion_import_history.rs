@@ -758,7 +758,10 @@ fn assert_actual_selected_native_refusal(
     // through the ordinary carrier grammar with every ordinal present.
     let row = &mut packet.modules[0];
     let complete = ParsedModuleProducts::decode_with_operation(
-        helper.product_bytes(),
+        &fixture_fragment_archive(
+            "portable",
+            &[(&row.unit, &row.module, helper.product_bytes())],
+        ),
         &receipt_bytes(&value_array([
             value_text("TPPKGBUNDLES"),
             Value::Integer(1.into()),
