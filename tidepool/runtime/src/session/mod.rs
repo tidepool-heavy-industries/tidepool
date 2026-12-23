@@ -745,7 +745,7 @@ impl PublicationSemanticBase {
 pub(super) enum PublicationViewWitness {
     Finite([u8; 32]),
     World {
-        key: persistent::CompileViewKey,
+        key: persistent::ScopeVersion,
         logical: [u8; 32],
     },
 }
@@ -755,7 +755,7 @@ impl PublicationViewWitness {
         match self {
             Self::Finite(digest) => session.compile_view_digest_in(scope) == Some(*digest),
             Self::World { key, logical } => {
-                session.compile_view_key_in(scope).as_ref() == Some(key)
+                session.scope_version(scope).as_ref() == Some(key)
                     && session.has_lib()
                     && session
                         .lib()

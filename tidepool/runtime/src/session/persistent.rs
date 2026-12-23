@@ -122,7 +122,7 @@ enum NativeWorldRollback {
     /// Until then the original association must still occupy the slot.
     PrivateHost {
         original: Arc<super::inspection::InspectionWorldAssociation>,
-        installed_key: CompileViewKey,
+        installed_key: ScopeVersion,
     },
 }
 
@@ -151,7 +151,7 @@ impl NativeTurnRegistration {
     ) {
         if !self.is_empty() {
             self.world = session
-                .compile_view_key_in(original.base.scope)
+                .scope_version(original.base.scope)
                 .map(|installed_key| NativeWorldRollback::PrivateHost {
                     original: original.clone(),
                     installed_key,
@@ -509,9 +509,8 @@ pub struct PersistentSession {
     /// materialized bind, seeded into a later fragment's [`ExternalEnv`].
     bindings: BindingTable,
     binding_provenance: HashMap<u64, Arc<super::resident::ProgramProvenance>>,
-    /// Immutable scoped semantics, keyed by witnesses from the mutation owners.
-    /// Request counters and the ambient injection inventory are refreshed separately.
-    compile_views: parking_lot::Mutex<HashMap<ScopeId, Arc<CachedCompileView>>>,
+    /// Scope publication owns both the issued version and its optional projection.
+    live_scopes: parking_lot::Mutex<HashMap<ScopeId, LiveScope>>,
     #[cfg(test)]
     compile_view_bytes_hashed: Arc<std::sync::atomic::AtomicUsize>,
     /// Incremental indexes over `bindings`' live set (prepared-import
@@ -533,7 +532,6 @@ pub struct PersistentSession {
     /// this scope live", and a scoped decl and a scoped binding would drift.
     /// [`ScopeId::ROOT`] is the flat session every pre-C2 caller lives in.
     scopes: ScopeTree,
-    public_visibility_epochs: HashMap<ScopeId, u64>,
     /// How requests interact with the handlers installed for this checkout.
     effect_policy: EffectRunPolicy,
     /// Live-value crossing policy paired with the current effect stack.
@@ -568,33 +566,117 @@ pub(super) struct WorldDeclarationVisibleBinding {
     pub(super) row: Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CompileViewKey {
+/// An issued notebook revision. Equal epoch numbers describe an ordering in
+/// durable history. Two proposals for the same next epoch remain distinct.
+#[derive(Clone, Debug)]
+pub(super) struct ScopeVersion(Arc<ScopeFacts>);
+
+#[derive(Clone, Debug)]
+struct ScopeFacts {
     library: uuid::Uuid,
     tip: Generation,
     bindings: BindingScopeWitness,
-    public_epoch: u64,
+    epoch: u64,
 }
 
-impl CompileViewKey {
-    pub(super) fn with_public_epoch(mut self, epoch: u64) -> Self {
-        self.public_epoch = epoch;
-        self
+impl PartialEq for ScopeVersion {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for ScopeVersion {}
+
+impl ScopeVersion {
+    pub(super) fn generation(&self) -> Generation {
+        self.0.tip
     }
 
-    pub(super) fn generation(&self) -> Generation {
-        self.tip
+    pub(super) fn epoch(&self) -> u64 {
+        self.0.epoch
+    }
+
+    /// Source publication keeps the declaration and machine selection while
+    /// issuing a new primary compiler context, including at generation zero.
+    pub(super) fn with_source_selection(self, epoch: u64) -> ScopeTransition {
+        let successor = Self(Arc::new(ScopeFacts {
+            epoch,
+            ..(*self.0).clone()
+        }));
+        ScopeTransition {
+            predecessor: self,
+            successor,
+        }
+    }
+}
+
+pub(super) struct ScopeTransition {
+    pub(super) predecessor: ScopeVersion,
+    pub(super) successor: ScopeVersion,
+}
+
+/// The current revision and its optional compiler projection have one owner.
+/// A native-only change can advance the epoch before there is any checked
+/// compiler view. The first observation binds that epoch to the exact facts.
+enum LiveScope {
+    Unobserved(u64),
+    Issued {
+        version: ScopeVersion,
+        view: Option<Arc<CachedCompileView>>,
+    },
+}
+
+impl Default for LiveScope {
+    fn default() -> Self {
+        Self::Unobserved(0)
+    }
+}
+
+impl LiveScope {
+    fn issued(version: ScopeVersion) -> Self {
+        Self::Issued {
+            version,
+            view: None,
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        match self {
+            Self::Unobserved(epoch) => *epoch,
+            Self::Issued { version, .. } => version.epoch(),
+        }
+    }
+
+    fn observe(
+        &mut self,
+        library: uuid::Uuid,
+        tip: Generation,
+        bindings: BindingScopeWitness,
+    ) -> ScopeVersion {
+        if let Self::Issued { version, .. } = self {
+            let current = &version.0;
+            if current.library == library && current.tip == tip && current.bindings == bindings {
+                return version.clone();
+            }
+        }
+        let version = ScopeVersion(Arc::new(ScopeFacts {
+            library,
+            tip,
+            bindings,
+            epoch: self.epoch(),
+        }));
+        *self = Self::issued(version.clone());
+        version
+    }
+
+    fn view(&self) -> Option<&Arc<CachedCompileView>> {
+        match self {
+            Self::Unobserved(_) => None,
+            Self::Issued { view, .. } => view.as_ref(),
+        }
     }
 }
 
 impl super::PreparedNotebookGeneration {
-    fn prospective_compiler_key(&self) -> Result<CompileViewKey, SessionError> {
-        self.compiler_key
-            .clone()
-            .map(|key| key.with_public_epoch(self.epoch))
-            .ok_or(SessionError::WrongPublicManifestTicket)
-    }
-
     fn validate_compiler_world(
         &self,
         completed: &super::CompletedCompilerWorld,
@@ -603,7 +685,7 @@ impl super::PreparedNotebookGeneration {
         if !self.owner_stamp.matches(&base.owner)
             || base.epoch != base.owner.epoch()
             || base.scope != self.scope
-            || base.key != self.prospective_compiler_key()?
+            || base.key != self.transition.successor
             || base.source.as_ref() != &self.next.references.source
             || !Arc::ptr_eq(
                 &completed.custody.original_source,
@@ -632,7 +714,7 @@ impl super::PreparedNotebookGeneration {
 }
 
 pub(super) struct CachedCompileView {
-    key: Option<CompileViewKey>,
+    key: Option<ScopeVersion>,
     view: SessionCompileView,
     digest: std::sync::OnceLock<[u8; 32]>,
     #[cfg(test)]
@@ -644,7 +726,7 @@ impl CachedCompileView {
         &self.view.projection
     }
 
-    pub(super) fn matches_key(&self, key: &CompileViewKey) -> bool {
+    pub(super) fn matches_key(&self, key: &ScopeVersion) -> bool {
         self.key.as_ref() == Some(key)
     }
 
@@ -789,13 +871,12 @@ impl PersistentSession {
             lib,
             bindings: BindingTable::new(),
             binding_provenance: HashMap::new(),
-            compile_views: parking_lot::Mutex::new(HashMap::new()),
+            live_scopes: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(test)]
             compile_view_bytes_hashed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             binding_index: BindingIndex::new(),
             val_gen: Generation(0),
             scopes: ScopeTree::new(),
-            public_visibility_epochs: HashMap::new(),
             effect_policy: EffectRunPolicy::HandleOrSuspend,
             live_payload: LivePayloadPolicy::HASKELL_EFFECT_VALUE,
             nursery_size,
@@ -1348,7 +1429,7 @@ impl PersistentSession {
         snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
     ) -> Option<Arc<super::inspection::InspectionWorldAssociation>> {
         let scope = current.base.scope;
-        let key = self.compile_view_key_in(scope);
+        let key = self.scope_version(scope);
         let world = &mut self
             .lib_mut()
             .tips
@@ -1403,7 +1484,7 @@ impl PersistentSession {
                 && self
                     .source_lease_in(scope)
                     .is_ok_and(|lease| base.target.matches(&lease))
-                && self.compile_view_key_in(scope).as_ref() == Some(installed_key))
+                && self.scope_version(scope).as_ref() == Some(installed_key))
             .then_some((anchor, before))
         });
         let Some(released) = self
@@ -2010,7 +2091,7 @@ impl PersistentSession {
         residency.validate_for(self)?;
         use super::inspection::{AdmittedInspectionWorld, InspectionWorldInputs};
         let key = self
-            .compile_view_key_in(scope)
+            .scope_version(scope)
             .ok_or(SessionError::StaleStagedDeclaration)?;
         if let Some(association) = self
             .lib()
@@ -2053,7 +2134,7 @@ impl PersistentSession {
         source: &super::GenerationArtifactReference,
         original_source: &Arc<super::RuntimeOriginalSource>,
         residency: super::ResidentSessionResidency,
-        key: CompileViewKey,
+        key: ScopeVersion,
         primary: Option<Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
     ) -> Result<super::inspection::AdmittedInspectionWorld, SessionError> {
         residency.validate_for(self)?;
@@ -2191,7 +2272,7 @@ impl PersistentSession {
             && self
                 .source_lease_in(base.scope)
                 .is_ok_and(|lease| base.target.matches(&lease))
-            && self.compile_view_key_in(base.scope).as_ref() == Some(&base.key)
+            && self.scope_version(base.scope).as_ref() == Some(&base.key)
     }
 
     pub(super) fn install_inspection_world_if_current<A>(
@@ -2330,33 +2411,38 @@ impl PersistentSession {
 
     /// Read mutation-owner facts without constructing a view or its digest.
     /// A missing stable witness requires a checked cold observation.
-    pub(super) fn compile_view_key_in(&self, scope: ScopeId) -> Option<CompileViewKey> {
+    pub(super) fn scope_version(&self, scope: ScopeId) -> Option<ScopeVersion> {
         tidepool_toolchain::timing::record_host_work(
             tidepool_toolchain::timing::HostWorkCounter::WorldKeyFactRead,
             1,
         );
-        self.compile_view_key(
-            self.lib.as_ref()?.scope_tip(scope),
-            self.bindings.scope_witness(&self.scopes, scope)?,
-            self.public_visibility_epochs
-                .get(&scope)
-                .copied()
-                .unwrap_or(0),
-        )
+        let lib = self.lib.as_ref()?;
+        let bindings = self.bindings.scope_witness(&self.scopes, scope)?;
+        Some(self.live_scopes.lock().entry(scope).or_default().observe(
+            lib.compile_view_identity,
+            lib.scope_tip(scope),
+            bindings,
+        ))
     }
 
-    fn compile_view_key(
+    fn projected_version(
         &self,
         tip: Generation,
         bindings: BindingScopeWitness,
-        public_epoch: u64,
-    ) -> Option<CompileViewKey> {
-        Some(CompileViewKey {
+        epoch: u64,
+    ) -> Option<ScopeVersion> {
+        Some(ScopeVersion(Arc::new(ScopeFacts {
             library: self.lib.as_ref()?.compile_view_identity,
             tip,
             bindings,
-            public_epoch,
-        })
+            epoch,
+        })))
+    }
+
+    pub(super) fn install_scope_version(&mut self, scope: ScopeId, version: ScopeVersion) {
+        self.live_scopes
+            .get_mut()
+            .insert(scope, LiveScope::issued(version));
     }
 
     pub(super) fn scoped_compile_view_in(&self, scope: ScopeId) -> Option<Arc<CachedCompileView>> {
@@ -2365,12 +2451,13 @@ impl PersistentSession {
         }
         let lib = self.lib.as_ref()?;
         super::generation_lease::requested_end(self.val_gen(), 1).ok()?;
-        let key = self.compile_view_key_in(scope);
+        let key = self.scope_version(scope);
         if let Some(key) = &key {
             if let Some(cached) = self
-                .compile_views
+                .live_scopes
                 .lock()
                 .get(&scope)
+                .and_then(LiveScope::view)
                 .filter(|cached| cached.key.as_ref() == Some(key))
             {
                 return Some(cached.clone());
@@ -2384,8 +2471,10 @@ impl PersistentSession {
             #[cfg(test)]
             bytes_hashed: self.compile_view_bytes_hashed.clone(),
         });
-        if cached.key.is_some() {
-            self.compile_views.lock().insert(scope, cached.clone());
+        if let Some(LiveScope::Issued { version, view }) = self.live_scopes.lock().get_mut(&scope) {
+            if cached.matches_key(version) {
+                *view = Some(cached.clone());
+            }
         }
         Some(cached)
     }
@@ -2615,7 +2704,7 @@ impl PersistentSession {
         staged: super::StagedDeclaration,
     ) -> Result<DeclarationPlaneCommit, SessionError> {
         self.adopt_staged_declaration_prepared(staged, |_, _, _, _, _| {
-            Ok(|_: &mut super::SessionLib| {})
+            Ok((None, |_: &mut super::SessionLib| {}))
         })
     }
 
@@ -2628,7 +2717,7 @@ impl PersistentSession {
         staged: super::StagedDeclaration,
         prior: &super::PublicVisibilitySnapshot,
         prepare: impl FnOnce(
-            CompileViewKey,
+            ScopeVersion,
             super::PublicVisibilitySnapshot,
             Vec<(String, Option<WorldDeclarationVisibleBinding>)>,
         ) -> Result<A, SessionError>,
@@ -2693,10 +2782,11 @@ impl PersistentSession {
                     .into_scope_facts()
                     .map_err(SessionError::InvalidPublicBindingPromotion)?;
                 let key = session
-                    .compile_view_key(staged.generation, bindings, next_epoch)
+                    .projected_version(staged.generation, bindings, next_epoch)
                     .ok_or(SessionError::DeadScope(scope))?;
                 visibility.source_selection = Arc::new(snapshot);
-                prepare(key, visibility, delta)
+                let activate = prepare(key.clone(), visibility, delta)?;
+                Ok((Some(key), activate))
             },
         )
     }
@@ -2710,7 +2800,7 @@ impl PersistentSession {
             Option<&tidepool_codegen::binding_table::PreparedSourceOwnerOrigin>,
             &tidepool_codegen::binding_table::PreparedDeclarationBindingChanges,
             u64,
-        ) -> Result<A, SessionError>,
+        ) -> Result<(Option<ScopeVersion>, A), SessionError>,
     ) -> Result<DeclarationPlaneCommit, SessionError> {
         let mut timing = tidepool_toolchain::timing::InvocationTiming::start_scoped(
             "runtime.declaration_adoption.install",
@@ -2770,14 +2860,14 @@ impl PersistentSession {
                 None => return Err(SessionError::StaleStagedDeclaration),
             }
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
-            self.public_visibility_epochs
-                .try_reserve(1)
-                .map_err(|error| SessionError::RecoveryManifest {
+            self.live_scopes.get_mut().try_reserve(1).map_err(|error| {
+                SessionError::RecoveryManifest {
                     path: self.lib().root.clone(),
                     detail: error.to_string(),
-                })?;
+                }
+            })?;
             timing.advance("prepare_world_activation");
-            let activate = prepare(
+            let (version, activate) = prepare(
                 self,
                 &staged,
                 source_origin.as_ref(),
@@ -2790,14 +2880,17 @@ impl PersistentSession {
                 .reserve_declaration(&self.scopes, source_origin, binding_changes)
                 .map_err(SessionError::InvalidPublicBindingPromotion)?;
             let machine = &mut self.machine;
-            let epochs = &mut self.public_visibility_epochs;
+            let versions = self.live_scopes.get_mut();
             self.lib
                 .as_mut()
                 .ok_or(SessionError::StaleStagedDeclaration)?
                 .admit_staged_declaration_in(staged, &visible_values, |lib, generation| {
                     let bindings = reservation.commit();
                     Self::settle_native_domain_retirements(bindings, machine.as_mut());
-                    epochs.insert(scope, next_epoch);
+                    versions.insert(
+                        scope,
+                        version.map_or(LiveScope::Unobserved(next_epoch), LiveScope::issued),
+                    );
                     activate(lib);
                     DeclarationPlaneCommit {
                         generation,
@@ -3121,9 +3214,11 @@ impl PersistentSession {
         // exact scope next; no live key or authority may be refreshed here.
         let anticipated = self.scopes.clone().mint_isolated();
         assert!(!self.scopes.is_live(anticipated));
-        assert!(!self.public_visibility_epochs.contains_key(&anticipated));
-        self.public_visibility_epochs
-            .insert(anticipated, u64::MAX.checked_sub(remaining).unwrap());
+        assert!(!self.live_scopes.get_mut().contains_key(&anticipated));
+        self.live_scopes.get_mut().insert(
+            anticipated,
+            LiveScope::Unobserved(u64::MAX.checked_sub(remaining).unwrap()),
+        );
         anticipated
     }
 
@@ -3131,7 +3226,9 @@ impl PersistentSession {
         let next = self
             .prepare_public_visibility_advance(scope)
             .expect("public visibility epoch exhausted");
-        self.public_visibility_epochs.insert(scope, next);
+        self.live_scopes
+            .get_mut()
+            .insert(scope, LiveScope::Unobserved(next));
     }
 
     /// Reserve map capacity and check exhaustion before an authoritative
@@ -3161,9 +3258,11 @@ impl PersistentSession {
             .lib
             .as_ref()
             .map_or_else(PathBuf::new, |lib| lib.root.clone());
-        self.public_visibility_epochs
+        self.live_scopes
+            .get_mut()
             .entry(scope)
             .or_default()
+            .epoch()
             .checked_add(advances)
             .ok_or_else(|| SessionError::RecoveryManifest {
                 path,
@@ -3172,7 +3271,9 @@ impl PersistentSession {
     }
 
     pub(super) fn commit_public_visibility_advance(&mut self, scope: ScopeId, epoch: u64) {
-        self.public_visibility_epochs.insert(scope, epoch);
+        self.live_scopes
+            .get_mut()
+            .insert(scope, LiveScope::Unobserved(epoch));
     }
 
     /// Full internal identity of the paired lexical view. Observation may
@@ -3198,10 +3299,10 @@ impl PersistentSession {
         Some(super::PublicVisibilitySnapshot {
             scope,
             epoch: self
-                .public_visibility_epochs
+                .live_scopes
+                .lock()
                 .get(&scope)
-                .copied()
-                .unwrap_or(0),
+                .map_or(0, LiveScope::epoch),
             declaration_tip: lib.scope_tip(scope),
             machine_incarnation: self.machine_incarnation,
             bindings,
@@ -3372,7 +3473,9 @@ impl PersistentSession {
             self.retire_scope(scope);
             return Err(error);
         }
-        self.public_visibility_epochs.insert(scope, epoch);
+        self.live_scopes
+            .get_mut()
+            .insert(scope, LiveScope::Unobserved(epoch));
         Ok(scope)
     }
 
@@ -3674,19 +3777,22 @@ impl PersistentSession {
                 initial_facades: lib.initial_facades_in(target).cloned(),
             },
         );
-        self.public_visibility_epochs.try_reserve(1).map_err(|e| {
-            SessionError::RecoveryManifest {
+        self.live_scopes
+            .get_mut()
+            .try_reserve(1)
+            .map_err(|e| SessionError::RecoveryManifest {
                 path: self.lib().root.clone(),
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
         let outcome = match staged.commit() {
             super::StoreDisposition::Committed((graph, receipt)) => {
                 let lib = self.lib_mut();
                 lib.install_committed_recovery_graph(graph, receipt.state().clone());
                 lib.durable_public_scopes = public_scopes;
                 lib.tips = tips;
-                self.public_visibility_epochs.insert(target, next_epoch);
+                self.live_scopes
+                    .get_mut()
+                    .insert(target, LiveScope::Unobserved(next_epoch));
                 self.recovery_initialization = None;
                 match receipt.installed_blocking() {
                     Ok(context) => {
@@ -3827,12 +3933,13 @@ impl PersistentSession {
         );
         let mut public_scopes = lib.durable_public_scopes.clone();
         public_scopes.insert(successor.clone(), target);
-        self.public_visibility_epochs.try_reserve(1).map_err(|e| {
-            SessionError::RecoveryManifest {
+        self.live_scopes
+            .get_mut()
+            .try_reserve(1)
+            .map_err(|e| SessionError::RecoveryManifest {
                 path: self.lib().root.clone(),
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
         let admission_epoch = self.prepare_execution_admission_epoch_advance()?;
         let readiness = self.prepare_durable_public_readiness(&successor, target, admission_epoch);
         let admission_owner = self.admission_owner().clone();
@@ -3845,7 +3952,9 @@ impl PersistentSession {
                     lib.install_committed_recovery_graph(graph, receipt.state.clone());
                     lib.tips = tips;
                     lib.durable_public_scopes = public_scopes;
-                    self.public_visibility_epochs.insert(target, epoch);
+                    self.live_scopes
+                        .get_mut()
+                        .insert(target, LiveScope::Unobserved(epoch));
                     transition.advance_epoch(admission_epoch);
                     self.recovery_initialization = None;
                     match receipt.installed_blocking() {
@@ -4035,12 +4144,13 @@ impl PersistentSession {
             .prepare(state.store_revision, state.allocation_ceiling)
             .and_then(|staged| staged.with_compiler_context(prepared_context))
             .map_err(|e| super::recovery::graph_error(&state.path, e))?;
-        self.public_visibility_epochs.try_reserve(1).map_err(|e| {
-            SessionError::RecoveryManifest {
+        self.live_scopes
+            .get_mut()
+            .try_reserve(1)
+            .map_err(|e| SessionError::RecoveryManifest {
                 path: self.lib().root.clone(),
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
         match super::publication_disposition(staged.commit()) {
             Ok((graph, receipt)) => {
                 self.lib_mut()
@@ -4050,7 +4160,9 @@ impl PersistentSession {
                     .get_mut(&scope)
                     .expect("validated bootstrap scope")
                     .exact_context = installing_context;
-                self.public_visibility_epochs.insert(scope, next_epoch);
+                self.live_scopes
+                    .get_mut()
+                    .insert(scope, LiveScope::Unobserved(next_epoch));
                 match receipt.installed_blocking() {
                     Ok(context) => {
                         self.lib_mut()
@@ -4680,7 +4792,7 @@ impl PersistentSession {
                     scope: ticket.public_scope,
                     binding_snapshot: Arc::new(binding_snapshot),
                     key: self
-                        .compile_view_key(
+                        .projected_version(
                             publication.as_ref().map_or_else(
                                 || self.lib().scope_tip(ticket.public_scope),
                                 |declaration| declaration.generation,
@@ -4702,12 +4814,12 @@ impl PersistentSession {
         } else {
             None
         };
-        self.public_visibility_epochs
-            .try_reserve(1)
-            .map_err(|error| SessionError::RecoveryManifest {
+        self.live_scopes.get_mut().try_reserve(1).map_err(|error| {
+            SessionError::RecoveryManifest {
                 path: self.lib().root.clone(),
                 detail: error.to_string(),
-            })?;
+            }
+        })?;
         let public_scope = ticket.public_scope;
         let declaration = publication
             .map(|declaration| {
@@ -4749,7 +4861,7 @@ impl PersistentSession {
         let Self {
             lib,
             machine,
-            public_visibility_epochs,
+            live_scopes,
             ..
         } = self;
         let world_promotion = promoted_world.as_ref().map(|published| {
@@ -4778,7 +4890,11 @@ impl PersistentSession {
             .publish_staged_public_manifest_unchecked(public_scope, ready, declaration, |lib| {
                 let bindings = reservation.commit();
                 Self::settle_native_domain_retirements(bindings, machine.as_mut());
-                public_visibility_epochs.insert(public_scope, next_epoch);
+                let installed = promoted_world.as_ref().map_or_else(
+                    || LiveScope::Unobserved(next_epoch),
+                    |world| LiveScope::issued(world.base.key.clone()),
+                );
+                live_scopes.get_mut().insert(public_scope, installed);
                 if let Some(world) = promoted_world {
                     lib.tips
                         .get_mut(&public_scope)
@@ -5230,7 +5346,9 @@ impl PersistentSession {
                 settlement,
             )?;
         reservation.commit();
-        self.public_visibility_epochs.insert(scope, next_epoch);
+        self.live_scopes
+            .get_mut()
+            .insert(scope, LiveScope::Unobserved(next_epoch));
         Ok(DeclarationPlaneCommit {
             generation,
             module: SessionModule::lib(generation),
@@ -5392,10 +5510,9 @@ impl PersistentSession {
             if let Some(lib) = self.lib.as_mut() {
                 lib.tips.remove(dead);
             }
-            self.compile_views.lock().remove(dead);
             // Scope ids are never reused. No future reader can observe an
             // epoch for a dead scope, including during deferred cleanup.
-            self.public_visibility_epochs.remove(dead);
+            self.live_scopes.get_mut().remove(dead);
             let drained = self.bindings.drain_scope_with_sources(*dead);
             retired.extend(drained.bindings);
             source_instances.extend(drained.source_instances);
@@ -5669,7 +5786,11 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 419);
         let observation = HostWorkObservation::new();
-        assert!(session.compile_views.lock().is_empty());
+        assert!(session
+            .live_scopes
+            .lock()
+            .values()
+            .all(|scope| scope.view().is_none()));
         let digest = observation.scope(|| session.compile_view_digest_in(ScopeId::ROOT).unwrap());
         let first = observation.snapshot();
         assert_eq!(first.get(HostWorkCounter::CompileViewCapture), 0);
@@ -5825,12 +5946,16 @@ pub(super) mod checkpoint_scope_tests {
                 &crate::CompilerTransactionClose::NotStarted
             );
             settled.into_outcome().action.unwrap();
-            assert!(session.compile_views.lock().is_empty());
+            assert!(session
+                .live_scopes
+                .lock()
+                .values()
+                .all(|scope| scope.view().is_none()));
             let observation = tidepool_toolchain::timing::HostWorkObservation::new();
             let key = observation.scope(|| {
-                let key = session.compile_view_key_in(scope).unwrap();
+                let key = session.scope_version(scope).unwrap();
                 for _ in 0..100 {
-                    assert!(session.compile_view_key_in(scope).as_ref() == Some(&key));
+                    assert!(session.scope_version(scope).as_ref() == Some(&key));
                 }
                 key
             });
@@ -5854,13 +5979,17 @@ pub(super) mod checkpoint_scope_tests {
                 0
             );
             assert!(
-                session.compile_views.lock().is_empty(),
+                session
+                    .live_scopes
+                    .lock()
+                    .values()
+                    .all(|scope| scope.view().is_none()),
                 "key reads must not prepare a view"
             );
             assert_eq!(session.compile_view_bytes_hashed.load(Ordering::Relaxed), 0);
             let prepared = observation.scope(|| session.compile_view_in(scope).unwrap());
             assert_eq!(prepared.lexical_scope(), scope);
-            assert!(session.compile_view_key_in(scope).as_ref() == Some(&key));
+            assert!(session.scope_version(scope).as_ref() == Some(&key));
             assert_eq!(
                 observation
                     .snapshot()
@@ -5888,7 +6017,7 @@ pub(super) mod checkpoint_scope_tests {
         let mut session = publication_session(&recovery, root.path(), 418);
         let scope = session.mint_isolated_scope();
         let source = session.adopt_initial_notebook_scope(scope).unwrap();
-        let initial = session.compile_view_key_in(scope).unwrap();
+        let initial = session.scope_version(scope).unwrap();
         let tip = session.lib().scope_tip(scope);
         let settled = session
             .with_source_compiler_transaction(
@@ -5910,11 +6039,11 @@ pub(super) mod checkpoint_scope_tests {
             &crate::CompilerTransactionClose::NotStarted
         );
         settled.into_outcome().action.unwrap();
-        let bound = session.compile_view_key_in(scope).unwrap();
+        let bound = session.scope_version(scope).unwrap();
         assert!(bound != initial);
         assert_eq!(session.lib().scope_tip(scope), tip);
         let child = session.mint_scope(scope).unwrap();
-        let inherited = session.compile_view_key_in(child).unwrap();
+        let inherited = session.scope_version(child).unwrap();
         let settled = session
             .with_source_compiler_transaction(
                 source.original_source().clone(),
@@ -5935,10 +6064,10 @@ pub(super) mod checkpoint_scope_tests {
             &crate::CompilerTransactionClose::NotStarted
         );
         settled.into_outcome().action.unwrap();
-        let shadowed = session.compile_view_key_in(scope).unwrap();
+        let shadowed = session.scope_version(scope).unwrap();
         assert!(shadowed != bound);
         assert!(
-            session.compile_view_key_in(child).as_ref() == Some(&inherited),
+            session.scope_version(child).as_ref() == Some(&inherited),
             "a captured child retains its original binding world"
         );
         let sibling = session.mint_isolated_scope();
@@ -5965,22 +6094,22 @@ pub(super) mod checkpoint_scope_tests {
             &crate::CompilerTransactionClose::NotStarted
         );
         settled.into_outcome().action.unwrap();
-        assert!(session.compile_view_key_in(scope).as_ref() == Some(&shadowed));
-        let sibling_key = session.compile_view_key_in(sibling).unwrap();
+        assert!(session.scope_version(scope).as_ref() == Some(&shadowed));
+        let sibling_key = session.scope_version(sibling).unwrap();
         for generation in [1010, 1011, 1012].map(Generation) {
             assert!(matches!(
                 session.fresh_stub_module(generation),
                 Err(SessionError::HostModuleCollision { module }) if module == SessionModule::val(generation)
             ));
         }
-        assert_eq!(session.compile_view_key_in(child), Some(inherited));
-        assert_eq!(session.compile_view_key_in(scope).as_ref(), Some(&shadowed));
+        assert_eq!(session.scope_version(child), Some(inherited));
+        assert_eq!(session.scope_version(scope).as_ref(), Some(&shadowed));
         let epoch = session.prepare_public_visibility_advance(scope).unwrap();
         session.commit_public_visibility_advance(scope, epoch);
-        assert_ne!(session.compile_view_key_in(scope), Some(shadowed));
+        assert_ne!(session.scope_version(scope), Some(shadowed));
         session.retire_scope(child);
-        assert!(session.compile_view_key_in(child).is_none());
-        assert_eq!(session.compile_view_key_in(sibling), Some(sibling_key));
+        assert!(session.scope_version(child).is_none());
+        assert_eq!(session.scope_version(sibling), Some(sibling_key));
         assert_eq!(session.lib().scope_tip(scope), tip);
     }
 
@@ -6027,7 +6156,7 @@ pub(super) mod checkpoint_scope_tests {
                 "scoped view bindings={count} initial_hashed_bytes={hashed} repeated_checks=100 additional_hashed_bytes=0"
             );
             session.retire_scope(scope);
-            assert!(!session.compile_views.lock().contains_key(&scope));
+            assert!(!session.live_scopes.lock().contains_key(&scope));
         }
     }
 
@@ -8020,7 +8149,10 @@ pub(super) mod checkpoint_scope_tests {
         session
             .bind_durable_public_scope(owner.clone(), public)
             .unwrap();
-        session.public_visibility_epochs.insert(public, u64::MAX);
+        session
+            .live_scopes
+            .get_mut()
+            .insert(public, LiveScope::Unobserved(u64::MAX));
         let stage = session
             .snapshot_binding_publication(owner, public, private, vec![])
             .unwrap()
@@ -10032,19 +10164,21 @@ impl PersistentSession {
         let staged = staged
             .with_compiler_context(context)
             .map_err(|e| super::recovery::graph_error(&state.path, e))?;
-        let compiler_key = self.compile_view_key_in(scope);
+        let transition = self
+            .scope_version(scope)
+            .ok_or(SessionError::WrongPublicManifestTicket)?
+            .with_source_selection(epoch);
         Ok(super::PreparedNotebookGeneration {
             owner_stamp: super::OwnerStamp::capture(self.admission_owner()),
             domain: state.domain_id,
             database_id: state.store.database_id(),
             staged,
             scope,
-            epoch,
             snapshot,
             next,
             expected,
             source,
-            compiler_key,
+            transition,
         })
     }
 
@@ -10063,7 +10197,7 @@ impl PersistentSession {
         if !prepared.owner_stamp.matches(self.admission_owner())
             || self.public_visibility_snapshot_in(prepared.scope).as_ref()
                 != Some(&prepared.snapshot)
-            || self.compile_view_key_in(prepared.scope).as_ref() != prepared.compiler_key.as_ref()
+            || self.scope_version(prepared.scope).as_ref() != Some(&prepared.transition.predecessor)
         {
             return Err(SessionError::WrongPublicManifestTicket);
         }
@@ -10078,7 +10212,7 @@ impl PersistentSession {
                 },
                 base: super::inspection::InspectionWorldBase {
                     scope: prepared.scope,
-                    key: prepared.prospective_compiler_key()?,
+                    key: prepared.transition.successor.clone(),
                     binding_snapshot: prepared.snapshot.source_selection.clone(),
                     owner: self.admission_owner().clone(),
                     epoch: self.admission_owner().epoch(),
@@ -10105,7 +10239,7 @@ impl PersistentSession {
             original_source,
             residency,
         )?;
-        admitted.base.key = prepared.prospective_compiler_key()?;
+        admitted.base.key = prepared.transition.successor.clone();
         admitted.base.binding_snapshot = prepared.snapshot.source_selection.clone();
         Ok(admitted)
     }
@@ -10201,9 +10335,6 @@ impl PersistentSession {
                 .cancellation
                 .checkpoint()
                 .map_err(tidepool_toolchain::CompileError::from)?;
-            if self.compile_view_key_in(prepared.scope).as_ref() != prepared.compiler_key.as_ref() {
-                return Err(SessionError::WrongPublicManifestTicket);
-            }
         }
         let super::PreparedNotebookGeneration {
             owner_stamp,
@@ -10211,14 +10342,14 @@ impl PersistentSession {
             database_id,
             mut staged,
             scope,
-            epoch,
             snapshot,
             next,
             expected,
             source,
-            compiler_key: _,
+            transition,
         } = prepared;
         if !owner_stamp.matches(self.admission_owner())
+            || self.scope_version(scope).as_ref() != Some(&transition.predecessor)
             || self.public_visibility_snapshot_in(scope).as_ref() != Some(&snapshot)
         {
             return Err(SessionError::WrongPublicManifestTicket);
@@ -10310,12 +10441,13 @@ impl PersistentSession {
             tip.published_sources = vec![source.selection.selection().clone()];
             tip.native_sources.retain_publication(&source.selection);
         }
-        self.public_visibility_epochs.try_reserve(1).map_err(|e| {
-            SessionError::RecoveryManifest {
+        self.live_scopes
+            .get_mut()
+            .try_reserve(1)
+            .map_err(|e| SessionError::RecoveryManifest {
                 path: self.lib().root.clone(),
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
         let readiness = self.prepare_durable_public_readiness(
             &next.owner,
             scope,
@@ -10387,7 +10519,7 @@ impl PersistentSession {
                 lib.install_committed_recovery_graph(graph, receipt.state().clone());
                 lib.durable_public_scopes = scopes;
                 lib.tips = tips;
-                self.public_visibility_epochs.insert(scope, epoch);
+                self.install_scope_version(scope, transition.successor);
                 if let Some(world) = compiler_world {
                     self.lib_mut()
                         .tips

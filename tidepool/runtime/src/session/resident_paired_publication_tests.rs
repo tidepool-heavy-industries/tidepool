@@ -361,6 +361,129 @@ fn published_source_fixture(
 }
 
 #[test]
+fn notebook_generation_refuses_a_world_issued_for_another_source_selection() {
+    use crate::session::{
+        finish_admitted_compiler_world, run_admitted_compiler_world, ComposedPromptSnapshot,
+        DurableGenerationReferences, DurablePublicOwnerPublication, GenerationArtifactReference,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (recipe, selection, _) = initial_family_source(root.path());
+    let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
+    let mut resident = ResidentSession::from_persistent_for_test(
+        frunk::HNil,
+        QuietOutput,
+        crate::session::persistent::checkpoint_scope_tests::publication_session(
+            &recovery,
+            root.path(),
+            1009,
+        ),
+    );
+    let owner = RecoveryPublicOwner::new(
+        &tidepool_repr::ActorPath::parse("root/source-selection").unwrap(),
+        1,
+    )
+    .unwrap();
+    let initial = resident.mint_notebook_scope_with_lease(None).unwrap();
+    assert!(matches!(
+        resident
+            .initialize_durable_public_scope(owner.clone(), initial.scope())
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    let references = DurableGenerationReferences {
+        source: recipe.reference.clone(),
+        installation: GenerationArtifactReference::capture(b"installation".to_vec()),
+        prompts: ComposedPromptSnapshot::capture("instructions".into()),
+    };
+    let first = resident
+        .prepare_notebook_generation(initial.scope(), &owner, None, references.clone(), None)
+        .unwrap();
+    let head = first.selection();
+    assert!(matches!(
+        resident
+            .commit_notebook_generation(first, &PublicationDecision::new(), |_| {})
+            .unwrap(),
+        DurablePublicOwnerPublication::Committed(_)
+    ));
+
+    // Same owner, destination, generation, source bytes and installation.
+    // Only one prospective primary includes the selected original.
+    let next = resident.mint_notebook_scope_with_lease(None).unwrap();
+    let selected = resident
+        .prepare_notebook_generation(
+            next.scope(),
+            &owner,
+            Some(head.clone()),
+            references.clone(),
+            Some(selection.clone().into()),
+        )
+        .unwrap();
+    let empty = resident
+        .prepare_notebook_generation(next.scope(), &owner, Some(head.clone()), references, None)
+        .unwrap();
+    assert_eq!(selected.selection(), empty.selection());
+    let original = next.original_source();
+    let admitted = resident
+        .capture_notebook_generation_world(&selected, original)
+        .unwrap();
+    let settled = original
+        .with_source_compiler_transaction(
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |transaction, _| {
+                run_admitted_compiler_world(transaction, admitted, || {
+                    Ok(Some(recipe.sources.clone()))
+                })
+            },
+        )
+        .unwrap();
+    let completed = Arc::new(finish_admitted_compiler_world(settled).unwrap());
+    assert!(matches!(
+        empty.with_compiler_world(completed.clone()),
+        Err(SessionError::WrongPublicManifestTicket)
+    ));
+    assert_eq!(
+        resident.active_notebook_generation(&owner).unwrap(),
+        Some(head)
+    );
+    assert!(resident
+        .state
+        .lib()
+        .current_exact_context_in(next.scope())
+        .is_none());
+
+    let selected = selected.with_compiler_world(completed).unwrap();
+    let fence = original.source_admission().fence().unwrap();
+    assert!(matches!(
+        resident
+            .commit_notebook_generation_with_world(
+                selected,
+                &PublicationDecision::new(),
+                &fence.publication_view(None),
+                |_| {},
+            )
+            .unwrap(),
+        DurablePublicOwnerPublication::Committed(_)
+    ));
+    fence.reopen(original).unwrap();
+    assert_eq!(resident.state.lib().scope_tip(next.scope()), Generation(0));
+    let [published] = resident
+        .state
+        .lib()
+        .published_source_selections_in(next.scope())
+    else {
+        panic!("the replacement publishes its selected original");
+    };
+    assert!(published.same_authenticated_selection(&selection));
+    assert!(!resident
+        .capture_inspection_world_in(next.scope(), &recipe.reference, original)
+        .unwrap()
+        .needs_source_capture());
+}
+
+#[test]
 fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     let root = tempfile::tempdir().unwrap();
     let (recipe, selection, compiled) = competing_source_publications(root.path());
@@ -1118,6 +1241,15 @@ fn changed_public_source_family_history(fresh_private: bool) {
         PublicManifestCommit::Durable
     ));
     let committed = resident.public_visibility_snapshot_in(public).unwrap();
+    assert_eq!(committed.declaration_tip, old_public.declaration_tip);
+    assert_eq!(committed.epoch, old_public.epoch + 1);
+    // The losing proposal can expose its completed World before settlement.
+    // Its predicted epoch has now arrived, under a different primary context.
+    assert!(!resident.install_compiler_world_if_current(
+        stale.compiler_world(),
+        &recipe.reference,
+        source.original_source(),
+    ));
     assert!(matches!(
         resident.commit_published_source_world(stale, &PublicationDecision::new()),
         Err(crate::session::SessionError::TransitionRefused(

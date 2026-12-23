@@ -603,7 +603,7 @@ impl PrivatePreparationSnapshot {
 
 struct PrivateExecutionCompilerBasis {
     published: Arc<super::inspection::InspectionWorldAssociation>,
-    private_key: super::persistent::CompileViewKey,
+    private_key: super::persistent::ScopeVersion,
     source: Arc<super::GenerationArtifactReference>,
     original_source: Arc<RuntimeOriginalSource>,
     public_target: Arc<RuntimeLexicalScopeLease>,
@@ -1554,7 +1554,7 @@ impl PendingHostValueWrite {
         &self,
         session: &PersistentSession,
         execution: &Arc<PrivateExecutionAdmission>,
-    ) -> Result<super::persistent::CompileViewKey, SessionError> {
+    ) -> Result<super::persistent::ScopeVersion, SessionError> {
         let mount = self
             .private_mount
             .as_ref()
@@ -1579,7 +1579,7 @@ impl PendingHostValueWrite {
             return Err(SessionError::StaleStagedDeclaration);
         }
         session
-            .compile_view_key_in(self.scope)
+            .scope_version(self.scope)
             .ok_or(SessionError::StaleStagedDeclaration)
     }
 
@@ -1975,7 +1975,7 @@ impl PrivateExecutionAdmission {
     ) -> Result<
         (
             &Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
-            &super::persistent::CompileViewKey,
+            &super::persistent::ScopeVersion,
         ),
         SessionError,
     > {
@@ -3288,7 +3288,7 @@ impl RuntimeCheckedItemAdmission {
 #[derive(Clone, Debug)]
 pub struct RuntimeCheckedPrefixSnapshot {
     world: Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
-    key: super::persistent::CompileViewKey,
+    key: super::persistent::ScopeVersion,
     session_root: PathBuf,
     visibility: PublicVisibilitySnapshot,
     interfaces: CheckedInterfaces,
@@ -3306,7 +3306,7 @@ impl RuntimeCheckedPrefixSnapshot {
     }
     fn is_current(&self, session: &PersistentSession, scope: ScopeId) -> bool {
         session.public_visibility_snapshot_in(scope).as_ref() == Some(&self.visibility)
-            && session.compile_view_key_in(scope).as_ref() == Some(&self.key)
+            && session.scope_version(scope).as_ref() == Some(&self.key)
     }
     fn is_current_predecessor(
         &self,
@@ -4632,7 +4632,7 @@ fn prepare_checked_snapshot(
         None => prior.clone(),
     };
     session
-        .compile_view_key_in(scope)
+        .scope_version(scope)
         .ok_or(SessionError::DeadScope(scope))?;
     if session
         .lib()
@@ -4677,7 +4677,7 @@ impl PreparedCheckedSnapshot {
         let target = self.target;
         let snapshot = {
             let key = session
-                .compile_view_key_in(scope)
+                .scope_version(scope)
                 .expect("prepared capture compiler witness");
             let association = Arc::new(super::inspection::InspectionWorldAssociation {
                 base: super::inspection::InspectionWorldBase {
@@ -4720,7 +4720,7 @@ impl PreparedCheckedSnapshot {
 
 fn world_checked_snapshot(
     world: Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
-    key: super::persistent::CompileViewKey,
+    key: super::persistent::ScopeVersion,
     session_root: PathBuf,
     visibility: PublicVisibilitySnapshot,
     interfaces: CheckedInterfaces,
@@ -7197,7 +7197,7 @@ impl PersistentSession {
             let compiler_basis = PrivateExecutionCompilerBasis {
                 published: world.published,
                 private_key: self
-                    .compile_view_key_in(private_scope)
+                    .scope_version(private_scope)
                     .ok_or(SessionError::StaleStagedDeclaration)?,
                 source: world.source,
                 original_source: world.original_source,
@@ -7264,7 +7264,7 @@ impl PersistentSession {
                                 return Err(SessionError::WorldCellPublicationBaseStale);
                             }
                             let key = self
-                                .compile_view_key_in(private_scope)
+                                .scope_version(private_scope)
                                 .ok_or(SessionError::StaleStagedDeclaration)?;
                             if &key != prepared.world_basis()?.1 {
                                 return Err(SessionError::StaleStagedDeclaration);
@@ -7407,7 +7407,7 @@ impl PersistentSession {
         let source = execution.compiler_basis.source.clone();
         let world = snapshot.world();
         let current_private_key = self
-            .compile_view_key_in(scope)
+            .scope_version(scope)
             .ok_or(SessionError::StaleStagedDeclaration)?;
         let hidden_mount_key = input
             .map(|input| input.private_hidden_mount_key(self, &execution))

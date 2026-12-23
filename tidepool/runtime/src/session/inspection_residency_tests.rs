@@ -240,7 +240,7 @@ fn assert_borrowed_scope_requires_its_own_world(
     let admitted = capture(session, child.scope()).unwrap();
     assert_eq!(admitted.base.scope, child.scope());
     assert_eq!(
-        session.compile_view_key_in(child.scope()).as_ref(),
+        session.scope_version(child.scope()).as_ref(),
         Some(&admitted.base.key)
     );
     assert!(Arc::ptr_eq(&admitted.custody.target, &child));

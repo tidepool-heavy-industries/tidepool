@@ -7970,7 +7970,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     ));
     let hidden = hidden.with_images(images).unwrap();
     let visibility = resident.public_visibility_snapshot_in(private).unwrap();
-    let key = resident.state.compile_view_key_in(private).unwrap();
+    let key = resident.state.scope_version(private).unwrap();
     let original = resident.public_source.original_source().clone();
     let error = resident
         .with_invocation_cancel(
@@ -7997,7 +7997,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
         resident.public_visibility_snapshot_in(private),
         Some(visibility.clone())
     );
-    assert_eq!(resident.state.compile_view_key_in(private), Some(key));
+    assert_eq!(resident.state.scope_version(private), Some(key));
     assert!(Arc::ptr_eq(&active_world, &world(&resident)));
     assert_eq!(execution.pending_host_count(), 0);
     assert!(resident
@@ -10273,30 +10273,24 @@ mod admission_pair_tests {
 
     fn unrelated_observation(resident: &mut TestSession, private: ScopeId, ordinal: u64) {
         let visibility = resident.public_visibility_snapshot_in(private).unwrap();
-        let private_key = resident.state.compile_view_key_in(private).unwrap();
+        let private_key = resident.state.scope_version(private).unwrap();
         source_action(resident, |resident, _| {
             let observed = bind_unrelated_value(resident, ordinal * 2);
             let scope = observed.scope();
-            let key = resident.state.compile_view_key_in(scope).unwrap();
+            let key = resident.state.scope_version(scope).unwrap();
             let sibling = bind_unrelated_value(resident, ordinal * 2 + 1);
-            assert_eq!(
-                resident.state.compile_view_key_in(scope).as_ref(),
-                Some(&key)
-            );
+            assert_eq!(resident.state.scope_version(scope).as_ref(), Some(&key));
             assert_ne!(
-                resident.state.compile_view_key_in(sibling.scope()).as_ref(),
+                resident.state.scope_version(sibling.scope()).as_ref(),
                 Some(&key)
             );
-            assert_eq!(
-                resident.state.compile_view_key_in(private).unwrap(),
-                private_key
-            );
+            assert_eq!(resident.state.scope_version(private).unwrap(), private_key);
             assert_eq!(
                 resident.public_visibility_snapshot_in(private).unwrap(),
                 visibility
             );
             resident.retire_scope(sibling.scope());
-            assert_eq!(resident.state.compile_view_key_in(scope), Some(key));
+            assert_eq!(resident.state.scope_version(scope), Some(key));
             resident.retire_scope(scope);
         });
         assert_eq!(
@@ -10588,7 +10582,7 @@ mod admission_pair_tests {
             .unwrap()
             .clone();
         assert_eq!(
-            resident.state.compile_view_key_in(scope).as_ref(),
+            resident.state.scope_version(scope).as_ref(),
             Some(&association.base.key)
         );
         assert_eq!(
@@ -10603,7 +10597,7 @@ mod admission_pair_tests {
             resident.advance_public_visibility(scope);
         }
         let before = resident.public_visibility_snapshot_in(scope).unwrap();
-        let key = resident.state.compile_view_key_in(scope).unwrap();
+        let key = resident.state.scope_version(scope).unwrap();
         let roots = resident.persistent_roots_count();
         drop(preparation);
         resident.settle_dropped_custody();
@@ -10611,7 +10605,7 @@ mod admission_pair_tests {
         assert!(resident.state.bindings().get(earlier).is_none());
         assert!(!resident.state.is_hidden_host_binding(earlier));
         assert_eq!(resident.public_visibility_snapshot_in(scope), Some(before));
-        assert_eq!(resident.state.compile_view_key_in(scope), Some(key));
+        assert_eq!(resident.state.scope_version(scope), Some(key));
         assert!(Arc::ptr_eq(
             &association,
             resident.state.lib().tips[&scope]

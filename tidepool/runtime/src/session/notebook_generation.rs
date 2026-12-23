@@ -154,12 +154,11 @@ pub struct PreparedNotebookGeneration {
     pub(crate) database_id: [u8; 16],
     pub(crate) staged: super::recovery::StagedCompilerContextPublication,
     pub(crate) scope: ScopeId,
-    pub(crate) epoch: u64,
     pub(crate) snapshot: super::PublicVisibilitySnapshot,
     pub(crate) next: ActiveNotebookGeneration,
     pub(crate) expected: Option<ActiveNotebookGeneration>,
     pub(crate) source: Option<PreparedGenerationSource>,
-    pub(super) compiler_key: Option<super::persistent::CompileViewKey>,
+    pub(super) transition: super::persistent::ScopeTransition,
 }
 
 /// The exact durable candidate paired with its completed compiler World.

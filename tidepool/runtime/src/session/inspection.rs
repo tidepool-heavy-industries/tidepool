@@ -453,7 +453,7 @@ impl AdmittedInspectionWorld {
 #[derive(Clone)]
 pub(super) struct InspectionWorldBase {
     pub(super) scope: tidepool_codegen::scope::ScopeId,
-    pub(super) key: super::persistent::CompileViewKey,
+    pub(super) key: super::persistent::ScopeVersion,
     pub(super) binding_snapshot:
         std::sync::Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
     pub(super) owner: std::sync::Arc<super::admission::RuntimeAdmissionOwner>,

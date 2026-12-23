@@ -70,7 +70,7 @@ pub struct PendingPublishedSourceOriginals {
     owner: Arc<RuntimeAdmissionOwner>,
     owner_epoch: u64,
     admitted: PublicVisibilitySnapshot,
-    view_digest: [u8; 32],
+    transition: super::persistent::ScopeTransition,
     context: Arc<ExactDeclarationContext>,
     selections: Vec<RuntimePublishedSource>,
 }
@@ -96,9 +96,11 @@ impl PersistentSession {
         let admitted = self
             .public_visibility_snapshot_in(scope)
             .ok_or(SessionTransitionReason::ScopeRevoked)?;
-        let view_digest = self
-            .compile_view_digest_in(scope)
+        let predecessor = self
+            .scope_version(scope)
             .ok_or(SessionTransitionReason::ScopeRevoked)?;
+        let transition =
+            predecessor.with_source_selection(self.prepare_public_visibility_advance(scope)?);
         let base = self.lib().current_exact_context_in(scope);
         let mut context = match base {
             Some(base) => (*base).clone(),
@@ -111,7 +113,7 @@ impl PersistentSession {
             owner: self.admission_owner().clone(),
             owner_epoch: self.admission_owner().epoch(),
             admitted,
-            view_digest,
+            transition,
             context: Arc::new(context),
             selections,
         })
@@ -210,7 +212,7 @@ impl PersistentSession {
         }
         let scope = pending.admitted.scope;
         if self.public_visibility_snapshot_in(scope).as_ref() != Some(&pending.admitted)
-            || self.compile_view_digest_in(scope).as_ref() != Some(&pending.view_digest)
+            || self.scope_version(scope).as_ref() != Some(&pending.transition.predecessor)
         {
             return Err(SessionTransitionReason::PublicBaselineChanged.into());
         }
@@ -290,11 +292,7 @@ impl PersistentSession {
     ) -> Result<AdmittedPublishedSourceWorld, SessionError> {
         self.validate_source_proposal(&pending)?;
         let scope = pending.admitted.scope;
-        let epoch = self.prepare_public_visibility_advance(scope)?;
-        let key = self
-            .compile_view_key_in(scope)
-            .ok_or(SessionError::StaleStagedDeclaration)?
-            .with_public_epoch(epoch);
+        let key = pending.transition.successor.clone();
         let admitted = self.capture_compiler_world_with_context(
             scope,
             source,
@@ -405,14 +403,10 @@ impl PersistentSession {
                 None
             }
         };
-        let epoch = self.prepare_public_visibility_advance(scope)?;
-        let expected_key = self
-            .compile_view_key_in(scope)
-            .ok_or(SessionError::StaleStagedDeclaration)?
-            .with_public_epoch(epoch);
+        let epoch = pending.transition.successor.epoch();
         let base = &world.association.base;
         if base.scope != scope
-            || base.key != expected_key
+            || base.key != pending.transition.successor
             || !base.original_source.matches(&world.custody.original_source)
             || !base.target.matches(&world.custody.target)
             || base.epoch != self.admission_owner().epoch()
@@ -549,7 +543,7 @@ impl PersistentSession {
             None => None,
         };
         self.lib_mut().tips.insert(scope, tip);
-        self.commit_public_visibility_advance(scope, epoch);
+        self.install_scope_version(scope, pending.transition.successor);
         let result = if let Some(receipt) = receipt {
             match receipt.installed_blocking() {
                 Ok(context) => {

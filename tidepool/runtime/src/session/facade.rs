@@ -678,11 +678,11 @@ mod tests {
         session
             .adopt_initial_notebook_facades(captured, vec![narrowed.clone()])
             .unwrap();
-        let captured_key = session.compile_view_key_in(captured);
+        let captured_key = session.scope_version(captured);
         session
             .adopt_initial_notebook_facades(captured, vec![narrowed.clone(), narrowed.clone()])
             .unwrap();
-        assert_eq!(session.compile_view_key_in(captured), captured_key);
+        assert_eq!(session.scope_version(captured), captured_key);
         assert!(matches!(
             session.adopt_initial_notebook_facades(captured, vec![inherited.clone()]),
             Err(crate::session::SessionError::InitialNotebookFacadesChanged)

@@ -7263,7 +7263,7 @@ where
             let binding_snapshot = binding_commit.snapshot;
             let key = self
                 .state
-                .compile_view_key_in(scope)
+                .scope_version(scope)
                 .expect("private bind reserved its binding and visibility counters");
             let after = Arc::new(super::inspection::InspectionWorldAssociation {
                 base: super::inspection::InspectionWorldBase {
@@ -7725,7 +7725,7 @@ where
             }
             let key = self
                 .state
-                .compile_view_key_in(scope)
+                .scope_version(scope)
                 .ok_or(SessionError::StaleStagedDeclaration)?;
             let mut base = before.base.clone();
             base.key = key;
@@ -8056,7 +8056,7 @@ where
                             .retire_binding_owner_with_scope_snapshot(scope, id)?;
                         let after = self
                             .state
-                            .compile_view_key_in(scope)
+                            .scope_version(scope)
                             .expect("validated private association remains live");
                         let updated = Arc::new(super::inspection::InspectionWorldAssociation {
                             base: super::inspection::InspectionWorldBase {
@@ -13444,7 +13444,7 @@ mod authored_publication_tests {
         let _parent = session.adopt_initial_notebook_scope(parent).unwrap();
         let id = fixture_value_in(&mut session, parent, "x", 701, HostInputVisibility::Hidden);
         let child = session.mint_scope(parent).unwrap();
-        let before = session.state.compile_view_key_in(child).unwrap();
+        let before = session.state.scope_version(child).unwrap();
         let hidden = session.compile_view_in(child).unwrap();
         assert!(session.binding_names_in(child).is_empty());
         assert!(session.state.resolve_in(child, "x").is_some());
@@ -13460,10 +13460,7 @@ mod authored_publication_tests {
         assert!(session.state.resolve_in(parent, "x").is_none());
         assert_eq!(session.state.resolve_in(child, "x").unwrap().id, id);
         assert!(session.binding_names_in(child).is_empty());
-        assert_eq!(
-            session.state.compile_view_key_in(child),
-            Some(before.clone())
-        );
+        assert_eq!(session.state.scope_version(child), Some(before.clone()));
         assert!(session
             .compile_view_in(child)
             .unwrap()
@@ -13483,10 +13480,7 @@ mod authored_publication_tests {
         let lease = session.lease_binding(orphan);
         session.state.retire_scope(orphan_owner);
         assert!(session.state.bindings().get(orphan).is_some());
-        assert_eq!(
-            session.state.compile_view_key_in(child),
-            Some(before.clone())
-        );
+        assert_eq!(session.state.scope_version(child), Some(before.clone()));
         drop(lease);
         session.settle_dropped_custody();
         assert!(session.state.bindings().get(orphan).is_none());
@@ -13495,7 +13489,7 @@ mod authored_publication_tests {
             session.retire_scope(orphan_owner),
             ScopeRetirement::default()
         );
-        assert_eq!(session.state.compile_view_key_in(child), Some(before));
+        assert_eq!(session.state.scope_version(child), Some(before));
     }
 
     #[test]
@@ -13518,40 +13512,34 @@ mod authored_publication_tests {
             id
         });
         let lease = session.lease_binding(id);
-        let public_key = session.state.compile_view_key_in(ScopeId::ROOT).unwrap();
+        let public_key = session.state.scope_version(ScopeId::ROOT).unwrap();
         session.retire_binding_owner(id);
         assert!(session.state.bindings().get(id).is_some());
         assert!(session.state.is_hidden_host_binding(id));
-        let private_key = session.state.compile_view_key_in(private).unwrap();
+        let private_key = session.state.scope_version(private).unwrap();
         session.retire_binding_owner(id);
         assert_eq!(
-            session.state.compile_view_key_in(private).as_ref(),
+            session.state.scope_version(private).as_ref(),
             Some(&private_key)
         );
         assert_eq!(
-            session.state.compile_view_key_in(ScopeId::ROOT).as_ref(),
+            session.state.scope_version(ScopeId::ROOT).as_ref(),
             Some(&public_key)
         );
         drop(lease);
         session.settle_dropped_custody();
         assert!(session.state.bindings().get(id).is_none());
         assert!(!session.state.is_hidden_host_binding(id));
+        assert_eq!(session.state.scope_version(private), Some(private_key));
         assert_eq!(
-            session.state.compile_view_key_in(private),
-            Some(private_key)
-        );
-        assert_eq!(
-            session.state.compile_view_key_in(ScopeId::ROOT).as_ref(),
+            session.state.scope_version(ScopeId::ROOT).as_ref(),
             Some(&public_key)
         );
         assert_eq!(
             session.retire_scope(ScopeId::ROOT),
             ScopeRetirement::default()
         );
-        assert_eq!(
-            session.state.compile_view_key_in(ScopeId::ROOT),
-            Some(public_key)
-        );
+        assert_eq!(session.state.scope_version(ScopeId::ROOT), Some(public_key));
     }
 
     fn fixture_value_in(
