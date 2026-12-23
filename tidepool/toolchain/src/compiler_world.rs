@@ -6409,6 +6409,22 @@ pub(crate) struct WorldOutputFile {
 }
 
 impl WorldOutputFile {
+    fn from_private_source(body: &str, expected: [u8; 32]) -> Result<Self, CompileError> {
+        let sha256 = world_digest(body.as_bytes());
+        if sha256 != expected {
+            return Err(world_response_error(
+                CompilerResponseRejection::ProvenanceMismatch,
+            ));
+        }
+        Ok(Self {
+            bytes: Arc::from(body.as_bytes()),
+            sha256,
+            dependency_base: Default::default(),
+            package_relation: Default::default(),
+            offered_package: None,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(bytes: Vec<u8>) -> Self {
         Self {
@@ -7970,28 +7986,12 @@ impl CheckedWorldCellProgram {
                         })
                         .and_then(|()| operation.charge(body.len()))
                         .map_err(|e| CompileError::CompilerEvidence(Box::new(e.into())))?;
-                    crate::host_work::record_host_work(
-                        crate::host_work::HostWorkCounter::SemanticDigestInputByte,
-                        body.len() as u64,
-                    );
-                    if world_digest(body.as_bytes()) != digest {
-                        return Err(mismatch());
-                    }
-                    let bytes: Arc<[u8]> = Arc::from(body.as_bytes());
+                    let file = WorldOutputFile::from_private_source(body, digest)?;
                     output
                         .validation
-                        .record_captured_bytes(&output.directory.path().join(source), &bytes)
+                        .record_captured_bytes(&output.directory.path().join(source), file.bytes())
                         .map_err(|error| source_failure(error.to_string()))?;
-                    output.captured_files.insert(
-                        source.to_owned(),
-                        WorldOutputFile {
-                            bytes,
-                            sha256: digest,
-                            dependency_base: Default::default(),
-                            package_relation: Default::default(),
-                            offered_package: None,
-                        },
-                    );
+                    output.captured_files.insert(source.to_owned(), file);
                 }
                 _ => return Err(mismatch()),
             }
@@ -12058,6 +12058,30 @@ mod answer_tests {
             repeated,
             hash([vec![base], vec![]]),
             "a legitimate repeated base reference remains attributed to both stages"
+        );
+    }
+
+    #[test]
+    fn private_generated_source_checks_its_receipt_and_counts_each_byte_once() {
+        use crate::host_work::{HostWorkCounter, HostWorkObservation};
+        let source = "π = 7\n";
+        let digest = Sha256::digest(source.as_bytes()).into();
+        let capture = |body: &str| {
+            let work = HostWorkObservation::new();
+            let result = work.scope(|| WorldOutputFile::from_private_source(body, digest));
+            assert_eq!(
+                work.snapshot()
+                    .get(HostWorkCounter::SemanticDigestInputByte),
+                body.len() as u64
+            );
+            result
+        };
+        let file = capture(source).unwrap();
+        assert_eq!(file.bytes().as_ref(), source.as_bytes());
+        assert_eq!(*file.sha256(), digest);
+        assert_response_rejection(
+            capture("π = 8\n"),
+            CompilerResponseRejection::ProvenanceMismatch,
         );
     }
 
