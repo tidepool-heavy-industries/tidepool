@@ -1235,7 +1235,7 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                 let pipeline = pprPipelineResult prepared
                     owner = tcg_mod (prTargetTcGblEnv pipeline)
                 projection <- prepareCompilerProjectionContext prepared Map.empty owner "__result" [] Nothing
-                (_,referenceProducts) <- prepareOriginalProducts (pprNativeInputBasis prepared) (prHscEnv pipeline) Nothing
+                referenceProducts <- prepareOriginalProducts (pprNativeInputBasis prepared) (prHscEnv pipeline) Nothing
                   (pprProductInterfaces prepared) projection Set.empty (pprModules prepared)
                 packageTargets <- forM artifacts $ \outputArtifact -> maybe
                   (fail "native artifact lost its paired package projection") pure (paPackageTarget outputArtifact)

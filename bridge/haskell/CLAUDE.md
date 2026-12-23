@@ -855,10 +855,12 @@ Native product origins are `fresh`, `cached`, or `retained-core`. Retained
 Core is prepared from the original admitted canonical interface/Core pair.
 Each World stage includes every executable item root in its worklist.
 The reader checks the prologue identity, stage reservations and item proofs.
-Stages after a declaration or an earlier executable stage can select just
-the support groups they need and reuse certified prior groups. Exact-input
-recovery requires whole products except for retained support of a pure
-activation renderer. The ordinary and activation archive format `TPFRAGARCH`
+Use `pprModules` for whole-source inputs. The worklist's `preparedProductIndex`
+also includes selected HOME components that cannot issue whole modules.
+Later stages may select additional groups and reuse certified prior groups.
+Exact-input recovery can extend partial Original inputs and select retained
+support for a pure activation renderer. Other inputs require whole products.
+The ordinary and activation archive format `TPFRAGARCH`
 v1 contains the same manifest and one full pack. Portable archives require
 all rows to be complete. A preview archive with selected support also requires
 a complete generated driver.

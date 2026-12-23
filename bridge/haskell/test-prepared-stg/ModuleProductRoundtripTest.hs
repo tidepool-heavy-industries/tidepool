@@ -624,10 +624,11 @@ verifyOriginalProductCatalogue work = do
       indexed prepared = projectCachedOriginalWithTops (pprNativeInputBasis result)
         collector env (pprProductInterfaces result) context prepared
   (cold,_) <- indexed moduleA
-  (originalModules, originalContext) <-
+  let originalModules = pprModules result
+  originalContext <-
     (withCompilerExecutor (const (pure ())) serialCompilerExecutionGrant >=> finishCompletion) $ \executor ->
       Products.prepareOriginalProductsWithCollector (pprNativeInputBasis result) collector executor
-        env Nothing (pprProductInterfaces result) context Set.empty (pprModules result)
+        env Nothing (pprProductInterfaces result) context Set.empty originalModules
   warm <- mapM indexed [moduleA,moduleB]
   unless (not cold && all fst warm) $
     fail "catalogue did not retain both the primed and newly projected owners"
@@ -700,7 +701,7 @@ verifyOriginalProductCatalogue work = do
 
   -- A private target and its helper close locally. The one reference to
   -- the support module must still reach the exact same recursive closure.
-  (_,supportContext) <- (withCompilerExecutor (const (pure ())) serialCompilerExecutionGrant >=> finishCompletion) $ \executor ->
+  supportContext <- (withCompilerExecutor (const (pure ())) serialCompilerExecutionGrant >=> finishCompletion) $ \executor ->
     Products.prepareOriginalProductsWithCollector (pprNativeInputBasis result) collector executor
       env Nothing (pprProductInterfaces result) context Set.empty [moduleA]
   supportOnly <- Products.admitCurrentOriginalProducts originalInterfaces directory result supportContext

@@ -206,15 +206,15 @@ import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodec
 import Tidepool.Test.FixturePacket (PacketProducer(..), completedPacketOutput, newPacketDirectory, runPacketProducer, issueCodecFixturePacket)
 import Tidepool.Timing (CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..), withCompilerTiming, measureCompilerTimingPhase, countCompilerWork, readSummaryTimingEnabled, withValidationTiming, TaskAttempt(..), newTimingRequestIdentity)
 import Tidepool.CompilerExecution (compilerExecutionGrant, withCompilerExecutor, runCompilerTasksWithAttempt)
-import Tidepool.CompilerProducts (prepareCompilerProjectionContext, prepareOriginalProductsWithCacheAndReuse, retainTypeInterfaceCaptures
+import Tidepool.CompilerProducts (prepareCompilerProjectionContext, prepareOriginalProductsForRoots, retainTypeInterfaceCaptures
   , newPreparedOriginalInterfaceArtifactsWithPrior, writeCertifiedSegmentProducts, withStagedOriginalBindings, StagedProductFailure(..)
   , bindWorldStageInputs, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
   , withWorldStageInputs, stageWorldProducts, pendingWorldNative, completeWorldProducts
   , admitCurrentOriginalProducts, preparedCurrentOriginalInventory, currentNativeInventory, currentOriginalGroupMetadata
   , lookupStageGroupMetadata, selectStageGroupMetadata
   , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts, certifiedSourceOriginals
-  , stagedOriginalReference, stagedOriginalBinders, validateStagedPriorHomeGroups, preparedProductInventory)
-import Tidepool.ExecutionProjection (omitAbsentArguments, ProjectionContext(..), ProjectionError(..), projectOriginalHomeModuleProducts, preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
+  , stagedOriginalReference, stagedOriginalBinders, validateStagedPriorHomeGroups, preparedProductInventory, preparedProductIndex)
+import Tidepool.ExecutionProjection (omitAbsentArguments, ProjectionContext(..), ProjectionError(..), projectOriginalHomeModuleProducts, indexedHomeModules, preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
 import System.Mem (performMajorGC)
 import System.Mem.Weak qualified as Weak
 import System.Mem.StableName (makeStableName)
@@ -3550,7 +3550,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     directory = rootB </> "carried-original-demand"
                 createDirectory directory
                 projection <- prepareCompilerProjectionContext current Map.empty owner scaffoldTargetName [] Nothing
-                (_,raw) <- prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis current) (Just (pprReuseContext current))
+                raw <- prepareOriginalProductsForRoots Nothing (pprNativeInputBasis current) (Just (pprReuseContext current))
                   (compilerPreparedBodies recovery) (Just (compilerOriginalProjections recovery)) executor
                   (Just inputs) environment (compilationScope <$> preparedExactCompilation current)
                   (pprProductInterfaces current) projection (Map.keysSet references) (pprModules current)
@@ -7333,7 +7333,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                   captureDirectory = metadataDirectory </> "name-projection-control"
                               createDirectory captureDirectory
                               projection <- prepareCompilerProjectionContext prepared Map.empty owner scaffoldTargetName [] Nothing
-                              (projectedModules,rawProducts) <- prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
+                              rawProducts <- prepareOriginalProductsForRoots Nothing (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
                                 (compilerPreparedBodies recovery) (Just (compilerOriginalProjections recovery)) actualExecutor
                                 (Just inputs) environment (compilationScope <$> preparedExactCompilation prepared)
                                 (pprProductInterfaces prepared) projection Set.empty (pprModules prepared)
@@ -7491,22 +7491,23 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                       [module_ | (module_,Right groups) <- preparedModuleProductOutcomes (preparedProductInventory rawProducts)
                                         , any (any (`Set.member` priorBinders) . projectedBinders) groups]
                                     -- Only the compiler's source inputs can be replayed as
-                                    -- whole modules. The worklist also returns support
+                                    -- whole modules. The index also includes support
                                     -- components selected while resolving those inputs.
                                     isPrior = (`Set.member` priorOwners) . pmModule
                                     priorModules = filter isPrior (pprModules prepared)
-                                    components = filter (\body -> isPrior body && isJust (pmHomeUnit body)) projectedModules
+                                    components = filter (\body -> isPrior body && isJust (pmHomeUnit body))
+                                      (indexedHomeModules (preparedProductIndex rawProducts))
                                     emitted context = Set.fromList
                                       [binder | (_,Right groups) <- preparedModuleProductOutcomes (preparedProductInventory context)
                                         , group <- groups, binder <- projectedBinders group]
                                 laterProjection <- prepareCompilerProjectionContext later Map.empty
                                   (tcg_mod (prTargetTcGblEnv (pprPipelineResult later))) scaffoldTargetName [] Nothing
-                                let replay priorInputs modules = prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis later)
+                                let replay priorInputs modules = prepareOriginalProductsForRoots Nothing (pprNativeInputBasis later)
                                       (Just (pprReuseContext later)) (compilerPreparedBodies laterRecovery)
                                       (Just (compilerOriginalProjections laterRecovery)) laterExecutor
                                       priorInputs laterEnv (compilationScope <$> preparedExactCompilation later)
                                       replayInterfaces laterProjection priorBinders modules
-                                (_,successorRaw) <- replay (Just successorInputs) (pprModules later)
+                                successorRaw <- replay (Just successorInputs) (pprModules later)
                                 let successorDirectory = metadataDirectory </> "successor-package-demand"
                                 createDirectory successorDirectory
                                 successorInterfaces <- newPreparedWorldInterfaceArtifacts successorInputs successorDirectory
@@ -7535,12 +7536,12 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                       (pprProductInterfaces prepared) projection Set.empty [body]) of
                                   [(actual, Left (InvalidPreparedRepresentation _))] | actual == pmModule body -> pure ()
                                   _ -> fail "a selected support component was accepted as a whole source module"
-                                (_,withoutPrior) <- replay Nothing priorModules
+                                withoutPrior <- replay Nothing priorModules
                                 unless (not (Set.null (emitted withoutPrior `Set.intersection` priorBinders)))
                                   (fail "same-input HOME control did not emit without certified prior standing")
                                 forM_ [priorModules,map (filterPreparedBindings (const False)) priorModules] $ \modules ->
                                   forM_ [1 :: Int,2] $ \attempt -> do
-                                    ((_,replayed),replayDiagnostics) <- captureDiagnostics (replay (Just successorInputs) modules)
+                                    (replayed,replayDiagnostics) <- captureDiagnostics (replay (Just successorInputs) modules)
                                     when (attempt == 2) $ unless
                                       (any (> 0) (counterValues "original_raw_cache_hits" replayDiagnostics))
                                       (fail "prior native replay did not exercise the real worklist cache")
@@ -7608,7 +7609,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                   directory = ownDirectory </> "source-only-control"
                               createDirectory directory
                               projection <- prepareCompilerProjectionContext prepared Map.empty owner scaffoldTargetName [] Nothing
-                              (_,raw) <- prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis prepared)
+                              raw <- prepareOriginalProductsForRoots Nothing (pprNativeInputBasis prepared)
                                 (Just (pprReuseContext prepared)) (compilerPreparedBodies recovery)
                                 (Just (compilerOriginalProjections recovery)) actualExecutor (Just inputs) environment
                                 (compilationScope <$> preparedExactCompilation prepared)
@@ -7638,7 +7639,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                   let laterEnv = prHscEnv (pprPipelineResult later)
                                       laterOwner = tcg_mod (prTargetTcGblEnv (pprPipelineResult later))
                                   laterProjection <- prepareCompilerProjectionContext later Map.empty laterOwner scaffoldTargetName [] Nothing
-                                  (_,recovered) <- prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis later)
+                                  recovered <- prepareOriginalProductsForRoots Nothing (pprNativeInputBasis later)
                                     (Just (pprReuseContext later)) (compilerPreparedBodies laterRecovery)
                                     (Just (compilerOriginalProjections laterRecovery)) laterExecutor (Just successorInputs) laterEnv
                                     (compilationScope <$> preparedExactCompilation later)
@@ -8690,7 +8691,7 @@ compilerTimingRoundtrip = withTiming $ withScratch $ \work -> do
           cache <- newPreparedBodyCache
           context <- prepareCompilerProjectionContext prepared Map.empty
             (mkModule (stringToUnit "main") (mkModuleName owner)) "__original_projection" [] Nothing
-          void $ prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
+          void $ prepareOriginalProductsForRoots Nothing (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
             cache Nothing executor Nothing (prHscEnv (pprPipelineResult prepared)) Nothing
             (pprProductInterfaces prepared) context Set.empty (pprModules prepared)
     plain <- runPipelineSessionSelected

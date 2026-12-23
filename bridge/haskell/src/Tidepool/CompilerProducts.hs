@@ -7,7 +7,7 @@
 module Tidepool.CompilerProducts
   ( CertifiedOriginalProducts, certifiedOriginalProducts, certifiedFinalizedArtifacts
   , certifiedSourceOriginals, certifiedExecutionSource, writeCertifiedProductsKeeping, retainedOriginalInterfaces, newPreparedOriginalInterfaceArtifacts
-  , certifiedRetainedOriginals, PreparedProductContext, prepareOriginalProducts, prepareOriginalProductsWithExecutor
+  , certifiedRetainedOriginals, PreparedProductContext, prepareOriginalProducts
   , requireOriginalExecutableGlobals, retainPreparedPackageTargets
   , writeCertifiedProductsKeepingWithOriginals
   , PendingWorldProducts, stageWorldProducts, pendingWorldNative, pendingWorldSourceReceipt, worldStageProductIdentity
@@ -23,10 +23,10 @@ module Tidepool.CompilerProducts
   , prepareCompilerProjectionContext
   , OriginalProjectionCollector, newOriginalProjectionCollector, observeOriginalProjection
   , prepareOriginalProductsWithCollector
-  , prepareOriginalProductsWithCache, prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsForRoots
+  , prepareOriginalProductsWithCache, prepareOriginalProductsForRoots
   , OriginalProductWorklist, observeOriginalProjectionWithRecovery, prepareOriginalProductsWithWorklist
   , CurrentOriginalInventory, admitCurrentOriginalProducts, preparedCurrentOriginalInventory
-  , preparedProductInventory, currentOriginalBinders, currentNativeInventory, currentOriginalHomeIndex
+  , preparedProductInventory, preparedProductIndex, currentOriginalBinders, currentNativeInventory, currentOriginalHomeIndex
   , currentReconciledOriginalProducts, currentOriginalGroupMetadata, lookupStageGroupMetadata, selectStageGroupMetadata
   ) where
 
@@ -616,7 +616,7 @@ data PreparedProductContext = PreparedProductContext
   { contextProducts :: PreparedModuleProducts
   , preparedNativeInputBasis :: !StageNativeInputBasis
   , preparedRetainedOriginals :: Map.Map Module AdmittedFinalizedOriginal
-  , preparedProductIndex :: PreparedHomeIndex
+  , contextHomeIndex :: PreparedHomeIndex
   , preparedPrivateDriver :: Maybe PreparedModule
   , preparedRawProducts :: Maybe [RawModuleProducts]
   , preparedRowCache :: Maybe OriginalProjectionCollector
@@ -627,9 +627,14 @@ data PreparedProductContext = PreparedProductContext
   }
 
 -- Admission can skip finalization only for the inventory issued with this
--- context. Export ordinary readers so callers cannot replace either field.
+-- context. Export ordinary readers so callers cannot replace individual fields.
 preparedProductInventory :: PreparedProductContext -> PreparedModuleProducts
 preparedProductInventory = contextProducts
+
+-- Includes selected support components. Only the original pipeline inputs
+-- can seed whole-source projection on a later request.
+preparedProductIndex :: PreparedProductContext -> PreparedHomeIndex
+preparedProductIndex = contextHomeIndex
 
 preparedCurrentOriginalInventory :: PreparedProductContext -> Maybe CurrentOriginalInventory
 preparedCurrentOriginalInventory = contextAdmittedOriginals
@@ -1088,43 +1093,32 @@ requireOriginalExecutableGlobals env available globals =
 prepareOriginalProducts
   :: StageNativeInputBasis -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
   -> Set.Set SymbolIdentity -> [PreparedModule]
-  -> IO ([PreparedModule], PreparedProductContext)
+  -> IO PreparedProductContext
 prepareOriginalProducts basis env exact interfaces context external initial =
   (withCompilerExecutor (const (pure ())) serialCompilerExecutionGrant >=> finishCompletion) $ \executor ->
-    prepareOriginalProductsWithExecutor basis executor env exact interfaces context external initial
-
-prepareOriginalProductsWithExecutor
-  :: StageNativeInputBasis -> CompilerExecutor -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface
-  -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
-  -> IO ([PreparedModule], PreparedProductContext)
-prepareOriginalProductsWithExecutor basis = prepareOriginalProductsUsingCollector basis Nothing Nothing
+    prepareOriginalProductsUsingCollector basis Nothing executor env exact interfaces context external initial
 
 prepareOriginalProductsWithCollector
   :: StageNativeInputBasis -> OriginalProjectionCollector -> CompilerExecutor -> HscEnv -> Maybe ExactScope
   -> Map.Map ModuleName ModIface -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
-  -> IO ([PreparedModule], PreparedProductContext)
-prepareOriginalProductsWithCollector basis collector = prepareOriginalProductsUsingCollector basis (Just collector) Nothing
+  -> IO PreparedProductContext
+prepareOriginalProductsWithCollector basis collector = prepareOriginalProductsUsingCollector basis (Just collector)
 
 -- Production compilation supplies its completed universe's body cache. The
 -- serial adapters above keep an isolated cache for standalone fixture calls.
 prepareOriginalProductsWithCache
   :: StageNativeInputBasis -> PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
   -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
-  -> Set.Set SymbolIdentity -> [PreparedModule] -> IO ([PreparedModule],PreparedProductContext)
-prepareOriginalProductsWithCache basis cache collector executor = prepareOriginalProductsWithCacheAndReuse basis Nothing cache collector executor Nothing
+  -> Set.Set SymbolIdentity -> [PreparedModule] -> IO PreparedProductContext
+prepareOriginalProductsWithCache basis cache collector executor =
+  prepareOriginalProductsForRoots Nothing basis Nothing cache collector executor Nothing
 
 -- The fallback retains the issuing compile cycle. Its worklist finish owns
 -- the body/recovery/projection terminals, just as an acquired observer does.
-prepareOriginalProductsWithCacheAndReuse
-  :: StageNativeInputBasis -> Maybe ReuseContext -> PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
-  -> Maybe WorldStageInputs -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
-  -> Set.Set SymbolIdentity -> [PreparedModule] -> IO ([PreparedModule],PreparedProductContext)
-prepareOriginalProductsWithCacheAndReuse = prepareOriginalProductsForRoots Nothing
-
 prepareOriginalProductsForRoots
   :: Maybe (TargetOutputRoots,HomeSharing) -> StageNativeInputBasis -> Maybe ReuseContext -> PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
   -> Maybe WorldStageInputs -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
-  -> Set.Set SymbolIdentity -> [PreparedModule] -> IO ([PreparedModule],PreparedProductContext)
+  -> Set.Set SymbolIdentity -> [PreparedModule] -> IO PreparedProductContext
 prepareOriginalProductsForRoots roots basis reuse cache collector executor sourceInputs =
   prepareOriginalProductsUsingCollectorWithReuse roots basis collector (Just cache) executor reuse sourceInputs
     (case sourceInputs of Just (WorldStageInputs _ _ _ _ _ acquired _) -> acquired; Nothing -> Map.empty)
@@ -1166,12 +1160,12 @@ data OriginalProductWorklist = OriginalProductWorklist
   { worklistStart :: Maybe (Set.Set SymbolIdentity) -> [PreparedModule] -> IO ()
   , worklistObserve :: PreparedModule -> IO ()
   , worklistComplete :: PreparedModule -> IO ()
-  , worklistFinish :: IO ([PreparedModule],PreparedProductContext)
+  , worklistFinish :: IO PreparedProductContext
   , worklistMatches :: HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
       -> Set.Set SymbolIdentity -> [PreparedModule] -> IO Bool
   , worklistFallback :: HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface
       -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
-      -> IO ([PreparedModule],PreparedProductContext)
+      -> IO PreparedProductContext
   }
 
 observeOriginalProjectionWithRecovery :: OriginalProjectionCollector -> PreparedBodyCache
@@ -1194,18 +1188,18 @@ observeOriginalProjectionWithRecovery collector cache executor retained auxiliar
 -- otherwise completed immutable cache nodes seed a fresh exact worklist.
 prepareOriginalProductsWithWorklist :: OriginalProductWorklist
   -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
-  -> Set.Set SymbolIdentity -> [PreparedModule] -> IO ([PreparedModule],PreparedProductContext)
+  -> Set.Set SymbolIdentity -> [PreparedModule] -> IO PreparedProductContext
 prepareOriginalProductsWithWorklist worklist env exact interfaces context external initial = do
   accepted <- worklistMatches worklist env exact interfaces context external initial
   if accepted then worklistFinish worklist
     else worklistFallback worklist env exact interfaces context external initial
 
 prepareOriginalProductsUsingCollector
-  :: StageNativeInputBasis -> Maybe OriginalProjectionCollector -> Maybe PreparedBodyCache -> CompilerExecutor -> HscEnv -> Maybe ExactScope
+  :: StageNativeInputBasis -> Maybe OriginalProjectionCollector -> CompilerExecutor -> HscEnv -> Maybe ExactScope
   -> Map.Map ModuleName ModIface -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
-  -> IO ([PreparedModule], PreparedProductContext)
-prepareOriginalProductsUsingCollector basis collector stable executor =
-  prepareOriginalProductsUsingCollectorWithReuse Nothing basis collector stable executor Nothing Nothing Map.empty
+  -> IO PreparedProductContext
+prepareOriginalProductsUsingCollector basis collector executor =
+  prepareOriginalProductsUsingCollectorWithReuse Nothing basis collector Nothing executor Nothing Nothing Map.empty
 
 prepareOriginalProductsUsingCollectorWithReuse
   :: Maybe (TargetOutputRoots,HomeSharing) -> StageNativeInputBasis -> Maybe OriginalProjectionCollector -> Maybe PreparedBodyCache -> CompilerExecutor
@@ -1213,7 +1207,7 @@ prepareOriginalProductsUsingCollectorWithReuse
   -> Map.Map Module AdmittedFinalizedOriginal
   -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface
   -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
-  -> IO ([PreparedModule],PreparedProductContext)
+  -> IO PreparedProductContext
 prepareOriginalProductsUsingCollectorWithReuse request basis collector stable executor reuse sourceInputs acquired env exact interfaces context external initial = do
   let roots = fst <$> request
   cache <- maybe newPreparedBodyCache pure stable
@@ -1251,8 +1245,8 @@ prepareOriginalProductsUsingCollectorWithReuse request basis collector stable ex
   worklist <- newOriginalProductWorklist demand basis completedRaw cache executor reuse env exact interfaces context external
     (Set.fromList (map pmModule originals)) siblings acquired
   worklistStart worklist demands originals
-  (modules,products) <- worklistFinish worklist
-  pure (modules,products {preparedPrivateDriver = driver})
+  products <- worklistFinish worklist
+  pure products {preparedPrivateDriver = driver}
 
 newOriginalProductWorklist :: SupportDemand -> StageNativeInputBasis -> OriginalProjectionCollector -> PreparedBodyCache -> CompilerExecutor
   -> Maybe ReuseContext -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
@@ -1575,10 +1569,9 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
             pure (map snd results)
         let rows = Map.elems completeRows ++ supportRows
             (homeIndex,assembled) = assembleOriginalHomeIndex rows
-            modules = indexedHomeModules homeIndex
         raw <- either (throwIO . OriginalAssemblyFailure) pure (assembleOriginalProducts rows)
         emitCount timing "original_indexed_module_rosters" (fromIntegral assembled)
-        unless (sourceOwners `Set.isSubsetOf` Set.fromList (map pmModule modules))
+        unless (sourceOwners `Set.isSubsetOf` Map.keysSet completeRows)
           (fail "original product settlement still has queued source owners")
         let (products,_) = settleOriginalHomeModuleProducts env external raw
         (projected,hits) <- readIORef workRef
@@ -1591,7 +1584,7 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
         reported <- atomicModifyIORef' reportedRef (\previous -> (True,previous))
         unless reported $ forM_ reuse $ \identity ->
           forM_ [OriginalRecovery,PreparedBody,RawProjection] (emitReuseComplete timing identity)
-        pure (modules,PreparedProductContext products basis admissions homeIndex Nothing (Just raw) (Just completedRaw) external Nothing Nothing emptyPreparedPackageOutputs)
+        pure (PreparedProductContext products basis admissions homeIndex Nothing (Just raw) (Just completedRaw) external Nothing Nothing emptyPreparedPackageOutputs)
       samePhysical left right = do
         first <- evaluate left >>= makeStableName
         second <- evaluate right >>= makeStableName

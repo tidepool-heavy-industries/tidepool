@@ -609,7 +609,7 @@ admitCompilationOriginals projectionTiming completion prior interfaces directory
               , group <- originalGroups exactProduct, binder <- originalBinders group]
             ++ [binder | candidate <- pprAcceptedCandidates prepared, group <- candidateGroups candidate
               , binder <- candidateGroupBinders group])]
-    (_,raw) <- timePhase timing "prepared_original_demand" $
+    raw <- timePhase timing "prepared_original_demand" $
       prepareOriginals prepared recovery executor worklist prior context roots external
     products <- measureCompilerTimingPhase projectionTiming ProductCertification $
       admitCurrentOriginalProducts interfaces directory prepared (withWorldStageInputs prior raw)
@@ -619,7 +619,7 @@ admitCompilationOriginals projectionTiming completion prior interfaces directory
 
 prepareOriginals :: PreparedPipelineResult -> RecoveryWorkspace -> CompilerExecutor
   -> Maybe OriginalProductWorklist -> Maybe WorldStageInputs -> ProjectionContext -> TargetOutputRoots -> Set.Set SymbolIdentity
-  -> IO ([PreparedModule],PreparedProductContext)
+  -> IO PreparedProductContext
 prepareOriginals prepared recovery executor worklist prior context roots external = do
   let env = prHscEnv (pprPipelineResult prepared)
       exact = compilationScope <$> preparedExactCompilation prepared

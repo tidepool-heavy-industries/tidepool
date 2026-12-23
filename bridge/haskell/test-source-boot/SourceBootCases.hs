@@ -164,7 +164,7 @@ import Tidepool.CompilerProducts
   , prepareOriginalProductsWithCache, newOriginalProjectionCollector
   , observeOriginalProjectionWithRecovery, prepareOriginalProductsWithWorklist
   , preparedCurrentOriginalInventory, currentOriginalBinders, currentNativeInventory
-  , preparedProductInventory
+  , preparedProductInventory, preparedProductIndex
   , writeCertifiedProductsKeepingWithOriginals, certifiedOriginalProducts
   , validateStagedNativeInputs, stagedOriginalBinders, writeCertifiedSegmentProducts, publishStagedOriginalProducts, validateStagedPriorHomeGroups )
 import Tidepool.CertifiedProducts (encodeCertifiedProducts, resolvePackageGlobal, resolvePackageGlobals, captureSelectedPackageWitnesses)
@@ -179,7 +179,7 @@ import Tidepool.ExecutionEncode
 
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), projectPreparedModuleGroups, projectPreparedModuleGroupsSelected
-  , projectPreparedModuleProducts, projectOriginalHomeModuleProducts, preparedModuleProductOutcomes, preparedModuleProductConstructors, preparedModuleProductYieldSites, settleOriginalHomeModuleProductsWithoutOwners, closeUnavailableOriginalGroups, closeUnavailableOriginalModules, preparedTopIdentities, topBinders
+  , indexedHomeModules, projectPreparedModuleProducts, projectOriginalHomeModuleProducts, preparedModuleProductOutcomes, preparedModuleProductConstructors, preparedModuleProductYieldSites, settleOriginalHomeModuleProductsWithoutOwners, closeUnavailableOriginalGroups, closeUnavailableOriginalModules, preparedTopIdentities, topBinders
   , ReferenceFact(..), preparedModuleReferenceFacts, preparedRootIdentity, projectPrepared, projectPreparedTarget
   , projectRawOriginalHomeModuleProducts, projectSelectedOriginalHomeGroups, projectedGroupWire
   , rawOriginalProductBinders, rawOriginalProductDemands, indexedOriginalRaw
@@ -787,7 +787,7 @@ nativeGraphSchedulingEquality = withTiming $ withScratch $ \work -> do
             fail (label ++ " did not exercise its declared actual completion order and workers")
           hPutStrLn stderr ("native-graph-schedule label=" ++ label ++ " width=" ++ show width
             ++ " workers=" ++ show (Set.size threads) ++ " completed=" ++ show (map ownerName order))
-          ((_,products),settlementDiagnostics) <- captureDiagnostics $
+          (products,settlementDiagnostics) <- captureDiagnostics $
             prepareOriginalProductsWithWorklist worklist env Nothing interfaces context Set.empty prepared
           let projected = counterValues "original_raw_projected_modules" settlementDiagnostics
               hits = counterValues "original_raw_cache_hits" settlementDiagnostics
@@ -2854,7 +2854,8 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
       entryOwner = mkModule (stringToUnit "main") (mkModuleName "OriginalTextConsumer")
       requestOwner = mkModule (stringToUnit "main") (mkModuleName "OriginalTextRequest")
   context <- prepareCompilerProjectionContext produced Map.empty entryOwner "sitedResult" [] Nothing
-  (modules, _) <- prepareOriginalProducts (pprNativeInputBasis produced) env Nothing interfaces context Set.empty (pprModules produced)
+  preparedProducts <- prepareOriginalProducts (pprNativeInputBasis produced) env Nothing interfaces context Set.empty (pprModules produced)
+  let modules = indexedHomeModules (preparedProductIndex preparedProducts)
   -- Both runs lower the same issued prepared inputs through independent caches.
   -- The timing-disabled production result supplies the semantic comparison.
   disabledCache <- newOriginalProjectionCollector
@@ -4707,7 +4708,7 @@ originalProjectionProductsWithRequest compiler work request = do
     (retainedOriginalInterfaces paired) captureDirectory
   currentContext <- prepareCompilerProjectionContext paired Map.empty (pmModule consumer)
     "usesGood" ["auxiliary"] Nothing
-  (_,rawContext) <- prepareOriginalProducts (pprNativeInputBasis paired) pairedEnv Nothing pairedInterfaces
+  rawContext <- prepareOriginalProducts (pprNativeInputBasis paired) pairedEnv Nothing pairedInterfaces
     currentContext Set.empty (pprModules paired)
   let requestDirectory = work </> "request-original-products"
   createDirectory requestDirectory
@@ -5006,7 +5007,7 @@ originalProjectionProductsWithRequest compiler work request = do
     forM_ completionOrder $ \value -> do
       observePreparedModule observer value
       completedPreparedModule observer value
-    (_,pendingProducts) <- prepareOriginalProductsWithWorklist pendingWorklist pairedEnv
+    pendingProducts <- prepareOriginalProductsWithWorklist pendingWorklist pairedEnv
       Nothing pairedInterfaces currentContext Set.empty (pprModules paired)
     unless (preparedModuleProductOutcomes (preparedProductInventory pendingProducts)
         == preparedModuleProductOutcomes (preparedProductInventory rawContext)) $
@@ -5050,13 +5051,13 @@ originalProjectionProductsWithRequest compiler work request = do
           (Just (compilerOriginalProjections caches)) executor (prHscEnv (pprPipelineResult prepared))
           (Just capturedScope) (pprProductInterfaces prepared) context Set.empty (pprModules prepared)
       demand executor = demandFrom executor current capturedContext
-      recoveredIdentities originals = fmap Map.fromList $ forM
-        [value | value <- originals, pmModule value /= pmModule consumer] $ \value -> do
+      recoveredIdentities products = fmap Map.fromList $ forM
+        [value | value <- indexedHomeModules (preparedProductIndex products), pmModule value /= pmModule consumer] $ \value -> do
           stable <- makeStableName value
           pure (pmModule value,stable)
   (withCompilerExecutor (const (pure ())) serialCompilerExecutionGrant >=> finishCompletion) $ \executor -> do
-    (firstDemand,_) <- demand executor
-    (secondDemand,_) <- demand executor
+    firstDemand <- demand executor
+    secondDemand <- demand executor
     firstBodies <- recoveredIdentities firstDemand
     secondBodies <- recoveredIdentities secondDemand
     unless (Map.keysSet firstBodies == Set.fromList [pmModule ownerModule,pmModule provider]
@@ -5083,14 +5084,14 @@ originalProjectionProductsWithRequest compiler work request = do
       (Just capturedScope) inputs
     forM_ (pprModules captured) (observePreparedModule observer)
     forM_ (pprModules captured) (completedPreparedModule observer)
-    (earlyDemand,_) <- prepareOriginalProductsWithWorklist earlyWorklist capturedEnv
+    earlyDemand <- prepareOriginalProductsWithWorklist earlyWorklist capturedEnv
       (Just capturedScope) (pprProductInterfaces captured) capturedContext Set.empty (pprModules captured)
     earlyBodies <- recoveredIdentities earlyDemand
     unless (earlyBodies == firstBodies) $
       fail "completion-driven original demand rebuilt or changed its completed native owners"
     -- A generation used only by a recovered owner must invalidate adoption,
     -- even when the target's own raw inputs still match the earlier worklist.
-    (_,changedProducts) <- prepareOriginalProductsWithWorklist earlyWorklist capturedEnv
+    changedProducts <- prepareOriginalProductsWithWorklist earlyWorklist capturedEnv
       (Just capturedScope) (pprProductInterfaces captured)
       (capturedContext {projectionRetainedGenerations=Map.singleton bad 1})
       Set.empty (pprModules captured)
@@ -5107,7 +5108,7 @@ originalProjectionProductsWithRequest compiler work request = do
     originalCore <- BS.readFile (canonicalCorePath core)
     (do
       BS.appendFile (canonicalCorePath core) "changed"
-      (snapshotDemand,_) <- demand executor
+      snapshotDemand <- demand executor
       snapshotBodies <- recoveredIdentities snapshotDemand
       unless (snapshotBodies == firstBodies)
         (fail "cached original recovery replaced captured Core after producer mutation")
@@ -5128,7 +5129,7 @@ originalProjectionProductsWithRequest compiler work request = do
           next <- compileConsumer
           context <- prepareCompilerProjectionContext (completedCompilerResult next) Map.empty
             (pmModule consumer) "usesGood" [] Nothing
-          (bodies,_) <- demandFrom executor next context
+          bodies <- demandFrom executor next context
           actual <- recoveredIdentities bodies
           unless (actual == firstBodies) (fail failure)
           (observation,body) <- independentBody next
@@ -5816,7 +5817,7 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
           (tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))) "result" [] Nothing
         originals <- newOriginalInterfaceArtifacts env (pprFinalizedModules prepared)
           (retainedOriginalInterfaces prepared) output
-        (_,products) <- prepareOriginalProducts (pprNativeInputBasis prepared) env
+        products <- prepareOriginalProducts (pprNativeInputBasis prepared) env
           (compilationScope <$> preparedExactCompilation prepared) (pprProductInterfaces prepared)
           context (Set.fromList (Map.elems (pprOriginalBindings prepared))) (pprModules prepared)
         admitted <- admitCurrentOriginalProducts originals output prepared products
@@ -5972,7 +5973,7 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
     (tcg_mod (prTargetTcGblEnv (pprPipelineResult original))) "__result" [] Nothing
   sourceInterfaces <- newOriginalInterfaceArtifacts originalEnv (pprFinalizedModules original)
     (retainedOriginalInterfaces original) sourceDirectory
-  (_,sourceProducts) <- prepareOriginalProducts (pprNativeInputBasis original) originalEnv
+  sourceProducts <- prepareOriginalProducts (pprNativeInputBasis original) originalEnv
     (compilationScope <$> preparedExactCompilation original) (pprProductInterfaces original)
     sourceContext Set.empty (pprModules original)
   sourceAdmitted <- admitCurrentOriginalProducts sourceInterfaces sourceDirectory original sourceProducts
@@ -6147,7 +6148,7 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
           createDirectoryIfMissing True output
           originals <- newOriginalInterfaceArtifacts env (pprFinalizedModules reused)
             (retainedOriginalInterfaces reused) output
-          (_, products) <- prepareOriginalProducts (pprNativeInputBasis reused) env
+          products <- prepareOriginalProducts (pprNativeInputBasis reused) env
             (compilationScope <$> preparedExactCompilation reused) (pprProductInterfaces reused)
             context supported (pprModules reused)
           issuedProducts <- admitCurrentOriginalProducts originals output reused products
