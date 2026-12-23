@@ -729,7 +729,7 @@ fn assert_actual_selected_native_refusal(
         )
         .unwrap();
     let issues = HOME_CERTIFICATION_ISSUES.with(std::cell::Cell::get);
-    let source = crate::artifacts::SourceEvidenceAdmission::from_exact(source);
+    let source = crate::artifacts::SourceEvidenceAdmission::Exact(source);
     let refusal = |packet: &CertifiedReceipt, products: &ParsedModuleProducts| {
         certify_products(
             None,

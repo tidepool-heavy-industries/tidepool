@@ -1904,9 +1904,6 @@ impl SelectedModuleCandidateOffer {
         })?;
         output.products = seal_turn_outputs_with_validation(
             self,
-            self.exact
-                .as_ref()
-                .map(|request| request.receipt_admission()),
             directory,
             &directory.join(format!("{module}.hs")),
             source,
@@ -2777,7 +2774,6 @@ fn compiler_evidence_failure(error: certified_products::CertificationError) -> C
 )]
 fn seal_turn_outputs_with_validation(
     offer: &SelectedModuleCandidateOffer,
-    request_admission: Option<crate::declaration_context::ExactReceiptAdmission<'_>>,
     output_dir: &Path,
     source_path: &Path,
     source: &str,
@@ -2792,6 +2788,10 @@ fn seal_turn_outputs_with_validation(
     validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
 ) -> Result<Option<SealedTurnProducts>, CompileError> {
     let prepared = program.prepared();
+    let request_admission = offer
+        .exact
+        .as_ref()
+        .map(|request| request.receipt_admission());
     if std::fs::read_to_string(source_path)? != source {
         return Err(CompileError::ExtractFailed(
             "turn source changed after worker compile".into(),
@@ -2837,14 +2837,15 @@ fn seal_turn_outputs_with_validation(
             request.admit_source_receipt_with_validation(source_path, source, validation)
         })
         .transpose()?;
-    let source_admission = match request_admission.zip(exact_source_owned.as_ref()) {
-        Some((request, admitted)) => SourceEvidenceAdmission::from_exact(request.match_product(
-            admitted,
-            source_path,
-            source,
-            &evidence_bytes,
-            &inventory,
-        )?),
+    let source_admission = match &exact_source_owned {
+        Some(receipt) => {
+            SourceEvidenceAdmission::Exact(receipt.match_product(SourceObservation {
+                worker_bytes: &evidence_bytes,
+                input_path: source_path,
+                target_source: source,
+                inventory: &inventory,
+            })?)
+        }
         None => admit_compiler_source(&inventory, &evidence_bytes, source_path, source)?,
     };
     let exact = source_admission.exact();
@@ -3681,78 +3682,76 @@ pub(crate) fn charge_source_evidence(
         .map_err(|error| compiler_evidence_failure(error.into()))
 }
 
-/// One captured worker dependency observation and its authenticated source facts.
-/// Borrowing the raw input keeps digest authentication tied to the same parse.
-/// Constructors belong to the physical source-admission pipeline.
-pub(crate) struct SourceEvidenceAdmission<'a> {
-    worker_bytes: &'a [u8],
-    input_path: &'a Path,
-    target_source: &'a str,
-    inventory: &'a tidepool_repr::execution_schema::InventoryOperation,
-    completion: SourceEvidenceCompletion<'a>,
+/// Raw inputs used together when checking a worker's source evidence.
+pub(crate) struct SourceObservation<'a> {
+    pub(crate) worker_bytes: &'a [u8],
+    pub(crate) input_path: &'a Path,
+    pub(crate) target_source: &'a str,
+    pub(crate) inventory: &'a tidepool_repr::execution_schema::InventoryOperation,
 }
 
-enum SourceEvidenceCompletion<'a> {
-    Ordinary(Arc<cache::CompletedSourceEvidence>),
-    Exact(crate::declaration_context::ExactProductAdmission<'a>),
+pub(crate) struct OrdinarySourceAdmission<'a> {
+    observation: SourceObservation<'a>,
+    completed: Arc<cache::CompletedSourceEvidence>,
+}
+
+/// Each issuer keeps the observation paired with its proof through certification.
+pub(crate) enum SourceEvidenceAdmission<'a> {
+    Ordinary(OrdinarySourceAdmission<'a>),
+    Exact(crate::declaration_context::MatchedExactProductAdmission<'a>),
 }
 
 impl<'a> SourceEvidenceAdmission<'a> {
+    fn observation(&self) -> &SourceObservation<'a> {
+        match self {
+            Self::Ordinary(ordinary) => &ordinary.observation,
+            Self::Exact(matched) => matched.observation(),
+        }
+    }
+
     pub(crate) fn worker_bytes(&self) -> &[u8] {
-        self.worker_bytes
+        self.observation().worker_bytes
     }
 
     pub(crate) fn input_path(&self) -> &Path {
-        self.input_path
+        self.observation().input_path
     }
 
     pub(crate) fn target_source(&self) -> &str {
-        self.target_source
+        self.observation().target_source
     }
 
     pub(crate) fn inventory(&self) -> &tidepool_repr::execution_schema::InventoryOperation {
-        self.inventory
+        self.observation().inventory
+    }
+
+    fn evidence(&self) -> &Arc<cache::CompletedSourceEvidence> {
+        match self {
+            Self::Ordinary(ordinary) => &ordinary.completed,
+            Self::Exact(matched) => matched.exact().source().evidence(),
+        }
     }
 
     pub(crate) fn completed(&self) -> &cache::CompletedSourceEvidence {
-        match &self.completion {
-            SourceEvidenceCompletion::Ordinary(completed) => completed,
-            SourceEvidenceCompletion::Exact(exact) => exact.source().evidence().as_ref(),
-        }
+        self.evidence()
     }
 
     fn revalidate_authored(&self) -> Result<&cache::CompletedSourceEvidence, CompileError> {
         let completed = self.completed();
         completed
-            .revalidate(self.target_source)
-            .map_err(|failure| source_evidence_failure(self.input_path, failure))?;
+            .revalidate(self.target_source())
+            .map_err(|failure| source_evidence_failure(self.input_path(), failure))?;
         Ok(completed)
     }
 
     pub(crate) fn shared_completed(&self) -> Arc<cache::CompletedSourceEvidence> {
-        match &self.completion {
-            SourceEvidenceCompletion::Ordinary(completed) => Arc::clone(completed),
-            SourceEvidenceCompletion::Exact(exact) => Arc::clone(exact.source().evidence()),
-        }
+        Arc::clone(self.evidence())
     }
 
     pub(crate) fn exact(&self) -> Option<&crate::declaration_context::ExactProductAdmission<'a>> {
-        match &self.completion {
-            SourceEvidenceCompletion::Ordinary(_) => None,
-            SourceEvidenceCompletion::Exact(exact) => Some(exact),
-        }
-    }
-
-    pub(crate) fn from_exact(
-        matched: crate::declaration_context::MatchedExactProductAdmission<'a>,
-    ) -> Self {
-        let (exact, worker_bytes, input_path, target_source, inventory) = matched.into_parts();
-        Self {
-            worker_bytes,
-            input_path,
-            target_source,
-            inventory,
-            completion: SourceEvidenceCompletion::Exact(exact),
+        match self {
+            Self::Ordinary(_) => None,
+            Self::Exact(matched) => Some(matched.exact()),
         }
     }
 }
@@ -3833,13 +3832,15 @@ impl<'a> ParsedSourceEvidence<'a> {
     ) -> Result<SourceEvidenceAdmission<'a>, CompileError> {
         let completed = cache::CompletedSourceEvidence::from_worker_evidence(self.0, input, source)
             .map_err(|failure| source_evidence_failure(input, failure))?;
-        Ok(SourceEvidenceAdmission {
-            worker_bytes: self.1,
-            input_path: input,
-            target_source: source,
-            inventory: self.2,
-            completion: SourceEvidenceCompletion::Ordinary(Arc::new(completed)),
-        })
+        Ok(SourceEvidenceAdmission::Ordinary(OrdinarySourceAdmission {
+            observation: SourceObservation {
+                worker_bytes: self.1,
+                input_path: input,
+                target_source: source,
+                inventory: self.2,
+            },
+            completed: Arc::new(completed),
+        }))
     }
 
     fn admit_build_action_for_certification(
@@ -3850,13 +3851,15 @@ impl<'a> ParsedSourceEvidence<'a> {
     ) -> Result<SourceEvidenceAdmission<'a>, CompileError> {
         let (worker_bytes, inventory) = (self.1, self.2);
         let completed = self.admit_build_action(input, include, source)?;
-        Ok(SourceEvidenceAdmission {
-            worker_bytes,
-            input_path: input,
-            target_source: source,
-            inventory,
-            completion: SourceEvidenceCompletion::Ordinary(Arc::new(completed)),
-        })
+        Ok(SourceEvidenceAdmission::Ordinary(OrdinarySourceAdmission {
+            observation: SourceObservation {
+                worker_bytes,
+                input_path: input,
+                target_source: source,
+                inventory,
+            },
+            completed: Arc::new(completed),
+        }))
     }
 
     fn authenticate(
@@ -4519,22 +4522,19 @@ fn compile_invocation_inner(
         let exact_source = exact_request
             .as_ref()
             .map(|request| {
-                request.admit_source_receipt_with_validation(
-                    &input_path,
-                    inv.source,
-                    &mut validation,
-                )
+                request
+                    .receipt_admission()
+                    .admit_source_receipt_with_validation(&input_path, inv.source, &mut validation)
             })
             .transpose()?;
-        let source_admission = match exact_request.as_ref().zip(exact_source.as_ref()) {
-            Some((request, admitted)) => {
-                SourceEvidenceAdmission::from_exact(admitted.match_product(
-                    request,
-                    &input_path,
-                    inv.source,
-                    &evidence_bytes,
-                    &inventory_operation,
-                )?)
+        let source_admission = match &exact_source {
+            Some(receipt) => {
+                SourceEvidenceAdmission::Exact(receipt.match_product(SourceObservation {
+                    worker_bytes: &evidence_bytes,
+                    input_path: &input_path,
+                    target_source: inv.source,
+                    inventory: &inventory_operation,
+                })?)
             }
             None => {
                 let build_action = matches!(&policy, CompilationPolicy::BuildAction { .. });
@@ -4812,7 +4812,7 @@ fn compile_invocation_inner(
                     &producer,
                 ),
                 evidence: source_admission.shared_completed(),
-                exact: exact_source,
+                exact: exact_source.map(|receipt| receipt.into_source()),
             }));
         }
         artifacts.issued_output = Some(physical_inputs.output().clone());
@@ -4820,7 +4820,7 @@ fn compile_invocation_inner(
         artifacts.recovery_products = certified.data().recovery_products.to_vec();
         artifacts.completed_source_evidence = valid_evidence.cloned();
         artifacts.producer_identity = Some(producer_identity);
-        artifacts.exact_source_admission = exact_source;
+        artifacts.exact_source_admission = exact_source.map(|receipt| receipt.into_source());
         Ok(CompilationOutput::Ordinary(artifacts))
     })();
     let output = assembled.map_err(|error| {
@@ -7419,11 +7419,14 @@ mod module_product_tests {
                     &native.target_owned(),
                 )?;
                 let module = extract_module_name(native.source()).unwrap();
-                let generated = exact.admit_source_receipt_with_validation(
-                    &completed.directory().join(format!("{module}.hs")),
-                    native.source(),
-                    &mut Default::default(),
-                )?;
+                let generated = exact
+                    .receipt_admission()
+                    .admit_source_receipt_with_validation(
+                        &completed.directory().join(format!("{module}.hs")),
+                        native.source(),
+                        &mut Default::default(),
+                    )?
+                    .into_source();
                 assert!(sealed
                     .request()
                     .matches(&exact.product_admission(&generated)));

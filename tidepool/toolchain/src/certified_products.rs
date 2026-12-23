@@ -1837,7 +1837,7 @@ impl CertifiedSegmentOriginals {
             support,
         } = inputs;
         let compiler_inputs = source.exact().compiler_inputs();
-        let source = crate::artifacts::SourceEvidenceAdmission::from_exact(source);
+        let source = crate::artifacts::SourceEvidenceAdmission::Exact(source);
         if !receipt.targets.is_empty() {
             return Err(CertificationError::Receipt(
                 "segment originals contain a target",
@@ -36298,7 +36298,7 @@ pub(crate) mod tests {
                     None,
                     &fresh_receipt,
                     &parsed,
-                    &crate::artifacts::SourceEvidenceAdmission::from_exact(
+                    &crate::artifacts::SourceEvidenceAdmission::Exact(
                         exact
                             .source()
                             .match_product(
@@ -36363,7 +36363,7 @@ pub(crate) mod tests {
             &fresh_receipt,
             &parsed,
             &match exact.as_ref() {
-                Some(exact) => crate::artifacts::SourceEvidenceAdmission::from_exact(
+                Some(exact) => crate::artifacts::SourceEvidenceAdmission::Exact(
                     exact
                         .source()
                         .match_product(
@@ -36541,7 +36541,7 @@ pub(crate) mod tests {
         .unwrap();
         let empty = ParsedModuleProducts::decode(&empty_bytes, &empty_packages).unwrap();
         let admitted_source = match exact.as_ref() {
-            Some(exact) => crate::artifacts::SourceEvidenceAdmission::from_exact(
+            Some(exact) => crate::artifacts::SourceEvidenceAdmission::Exact(
                 exact
                     .source()
                     .match_product(
@@ -37298,7 +37298,7 @@ pub(crate) mod tests {
                 // Each request owns a fresh decode and inventory operation.
                 // Reusing either also reuses their independently memoized checks.
                 let parsed = ParsedModuleProducts::decode(&bytes, &package_bundle).unwrap();
-                let observed = crate::artifacts::SourceEvidenceAdmission::from_exact(
+                let observed = crate::artifacts::SourceEvidenceAdmission::Exact(
                     exact
                         .source()
                         .match_product(
@@ -37485,7 +37485,7 @@ pub(crate) mod tests {
                 None,
                 &duplicate,
                 &parsed,
-                &crate::artifacts::SourceEvidenceAdmission::from_exact(
+                &crate::artifacts::SourceEvidenceAdmission::Exact(
                     exact
                         .source()
                         .match_product(
@@ -37509,7 +37509,7 @@ pub(crate) mod tests {
                 None,
                 &wrong_canonical,
                 &parsed,
-                &crate::artifacts::SourceEvidenceAdmission::from_exact(
+                &crate::artifacts::SourceEvidenceAdmission::Exact(
                     exact
                         .source()
                         .match_product(
@@ -38643,7 +38643,7 @@ pub(crate) mod tests {
                 None,
                 &packet,
                 &parsed,
-                &crate::artifacts::SourceEvidenceAdmission::from_exact(
+                &crate::artifacts::SourceEvidenceAdmission::Exact(
                     exact
                         .source()
                         .match_product(
@@ -39018,7 +39018,7 @@ pub(crate) mod tests {
                         Some(&candidate),
                         packet,
                         &empty,
-                        &crate::artifacts::SourceEvidenceAdmission::from_exact(
+                        &crate::artifacts::SourceEvidenceAdmission::Exact(
                             cached_exact
                                 .source()
                                 .match_product(

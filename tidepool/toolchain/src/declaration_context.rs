@@ -11338,23 +11338,27 @@ impl ExactProgramSegmentAdmission {
         inventory: &'a tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<MatchedExactProductAdmission<'a>, CompileError> {
         self.validate_request(request)?;
-        let matched = self
+        let mut matched = self
             .admissions
             .iter()
-            .filter(|admission| admission.witness.matches_source(path, source))
-            .collect::<Vec<_>>();
+            .filter(|admission| admission.witness.matches_source(path, source));
         let first = matched
-            .first()
+            .next()
             .ok_or_else(|| failure("projected item lacks its physical segment source receipt"))?;
-        crate::artifacts::charge_source_evidence(inventory, evidence.len())?;
-        for admission in &matched {
+        let product = self.receipt_admission().match_product(
+            first,
+            crate::artifacts::SourceObservation {
+                worker_bytes: evidence,
+                input_path: path,
+                target_source: source,
+                inventory,
+            },
+        )?;
+        // Each projection must belong to the same request and carry identical
+        // evidence. The first match already authenticated those bytes.
+        for admission in matched {
             admission.validate_request(request)?;
-            admission.validate_ineligible_evidence(evidence)?;
-        }
-        // Repeated projected receipt rows are equal authority, not new source
-        // compilation; retain every validated row for final conflict checks.
-        if matched.iter().any(|admission| {
-            admission.evidence_bytes != first.evidence_bytes
+            if admission.evidence_bytes != first.evidence_bytes
                 || admission.exact_imports != first.exact_imports
                 || admission.exact_source_imports != first.exact_source_imports
                 || admission.scaffold_roots != first.scaffold_roots
@@ -11369,20 +11373,13 @@ impl ExactProgramSegmentAdmission {
                                 || original.imports() != expected.imports()
                         })
                     })
-        }) {
-            return Err(failure("projected segment source receipts disagree"));
+            {
+                return Err(failure("projected segment source receipts disagree"));
+            }
         }
-        Ok(MatchedExactProductAdmission {
-            exact: self
-                .continuation
-                .receipt_admission()
-                .product_admission(first),
-            worker_bytes: evidence,
-            input_path: path,
-            target_source: source,
-            inventory,
-        })
+        Ok(product)
     }
+
     pub(crate) fn physical_request(&self) -> &ExactCompilationRequest {
         &self.continuation.physical
     }
@@ -12055,10 +12052,7 @@ pub(crate) struct ExactProductAdmission<'a> {
 /// the current physical output and its accounting operation.
 pub(crate) struct MatchedExactProductAdmission<'a> {
     exact: ExactProductAdmission<'a>,
-    worker_bytes: &'a [u8],
-    input_path: &'a Path,
-    target_source: &'a str,
-    inventory: &'a tidepool_repr::execution_schema::InventoryOperation,
+    observation: crate::artifacts::SourceObservation<'a>,
 }
 
 impl<'a> MatchedExactProductAdmission<'a> {
@@ -12081,10 +12075,12 @@ impl<'a> MatchedExactProductAdmission<'a> {
                 source,
                 facts,
             },
-            worker_bytes,
-            input_path,
-            target_source,
-            inventory,
+            observation: crate::artifacts::SourceObservation {
+                worker_bytes,
+                input_path,
+                target_source,
+                inventory,
+            },
         }
     }
 
@@ -12092,22 +12088,8 @@ impl<'a> MatchedExactProductAdmission<'a> {
         &self.exact
     }
 
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        ExactProductAdmission<'a>,
-        &'a [u8],
-        &'a Path,
-        &'a str,
-        &'a tidepool_repr::execution_schema::InventoryOperation,
-    ) {
-        (
-            self.exact,
-            self.worker_bytes,
-            self.input_path,
-            self.target_source,
-            self.inventory,
-        )
+    pub(crate) fn observation(&self) -> &crate::artifacts::SourceObservation<'a> {
+        &self.observation
     }
 }
 
@@ -12256,10 +12238,12 @@ impl ExactSourceAdmission {
     ) -> Result<MatchedExactProductAdmission<'a>, CompileError> {
         request.receipt_admission().match_product(
             self,
-            input_path,
-            target_source,
-            worker_bytes,
-            inventory,
+            crate::artifacts::SourceObservation {
+                worker_bytes,
+                input_path,
+                target_source,
+                inventory,
+            },
         )
     }
 
@@ -12973,45 +12957,18 @@ impl ExactCompilationRequest {
         fresh_evidence: &[u8],
     ) -> Result<ExactSourceAdmission, CompileError> {
         let mut validation = PackageInterfaceValidation::default();
-        let admitted =
-            self.admit_source_receipt_with_validation(source_path, source, &mut validation)?;
-        admitted.match_product(
-            self,
-            source_path,
-            source,
-            fresh_evidence,
-            &validation.inventory,
-        )?;
-        Ok(admitted)
+        let admitted = self
+            .receipt_admission()
+            .admit_source_receipt_with_validation(source_path, source, &mut validation)?;
+        admitted.match_product(crate::artifacts::SourceObservation {
+            input_path: source_path,
+            target_source: source,
+            worker_bytes: fresh_evidence,
+            inventory: &validation.inventory,
+        })?;
+        Ok(admitted.into_source())
     }
 
-    pub(crate) fn admit_source_receipt_with_validation(
-        &self,
-        source_path: &Path,
-        source: &str,
-        validation: &mut PackageInterfaceValidation,
-    ) -> Result<ExactSourceAdmission, CompileError> {
-        use sha2::Digest;
-        let expected: [u8; 32] = sha2::Sha256::digest(source.as_bytes()).into();
-        let admitted = self
-            .validate_outputs_selected_with_validation(
-                source_path
-                    .parent()
-                    .ok_or_else(|| failure("source has no directory"))?,
-                None,
-                self.context(),
-                validation,
-            )?
-            .into_iter()
-            .find(|admitted| {
-                admitted.witness.source_path() == source_path
-                    && admitted.witness.source_sha256() == &expected
-            })
-            .ok_or_else(|| {
-                failure("source and final product evidence lack their exact consumed receipt")
-            })?;
-        Ok(admitted)
-    }
     pub(crate) fn validate_outputs(
         &self,
         root: &Path,
@@ -13305,6 +13262,26 @@ pub(crate) enum ExactReceiptAdmission<'a> {
     Program(&'a ProgramAdmissionContinuation),
 }
 
+/// The source and the receipt that checked it travel together through
+/// product matching. Only the source evidence survives publication.
+pub(crate) struct ExactSourceReceipt<'a> {
+    owner: ExactReceiptAdmission<'a>,
+    source: ExactSourceAdmission,
+}
+
+impl ExactSourceReceipt<'_> {
+    pub(crate) fn match_product<'a>(
+        &'a self,
+        observation: crate::artifacts::SourceObservation<'a>,
+    ) -> Result<MatchedExactProductAdmission<'a>, CompileError> {
+        self.owner.match_product(&self.source, observation)
+    }
+
+    pub(crate) fn into_source(self) -> ExactSourceAdmission {
+        self.source
+    }
+}
+
 impl<'a> ExactReceiptAdmission<'a> {
     pub(crate) fn physical_request(&self) -> &'a ExactCompilationRequest {
         match self {
@@ -13373,48 +13350,54 @@ impl<'a> ExactReceiptAdmission<'a> {
         source_path: &Path,
         source: &str,
         validation: &mut PackageInterfaceValidation,
-    ) -> Result<ExactSourceAdmission, CompileError> {
+    ) -> Result<ExactSourceReceipt<'a>, CompileError> {
         use sha2::Digest;
         let expected: [u8; 32] = sha2::Sha256::digest(source.as_bytes()).into();
-        self.validate_outputs_selected_with_validation(
-            source_path
-                .parent()
-                .ok_or_else(|| failure("source has no directory"))?,
-            None,
-            self.context(),
-            validation,
-        )?
-        .into_iter()
-        .find(|admitted| {
-            admitted.witness.source_path() == source_path
-                && admitted.witness.source_sha256() == &expected
-        })
-        .ok_or_else(|| {
-            failure("source and final product evidence lack their exact consumed receipt")
+        let source = self
+            .validate_outputs_selected_with_validation(
+                source_path
+                    .parent()
+                    .ok_or_else(|| failure("source has no directory"))?,
+                None,
+                self.context(),
+                validation,
+            )?
+            .into_iter()
+            .find(|admitted| {
+                admitted.witness.source_path() == source_path
+                    && admitted.witness.source_sha256() == &expected
+            })
+            .ok_or_else(|| {
+                failure("source and final product evidence lack their exact consumed receipt")
+            })?;
+        Ok(ExactSourceReceipt {
+            owner: *self,
+            source,
         })
     }
-    pub(crate) fn match_product(
+
+    fn match_product(
         &self,
         source_admission: &'a ExactSourceAdmission,
-        input_path: &'a Path,
-        source: &'a str,
-        worker_bytes: &'a [u8],
-        inventory: &'a tidepool_repr::execution_schema::InventoryOperation,
+        observation: crate::artifacts::SourceObservation<'a>,
     ) -> Result<MatchedExactProductAdmission<'a>, CompileError> {
         source_admission.validate_request(self.physical_request())?;
-        if !source_admission.witness.matches_source(input_path, source) {
+        if !source_admission
+            .witness
+            .matches_source(observation.input_path, observation.target_source)
+        {
             return Err(failure(
                 "product source differs from its exact source receipt",
             ));
         }
-        crate::artifacts::charge_source_evidence(inventory, worker_bytes.len())?;
-        source_admission.validate_ineligible_evidence(worker_bytes)?;
+        crate::artifacts::charge_source_evidence(
+            observation.inventory,
+            observation.worker_bytes.len(),
+        )?;
+        source_admission.validate_ineligible_evidence(observation.worker_bytes)?;
         Ok(MatchedExactProductAdmission {
             exact: self.product_admission(source_admission),
-            worker_bytes,
-            input_path,
-            target_source: source,
-            inventory,
+            observation,
         })
     }
 

@@ -354,7 +354,7 @@ pub(super) fn issue_planned_original_with_retained_child(
         None,
         &packet,
         &parsed,
-        &crate::artifacts::SourceEvidenceAdmission::from_exact(
+        &crate::artifacts::SourceEvidenceAdmission::Exact(
             (&exact)
                 .source()
                 .match_product(
@@ -524,7 +524,7 @@ fn issue_planned_original_with_groups(
         None,
         &packet,
         &parsed,
-        &crate::artifacts::SourceEvidenceAdmission::from_exact(
+        &crate::artifacts::SourceEvidenceAdmission::Exact(
             (&exact)
                 .source()
                 .match_product(
