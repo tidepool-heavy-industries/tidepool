@@ -484,8 +484,8 @@ verifyJsonLayoutDemand authority result = do
     ++ show (length . toList <$> Schema.programJsonLayout jsonCarrier)
     ++ " json_constructor_rows=" ++ show (length jsonConstructors)
     ++ " text_constructor_rows=" ++ show (length textConstructors)
-  let selectionFor owner occurrences = Just (Set.fromList [ fromIntegral ordinal
-        | (ordinal, (binding, _)) <- zip [0 :: Int ..] (pmBindings owner)
+  let selectionFor owner occurrences = Just (Set.fromList [ ordinal
+        | (ordinal, (binding, _)) <- Prepared.preparedBindingsWithOrdinals owner
         , any ((`elem` occurrences) . occNameString . nameOccName . idName)
             (Projection.topBinders binding) ])
       selection = selectionFor prepared ["unrelated"]

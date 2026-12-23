@@ -29,8 +29,6 @@ import GHC.Iface.Recomp.Binary (putNameLiterally)
 import GHC.Iface.Recomp (MaybeValidated(..), checkOldIface)
 import GHC.Stg.Syntax qualified as Stg
 import GHC.Types.Id (idName)
-import GHC.Types.Name (nameOccName)
-import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.Unique (getKey)
 import GHC.Types.Unique.FM (sizeUFM)
 import GHC.Types.Var (varUnique)
@@ -463,9 +461,8 @@ verifyComponentOmissions result complete context products = do
             pure ()
       actual -> fail ("component omission or worker evidence changed " ++ show (missing,actual))
 
--- Use the eager catalogue as an independent oracle. The same-owner edge
--- crosses a preparation boundary only in the selected case. The coordinates
--- can differ from the eager roster, but the wire bodies must be identical.
+-- A complete publication and two separately projected units must give the
+-- same coordinates, code and globals across their same-owner call edge.
 verifyComponentProducts :: PreparedPipelineResult -> PreparedModule -> ProjectionContext
   -> Schema.SymbolIdentity -> Schema.SymbolIdentity -> [ProjectedGroup] -> IO ()
 verifyComponentProducts result complete context via external eager = do
@@ -488,12 +485,12 @@ verifyComponentProducts result complete context via external eager = do
         case preparedModuleProductOutcomes settled of
           [(issued,Right groups)] | issued == owner && Set.null missing -> pure (hits,rows,groups)
           failed -> fail ("HOME component settlement failed " ++ show (missing, map snd failed))
-      bodies groups = Map.fromList [(projectedBinders group,projectedBody group) | group <- groups]
+      catalogue groups = Map.fromList [(projectedBinders group,group) | group <- groups]
   caller <- prepare root
   callee <- prepare via
   (cold,rows,groups) <- settleUnits context (Set.singleton external) [caller,callee]
-  unless (all not cold && bodies groups == bodies eager && length groups == length eager) $
-    fail ("selected component bodies differ from eager projection " ++ show (cold,groups,eager))
+  unless (all not cold && catalogue groups == catalogue eager && length groups == length eager) $
+    fail ("selected components differ from complete projection " ++ show (cold,groups,eager))
   -- A component cannot issue a complete module, even after reaching all of
   -- its groups. A refused whole request must preserve earlier group hits.
   (_,denied) <- projectCachedOriginalWithTops basis cache env interfaces context caller
@@ -673,14 +670,12 @@ verifyOriginalProductCatalogue work = do
       let groupNames = map (map Schema.symbolOccurrence . projectedBinders) groups
           safePresent = any (elem "safeValue") groupNames
           invalidPresent = any (any (`elem` ["rawProgress", "dependentProgress"])) groupNames
+          sourceNames = preparedTopIdentityBindings [moduleA]
           sourceGroups = Set.fromList
-            [ (fromIntegral index :: Word32,
-                Set.fromList (map (T.pack . occNameString . nameOccName . idName)
-                  (topBinders binding)))
-            | (index, (binding, _)) <- zip [0 :: Int ..] (pmBindings moduleA) ]
+            [ (index, Set.fromList [sourceNames Map.! idName binder | binder <- topBinders binding])
+            | (index, (binding, _)) <- Prepared.preparedBindingsWithOrdinals moduleA ]
           retainedGroups =
-            [ (projectedOriginalOrdinal group, Set.fromList (map Schema.symbolOccurrence
-                (projectedBinders group))) | group <- groups ]
+            [ (projectedOriginalOrdinal group, Set.fromList (projectedBinders group)) | group <- groups ]
           -- GHC may replace the source names with worker names. Multiple
           -- binders in one original group still prove the recursive pair.
           hasRecursiveGroup = any ((> 1) . length . projectedBinders) groups

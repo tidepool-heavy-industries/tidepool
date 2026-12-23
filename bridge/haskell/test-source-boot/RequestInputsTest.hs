@@ -195,7 +195,7 @@ import Tidepool.OwnedInputTransport (OriginalInputKind(..), inputImageDigest, in
 import Tidepool.OwnedInputTransport qualified as Transport
 import Tidepool.Session (SessionScope(..), emptySessionScope, SessionModule(..), SessionModuleKind(..), Generation(..), scaffoldTargetName
   , capturedSessionInterface, capturedSessionInterfaceEvidence)
-import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), capturedPreparedNames, writeGenuineMetadataScope, writeGenuineCandidateManifestFor, writeGenuineAuthoredDeclarationScope, writeGenuineExecutionScope, writeGenuineExecutionScopeWithContext, writeGenuineMetadataScopeWithContext, writeGenuinePublishedScopeWithContext)
+import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), capturedPreparedNames, capturedCertifiedProducts, writeGenuineMetadataScope, writeGenuineCandidateManifestFor, writeGenuineAuthoredDeclarationScope, writeGenuineExecutionScope, writeGenuineExecutionScopeWithContext, writeGenuineMetadataScopeWithContext, writeGenuinePublishedScopeWithContext)
 import Tidepool.ModuleCandidates
   ( ModuleCandidate(..), readModuleCandidates, candidateOriginalIdentity
   , candidateCertificatePath, candidateCertificateSha256, candidateCoreDescriptor
@@ -6151,8 +6151,8 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
       TList [TString "TPCWPKG",TInt 1,TList (_:_),TList (_:_)] <- readCodecTerm (inlineStage </> file)
       pure ()
 
--- A trailing declaration needs a previously unreached export. Its preceding
--- executable stage supplies an independent complete inventory for comparison.
+-- Compare staged selections to an independently certified ordinary module,
+-- including an unrelated export reached only by a later declaration.
 worldSelectedHomeSupport :: IO ()
 worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
   generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
@@ -6183,6 +6183,18 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
         ,"__tidepool_cell_check :: Eff '[] ()"
         ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
+  let completeRoot = work </> "complete-module"
+  createDirectory completeRoot
+  BS.writeFile (completeRoot </> "Selection.hs") support
+  BS.writeFile (completeRoot </> "SelectionEvidence.hs") evidence
+  original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+    Nothing (completeRoot </> "Selection.hs") [completeRoot] Nothing
+  fixture <- capturePreparedFixture completeRoot original
+  [encoded] <- pure [moduleProductBytes row | row <- certifiedOriginalProducts (capturedCertifiedProducts fixture)
+    , ("main","Selection",_,_) <- [moduleProductInput row]]
+  TList [TString "TPMOD",TInt 1,TList
+    [TList [TString "main",TString "Selection",TBytes wholeIface,TList allGroups]]] <- worldFixtureTerm encoded
+  allRows <- traverse readGroup allGroups
   (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel
     (("Selection.hs",support):("SelectionEvidence.hs",evidence)
       :("SelectionExtra.hs","module SelectionExtra where\n"):generated)
@@ -6399,9 +6411,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
           , (_,previous,["supportEntry"]) <- head history]) $
             fail "second stage did not retain the preceding group coordinate"
   [] <- runHistoryChecking (const False) checkStaged []
-  -- Compute the oracle in a separate compiler to avoid sharing any of
-  -- the selected evidence with the eager projection under comparison.
-  [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling,later],0,[],0)]
+  [complete] <- runHistory [("oracle",[entry,sibling,later],0,[],0)]
   [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3],0)]
   -- The import stage checks Selection. Its consumer uses the prior source
   -- capture. A later direct demand must promote and retain that checked body.
