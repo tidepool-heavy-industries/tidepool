@@ -1778,6 +1778,32 @@ impl ExactDeclarationContext {
             ),
             "finite source admission must check the original issued before demotion"
         );
+        // The published helper also exists in the receiver. Check a second
+        // Original that survives there only as TYPE, so the receiving view
+        // cannot accidentally answer for the supplied output.
+        let (added, supplied) = extended
+            .supplied_entries()
+            .find(|(name, _)| {
+                published.compiler_roles().get(name).is_none()
+                    && incoming
+                        .compiler_roles()
+                        .original_acquisition(name)
+                        .is_some()
+            })
+            .expect("the completed cohort supplies an additional Original");
+        let issued = selection.selected_compiler_rows().admitted_roles();
+        assert!(Arc::ptr_eq(
+            supplied,
+            issued.original_acquisition(added).unwrap()
+        ));
+        assert!(extended
+            .support
+            .compiler_roles()
+            .get(added)
+            .unwrap()
+            .original()
+            .is_none());
+
         let extended = Arc::unwrap_or_clone(extended.support);
         assert_unissued(&extended);
         assert_unissued(&extended.publication_birth_support(owner).unwrap());
