@@ -1171,23 +1171,13 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
     // exact authored output from which this test may reconstruct a new closure.
     let extended = (**published)
         .clone()
-        .extend_type_interfaces(&SelectedTypeInterfaces {
-            support: published
-                .compiler_source_support()
-                .selected_interfaces()
-                .unwrap()
-                .type_interfaces_for_owners(
-                    published
-                        .compiler_input_projection()
-                        .snapshot_roles()
-                        .keys()
-                        .cloned()
-                        .collect(),
-                )
-                .unwrap(),
-            producer: published.toolchain_identity_sha256(),
-            identity: OnceLock::new(),
-        })
+        .extend_type_interfaces(
+            &SelectedTypeInterfaces::from_selected(
+                published.compiler_source_support(),
+                published.toolchain_identity_sha256(),
+            )
+            .unwrap(),
+        )
         .unwrap();
     assert_eq!(
         extended.artifact_view().capture_graph_selection().roots,

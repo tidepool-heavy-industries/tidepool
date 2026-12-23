@@ -37,6 +37,7 @@ use execution_evidence::{OriginalExecutionDraft, OriginalExecutionOrigin};
 mod published_source;
 mod source_admission;
 mod source_dependency;
+mod type_interfaces;
 pub(crate) use published_source::PublishedOriginalEndorsement;
 pub use published_source::PublishedSourceOriginalSelection;
 pub(crate) use source_admission::{
@@ -47,6 +48,7 @@ pub use source_admission::{
     SourceAdmissionBoundary, SourceAdmissionFailure, SourceAdmissionRefusal, SourceLexicalClaim,
 };
 pub(crate) use source_dependency::SourceDependencyBasis;
+pub use type_interfaces::SelectedTypeInterfaces;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExactImportWitnessRefusal {
@@ -134,200 +136,6 @@ thread_local! {
 
 pub struct ExactDeclarationContext {
     owner: Arc<DeclarationContextOwner>,
-}
-
-/// Exact canonical TYPE rows selected by an issued signature or value witness.
-/// Source policy and executable authority remain with their separate owners.
-#[derive(Clone, Debug)]
-pub struct SelectedTypeInterfaces {
-    support: crate::artifact_inventory::CompilerSourceSupport,
-    producer: [u8; 32],
-    identity: OnceLock<[u8; 32]>,
-}
-
-impl SelectedTypeInterfaces {
-    pub fn toolchain_identity_sha256(&self) -> [u8; 32] {
-        self.producer
-    }
-    pub fn semantic_sha256(&self) -> [u8; 32] {
-        *self
-            .identity
-            .get_or_init(|| self.materialization_context().semantic_sha256())
-    }
-    /// Compare certified TYPE facts and their exact dependency bindings.
-    /// This does not equate acquiring owners or confer Original/SOURCE rights.
-    pub fn same_authenticated_interfaces(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-            || (self.producer == other.producer && self.support.same_recorded_facts(&other.support))
-    }
-    pub fn select(
-        &self,
-        witnesses: &[&crate::checked_cell::CanonicalInputTypeWitness],
-        signatures: &[&crate::checked_cell::ExactCheckedSignature],
-    ) -> Result<Self, CompileError> {
-        Self::from_support(&self.support, self.producer, witnesses, signatures)
-    }
-    pub(crate) fn compiler_source_support(
-        &self,
-    ) -> &crate::artifact_inventory::CompilerSourceSupport {
-        &self.support
-    }
-    fn materialization_context(&self) -> ExactDeclarationContext {
-        ExactDeclarationContext::from_facts(DeclarationContextFacts {
-            source_scope: SourceLexicalScope::default(),
-            compiler_support: self.support.clone(),
-            producer: self.producer,
-            lexical: Default::default(),
-            template_imports: None,
-        })
-    }
-    pub(crate) fn prepare_compilation(
-        &self,
-        root: &Path,
-        producer: &[u8],
-    ) -> Result<ExactCompilationPlan, CompileError> {
-        Arc::new(self.materialization_context()).prepare_compilation(root, producer)
-    }
-    pub(crate) fn with_host_value_interfaces(
-        &self,
-        values: &[Arc<CertifiedValueInterface>],
-    ) -> Result<Self, CompileError> {
-        for value in values {
-            if value.interface().toolchain_identity_sha256() != self.producer {
-                return Err(failure(
-                    "host TYPE interface differs from its prototype producer",
-                ));
-            }
-        }
-        let support = self.support.admit_value_interfaces(values)?;
-        let selected = support.selected_interfaces()?;
-        let owners = selected.iter().map(|(owner, _)| owner.clone()).collect();
-        Ok(Self {
-            support: selected.type_interfaces_for_owners(owners)?,
-            producer: self.producer,
-            identity: OnceLock::new(),
-        })
-    }
-}
-
-impl SelectedTypeInterfaces {
-    fn from_support(
-        support: &crate::artifact_inventory::CompilerSourceSupport,
-        producer: [u8; 32],
-        witnesses: &[&crate::checked_cell::CanonicalInputTypeWitness],
-        signatures: &[&crate::checked_cell::ExactCheckedSignature],
-    ) -> Result<Self, CompileError> {
-        if producer == [0; 32] {
-            return Err(failure("original type context lacks its compiler producer"));
-        }
-        let selected = support.selected_interfaces()?;
-        let mut owners = BTreeSet::new();
-        for witness in witnesses {
-            for (unit, module, seal) in witness.interface_seals() {
-                let owner = ExactModuleIdentity {
-                    unit: unit.to_owned(),
-                    module: module.to_owned(),
-                };
-                match selected.get(&owner) {
-                    Some(entry) => {
-                        if entry.descriptor.producer_sha256 != producer
-                            || hex(&entry.descriptor.interface_sha256) != seal
-                        {
-                            return Err(failure(
-                                "original input differs from its certified interface seal",
-                            ));
-                        }
-                        owners.insert(owner);
-                    }
-                    None if unit == "main" || selected.is_home_unit(unit) => {
-                        return Err(failure("original input lacks its certified home interface"));
-                    }
-                    None => {}
-                }
-            }
-        }
-        for name in witnesses
-            .iter()
-            .map(|witness| witness.signature())
-            .chain(signatures.iter().copied())
-            .flat_map(|signature| signature.names())
-        {
-            let owner = ExactModuleIdentity {
-                unit: name.unit().to_owned(),
-                module: name.module().to_owned(),
-            };
-            match selected.get(&owner) {
-                Some(_) => {
-                    owners.insert(owner);
-                }
-                None if name.unit() == "main" || selected.is_home_unit(name.unit()) => {
-                    return Err(failure(
-                        "original native signature lacks its certified Name owner",
-                    ));
-                }
-                None => {}
-            }
-        }
-        Self::from_type_roots(support, producer, owners.into_iter().collect())
-    }
-
-    pub(crate) fn from_type_roots(
-        support: &crate::artifact_inventory::CompilerSourceSupport,
-        producer: [u8; 32],
-        owners: Vec<ExactModuleIdentity>,
-    ) -> Result<Self, CompileError> {
-        let selected = support.selected_interfaces()?;
-        if producer == [0; 32]
-            || owners.iter().any(|owner| {
-                selected
-                    .get(owner)
-                    .is_none_or(|entry| entry.descriptor.producer_sha256 != producer)
-            })
-        {
-            return Err(failure(
-                "selected TYPE roots differ from their compiler producer",
-            ));
-        }
-        Ok(Self {
-            support: selected.type_interfaces_for_owners(owners)?,
-            producer,
-            identity: OnceLock::new(),
-        })
-    }
-}
-
-impl SelectedTypeInterfaces {
-    /// Borrow the constructor-validated TYPE projection without revisiting its graph.
-    pub(crate) fn from_checked_value(
-        value: &crate::checked_cell::CheckedValueArtifact,
-    ) -> Arc<SelectedTypeInterfaces> {
-        value.type_interfaces().clone()
-    }
-
-    fn from_checked_value_closure(
-        expected: &crate::artifact_inventory::ExpectedCheckedValueClosure,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            support: expected.support().clone(),
-            producer: expected.producer(),
-            identity: OnceLock::new(),
-        })
-    }
-
-    pub(crate) fn from_checked_value_signature(
-        value: &crate::checked_cell::CheckedValueArtifact,
-        signature: &crate::checked_cell::ExactCheckedSignature,
-    ) -> Result<SelectedTypeInterfaces, CompileError> {
-        SelectedTypeInterfaces::from_support(
-            value.compiler_source_support(),
-            value
-                .certified_interface()
-                .interface()
-                .toolchain_identity_sha256(),
-            &[],
-            &[signature],
-        )
-    }
 }
 
 /// Requested type evidence and execution custody from one validated compiler output.
@@ -6009,7 +5817,7 @@ impl WorldPrimaryInputs {
         let primary = &self.context;
         let producer = primary.owner.facts.producer;
         for context in contexts {
-            if producer == [0; 32] || context.producer != producer {
+            if producer == [0; 32] || context.toolchain_identity_sha256() != producer {
                 return Err(failure(
                     "type-interface delta differs from the primary compiler producer",
                 ));
@@ -17462,10 +17270,10 @@ impl ExactDeclarationContext {
         self,
         context: &SelectedTypeInterfaces,
     ) -> Result<Self, CompileError> {
-        let receiver = self.admit_producer(context.producer)?;
+        let receiver = self.admit_producer(context.toolchain_identity_sha256())?;
         let (selected, changed) = receiver
             .compiler_source_support()
-            .import_type_interfaces(&[context], context.producer)?;
+            .import_type_interfaces(&[context], context.toolchain_identity_sha256())?;
         if changed.is_empty() {
             return Ok(receiver);
         }
@@ -17479,10 +17287,11 @@ impl ExactDeclarationContext {
         mut self,
         context: &SelectedTypeInterfaces,
     ) -> Result<Self, CompileError> {
-        self = self.admit_producer(context.producer)?;
-        let (selected, _) = self
-            .compiler_source_support()
-            .with_type_interfaces(&[context.compiler_source_support()], context.producer)?;
+        self = self.admit_producer(context.toolchain_identity_sha256())?;
+        let (selected, _) = self.compiler_source_support().with_type_interfaces(
+            &[context.compiler_source_support()],
+            context.toolchain_identity_sha256(),
+        )?;
         self = self.rebuild(|facts| facts.compiler_support = selected);
         self.finish()
     }
@@ -17536,7 +17345,7 @@ impl ExactDeclarationContext {
     ) -> Result<OriginalDisplayProjection, CompileError> {
         let graph = original.preview_graph(self)?;
         let mut context = self.clone().retain_exact_type_interfaces(input)?;
-        let input_ids = input.support.artifacts().artifact_ids();
+        let input_ids = input.compiler_source_support().artifacts().artifact_ids();
         let excluded_value_roots =
             context
                 .owner
@@ -21905,19 +21714,19 @@ mod tests {
             assert!(types.same_authenticated_interfaces(&types));
             assert!(types.same_authenticated_interfaces(&repeated));
             assert!(types
-                .support
+                .compiler_source_support()
                 .projection()
                 .roles()
                 .iter()
                 .all(|role| role.original().is_none()));
             assert!(types
-                .support
+                .compiler_source_support()
                 .artifacts()
                 .selected_native_groups()
                 .is_empty());
-            assert!(types.support.native_offers().is_empty());
+            assert!(types.compiler_source_support().native_offers().is_empty());
 
-            let artifacts = types.support.artifacts();
+            let artifacts = types.compiler_source_support().artifacts();
             let directory = tempfile::tempdir().unwrap();
             let mut validation = PackageInterfaceValidation::default();
             let references = artifacts
@@ -21951,7 +21760,7 @@ mod tests {
             let cold_context = recovered
                 .context_with_graph_selection(
                     &selection,
-                    &types.support.projection().roles(),
+                    &types.compiler_source_support().projection().roles(),
                     vec![],
                     &mut offer_validation,
                 )
@@ -21967,27 +21776,35 @@ mod tests {
         let (left, cold_left) = &selected[0];
         let (right, cold_right) = &selected[1];
         assert_eq!(
-            left.support.projection(),
-            right.support.projection(),
+            left.compiler_source_support().projection(),
+            right.compiler_source_support().projection(),
             "the selected TYPE role payload IDs are identical"
         );
         assert_eq!(
-            left.support.artifacts().entries(),
-            right.support.artifacts().entries(),
+            left.compiler_source_support().artifacts().entries(),
+            right.compiler_source_support().artifacts().entries(),
             "no payload or native-body difference can explain refusal"
         );
         assert_ne!(
-            left.support.artifacts().capture_graph_selection().namespace,
+            left.compiler_source_support()
+                .artifacts()
+                .capture_graph_selection()
+                .namespace,
             right
-                .support
+                .compiler_source_support()
                 .artifacts()
                 .capture_graph_selection()
                 .namespace,
             "equal role payloads retain distinct issued binding rows"
         );
         assert_ne!(
-            left.support.artifacts().binding_dependencies(),
-            right.support.artifacts().binding_dependencies(),
+            left.compiler_source_support()
+                .artifacts()
+                .binding_dependencies(),
+            right
+                .compiler_source_support()
+                .artifacts()
+                .binding_dependencies(),
             "the canonical root retains its actual canonical child binding"
         );
         let extend = |first: &SelectedTypeInterfaces, second: &SelectedTypeInterfaces| {
@@ -29775,20 +29592,12 @@ mod tests {
         for warm in [false, true] {
             let (consumer, producer, rows, producer_owner, paths) = {
                 let (context, producer) = metadata_fixture();
-                let selected = context
-                    .compiler_source_support()
-                    .selected_interfaces()
-                    .unwrap();
-                let types = SelectedTypeInterfaces {
-                    support: selected
-                        .type_interfaces_for_owners(vec![
-                            identity("fixture", "Alpha"),
-                            identity("fixture", "Beta"),
-                        ])
-                        .unwrap(),
-                    producer: Sha256::digest(&producer).into(),
-                    identity: OnceLock::new(),
-                };
+                let types = SelectedTypeInterfaces::from_type_roots(
+                    context.compiler_source_support(),
+                    Sha256::digest(&producer).into(),
+                    vec![identity("fixture", "Alpha"), identity("fixture", "Beta")],
+                )
+                .unwrap();
                 let directory = tempfile::tempdir().unwrap();
                 let mut prepared_resources =
                     tidepool_extract_cmd::CompilerInputResources::default();
@@ -29805,14 +29614,14 @@ mod tests {
                 let mut outputs = Vec::new();
                 for module in ["HostFirst", "HostSecond"] {
                     let canonical = crate::certified_products::fixture_module_interface(
-                        types.producer,
+                        types.toolchain_identity_sha256(),
                         "fixture",
                         module,
                         BTreeMap::new(),
                     );
                     let certificate = Arc::new(
                         CertifiedValueInterface::from_checked_compilation(
-                            types.producer,
+                            types.toolchain_identity_sha256(),
                             identity("fixture", module),
                             canonical.interface_bytes().to_vec(),
                             canonical.package_imports_bytes().to_vec(),
@@ -29875,7 +29684,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 let (joined, owners) = baseline
                     .compiler_source_support()
-                    .with_type_interfaces(&inputs, types.producer)
+                    .with_type_interfaces(&inputs, types.toolchain_identity_sha256())
                     .unwrap();
                 assert_eq!(
                     owners.len(),
@@ -29897,11 +29706,11 @@ mod tests {
                     .iter()
                     .map(|(product, _)| product.leaf.row.interface.path.clone())
                     .collect::<Vec<_>>();
-                let consumer = SelectedTypeInterfaces {
-                    support: joined,
-                    producer: types.producer,
-                    identity: OnceLock::new(),
-                };
+                let consumer = SelectedTypeInterfaces::from_selected(
+                    &joined,
+                    types.toolchain_identity_sha256(),
+                )
+                .unwrap();
                 (consumer, producer, rows, producer_owner, paths)
             };
             if let Some(owner) = producer_owner {
@@ -39340,11 +39149,10 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 template_imports: None,
             },
         ));
-        let incoming = Arc::new(SelectedTypeInterfaces {
-            support: incoming.compiler_source_support().clone(),
-            producer,
-            identity: OnceLock::new(),
-        });
+        let incoming = Arc::new(
+            SelectedTypeInterfaces::from_selected(incoming.compiler_source_support(), producer)
+                .unwrap(),
+        );
         let computations = REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get());
         let metadata_snapshots = COMPILER_METADATA_SNAPSHOTS.with(|count| count.get());
         let native_lowerings = NATIVE_TRANSPORT_LOWERINGS.with(|count| count.get());

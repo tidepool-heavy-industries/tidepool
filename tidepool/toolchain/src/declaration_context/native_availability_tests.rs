@@ -6816,15 +6816,14 @@ fn candidate_availability_preserves_interface_only_with_historical_dependency() 
                 .support_for_owners(vec![owner.clone()])
                 .unwrap();
             let program_types = types.clone();
-            let type_context = Arc::new(SelectedTypeInterfaces {
-                support: complete
-                    .selected_interfaces()
-                    .unwrap()
-                    .type_interfaces_for_owners(vec![owner.clone()])
-                    .unwrap(),
-                producer: context.toolchain_identity_sha256(),
-                identity: OnceLock::new(),
-            });
+            let type_context = Arc::new(
+                SelectedTypeInterfaces::from_type_roots(
+                    &complete,
+                    context.toolchain_identity_sha256(),
+                    vec![owner.clone()],
+                )
+                .unwrap(),
+            );
             let advanced = initial.with_type_interfaces(&[type_context]).unwrap();
             assert_eq!(advanced.changed_owners, vec![owner.clone()]);
             let cold = advanced
@@ -9236,23 +9235,13 @@ pub(crate) fn assert_selected_authored_private_inputs(
     // A fresh receiver gains TYPE evidence without the source's native owner.
     let fresh = ExactDeclarationContext::new(&[], &[], Vec::new())
         .unwrap()
-        .extend_type_interfaces(&SelectedTypeInterfaces {
-            support: native_context
-                .compiler_source_support()
-                .selected_interfaces()
-                .unwrap()
-                .type_interfaces_for_owners(
-                    native_context
-                        .compiler_input_projection()
-                        .snapshot_roles()
-                        .keys()
-                        .cloned()
-                        .collect(),
-                )
-                .unwrap(),
-            producer: native_context.toolchain_identity_sha256(),
-            identity: OnceLock::new(),
-        })
+        .extend_type_interfaces(
+            &SelectedTypeInterfaces::from_selected(
+                native_context.compiler_source_support(),
+                native_context.toolchain_identity_sha256(),
+            )
+            .unwrap(),
+        )
         .unwrap();
     assert!(fresh
         .owner
@@ -9287,23 +9276,13 @@ pub(crate) fn assert_selected_authored_private_inputs(
     // receiver without selecting any executable group.
     let retained = captured
         .clone()
-        .extend_type_interfaces(&SelectedTypeInterfaces {
-            support: native_context
-                .compiler_source_support()
-                .selected_interfaces()
-                .unwrap()
-                .type_interfaces_for_owners(
-                    native_context
-                        .compiler_input_projection()
-                        .snapshot_roles()
-                        .keys()
-                        .cloned()
-                        .collect(),
-                )
-                .unwrap(),
-            producer: native_context.toolchain_identity_sha256(),
-            identity: OnceLock::new(),
-        })
+        .extend_type_interfaces(
+            &SelectedTypeInterfaces::from_selected(
+                native_context.compiler_source_support(),
+                native_context.toolchain_identity_sha256(),
+            )
+            .unwrap(),
+        )
         .unwrap();
     assert_eq!(
         retained
@@ -12477,23 +12456,13 @@ fn retained_template_capture_uses_selected_canonical_with_historical_custody() {
                 .all(|edge| retained_again.binding_dependencies().contains(edge)));
             let extended = original
                 .clone()
-                .extend_type_interfaces(&SelectedTypeInterfaces {
-                    support: original
-                        .compiler_source_support()
-                        .selected_interfaces()
-                        .unwrap()
-                        .type_interfaces_for_owners(
-                            original
-                                .compiler_input_projection()
-                                .snapshot_roles()
-                                .keys()
-                                .cloned()
-                                .collect(),
-                        )
-                        .unwrap(),
-                    producer: original.toolchain_identity_sha256(),
-                    identity: OnceLock::new(),
-                })
+                .extend_type_interfaces(
+                    &SelectedTypeInterfaces::from_selected(
+                        original.compiler_source_support(),
+                        original.toolchain_identity_sha256(),
+                    )
+                    .unwrap(),
+                )
                 .unwrap();
             contexts.push(original.clone());
             assert_eq!(extended.lexical_graph(), original.lexical_graph());
@@ -12540,10 +12509,7 @@ fn retained_template_capture_uses_selected_canonical_with_historical_custody() {
         }
         if changed_canonical {
             assert!(
-                matches!(contexts[0].clone().extend_type_interfaces(&SelectedTypeInterfaces {
-            support: contexts[1].compiler_source_support().selected_interfaces().unwrap().type_interfaces_for_owners(contexts[1].compiler_input_projection().snapshot_roles().keys().cloned().collect()).unwrap(),
-            producer: contexts[1].toolchain_identity_sha256(), identity: OnceLock::new(),
-        }),
+                matches!(contexts[0].clone().extend_type_interfaces(&SelectedTypeInterfaces::from_selected(contexts[1].compiler_source_support(), contexts[1].toolchain_identity_sha256()).unwrap()),
                 Err(CompileError::ArtifactInventory(error))
                 if matches!(error.failure, crate::artifact_inventory::ArtifactInventoryFailure::OwnerConflict { .. })
                 && matches!(error.owner_conflict, Some(crate::artifact_inventory::ArtifactOwnerConflictEvidence::CompilerRole { .. })))
@@ -13381,23 +13347,13 @@ fn authored_fallback_does_not_requalify_unrelated_selected_published_owner() {
     let source = current_source
         .as_ref()
         .clone()
-        .extend_type_interfaces(&SelectedTypeInterfaces {
-            support: fallback_context
-                .compiler_source_support()
-                .selected_interfaces()
-                .unwrap()
-                .type_interfaces_for_owners(
-                    fallback_context
-                        .compiler_input_projection()
-                        .snapshot_roles()
-                        .keys()
-                        .cloned()
-                        .collect(),
-                )
-                .unwrap(),
-            producer: fallback_context.toolchain_identity_sha256(),
-            identity: OnceLock::new(),
-        })
+        .extend_type_interfaces(
+            &SelectedTypeInterfaces::from_selected(
+                fallback_context.compiler_source_support(),
+                fallback_context.toolchain_identity_sha256(),
+            )
+            .unwrap(),
+        )
         .unwrap();
     let publication = current_output
         .products()
@@ -13407,23 +13363,13 @@ fn authored_fallback_does_not_requalify_unrelated_selected_published_owner() {
         .context()
         .as_ref()
         .clone()
-        .extend_type_interfaces(&SelectedTypeInterfaces {
-            support: fallback_context
-                .compiler_source_support()
-                .selected_interfaces()
-                .unwrap()
-                .type_interfaces_for_owners(
-                    fallback_context
-                        .compiler_input_projection()
-                        .snapshot_roles()
-                        .keys()
-                        .cloned()
-                        .collect(),
-                )
-                .unwrap(),
-            producer: fallback_context.toolchain_identity_sha256(),
-            identity: OnceLock::new(),
-        })
+        .extend_type_interfaces(
+            &SelectedTypeInterfaces::from_selected(
+                fallback_context.compiler_source_support(),
+                fallback_context.toolchain_identity_sha256(),
+            )
+            .unwrap(),
+        )
         .expect("publication narrows to B; the type owner explicitly admits unrelated C afterward");
     for published in [false, true] {
         let baseline = if published {
