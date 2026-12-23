@@ -326,12 +326,20 @@ with prior same-issuance contributions instead of recreating them from broader
 custody. Source-root relevance pruning belongs to explicit narrowing, not support
 accumulation. Cold keyed projection may reuse only unchanged fact leaves; changed
 permission rows enter the closing fact owner through their issued delta.
-Context snapshots use version 10 and persist selected source scope, normalized native availability plus
-references to the same linked native components and acquired occurrence records
-held by compiler prefixes. Restore authenticates exact product/source custody and
-ordered occurrence choices through the linked owner before returning usable code.
-Decoded records grant no source claim, runtime instance or execution progress.
-Older context versions require regeneration and are refused before child hydration.
+Context snapshots use version 11. They retain selected source scope, native
+availability and references to the linked components and acquired occurrence
+records held by compiler prefixes. Restore authenticates exact product and source
+custody and ordered occurrence choices through the linked owner. Decoded records
+grant no source claim, runtime instance or execution progress. Regenerate older
+contexts and runtime domain snapshots. Readers refuse them before child hydration.
+
+A HOME recovery receipt names one canonical interface, one ordered edge header
+and the exact sequence of TPGRP body and witness digests. Publish the immutable
+files before recording the manifest. Extending a selection produces a new
+receipt while unchanged bodies and witnesses keep their paths. Cold transport
+reassembles only those rows and checks both product and certificate commitments.
+Key the interface and package witness separately in recovery. A compiler file
+pair uses the witness digest because the checked witness also seals the interface.
 
 A snapshot's one native-fact owner supplies its roles, offers, availability and
 encoded map receipts. Context materialization transfers their verified map-root
