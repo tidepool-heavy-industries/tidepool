@@ -48,10 +48,7 @@ pub(super) fn assert_actual_type_anchors(
     };
     let assert_choices_unchanged = |support: &crate::artifact_inventory::CompilerSourceSupport| {
         assert_eq!(support.projection(), actual.support.projection());
-        assert_eq!(
-            support.recorded_input_decisions(),
-            actual.support.recorded_input_decisions()
-        );
+        assert_eq!(support.recorded_rows(), actual.support.recorded_rows());
         assert_eq!(
             support.artifacts().selected_native_groups(),
             actual.support.artifacts().selected_native_groups()
@@ -485,7 +482,7 @@ pub(super) fn assert_completed_current_stage_ceiling(
                     );
                     let roots = physical.capture_graph_selection().roots;
                     let native = physical.capture_graph_selection().native_groups;
-                    let decisions = inputs.support.recorded_input_decisions().clone();
+                    let rows = inputs.support.recorded_rows().clone();
                     let refuse_shortcut =
                         || {
                             let error = current.completed_for_target(physical).err().expect(
@@ -512,7 +509,7 @@ pub(super) fn assert_completed_current_stage_ceiling(
                     refuse_shortcut();
                     assert_eq!(physical.capture_graph_selection().roots, roots);
                     assert_eq!(physical.capture_graph_selection().native_groups, native);
-                    assert_eq!(inputs.support.recorded_input_decisions(), &decisions);
+                    assert_eq!(inputs.support.recorded_rows(), &rows);
                     assert_eq!(receipt.groups(key).collect::<BTreeSet<_>>(), own);
                     assert!(selection.permits_native_group(key.artifact, product.owner(), ordinal));
                     assert!(inputs

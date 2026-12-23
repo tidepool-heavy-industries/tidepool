@@ -1807,10 +1807,7 @@ fn private_complete_product_prefers_carried_dependency_proof_over_selected_fallb
         (right_support, left_support, &right),
     ] {
         let joined = receiving.merge(incoming).unwrap();
-        assert_eq!(
-            joined.recorded_input_decisions(),
-            receiving.recorded_input_decisions()
-        );
+        assert_eq!(joined.recorded_rows(), receiving.recorded_rows());
         assert_eq!(
             scoped_execution_roots(joined.artifacts()),
             scoped_execution_roots(expected_view)
@@ -1840,7 +1837,10 @@ fn private_complete_product_prefers_carried_dependency_proof_over_selected_fallb
             .roles()
             .iter()
             .all(|role| role.original().is_none()));
-        assert!(types.recorded_input_decisions().is_empty());
+        assert!(types
+            .recorded_rows()
+            .values()
+            .all(|row| row.native_choices().is_none()));
         assert_eq!(
             scoped_execution_roots(types.artifacts()),
             scoped_execution_roots(source.artifacts())
@@ -7035,10 +7035,8 @@ fn candidate_availability_preserves_interface_only_with_historical_dependency() 
             "custody cannot add an offer for B"
         );
         assert_eq!(
-            input
-                .issued_input_decisions()
-                .map(|decisions| decisions.recorded_facts()),
-            Some(baseline.input_decisions().recorded_facts())
+            input.compiler_source_support().recorded_rows(),
+            baseline.recorded_rows()
         );
         assert!(input
             .issued_artifacts()
@@ -7599,12 +7597,8 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
             input.issued_offers()
         ));
         assert_eq!(
-            received
-                .issued_input_decisions()
-                .map(|decisions| decisions.recorded_facts()),
-            input
-                .issued_input_decisions()
-                .map(|decisions| decisions.recorded_facts())
+            received.compiler_source_support().recorded_rows(),
+            input.compiler_source_support().recorded_rows()
         );
     };
     for products in [Vec::new(), vec![unrelated.clone()]] {
@@ -8869,7 +8863,17 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                     if interface == current.module_interface()
             ));
             assert_eq!(direct.issued_artifacts().selected_native_groups(), before);
-            assert!(direct.issued_input_decisions().is_some());
+            let owner = identity("main", &module);
+            let direct_row = &direct.compiler_source_support().recorded_rows()[&owner];
+            assert_eq!(direct_row, &support_a.recorded_rows()[&owner]);
+            assert!(
+                matches!(
+                    direct_row.native_choices(),
+                    Some(crate::exact_context::RecordedNativeChoices::Issued { groups })
+                        if groups.keys().copied().eq([7, 9001])
+                ),
+                "zero target demand must preserve both choices of the completed Original"
+            );
             assert_eq!(
                 direct
                     .role_projection()
@@ -8889,6 +8893,10 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                     .unwrap();
             assert_eq!(mixed.issued_artifacts().selected_native_groups(), before);
             assert_eq!(mixed.role_projection(), direct.role_projection());
+            assert_eq!(
+                &mixed.compiler_source_support().recorded_rows()[&owner],
+                direct_row
+            );
         }
         let mut competing = canonical_only.clone();
         let updated = competing
@@ -10993,10 +11001,7 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
                 support.artifacts().capture_graph_selection().namespace,
                 initial_graph.namespace
             );
-            assert_eq!(
-                support.recorded_input_decisions(),
-                baseline.recorded_input_decisions()
-            );
+            assert_eq!(support.recorded_rows(), baseline.recorded_rows());
             let context = ExactDeclarationContext::from_facts(DeclarationContextFacts {
                 producer: producer.sha256(),
                 compiler_support: support,
@@ -12887,7 +12892,6 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
     let expected_published_choices = published
         .compiler_source_support()
         .recorded_input_decisions()[&entry.descriptor.owner]
-        .groups
         .clone();
     let mut withdrawn_graph = published.artifact_view().capture_graph_selection();
     let group_roots = withdrawn_graph
@@ -12962,9 +12966,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
             )
             .unwrap();
         let issued = fixture_compiler_support(projection, view, &mut offer_validation);
-        let choices = issued.recorded_input_decisions()[&entry.descriptor.owner]
-            .groups
-            .clone();
+        let choices = issued.recorded_input_decisions()[&entry.descriptor.owner].clone();
         assert_eq!(
             choices.is_empty(),
             selected.is_empty(),
@@ -13938,8 +13940,8 @@ fn candidate_custody_preserves_issued_availability_without_selecting_execution()
         )
         .unwrap();
     assert_eq!(
-        carrier_support.recorded_input_decisions(),
-        context.compiler_source_support().recorded_input_decisions()
+        carrier_support.recorded_rows(),
+        context.compiler_source_support().recorded_rows()
     );
     let carried_full = carrier_support
         .native_offers()
@@ -14042,11 +14044,17 @@ fn candidate_custody_preserves_issued_availability_without_selecting_execution()
         });
         let support = restore_fixture_support_in_view(&bounded_issuer, withdrawn).unwrap();
         assert_eq!(
-            support.recorded_input_decisions(),
-            bounded_issuer
-                .compiler_source_support()
-                .recorded_input_decisions(),
+            support.recorded_rows(),
+            bounded_issuer.compiler_source_support().recorded_rows(),
             "Partial and explicit Empty keep their exact issued decision domain"
+        );
+        assert_eq!(
+            support.recorded_input_decisions()[&entry.descriptor.owner]
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            ordinals,
+            "recovery preserves the issuer's chosen ordinals after withdrawal"
         );
         let restored_offer = support
             .native_offers()

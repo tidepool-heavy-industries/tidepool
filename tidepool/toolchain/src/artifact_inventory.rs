@@ -36,8 +36,7 @@ pub use ownership_observation::{
 mod native_availability;
 pub(crate) use compiler_projection::{
     AcquiredNativeClosures, CarriedCompilerSelection, CompilerPrimaryInput, CompilerSourceSupport,
-    DemandCompilerProjection, InputNativeDecision, RecordedInputNativeDecisions,
-    SelectedCompilerRows,
+    DemandCompilerProjection, InputNativeDecision, SelectedCompilerRows,
 };
 pub use compiler_projection::{
     AdmittedCompilerRoles, AssemblyRoleView, CompilerInputProjection, CompilerInputRole,
@@ -1603,12 +1602,6 @@ impl NativeOriginalRequirement {
     }
 }
 
-enum CompilerInputValidation {
-    Closed,
-    ReceivedFragment,
-    FragmentPair,
-}
-
 fn checked_input_group_choices(
     original: ArtifactId,
     groups: impl IntoIterator<Item = NativeGroupBinding>,
@@ -1628,20 +1621,6 @@ fn checked_input_group_choices(
         }
     }
     Ok(selected)
-}
-
-struct AdmittedCompilerRowMerge<'a> {
-    receiving: AdmittedCompilerRoles<'a>,
-    incoming: AdmittedCompilerRoles<'a>,
-    selected: &'a mut compiler_projection::SelectedCompilerRows,
-}
-
-enum CompilerNativeDemand<'a> {
-    RoleIssuer,
-    SourceSelections {
-        left: Option<&'a compiler_projection::RecordedInputNativeDecisions>,
-        right: Option<&'a compiler_projection::RecordedInputNativeDecisions>,
-    },
 }
 
 enum ArtifactRootIntent<'a> {
@@ -9989,19 +9968,6 @@ impl ArtifactView {
         })))
     }
 
-    /// Join compiler inputs using each surviving role's issuing view. Other
-    /// exact roots retain custody without becoming competing source choices.
-    #[cfg(test)]
-    pub(crate) fn merge_fixture_compiler_inputs(
-        &self,
-        projection: &CompilerInputProjection,
-        other: &Self,
-        incoming: &CompilerInputProjection,
-    ) -> Result<(Self, CompilerInputProjection), CompileError> {
-        self.merge_compiler_inputs(projection, other, incoming)
-            .map(|(view, projection, _)| (view, projection))
-    }
-
     #[cfg(test)]
     pub(crate) fn merge_fixture_selected(
         &self,
@@ -10011,415 +9977,89 @@ impl ArtifactView {
         self.merge_selected(other, projection)
     }
 
-    fn merge_compiler_inputs(
+    fn compiler_root_carrier(
         &self,
-        projection: &CompilerInputProjection,
-        other: &Self,
-        incoming: &CompilerInputProjection,
-    ) -> Result<
-        (
-            Self,
-            CompilerInputProjection,
-            compiler_projection::RecordedInputNativeDecisions,
-        ),
-        CompileError,
-    > {
-        self.merge_compiler_inputs_with_demand(
-            projection,
-            other,
-            incoming,
-            CompilerNativeDemand::RoleIssuer,
-            CompilerInputValidation::Closed,
-        )
-    }
-
-    fn merge_compiler_inputs_with_demand(
-        &self,
-        projection: &CompilerInputProjection,
-        other: &Self,
-        incoming: &CompilerInputProjection,
-        demand: CompilerNativeDemand<'_>,
-        validation: CompilerInputValidation,
-    ) -> Result<
-        (
-            Self,
-            CompilerInputProjection,
-            compiler_projection::RecordedInputNativeDecisions,
-        ),
-        CompileError,
-    > {
-        self.merge_compiler_inputs_inner(projection, other, incoming, demand, validation, None)
-    }
-
-    fn merge_admitted_output_fragments(
-        left: &CompilerSourceSupport,
-        right: &CompilerSourceSupport,
-    ) -> Result<compiler_projection::ResolvedCompilerInputs, CompileError> {
-        Self::merge_acquired_compiler_rows(
-            left,
-            right,
-            CompilerInputValidation::FragmentPair,
-            CompilerNativeDemand::SourceSelections {
-                left: Some(left.input_decisions()),
-                right: Some(right.input_decisions()),
-            },
-        )
-    }
-
-    fn merge_acquired_compiler_rows(
-        left: &CompilerSourceSupport,
-        right: &CompilerSourceSupport,
-        validation: CompilerInputValidation,
-        demand: CompilerNativeDemand<'_>,
-    ) -> Result<compiler_projection::ResolvedCompilerInputs, CompileError> {
-        let mut selected = left.fork_selected_rows();
-        let (artifacts, projection, _) = left.artifacts().merge_compiler_inputs_inner(
-            left.projection(),
-            right.artifacts(),
-            right.projection(),
-            demand,
-            validation,
-            Some(AdmittedCompilerRowMerge {
-                receiving: left.compiler_roles(),
-                incoming: right.compiler_roles(),
-                selected: &mut selected,
-            }),
-        )?;
-        Ok(compiler_projection::ResolvedCompilerInputs {
-            artifacts,
-            projection,
-            selected,
-            input_decisions: left.input_decisions().clone(),
-        })
-    }
-
-    #[tracing::instrument(
-        target = "exomonad_harness::timing",
-        name = "exact.compiler_input_merge",
-        level = "debug",
-        skip_all,
-        fields(inclusive = true)
-    )]
-    fn merge_compiler_inputs_inner(
-        &self,
-        projection: &CompilerInputProjection,
-        other: &Self,
-        incoming: &CompilerInputProjection,
-        demand: CompilerNativeDemand<'_>,
-        validation: CompilerInputValidation,
-        mut selected_rows: Option<AdmittedCompilerRowMerge<'_>>,
-    ) -> Result<
-        (
-            Self,
-            CompilerInputProjection,
-            compiler_projection::RecordedInputNativeDecisions,
-        ),
-        CompileError,
-    > {
-        let mut timing = crate::timing::InvocationTiming::start_scoped(
-            "exact.compiler_input_merge",
-            "validate_inputs",
-        );
-        // Closed owners supply already authenticated rows and the solver carries
-        // its chosen row whole. Raw projections still require admission here.
-        if selected_rows.is_none() {
-            match validation {
-                CompilerInputValidation::Closed => {
-                    projection.validate(self)?;
-                    incoming.validate(other)?;
-                }
-                CompilerInputValidation::ReceivedFragment => {
-                    projection.validate(self)?;
-                    incoming.validate_associations(other)?;
-                }
-                CompilerInputValidation::FragmentPair => {
-                    projection.validate_associations(self)?;
-                    incoming.validate_associations(other)?;
-                }
-            }
+        state: &InventoryState,
+        group: NativeGroupBinding,
+    ) -> Result<ArtifactBinding, CompileError> {
+        let root = InventoryNodeKey::Group(group);
+        let held = self
+            .lease
+            .selection
+            .scopes
+            .get(&root.selection())
+            .is_some_and(|scope| scope.proof().nodes.binary_search(&root).is_ok());
+        if !self.lease.selection.roots.contains_key(&root) || !held || !state.contains_node(&root) {
+            return Err(failure("native merge root is outside its issuing view"));
         }
-        timing.advance("merge_projection");
-        let selected_roles = projection.merged_roles(incoming);
-        let mut selected = projection.clone();
-        timing.advance("resolve_namespace_and_native_choices");
-        let mut namespace = BTreeMap::new();
-        let mut groups = BTreeMap::<NativeGroupKey, NativeGroupBinding>::new();
-        let mut selected_original_owners = BTreeSet::new();
-        let mut input_decisions = compiler_projection::RecordedInputNativeDecisions::default();
-        // Query only roots already selected by each source. This local index
-        // prevents one full root scan for every unresolved Original row.
-        let source_groups =
-            matches!(demand, CompilerNativeDemand::SourceSelections { .. }).then(|| {
-                [self, other].map(|source| {
-                    let mut groups = BTreeMap::<ArtifactId, Vec<NativeGroupBinding>>::new();
-                    for root in source.lease.selection.roots.keys() {
-                        if let InventoryNodeKey::Group(group) = root {
-                            groups
-                                .entry(group.binding.artifact())
-                                .or_default()
-                                .push(*group);
-                        }
-                    }
-                    groups
-                })
+        let mut carriers = state
+            .outgoing(root)
+            .filter_map(|(target, edge)| match target {
+                InventoryNodeKey::Artifact(carrier)
+                    if carrier.artifact == group.binding.artifact()
+                        && *edge == ArtifactDependency::Interface =>
+                {
+                    Some(carrier)
+                }
+                _ => None,
             });
-        let root_carrier = |source: &Self, state: &InventoryState, root: InventoryNodeKey| {
-            let InventoryNodeKey::Group(group) = root else {
-                return Err(failure("native merge requires an exact Group root"));
-            };
-            let held = source
-                .lease
-                .selection
-                .scopes
-                .get(&root.selection())
-                .is_some_and(|scope| scope.proof().nodes.binary_search(&root).is_ok());
-            if !source.lease.selection.roots.contains_key(&root)
-                || !held
-                || !state.contains_node(&root)
-            {
-                return Err(failure("native merge root is outside its issuing view"));
-            }
-            let mut carriers = state
-                .outgoing(root)
-                .filter_map(|(target, edge)| match target {
-                    InventoryNodeKey::Artifact(carrier)
-                        if carrier.artifact == group.binding.artifact()
-                            && *edge == ArtifactDependency::Interface =>
-                    {
-                        Some(carrier)
-                    }
-                    _ => None,
-                });
-            let carrier = carriers
-                .next()
-                .ok_or_else(|| failure("native merge root lacks its carrier"))?;
-            if carriers.next().is_some() {
-                return Err(admission_failure(
-                    ArtifactInventoryFailure::BindingAmbiguity {
-                        artifact: carrier.artifact,
-                    },
-                ));
-            }
-            Ok(carrier)
-        };
-        for selected_role in selected_roles {
-            let selected_role = selected_role?;
-            selected.retain_role_selection(&selected_role);
-            let compiler_projection::SelectedCompilerRole {
-                owner,
-                role,
-                issuer,
-            } = selected_role;
-            let source = match issuer {
-                compiler_projection::CompilerRoleIssuer::Receiving => self,
-                compiler_projection::CompilerRoleIssuer::Incoming => other,
-            };
-            if let Some(rows) = selected_rows.as_mut() {
-                let selected_source = match issuer {
-                    compiler_projection::CompilerRoleIssuer::Receiving => rows.receiving,
-                    compiler_projection::CompilerRoleIssuer::Incoming => rows.incoming,
-                };
-                let row = selected_source
-                    .selected_row(owner)
-                    .ok_or_else(|| failure("chosen compiler issuer lacks its admitted row"))?;
-                for binding in row.selected_bindings() {
-                    namespace.insert(binding.artifact, binding);
-                }
-                if matches!(issuer, compiler_projection::CompilerRoleIssuer::Incoming) {
-                    rows.selected.insert_incoming(owner.clone(), row.clone());
-                }
-            } else {
-                let state = source.lease.inventory.0.lock().expect("inventory lock");
-                let owned = &source.read_projection(&state).nodes;
-                for id in std::iter::once(role.interface()).chain(role.original()) {
-                    namespace.insert(id, source.resolve_binding(id, owned)?);
-                }
-            }
-            let Some(original) = role.original() else {
-                continue;
-            };
-            selected_original_owners.insert(owner.clone());
-            let selected_sources = match &demand {
-                CompilerNativeDemand::SourceSelections { left, right } => match issuer {
-                    compiler_projection::CompilerRoleIssuer::Receiving => {
-                        left.iter().copied().collect()
-                    }
-                    compiler_projection::CompilerRoleIssuer::Incoming => {
-                        right.iter().copied().collect()
-                    }
+        let carrier = carriers
+            .next()
+            .ok_or_else(|| failure("native merge root lacks its carrier"))?;
+        if carriers.next().is_some() {
+            return Err(admission_failure(
+                ArtifactInventoryFailure::BindingAmbiguity {
+                    artifact: carrier.artifact,
                 },
-                _ => Vec::new(),
-            };
-            let selected_choices = if let Some(rows) = selected_rows.as_ref() {
-                match rows
-                    .selected
-                    .get(owner)
-                    .expect("chosen acquired compiler row")
-                    .native_decision()
-                {
-                    InputNativeDecision::UnissuedPolicy => {
-                        // Existing execution remains owned while input policy
-                        // awaits its actual request issuer. This does not issue
-                        // a choice or recover a root from available custody.
-                        let carrier = namespace[&original];
-                        let canonical = namespace[&role.interface()];
-                        let state = source.lease.inventory.0.lock().expect("inventory lock");
-                        let actual_groups = source_groups.as_ref().and_then(|sources| {
-                            let groups = match issuer {
-                                compiler_projection::CompilerRoleIssuer::Receiving => &sources[0],
-                                compiler_projection::CompilerRoleIssuer::Incoming => &sources[1],
-                            };
-                            groups.get(&original)
-                        });
-                        for group in actual_groups.into_iter().flatten() {
-                            let root = InventoryNodeKey::Group(*group);
-                            let actual_carrier = root_carrier(source, &state, root)?;
-                            if actual_carrier != carrier
-                                || !state.outgoing(InventoryNodeKey::Artifact(carrier)).any(
-                                    |(target, edge)| {
-                                        target == InventoryNodeKey::Artifact(canonical)
-                                            && *edge == ArtifactDependency::Interface
-                                    },
-                                )
-                            {
-                                return Err(admission_failure(
-                                    ArtifactInventoryFailure::BindingAmbiguity {
-                                        artifact: original,
-                                    },
-                                ));
-                            }
-                            let key = NativeGroupKey {
-                                artifact: original,
-                                original_ordinal: group.original_ordinal,
-                            };
-                            if groups
-                                .insert(key, *group)
-                                .is_some_and(|previous| previous != *group)
-                            {
-                                return Err(admission_failure(
-                                    ArtifactInventoryFailure::BindingAmbiguity {
-                                        artifact: original,
-                                    },
-                                ));
-                            }
-                        }
-                        continue;
-                    }
-                    InputNativeDecision::IssuedChoices(groups) => {
-                        vec![groups.bindings().collect::<Vec<_>>()]
-                    }
-                }
-            } else {
-                selected_sources
-                    .iter()
-                    .filter_map(|decisions| {
-                        decisions
-                            .facts
-                            .get(owner)
-                            .filter(|fact| &fact.role == role)
-                            .map(|fact| fact.groups.values().copied().collect::<Vec<_>>())
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let choices = if !selected_choices.is_empty() {
-                // An explicit empty decision suppresses role policy for this
-                // exact winning role, independently of every other owner.
-                selected_choices.into_iter().flatten().collect::<Vec<_>>()
-            } else {
-                let requirements = match NativeOriginalRequirement::from_role(role.clone()) {
-                    Some(issued) => Some(issued),
-                    None => NativeOriginalRequirement::from_selected_view(original, source)?,
-                }
-                .into_iter()
-                .collect::<Vec<_>>();
-                requirements
-                    .into_iter()
-                    .flat_map(|requirement| {
-                        requirement
-                            .selection
-                            .snapshot()
-                            .roots
-                            .keys()
-                            .filter_map(|root| match root {
-                                ArtifactBindingNode::Group(group)
-                                    if group.binding.artifact() == original =>
-                                {
-                                    Some(*group)
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect()
-            };
-            let chosen = checked_input_group_choices(original, choices)?;
-            for group in chosen.values().copied() {
-                // Permissions survive whole-row selection. They become demand
-                // only when that exact winning source already selected the root.
-                if matches!(demand, CompilerNativeDemand::SourceSelections { .. })
-                    && !source
-                        .lease
-                        .selection
-                        .roots
-                        .contains_key(&InventoryNodeKey::Group(group))
-                {
-                    continue;
-                }
-                let key = NativeGroupKey {
-                    artifact: original,
-                    original_ordinal: group.original_ordinal,
-                };
-                if groups
-                    .insert(key, group)
-                    .is_some_and(|previous| previous != group)
-                {
-                    return Err(admission_failure(
-                        ArtifactInventoryFailure::BindingAmbiguity { artifact: original },
-                    ));
-                }
-            }
-            input_decisions.facts.insert(
-                owner.clone(),
-                compiler_projection::RecordedInputNativeDecision {
-                    role: role.recorded_fact(),
-                    groups: chosen,
-                },
-            );
+            ));
         }
-        if let Some(source_groups) = &source_groups {
-            for (source, actual_groups) in [self, other].into_iter().zip(source_groups) {
-                let state = source.lease.inventory.0.lock().expect("inventory lock");
-                for group in actual_groups.values().flatten() {
-                    let root = InventoryNodeKey::Group(*group);
-                    let carrier = root_carrier(source, &state, root)?;
-                    let entry = source
-                        .observed_payload(&carrier.artifact)
-                        .filter(|entry| matches!(entry.payload, ArtifactPayload::Original(_)))
-                        .ok_or_else(|| {
-                            failure("native merge root lacks authenticated carrier facts")
-                        })?;
-                    // The descriptor only classifies this already exact root.
-                    // It never chooses a carrier, acquisition or Group issuer.
-                    if selected_original_owners.contains(&entry.descriptor.owner) {
-                        continue;
-                    }
-                    let key = NativeGroupKey {
-                        artifact: carrier.artifact,
-                        original_ordinal: group.original_ordinal,
-                    };
-                    if groups
-                        .insert(key, *group)
-                        .is_some_and(|previous| previous != *group)
-                    {
-                        return Err(admission_failure(
-                            ArtifactInventoryFailure::BindingAmbiguity {
-                                artifact: carrier.artifact,
-                            },
-                        ));
-                    }
-                }
-            }
+        Ok(carrier)
+    }
+
+    /// Change only the set of demanded roots. All displaced roots keep
+    /// their exact custody, including any independent existing custody seed.
+    fn reselect_compiler_roots(
+        &self,
+        namespace: &BTreeMap<ArtifactId, ArtifactBinding>,
+        groups: impl Iterator<Item = NativeGroupBinding>,
+    ) -> Result<Self, CompileError> {
+        let roots = namespace
+            .values()
+            .copied()
+            .map(InventoryNodeKey::Artifact)
+            .chain(groups.map(InventoryNodeKey::Group))
+            .collect::<Vec<_>>();
+        let held = &self.lease.selection;
+        if held.namespace.len() == namespace.len()
+            && namespace
+                .iter()
+                .all(|(id, binding)| held.namespace.get(id) == Some(binding))
+            && held.roots.len() == roots.len()
+            && roots.iter().all(|root| held.roots.contains_key(root))
+        {
+            return Ok(self.clone());
         }
+        let parents = vec![Arc::clone(&self.lease)];
+        let state = self.lease.inventory.0.lock().expect("inventory lock");
+        let selection = target_selection_snapshot_for_lease(&state, namespace, &roots, &parents);
+        drop(state);
+        Ok(Self::new(ViewDraft {
+            selection,
+            inventory: self.lease.inventory.clone(),
+            parents,
+            issuing_payloads: BTreeMap::new(),
+            materialization_parents: vec![],
+            materialization: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    fn merge_compiler_views(
+        &self,
+        other: &Self,
+        namespace: BTreeMap<ArtifactId, ArtifactBinding>,
+        groups: BTreeMap<NativeGroupKey, NativeGroupBinding>,
+        timing: &mut crate::timing::InvocationTiming,
+    ) -> Result<Self, CompileError> {
         timing.advance("validate_issued_merge");
         self.validate_issued_merge(other)?;
         timing.advance("merge_namespace");
@@ -10464,8 +10104,7 @@ impl ArtifactView {
             other.collect_materializations(&mut materializations, &mut visited)?;
             retained.attach_projected_materializations(&materializations)?;
         }
-        timing.finish(true);
-        Ok((retained, selected, input_decisions))
+        Ok(retained)
     }
 
     /// Check existing issued owners without decoding or reconstructing authority.
@@ -13200,7 +12839,7 @@ mod tests {
                 let roles = CompilerInputProjection::from_issued_entries(&[original.clone()]).unwrap().interface_only();
                 let mut view = inventory.admit_shared(&inventory.empty_view(), vec![original]).unwrap();
                 for _ in 0..repeats {
-                    view = inventory.empty_view().merge_compiler_inputs(
+                    view = inventory.empty_view().merge_fixture_compiler_inputs(
                         &CompilerInputProjection::default(), &view, &roles,
                     ).unwrap().0;
                     view = {
@@ -13246,7 +12885,7 @@ mod tests {
                 proptest::prop_assert_eq!(left.namespace()[&canonical], canonical_binding);
                 proptest::prop_assert_eq!(right.namespace()[&canonical], canonical_binding);
                 proptest::prop_assert_ne!(left.namespace()[&id], right.namespace()[&id]);
-                let combined = left.merge_compiler_inputs(&roles, &right, &roles).unwrap().0;
+                let combined = left.merge_fixture_compiler_inputs(&roles, &right, &roles).unwrap().0;
                 proptest::prop_assert!(combined.selected_native_groups().is_empty());
                 proptest::prop_assert!(NativeOriginalRequirement::from_issued_group_custody(id, canonical, &combined)
                     .unwrap().is_none());
@@ -14922,7 +14561,7 @@ mod tests {
             let selected_carrier = left.namespace()[&id];
             let roles = CompilerInputProjection::from_issued_entries(&[native.clone()]).unwrap();
             let chosen = left
-                .merge_compiler_inputs(&roles, &right, &roles.interface_only())
+                .merge_fixture_compiler_inputs(&roles, &right, &roles.interface_only())
                 .unwrap()
                 .0;
             let requirement = if complete {
@@ -15115,7 +14754,7 @@ mod tests {
         let joined = left.merge_fixture_selections(&right).unwrap();
         let ambiguous = inventory
             .empty_view()
-            .merge_compiler_inputs(
+            .merge_fixture_compiler_inputs(
                 &CompilerInputProjection::default(),
                 &joined,
                 &interface_roles,
@@ -15128,7 +14767,7 @@ mod tests {
                 if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact } if artifact == id))
         );
         let chosen = left
-            .merge_compiler_inputs(&original_roles, &right, &interface_roles)
+            .merge_fixture_compiler_inputs(&original_roles, &right, &interface_roles)
             .unwrap()
             .0;
         let proof = NativeOriginalRequirement::from_issued_group_custody(id, canonical_id, &chosen)
@@ -15148,7 +14787,7 @@ mod tests {
         let partial = make("PartialCarrier", &[3]);
         assert_eq!(partial.namespace()[&canonical_id], canonical_binding);
         let no_fallback = partial
-            .merge_compiler_inputs(&original_roles, &right, &interface_roles)
+            .merge_fixture_compiler_inputs(&original_roles, &right, &interface_roles)
             .unwrap()
             .0;
         assert_eq!(no_fallback.namespace()[&id], partial.namespace()[&id]);
@@ -15163,7 +14802,7 @@ mod tests {
         let split = partial.merge_fixture_selections(&other_half).unwrap();
         let split = inventory
             .empty_view()
-            .merge_compiler_inputs(
+            .merge_fixture_compiler_inputs(
                 &CompilerInputProjection::default(),
                 &split,
                 &interface_roles,
@@ -15184,7 +14823,7 @@ mod tests {
             .unwrap();
         assert_ne!(changed.namespace()[&canonical_id], canonical_binding);
         let mismatch = changed
-            .merge_compiler_inputs(&interface_roles, &left, &interface_roles)
+            .merge_fixture_compiler_inputs(&interface_roles, &left, &interface_roles)
             .unwrap()
             .0;
         assert!(
@@ -15375,7 +15014,7 @@ mod tests {
                         || {
                             if compiler_merge {
                                 receiver
-                                    .merge_compiler_inputs(
+                                    .merge_fixture_compiler_inputs(
                                         &roles,
                                         receiver,
                                         &CompilerInputProjection::default(),
@@ -15525,7 +15164,7 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let result = (|| {
-                    let (merged, _, _) = receiver.merge_compiler_inputs(
+                    let (merged, _) = receiver.merge_fixture_compiler_inputs(
                         descendant.compiler_input_projection(),
                         &receiver,
                         &CompilerInputProjection::default(),
@@ -16623,19 +16262,13 @@ mod tests {
                     left_roles: &CompilerInputProjection,
                     right: &ArtifactView,
                     right_roles: &CompilerInputProjection| {
-            left.merge_compiler_inputs_with_demand(
-                left_roles,
-                right,
-                right_roles,
-                CompilerNativeDemand::SourceSelections {
-                    left: None,
-                    right: None,
-                },
-                CompilerInputValidation::Closed,
-            )
+            let left = compiler_projection::ResolvedCompilerInputs::fixture(left_roles, left)?;
+            let right = compiler_projection::ResolvedCompilerInputs::fixture(right_roles, right)?;
+            left.merge(right)
+                .map(|merged| (merged.artifacts, merged.projection))
         };
         for (a, b) in [(&left, &empty), (&empty, &left)] {
-            let (joined, projection, _) = join(a, &types, b, &types).unwrap();
+            let (joined, projection) = join(a, &types, b, &types).unwrap();
             assert_eq!(exact(&joined), exact(&left));
             assert!(projection
                 .roles()
@@ -16646,7 +16279,7 @@ mod tests {
             (&left, &types, &right, &originals),
             (&right, &originals, &left, &types),
         ] {
-            let (joined, _, _) = join(a, a_roles, b, b_roles).unwrap();
+            let (joined, _) = join(a, a_roles, b, b_roles).unwrap();
             assert_eq!(
                 exact(&joined),
                 exact(&right),
@@ -16659,7 +16292,7 @@ mod tests {
                 "losing exact edges remain available as custody"
             );
         }
-        let (joined, _, _) = join(&empty, &originals, &right, &originals).unwrap();
+        let (joined, _) = join(&empty, &originals, &right, &originals).unwrap();
         assert!(exact(&joined).is_empty());
         for (a, b) in [(&left, &right), (&right, &left)] {
             assert!(
@@ -17350,8 +16983,8 @@ mod tests {
         let inventory = left.inventory().clone();
         let before = inventory.metrics();
         let observation = crate::host_work::HostWorkObservation::new();
-        let (actual, roles, _) = observation.scope(|| {
-            left.merge_compiler_inputs(&left_roles, &right, &right_roles)
+        let (actual, roles) = observation.scope(|| {
+            left.merge_fixture_compiler_inputs(&left_roles, &right, &right_roles)
                 .unwrap()
         });
         observation.scope(|| actual.capture_graph_selection());
@@ -22601,13 +22234,13 @@ mod tests {
         assert_ne!(expected, historical);
         let unselected = sources[0].merge_fixture_selections(&sources[1]).unwrap();
         assert!(
-            matches!(unselected.merge_compiler_inputs(&projections[0], &inventory.empty_view(), &CompilerInputProjection::default()),
+            matches!(unselected.merge_fixture_compiler_inputs(&projections[0], &inventory.empty_view(), &CompilerInputProjection::default()),
             Err(CompileError::ArtifactInventory(error))
                 if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { .. })),
             "a raw union must retain conflicting explicit native roots"
         );
-        let (selected, projection, _) = sources[0]
-            .merge_compiler_inputs(&projections[0], &sources[1], &projections[1])
+        let (selected, projection) = sources[0]
+            .merge_fixture_compiler_inputs(&projections[0], &sources[1], &projections[1])
             .unwrap();
         let recovery = ArtifactInventory::default();
         let restored = recovery
@@ -25971,8 +25604,8 @@ mod tests {
             (&empty, &empty_projection, &retained, &projection),
             (&retained, &projection, &retained, &projection),
         ] {
-            let (merged, roles, _) = left
-                .merge_compiler_inputs(left_roles, right, right_roles)
+            let (merged, roles) = left
+                .merge_fixture_compiler_inputs(left_roles, right, right_roles)
                 .unwrap();
             assert_eq!(roles, projection);
             assert_eq!(merged.capture_graph_selection(), expected);

@@ -8054,10 +8054,7 @@ mod tests {
                 incoming.recorded_input_decisions()
             );
             let joined = receiving.merge(incoming).unwrap();
-            assert_eq!(
-                joined.recorded_input_decisions(),
-                receiving.recorded_input_decisions()
-            );
+            assert_eq!(joined.recorded_rows(), receiving.recorded_rows());
             assert_eq!(
                 source_roots(&joined.artifacts().capture_graph_selection()),
                 source_roots(&receiving.artifacts().capture_graph_selection())
@@ -8080,7 +8077,10 @@ mod tests {
                     .roles()
                     .iter()
                     .all(|role| role.original().is_none()));
-                assert!(types.recorded_input_decisions().is_empty());
+                assert!(types
+                    .recorded_rows()
+                    .values()
+                    .all(|row| row.native_choices().is_none()));
                 assert_eq!(
                     source_roots(&types.artifacts().capture_graph_selection()),
                     source_roots(&source.artifacts().capture_graph_selection())

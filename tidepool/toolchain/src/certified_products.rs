@@ -23859,11 +23859,8 @@ pub(crate) mod tests {
                         .any(|offer| offer.original() == replacement_id));
                     assert_eq!(request.projection(), baseline.projection());
                     assert_eq!(
-                        request
-                            .shared_compiler_source_support()
-                            .input_decisions()
-                            .recorded_facts(),
-                        baseline.input_decisions().recorded_facts()
+                        request.compiler_source_support().recorded_rows(),
+                        baseline.recorded_rows()
                     );
                     assert_eq!(
                         request.artifacts().capture_graph_selection().namespace,
@@ -24967,10 +24964,7 @@ pub(crate) mod tests {
                 joined.artifacts().capture_graph_selection().namespace,
                 left_support.artifacts().capture_graph_selection().namespace
             );
-            assert_eq!(
-                joined.input_decisions().recorded_facts(),
-                left_support.input_decisions().recorded_facts()
-            );
+            assert_eq!(joined.recorded_rows(), left_support.recorded_rows());
             assert_retained_offer("joined-current", 6, &joined, &input_b);
             if shared_carrier {
                 let canonical = ArtifactEntry::canonical(native.module_interface().clone())
@@ -25021,13 +25015,14 @@ pub(crate) mod tests {
             };
             let explicit_a = selected_fragment(left, &mut offer_validation);
             let explicit_b = selected_fragment(right, &mut offer_validation);
+            assert_eq!(explicit_a.role_projection(), explicit_b.role_projection());
             assert_ne!(
                 explicit_a
-                    .issued_input_decisions()
-                    .map(|decisions| decisions.recorded_facts()),
+                    .compiler_source_support()
+                    .recorded_input_decisions(),
                 explicit_b
-                    .issued_input_decisions()
-                    .map(|decisions| decisions.recorded_facts()),
+                    .compiler_source_support()
+                    .recorded_input_decisions(),
                 "selected demand identity includes exact scoped issuer choices"
             );
             for (left, right) in [(&explicit_a, &explicit_b), (&explicit_b, &explicit_a)] {
@@ -28262,13 +28257,19 @@ pub(crate) mod tests {
             let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = request.materialize(&mut request_resources).unwrap();
             let inventory = request.compiler_inputs().artifacts().inventory();
-            let expected = match mode {
-                "full" | "current" => value_array([value_text("full-carrier")]),
-                "empty" => value_array([value_text("issued-groups"), value_array([])]),
-                "partial" => value_array([
-                    value_text("issued-groups"),
-                    value_array([Value::Integer(7.into())]),
-                ]),
+            let (expected, expected_ordinals): (Value, &[u32]) = match mode {
+                "full" | "current" => (value_array([value_text("full-carrier")]), &[7, 9001]),
+                "empty" => (
+                    value_array([value_text("issued-groups"), value_array([])]),
+                    &[],
+                ),
+                "partial" => (
+                    value_array([
+                        value_text("issued-groups"),
+                        value_array([Value::Integer(7.into())]),
+                    ]),
+                    &[7],
+                ),
                 _ => unreachable!(),
             };
             let wire_mode = |request: &crate::declaration_context::ExactCompilationRequest| {
@@ -28354,20 +28355,12 @@ pub(crate) mod tests {
                 .unwrap();
                 let private = OriginalCompilerInputs::from_issued_support(&source);
                 if mode != "current" {
-                    let issued = request
-                        .compiler_inputs()
-                        .compiler_source_support()
-                        .recorded_input_decisions();
-                    assert!(issued.contains_key(&entry.descriptor.owner),
-                        "the actual request issuer records the domain even when it chooses no Group");
+                    let issued = request.compiler_inputs().compiler_source_support();
                     assert_eq!(
-                        private.issued_input_decisions().unwrap().recorded_facts(),
-                        issued,
+                        private.compiler_source_support().recorded_rows(),
+                        issued.recorded_rows(),
                         "certified continuation retains exact input choices despite extra custody mode={mode} broaden={broaden}",
                     );
-                    if mode == "empty" {
-                        assert!(issued[&entry.descriptor.owner].groups.is_empty());
-                    }
                 }
                 let public = Arc::new(
                     crate::declaration_context::ExactDeclarationContext::from_authenticated_interfaces(
@@ -28410,21 +28403,22 @@ pub(crate) mod tests {
                         &mut validation,
                     )
                     .unwrap();
+                let continued = next.compiler_inputs().compiler_source_support();
                 assert_eq!(
-                    next.compiler_inputs().compiler_source_support().recorded_input_decisions(),
-                    source.recorded_input_decisions(),
+                    continued.recorded_rows(),
+                    source.recorded_rows(),
                     "handoff preserves the actual selected row choices mode={mode} broaden={broaden}",
                 );
+                let decisions = continued.recorded_input_decisions();
+                let choices = decisions
+                    .get(&entry.descriptor.owner)
+                    .expect("even empty demand must be an explicit choice");
+                assert_eq!(
+                    choices.keys().copied().collect::<Vec<_>>(),
+                    expected_ordinals,
+                    "issued ordinals mode={mode} broaden={broaden}",
+                );
                 if matches!(mode, "full" | "current") {
-                    let choices = &next
-                        .compiler_inputs()
-                        .compiler_source_support()
-                        .recorded_input_decisions()[&entry.descriptor.owner]
-                        .groups;
-                    assert_eq!(
-                        choices.keys().copied().collect::<BTreeSet<_>>(),
-                        BTreeSet::from([7, 9001])
-                    );
                     // Completed own-offer choices survive even while this
                     // request has demanded no executable groups.
                     assert!(next
@@ -37041,9 +37035,9 @@ pub(crate) mod tests {
             )
             .unwrap();
             let projection = canonical_only.compiler_input_projection().clone();
-            let decisions = canonical_only
+            let rows = canonical_only
                 .compiler_source_support()
-                .input_decisions()
+                .recorded_rows()
                 .clone();
             // This history retains prior native bytes independently of the
             // canonical-only compiler selection used for each promotion.
@@ -37066,13 +37060,7 @@ pub(crate) mod tests {
                 .rows()
                 .next()
                 .is_none());
-            assert_eq!(
-                context
-                    .compiler_source_support()
-                    .input_decisions()
-                    .recorded_facts(),
-                decisions.recorded_facts()
-            );
+            assert_eq!(context.compiler_source_support().recorded_rows(), &rows);
             assert!(context.artifact_view().selected_native_groups().is_empty());
             assert_eq!(
                 context

@@ -1009,14 +1009,10 @@ fn replay_native_transport_history(
     let acquired = source_issuers[0]
         .merge(inputs.compiler_source_support())
         .unwrap();
-    assert_eq!(
-        acquired.recorded_input_decisions()[&entries[0].descriptor.owner]
-            .groups
-            .values()
-            .copied()
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([child(0).0])
-    );
+    let choices = acquired.recorded_input_decisions();
+    let dependency = &choices[&entries[0].descriptor.owner];
+    assert_eq!(dependency.len(), 1);
+    assert_eq!(dependency.get(&7), Some(&child(0).0));
     assert_eq!(
         acquired
             .artifacts()

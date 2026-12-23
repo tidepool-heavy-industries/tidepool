@@ -1545,14 +1545,6 @@ impl OriginalCompilerInputs {
         self.support.native_availability()
     }
 
-    pub(crate) fn issued_input_decisions(
-        &self,
-    ) -> Option<&crate::artifact_inventory::RecordedInputNativeDecisions> {
-        // These are transport observations. Actual native support remains with
-        // the selected row; an empty choice remains distinct from no choice.
-        Some(self.support.input_decisions())
-    }
-
     pub(crate) fn issued_offers(&self) -> &[crate::artifact_inventory::IssuedNativeOffer] {
         self.support.native_offers()
     }

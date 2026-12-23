@@ -1522,10 +1522,9 @@ mod tests {
             &later,
             &[Arc::clone(&first), Arc::clone(&second), Arc::clone(&third)],
         );
-        assert_eq!(
-            later.recorded_input_decisions(),
-            empty.recorded_input_decisions(),
-            "acquisition custody creates no compiler input decisions"
+        assert!(
+            later.recorded_rows().is_empty(),
+            "acquisition custody creates no compiler roles or input choices"
         );
         assert_eq!(
             later.native_offer_observations().unwrap(),
