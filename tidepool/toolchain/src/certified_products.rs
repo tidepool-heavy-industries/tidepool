@@ -34456,13 +34456,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(&path, [0x43]).unwrap();
-        verify_home_witness_with_custody(
-            &sealed,
-            &a,
-            &held,
-            &mut PackageInterfaceValidation::default(),
-        )
-        .unwrap();
+        let witness = verify_home_witness(&sealed, &a).unwrap();
+        held.check_seals(&witness.packages).unwrap();
         assert!(matches!(
             PackageInterfaceCustody::capture_verified_packages(
                 &packages,
