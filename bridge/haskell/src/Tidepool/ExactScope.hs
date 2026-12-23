@@ -2409,6 +2409,7 @@ validateCandidateCanonicalInterfaceProof producer interfaces candidate = do
 
 data CandidateNativeCensusFailure
   = CandidateNativeCensusUnreadable String
+  | CandidateNativeCensusPartial
   | CandidateNativeCensusOwnerMismatch
   | CandidateNativeCensusCanonicalMismatch
   | CandidateNativeCensusGroupsMismatch
@@ -2426,6 +2427,9 @@ validateCandidateNativeCensus proof candidate = do
     :: IO (Either IOException OriginalNativeCensus)
   pure $ do
     census <- either (Left . CandidateNativeCensusUnreadable . show) Right captured
+    -- Candidates replace a complete source module. A fragment stays a
+    -- fragment even when it happens to contain every visible ordinal.
+    unless (Native.nativeCensusIsComplete census) (Left CandidateNativeCensusPartial)
     unless (nativeCensusOwner census == (candidateUnit candidate,candidateModule candidate,
       candidateModuleVersion candidate,candidateInterfaceSha256 candidate,candidateProductSha256 candidate))
       (Left CandidateNativeCensusOwnerMismatch)

@@ -5672,6 +5672,13 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
     fail "candidate package control lost its real facade/defining-owner distinction"
   certify "accepted" prepared
   nativeTerm <- readCodecTerm (candidateNativeCensusPath descriptor)
+  (header,leaves) <- case nativeTerm of
+    TList [TString "TPHOMEOWNERS",TInt 8,TBytes bytes,fragments] ->
+      case deserialiseFromBytes decodeTerm (BSL.fromStrict bytes) of
+        Right (remaining,TList fields@(_:TString "complete":_))
+          | BSL.null remaining, length fields == 8 -> pure (fields,fragments)
+        _ -> fail "candidate lacks a complete native header"
+    _ -> fail "candidate lacks the fragment envelope"
   manifestTerm <- readCodecTerm (manifest work)
   let putField index value fields = take index fields ++ [value] ++ drop (index + 1) fields
       alteredManifest label field value = case manifestTerm of
@@ -5693,23 +5700,22 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
             bytes = toStrictByteString (encodeTerm changed)
         BS.writeFile path bytes
         alteredManifest label 16 (TList [TString "native-census",TString (T.pack path),TString (T.pack (digest bytes))])
-      changeCensus index f = case nativeTerm of
-        TList fields | length fields == 9 -> TList (putField index (f (fields !! index)) fields)
-        _ -> error "genuine admitted census changed its shape"
+      -- Change the issued coverage or the edge roster while preserving
+      -- every fragment, including its ordered global slots and body digest.
+      changeHeader f = TList [TString "TPHOMEOWNERS",TInt 8,
+        TBytes (toStrictByteString (encodeTerm (TList (f header)))),leaves]
+      edit index f fields = putField index (f (fields !! index)) fields
       changeRows f (TList rows) = TList (map f rows)
       changeRows _ _ = error "genuine admitted census lost a row table"
-      changeGlobalOwners f = changeCensus 3 (changeRows (\case
-        TList fields@(_:_:globals:_) ->
-          TList (putField 2 (changeRows (changeGlobalOwner f) globals) fields)
-        _ -> error "genuine native group changed its shape"))
-      changeGlobalOwner f (TList [identity,rep,signature,evaluated,owner]) =
-        TList [identity,rep,signature,evaluated,f owner]
-      changeGlobalOwner _ _ = error "genuine native global changed its shape"
+      editGlobalOwners f = edit 7 (changeRows (\case
+        TList [ordinal,owners] -> TList [ordinal,changeRows f owners]
+        _ -> error "genuine native edge roster changed its shape"))
+      changeGlobalOwners = changeHeader . editGlobalOwners
       flipSeal (TString sha) = case T.uncons sha of
         Just (first,rest) -> TString (T.cons (if first == '0' then '1' else '0') rest)
         Nothing -> error "genuine native seal is empty"
       flipSeal _ = error "genuine native seal is not text"
-      childSeal index = changeCensus 4 (changeRows (\row -> case row of
+      childSeal index = changeHeader $ edit 2 (changeRows (\row -> case row of
         TList values@[TString _,TString name,_,_,_] | T.unpack name == child ->
           TList (putField index (flipSeal (values !! index)) values)
         _ -> row))
@@ -5732,26 +5738,29 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
   forM_ [("child-interface-seal",3),("child-native-seal",4)] $ \(label,index) ->
     requireNativeRefusal label (childSeal index) (\case NativeInventoryGroupConflict{} -> True; _ -> False)
   requireNativeRefusal "child-ordinal" wrongOrdinal (\case NativeInventoryMissingGroup{} -> True; _ -> False)
-  binderPath <- copiedCensus "child-binder" wrongBinder
-  changedCandidate <- readModuleCandidates binderPath >>= either fail pure >>= \rows -> case
-      filter ((== parent) . candidateModule) rows of
-    [value] -> pure value
-    _ -> fail "raw binder mutation lost its offered candidate"
+  let offeredCandidate label altered = do
+        offeredPath <- copiedCensus label altered
+        readModuleCandidates offeredPath >>= either fail pure >>= \rows -> case
+            filter ((== parent) . candidateModule) rows of
+          [value] -> pure value
+          _ -> fail (label ++ " lost its offered candidate")
+  partial <- offeredCandidate "selected-all" (changeHeader (putField 1 (TString "selected")))
+  validateCandidateNativeCensus (preparedCandidateProof admission) partial >>= \case
+    Left CandidateNativeCensusPartial -> pure ()
+    other -> fail ("selected fragments became a complete native candidate: " ++ show other)
+  changedCandidate <- offeredCandidate "child-binder" wrongBinder
   validateCandidateNativeCensus (preparedCandidateProof admission) changedCandidate >>= \case
     Left (CandidateNativeCensusUnreadable reason)
       | "native source global disagrees with its owner" `isInfixOf` reason -> pure ()
     other -> fail ("inconsistent child binder escaped its actual census ingress: " ++ show other)
-  let packageSeals = changeCensus 5 (changeRows (\case
+  let packageSeals = edit 3 (changeRows (\case
         TList [unit,name,path,seal] -> TList [unit,name,path,flipSeal seal]
         _ -> error "genuine package owner changed its shape"))
-      changedPackages = case packageSeals of
-        TList fields -> case changeGlobalOwners (\case
-            TList [TString "package",unit,name,seal,binder] ->
-              TList [TString "package",unit,name,flipSeal seal,binder]
-            owner -> owner) of
-          TList globalsChanged -> TList (putField 5 (fields !! 5) globalsChanged)
-          _ -> error "changed census lost its shape"
-        _ -> error "changed package census lost its shape"
+      packageEdges = editGlobalOwners (\case
+        TList [TString "package",unit,name,seal,binder] ->
+          TList [TString "package",unit,name,flipSeal seal,binder]
+        owner -> owner)
+      changedPackages = changeHeader (packageSeals . packageEdges)
   packagePath <- copiedCensus "defining-package-seal" changedPackages
   packagePrepared <- compile packagePath
   requireUserError "changed recorded defining package seal"
