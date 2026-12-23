@@ -23022,13 +23022,10 @@ mod tests {
             .all(|role| matches!(role, CompilerInputRole::InterfaceOnly { .. })));
         assert!(native.lexical_graph().is_empty());
 
-        let types = CompilerSupportFixture::RecordedRoles {
-            projection: CompilerInputProjection::from_issued_entries(&[Arc::new(
-                ArtifactEntry::canonical(product.module_interface().clone()),
-            )])
-            .unwrap(),
-            artifacts: offer.artifacts().clone(),
-        };
+        // The preceding admission retained the implementation for custody
+        // and issued only its interface to the next request.
+        let types = CompilerSupportFixture::Complete(native.fixture_compiler_inputs().unwrap());
+        assert_eq!(types.projection().roles(), native.compiler_input_roles());
         let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
         let request = empty
             .prepare_compilation(&directory.path().join("request-2"), PROGRAM_TEST_PRODUCER)
@@ -23086,14 +23083,11 @@ mod tests {
             .unwrap()
             .materialize(&mut request_resources_4)
             .unwrap();
-        let retained = request
-            .admit_fixture_support(&recorded_role_support_offer(&[certified]), &[])
-            .unwrap();
-        assert!(retained.compiler_original_products().unwrap().is_empty());
-        assert!(retained
-            .compiler_input_roles()
-            .iter()
-            .all(|role| matches!(role, CompilerInputRole::InterfaceOnly { .. })));
+        let recorded = recorded_role_support_offer(&[certified]);
+        assert!(
+            request.admit_fixture_support(&recorded, &[]).is_err(),
+            "recorded roles cannot replace a captured compiler selection"
+        );
         assert!(empty.artifact_view().is_empty());
     }
 
@@ -23166,7 +23160,20 @@ mod tests {
         };
         let private =
             OriginalCompilerInputs::from_issued_support(issued_inputs.compiler_source_support());
-        let support = support_view(std::slice::from_ref(&hidden));
+        let support = issued
+            .artifacts()
+            .support_without_owner(&admission.generated_source_owner())
+            .unwrap();
+        assert!(
+            private
+                .for_program_continuation(
+                    &support_view(std::slice::from_ref(&hidden)),
+                    std::slice::from_ref(&admission),
+                    source_text,
+                )
+                .is_err(),
+            "independently selected equal bytes cannot replace an acquired original"
+        );
         let continued = private
             .for_program_continuation(&support, std::slice::from_ref(&admission), source_text)
             .unwrap();
@@ -23208,15 +23215,8 @@ mod tests {
                 .is_err(),
             "continuation must retain every issued non-generated original role"
         );
-        let hidden_issuance = support_offer(std::slice::from_ref(&hidden));
-        let CompilerSupportFixture::Complete(hidden_inputs) = hidden_issuance else {
-            panic!("hidden support fixture must retain its complete checked input owner");
-        };
-        let hidden_support = hidden_inputs
+        let types = issued_inputs
             .compiler_source_support()
-            .retain_custody(&support)
-            .unwrap();
-        let types = hidden_support
             .selected_interfaces()
             .unwrap()
             .select_owners(vec![identity("fixture", "Hidden")])
@@ -23248,24 +23248,31 @@ mod tests {
             generated.owner().skinny_iface_sha256,
             foreign.owner().skinny_iface_sha256,
         );
-        let issued = support_offer(&[generated, hidden.clone(), foreign.clone()]);
+        let issued = support_offer(&[generated, hidden, foreign]);
         let CompilerSupportFixture::Complete(issued_inputs) = &issued else {
             panic!("this history transfers its actual completed compiler owner");
         };
         let private =
             OriginalCompilerInputs::from_issued_support(issued_inputs.compiler_source_support());
+        let support = issued
+            .artifacts()
+            .support_without_owner(&admission.generated_source_owner())
+            .unwrap();
+        let missing_foreign = support
+            .support_without_owner(&identity("foreign", "Consumer"))
+            .unwrap();
         assert!(
             private
-                .for_program_continuation(&support, std::slice::from_ref(&admission), source_text)
+                .for_program_continuation(
+                    &missing_foreign,
+                    std::slice::from_ref(&admission),
+                    source_text
+                )
                 .is_err(),
             "the authenticated generated owner's module name cannot omit a foreign-unit role"
         );
         let preserved = private
-            .for_program_continuation(
-                &support_view(&[hidden, foreign]),
-                std::slice::from_ref(&admission),
-                source_text,
-            )
+            .for_program_continuation(&support, std::slice::from_ref(&admission), source_text)
             .unwrap();
         assert_eq!(preserved.role_projection().roles().len(), 2);
         assert!(
@@ -23279,15 +23286,6 @@ mod tests {
 
         for (unit, module) in [("foreign", "Consumer"), ("fixture", "AnotherConsumer")] {
             let offer = support_offer(&[support_product_in_unit(unit, module)]);
-            let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
-            let request = empty
-                .prepare_compilation(
-                    &directory.path().join(format!("request-{unit}-{module}")),
-                    PROGRAM_TEST_PRODUCER,
-                )
-                .unwrap()
-                .materialize(&mut request_resources_2)
-                .unwrap();
             assert!(request
                 .admit_output_support(
                     &support_view(&[]),
@@ -31338,47 +31336,52 @@ mod tests {
             false,
             &packages,
         );
-        let context = Arc::new(
-            ExactDeclarationContext::new(&[], &[], vec![])
+        let fresh_launch = || {
+            let context = Arc::new(
+                ExactDeclarationContext::new(&[], &[], vec![])
+                    .unwrap()
+                    .extend_issued_compiler_support(cold.compiler_source_support())
+                    .unwrap(),
+            );
+            let scaffold = ProtectedScaffoldRequirements::default();
+            let inputs = scaffold.compiler_inputs(&context, None).unwrap();
+            NativeCompilerTransport::lower(ExactRequestInputs::issue(context, scaffold, inputs))
                 .unwrap()
-                .extend_issued_compiler_support(cold.compiler_source_support())
-                .unwrap(),
-        );
-        let scaffold = ProtectedScaffoldRequirements::default();
-        let inputs = scaffold.compiler_inputs(&context, None).unwrap();
-        let offered = inputs
-            .private_native_availability()
-            .issued_group_rows(
-                &inputs
-                    .artifacts()
-                    .selected_native_bindings()
-                    .into_iter()
-                    .collect(),
-                &PackageInterfaceValidation::default().inventory,
-            )
-            .unwrap();
+        };
+        let launch = fresh_launch();
+        let context = Arc::clone(launch.inputs.context());
+        let bindings = launch
+            .inputs
+            .compiler()
+            .artifacts()
+            .selected_native_bindings()
+            .into_iter()
+            .collect();
+        let offer = |launch: &NativeCompilerTransport| {
+            launch
+                .inputs
+                .compiler()
+                .private_native_availability()
+                .issued_group_rows(&bindings, &PackageInterfaceValidation::default().inventory)
+                .unwrap()
+        };
+        let offered = offer(&launch);
         assert!(
             !offered.is_empty(),
             "the request must carry actual issued native rows"
         );
         let scratch = tempfile::tempdir().unwrap();
-        let mut prepared = NativeCompilerTransport::lower(ExactRequestInputs::issue(
-            context.clone(),
-            scaffold,
-            inputs,
-        ))
-        .unwrap()
-        .prepare(
-            scratch.path(),
-            PROGRAM_TEST_PRODUCER,
-            None,
-            RequestInputTransport::OwnedArena,
-        )
-        .unwrap();
+        let mut prepared = launch
+            .prepare(
+                scratch.path(),
+                PROGRAM_TEST_PRODUCER,
+                None,
+                RequestInputTransport::OwnedArena,
+            )
+            .unwrap();
         let request_inputs = Arc::clone(&prepared.inputs);
         let cold_owner = Arc::clone(&prepared.retained);
         let view = prepared.inputs.compiler().artifacts();
-        let bindings = view.selected_native_bindings().into_iter().collect();
         let issued = RetainedArtifactMaterialization::selected_group_refs(
             [prepared.retained.as_ref()],
             &bindings,
@@ -31525,35 +31528,47 @@ mod tests {
         // A cache return carrying independently issued equal rows must refuse
         // before request issuance. The ordinary writer supplies the wrong owner;
         // no test creates or edits native certificate authority.
-        let mut incompatible = prepare("incompatible");
-        assert!(Arc::ptr_eq(&cold_owner, &incompatible.retained));
-        let independent = Arc::new(
-            context
-                .materialize_retained_artifacts(
-                    &request
-                        .compiler_inputs()
-                        .artifacts()
-                        .fixture_active_native_groups(),
-                    &request.transport_metadata,
-                    vec![],
-                    tempfile::tempdir().unwrap(),
-                    &RequestInputTransport::OwnedArena,
-                    None,
-                )
-                .unwrap(),
-        );
+        let incompatible = fresh_launch();
+        let second_offer = offer(&incompatible);
+        let active = incompatible
+            .inputs
+            .compiler()
+            .artifacts()
+            .fixture_active_native_groups();
+        let independent = active
+            .retain_fresh_materialization(&incompatible.metadata, |_| {
+                incompatible
+                    .inputs
+                    .context()
+                    .materialize_retained_artifacts(
+                        &active,
+                        &incompatible.metadata,
+                        vec![],
+                        tempfile::tempdir().unwrap(),
+                        &RequestInputTransport::OwnedArena,
+                        None,
+                    )
+            })
+            .unwrap();
         let independent_rows =
             RetainedArtifactMaterialization::selected_group_refs([independent.as_ref()], &bindings)
                 .unwrap();
         for (binding, row) in &offered {
+            assert!(second_offer[binding].same_selected_issuance(row));
             let other = independent_rows[binding];
             let comparison = row.product().compare_issuance(other.product());
             assert!(comparison.same_group_allocation && comparison.pending_imports_equal);
             assert!(!comparison.same_pending_imports_allocation);
         }
-        incompatible.retained = independent;
         assert!(
-            incompatible.into_plan().is_err(),
+            incompatible
+                .prepare(
+                    &scratch.path().join("incompatible"),
+                    PROGRAM_TEST_PRODUCER,
+                    None,
+                    RequestInputTransport::OwnedArena,
+                )
+                .is_err(),
             "equal cached bytes cannot replace the offered native issuer"
         );
     }
@@ -36440,10 +36455,13 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
     #[test]
     fn program_support_refuses_retained_hidden_owner_and_forged_source() {
         let directory = tempfile::tempdir().unwrap();
-        let products = [
+        let support = support_offer(&[
             support_product("InstanceOwner"),
             support_product("InstanceRelay"),
-        ];
+        ]);
+        let CompilerSupportFixture::Complete(inputs) = &support else {
+            unreachable!("closed compiler output fixture")
+        };
         let baseline = Arc::new(
             ExactDeclarationContext::from_authenticated_interfaces(
                 program_test_producer_sha256(),
@@ -36451,48 +36469,28 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 CompilerInputProjection::default(),
             )
             .unwrap()
-            .extend_issued_compiler_support(&match support_offer(&products) {
-                CompilerSupportFixture::Complete(inputs) => {
-                    inputs.compiler_source_support().clone()
-                }
-                CompilerSupportFixture::RecordedRoles { .. } => {
-                    unreachable!("closed compiler output fixture")
-                }
-            })
+            .extend_issued_compiler_support(inputs.compiler_source_support())
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let request = (Arc::new(
-            ExactDeclarationContext::from_authenticated_interfaces(
-                program_test_producer_sha256(),
-                &ArtifactInventory::default().empty_view(),
-                CompilerInputProjection::default(),
-            )
-            .unwrap(),
-        ))
-        .prepare_compilation(&directory.path().join("request-26"), PROGRAM_TEST_PRODUCER)
-        .unwrap()
-        .materialize(&mut request_resources)
-        .unwrap();
+        let request = baseline
+            .prepare_compilation(&directory.path().join("request-26"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
+            .unwrap();
         let receipt = support_receipt(directory.path(), &request);
-        let admitted = request
-            .validate_receipt(&receipt, None, request.context())
-            .unwrap();
-        let before = request.context().semantic_sha256();
-        let refusal = request
-            .admit_fixture_support(&support_offer(&products), &[admitted])
-            .unwrap_err();
-        assert!(matches!(refusal, CompileError::SourceAdmission(ref error)
-            if error.reason == SourceAdmissionRefusal::HiddenOriginalPromotion
-                && error.boundary == SourceAdmissionBoundary::FiniteRequest
-                && error.owner.unit == "fixture"));
+        // A finite launch already carrying the Original rejects FreshSource
+        // at receipt validation, before constructing any output selection.
+        let before = baseline.semantic_sha256();
+        assert!(matches!(
+            request.validate_receipt(&receipt, None, &baseline),
+            Err(CompileError::ExtractFailed(detail))
+                if detail == "exact declaration context: fresh module replaced an admitted exact owner"
+        ));
         assert_eq!(request.context().semantic_sha256(), before);
-        // The same request can still carry these owners as dependencies.
-        let baseline_before = baseline.semantic_sha256();
-        let unchanged = request
-            .admit_fixture_support(&support_offer(&products), &[])
-            .unwrap();
-        assert_eq!(unchanged.semantic_sha256(), baseline_before);
+        let unchanged = request.admit_fixture_support(&support, &[]).unwrap();
+        assert_eq!(unchanged.semantic_sha256(), before);
+        assert!(unchanged.lexical_graph().is_empty());
         let original = support_admission(directory.path());
         let mut forged = Arc::unwrap_or_clone(original.evidence).into_evidence();
         forged.modules[0].source = directory.path().join("AnotherOwner.hs");
