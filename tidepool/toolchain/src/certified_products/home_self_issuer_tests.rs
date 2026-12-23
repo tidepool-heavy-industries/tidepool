@@ -33,7 +33,14 @@ fn ghc_home_self_owner_refuses_substituted_requirements() {
     );
     assert_eq!(
         witness.sources,
-        BTreeMap::from([((owner.unit.clone(), owner.module.clone()), owner.clone())]),
+        BTreeMap::from([(
+            (
+                owner.unit.clone(),
+                owner.module.clone(),
+                owner.module_version.clone()
+            ),
+            owner.clone()
+        )]),
         "native self custody retains the full original owner"
     );
     let native = original_native_requirements(original).unwrap();
@@ -59,14 +66,17 @@ fn ghc_home_self_owner_refuses_substituted_requirements() {
 
     // Only negative controls edit wire fields. The original native groups,
     // interface, package witnesses and owner remain the actual compiler output.
-    let seal: Value = ciborium::de::from_reader(bytes).unwrap();
+    let operation = InventoryOperation::new(Default::default());
+    let parts = split_fragment_receipt(bytes, &operation).unwrap();
+    let seal: Value = ciborium::de::from_reader(parts.header.as_slice()).unwrap();
     for (field, replacement) in [(0, "foreign"), (1, "ForeignHome")] {
         let mut changed = seal.clone();
-        let sources = changed.as_array_mut().unwrap()[4].as_array_mut().unwrap();
+        let sources = changed.as_array_mut().unwrap()[2].as_array_mut().unwrap();
         assert_eq!(sources.len(), 1);
         sources[0].as_array_mut().unwrap()[field] = value_text(replacement);
         let mut invalid = Vec::new();
         ciborium::ser::into_writer(&changed, &mut invalid).unwrap();
+        let invalid = join_fragment_receipt(&invalid, &parts.groups, &operation).unwrap();
         assert!(matches!(
             validate_home_certification(&invalid, owner),
             Err(CertificationError::Mismatch("home source witness"))

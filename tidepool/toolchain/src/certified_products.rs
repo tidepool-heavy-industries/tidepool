@@ -18,6 +18,9 @@ use tidepool_repr::execution_schema::{
     Signature, SymbolIdentity, WorldModuleProducts,
 };
 
+mod fragment_receipt;
+use fragment_receipt::HomeFragment;
+pub(crate) use fragment_receipt::{join_fragment_receipt, split_fragment_receipt};
 mod original_packages;
 mod package_code;
 #[cfg(test)]
@@ -3022,10 +3025,30 @@ fn retain_authenticated_original_native(
             "original native witness owner",
         ));
     }
+    let mut group_positions = BTreeMap::new();
+    for (position, group) in groups.iter().enumerate() {
+        if group_positions
+            .insert(group.group.original_ordinal(), position)
+            .is_some()
+        {
+            return Err(CertificationError::Mismatch(
+                "duplicate original native ordinal",
+            ));
+        }
+    }
+    if coverage != witness.coverage || groups.len() != witness.groups.len() {
+        return Err(CertificationError::Mismatch("original native coverage"));
+    }
     let groups = groups
         .into_iter()
-        .map(|mut group| {
-            let metadata = witness.site_metadata.get(&group.group.original_ordinal());
+        .zip(&witness.groups)
+        .map(|(mut group, fragment)| {
+            if fragment.ordinal != group.group.original_ordinal()
+                || &fragment.tpgrp != group.group.fragment_sha256()
+            {
+                return Err(CertificationError::Mismatch("HOME fragment commitment"));
+            }
+            let metadata = fragment.sites.as_ref();
             if let Some(metadata) = metadata {
                 metadata.validate_for(&group.group)?;
             }
@@ -3038,17 +3061,6 @@ fn retain_authenticated_original_native(
             Ok(group)
         })
         .collect::<CertResult<Vec<_>>>()?;
-    let mut group_positions = BTreeMap::new();
-    for (position, group) in groups.iter().enumerate() {
-        if group_positions
-            .insert(group.group.original_ordinal(), position)
-            .is_some()
-        {
-            return Err(CertificationError::Mismatch(
-                "duplicate original native ordinal",
-            ));
-        }
-    }
     let native_requirements = native_requirements_from_witness(&witness);
     let inventory = crate::artifact_inventory::NativeInventoryFacts {
         native_requirements: crate::artifact_inventory::index_native_requirements(
@@ -3478,10 +3490,8 @@ fn bytes32(value: &Value) -> CertResult<[u8; 32]> {
         Value::Bytes(bytes) => bytes
             .as_slice()
             .try_into()
-            .map_err(|_| CertificationError::Receipt("package link digest is not 32 bytes")),
-        _ => Err(CertificationError::Receipt(
-            "package link digest is not bytes",
-        )),
+            .map_err(|_| CertificationError::Receipt("digest is not 32 bytes")),
+        _ => Err(CertificationError::Receipt("digest is not bytes")),
     }
 }
 
@@ -5438,7 +5448,7 @@ impl std::io::Write for EncodingSize {
         Ok(())
     }
 }
-pub(crate) fn encoded_size(value: &Value) -> CertResult<usize> {
+pub(crate) fn encoded_size(value: &impl serde::Serialize) -> CertResult<usize> {
     let mut size = EncodingSize(0);
     ciborium::ser::into_writer(value, &mut size)
         .map_err(|_| CertificationError::Receipt("encoding size"))?;
@@ -5446,7 +5456,7 @@ pub(crate) fn encoded_size(value: &Value) -> CertResult<usize> {
 }
 
 fn encode_value_with_operation(
-    value: &Value,
+    value: &impl serde::Serialize,
     format: CertificationFormat,
     limit: usize,
     operation: &InventoryOperation,
@@ -10356,15 +10366,13 @@ fn resolve_cold_recovery_source(
             "expected recovery source owner",
         ));
     };
-    let key = (unit.clone(), module.clone());
-    let owner = if key == (witness.owner.unit.clone(), witness.owner.module.clone()) {
-        &witness.owner
-    } else {
-        witness
-            .sources
-            .get(&key)
-            .ok_or(CertificationError::Mismatch("home source witness"))?
-    };
+    let version = module_version
+        .as_ref()
+        .ok_or(CertificationError::Mismatch("source module version"))?;
+    let owner = witness
+        .sources
+        .get(&(unit.clone(), module.clone(), version.clone()))
+        .ok_or(CertificationError::Mismatch("home source witness"))?;
     if owner == &witness.owner
         && !groups
             .by_ordinal
@@ -10626,21 +10634,14 @@ pub struct InheritedProductInput<'a> {
     pub artifact: &'a crate::recovery_artifacts::VerifiedRecoveryArtifact,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HomeWitnessVersion {
-    Legacy6,
-    Typed7,
-}
-
 #[derive(Debug)]
 pub(crate) struct HomeCertification {
-    version: HomeWitnessVersion,
+    coverage: ModuleProductCoverage,
     owner: CachedHomeOwner,
     execution_source_sha256: Option<[u8; 32]>,
     finalized_module_sha256: Option<[u8; 32]>,
-    groups: Vec<(u32, Vec<SymbolIdentity>, Vec<AcceptedGlobal>)>,
-    site_metadata: BTreeMap<u32, Arc<TypedSiteCompanion>>,
-    sources: BTreeMap<(String, String), CachedHomeOwner>,
+    groups: Vec<HomeFragment>,
+    sources: BTreeMap<(String, String, ModuleVersion), CachedHomeOwner>,
     interface_requirements: BTreeMap<(String, String), [u8; 32]>,
     packages: BTreeMap<(String, String), PackageInterfaceWitness>,
 }
@@ -10922,17 +10923,19 @@ fn encode_home_witness_with_operation(
     witness: &HomeCertification,
     operation: &InventoryOperation,
 ) -> CertResult<Vec<u8>> {
-    if witness.version == HomeWitnessVersion::Legacy6 && !witness.site_metadata.is_empty() {
-        return Err(CertificationError::Receipt(
-            "legacy home typed-site metadata",
-        ));
-    }
     operation.reserve::<Value>(32)?;
-    for metadata in witness.site_metadata.values() {
-        operation.charge(metadata.bytes.len())?;
-    }
-    for (_, binders, globals) in &witness.groups {
-        operation.reserve::<Value>(8)?;
+    operation.reserve::<Vec<u8>>(witness.groups.len())?;
+    for HomeFragment {
+        binders,
+        globals,
+        sites,
+        ..
+    } in &witness.groups
+    {
+        operation.reserve::<Value>(13)?;
+        if let Some(metadata) = sites {
+            operation.charge(metadata.bytes.len())?;
+        }
         for binder in binders {
             charge_symbol(operation, binder)?;
         }
@@ -10971,31 +10974,11 @@ fn encode_home_witness_with_operation(
         )?;
     }
     let mut fields = vec![
-        value_text("TPHOMEOWNERS"),
-        Value::Integer(
-            match witness.version {
-                HomeWitnessVersion::Legacy6 => 6,
-                HomeWitnessVersion::Typed7 => 7,
-            }
-            .into(),
-        ),
         value_home(&witness.owner),
-        value_array(witness.groups.iter().map(|(ordinal, binders, globals)| {
-            let mut fields = vec![
-                Value::Integer((*ordinal).into()),
-                value_array(binders.iter().map(value_identity)),
-                value_array(globals.iter().map(value_global)),
-            ];
-            if witness.version == HomeWitnessVersion::Typed7 {
-                fields.push(
-                    witness
-                        .site_metadata
-                        .get(ordinal)
-                        .map_or(Value::Null, |sites| Value::Bytes(sites.bytes.to_vec())),
-                );
-            }
-            value_array(fields)
-        })),
+        value_text(match witness.coverage {
+            ModuleProductCoverage::Complete => "complete",
+            ModuleProductCoverage::Selected => "selected",
+        }),
         value_array(witness.sources.values().map(value_home)),
         value_array(
             witness
@@ -11031,13 +11014,24 @@ fn encode_home_witness_with_operation(
             .finalized_module_sha256
             .map_or(Value::Null, |digest| value_text(hex(&digest))),
     );
-    let value = value_array(fields);
-    encode_value_with_operation(
-        &value,
+    fields.push(value_array(
+        witness.groups.iter().map(HomeFragment::selected_edges),
+    ));
+    let header = encode_value_with_operation(
+        &value_array(fields),
         CertificationFormat::HomeOwners,
         COMPILER_RECEIPT_BYTES_LIMIT.min(operation.limits().max_module_bytes),
         operation,
-    )
+    )?;
+    let mut groups = Vec::with_capacity(witness.groups.len());
+    let mut total = header.len();
+    for fragment in &witness.groups {
+        let leaf = fragment.encode(operation)?;
+        total = total.saturating_add(leaf.len());
+        fragment_receipt::check_size(total, operation)?;
+        groups.push(leaf);
+    }
+    join_fragment_receipt(&header, &groups, operation)
 }
 
 fn decode_home_witness(bytes: &[u8]) -> CertResult<HomeCertification> {
@@ -11049,33 +11043,19 @@ fn decode_home_witness_with_operation(
 ) -> CertResult<HomeCertification> {
     #[cfg(test)]
     HOME_CERTIFICATION_DECODES.with(|count| count.set(count.get() + 1));
-    let limit = COMPILER_RECEIPT_BYTES_LIMIT.min(operation.limits().max_module_bytes);
-    if bytes.len() > limit {
-        return Err(CertificationError::SizeLimit {
-            format: CertificationFormat::HomeOwners,
-            actual: bytes.len(),
-            limit,
-        });
-    }
-    let value = operation.decode_value(bytes, limit)?;
+    let parts = split_fragment_receipt(bytes, operation)?;
+    let value = operation.decode_value(
+        &parts.header,
+        COMPILER_RECEIPT_BYTES_LIMIT.min(operation.limits().max_module_bytes),
+    )?;
     operation.charge_value_copies(&value, 3)?;
-    let row = array(&value)?;
-    if row.len() < 2 {
-        return Err(CertificationError::Receipt("home witness header"));
-    }
-    if string(&row[0])? != "TPHOMEOWNERS" {
-        return Err(CertificationError::Receipt("home witness header"));
-    }
-    let version = number(&row[1])?;
-    if !matches!(version, 6 | 7) {
-        return Err(CertificationError::UnsupportedVersion {
-            format: CertificationFormat::HomeOwners,
-            found: version,
-            expected: 7,
-        });
-    }
-    let row = sized(&value, 9)?;
-    let finalized_module_sha256 = match &row[8] {
+    let row = sized(&value, 8)?;
+    let coverage = match string(&row[1])? {
+        "complete" => ModuleProductCoverage::Complete,
+        "selected" if !parts.groups.is_empty() => ModuleProductCoverage::Selected,
+        _ => return Err(CertificationError::Receipt("HOME coverage")),
+    };
+    let finalized_module_sha256 = match &row[6] {
         Value::Null => None,
         value => {
             let seal = digest(value)?;
@@ -11085,8 +11065,8 @@ fn decode_home_witness_with_operation(
             Some(seal)
         }
     };
-    let execution_source_sha256 = if !matches!(&row[6], Value::Null) {
-        let digest = digest(&row[6])?;
+    let execution_source_sha256 = if !matches!(&row[4], Value::Null) {
+        let digest = digest(&row[4])?;
         if digest == [0; 32] {
             return Err(CertificationError::Receipt("empty execution source digest"));
         }
@@ -11094,66 +11074,44 @@ fn decode_home_witness_with_operation(
     } else {
         None
     };
-    let owner = home_owner(&row[2])?;
-    let interface_requirements = decode_interface_requirements(&row[7])?;
+    let owner = home_owner(&row[0])?;
+    let interface_requirements = decode_interface_requirements(&row[5])?;
     if interface_requirements.contains_key(&(owner.unit.clone(), owner.module.clone())) {
         return Err(CertificationError::Receipt("self interface requirement"));
     }
-    let groups = array(&row[3])?;
-    let mut site_metadata = BTreeMap::new();
-    let mut ordinals = BTreeSet::new();
-    let mut binders_seen = BTreeSet::new();
-    let groups = groups
+    let edges = array(&row[7])?;
+    if edges.len() != parts.groups.len() {
+        return Err(CertificationError::Mismatch("HOME fragment roster"));
+    }
+    operation.reserve::<HomeFragment>(edges.len())?;
+    let groups = parts
+        .groups
         .iter()
-        .map(|group| {
-            let group = sized(group, if version == 7 { 4 } else { 3 })?;
-            let ordinal = u32::try_from(number(&group[0])?)
-                .map_err(|_| CertificationError::Receipt("source group ordinal"))?;
-            if !ordinals.insert(ordinal) {
-                return Err(CertificationError::Receipt("duplicate group ordinal"));
-            }
-            if version == 7 && !matches!(group[3], Value::Null) {
-                site_metadata.insert(ordinal, decode_site_companion(&group[3], operation)?);
-            }
-            let binders = array(&group[1])?
-                .iter()
-                .map(identity)
-                .collect::<CertResult<Vec<_>>>()?;
-            if binders.is_empty()
-                || binders.iter().any(|binder| {
-                    binder.unit != owner.unit
-                        || binder.module != owner.module
-                        || !binders_seen.insert(binder.clone())
-                })
-            {
-                return Err(CertificationError::Receipt("home witness binders"));
-            }
-            let globals = array(&group[2])?;
-            Ok((
-                ordinal,
-                binders,
-                globals
-                    .iter()
-                    .map(accepted_global)
-                    .collect::<CertResult<Vec<_>>>()?,
-            ))
-        })
+        .zip(edges)
+        .map(|(group, selected)| HomeFragment::decode(group, selected, operation))
         .collect::<CertResult<Vec<_>>>()?;
     let mut sources = BTreeMap::new();
-    for source in array(&row[4])? {
+    for source in array(&row[2])? {
         let source = home_owner(source)?;
         if sources
-            .insert((source.unit.clone(), source.module.clone()), source)
+            .insert(
+                (
+                    source.unit.clone(),
+                    source.module.clone(),
+                    source.module_version.clone(),
+                ),
+                source,
+            )
             .is_some()
         {
             return Err(CertificationError::Receipt("duplicate source owner"));
         }
     }
     let mut packages = BTreeMap::new();
-    if array(&row[5])?.len() > PACKAGE_LIMIT {
+    if array(&row[3])?.len() > PACKAGE_LIMIT {
         return Err(CertificationError::Receipt("package count"));
     }
-    for package in array(&row[5])? {
+    for package in array(&row[3])? {
         let fields = sized(package, 4)?;
         let key = (
             string(&fields[0])?.to_owned(),
@@ -11176,83 +11134,12 @@ fn decode_home_witness_with_operation(
             return Err(CertificationError::Receipt("package witness"));
         }
     }
-    let mut used_sources = BTreeSet::new();
-    let mut used_packages = BTreeSet::new();
-    for (_, _, globals) in &groups {
-        for global in globals {
-            match &global.owner {
-                ReceiptImportOwner::Source {
-                    unit,
-                    module,
-                    module_version,
-                    binder,
-                    ..
-                } => {
-                    let key = (unit.clone(), module.clone());
-                    let source = sources
-                        .get(&key)
-                        .ok_or(CertificationError::Mismatch("home source witness"))?;
-                    if module_version.as_ref() != Some(&source.module_version)
-                        || binder != &global.identity
-                    {
-                        return Err(CertificationError::Mismatch("home source witness"));
-                    }
-                    used_sources.insert(key);
-                }
-                ReceiptImportOwner::Package {
-                    unit,
-                    module,
-                    interface_digest,
-                    binder,
-                } => {
-                    let key = (unit.clone(), module.clone());
-                    if packages.get(&key).map(|witness| witness.sha256) != Some(*interface_digest)
-                        || binder != &global.identity
-                        || binder.unit != *unit
-                        || binder.module != *module
-                    {
-                        return Err(CertificationError::Mismatch("home package witness"));
-                    }
-                    used_packages.insert(key);
-                }
-                ReceiptImportOwner::OriginalBinding {
-                    unit,
-                    module,
-                    binder,
-                    ..
-                } => {
-                    if unit.is_empty()
-                        || module.is_empty()
-                        || binder != &global.identity
-                        || binder.unit != *unit
-                        || binder.module != *module
-                    {
-                        return Err(CertificationError::Mismatch(
-                            "home Original reference witness",
-                        ));
-                    }
-                }
-                ReceiptImportOwner::Retained { identity, .. } if identity != &global.identity => {
-                    return Err(CertificationError::Mismatch("home retained witness"));
-                }
-                _ => {}
-            }
-        }
-    }
-    if used_sources.len() != sources.len() || used_packages.len() != packages.len() {
-        return Err(CertificationError::Receipt("unused owner witness"));
-    }
     let witness = HomeCertification {
-        version: if version == 6 {
-            HomeWitnessVersion::Legacy6
-        } else {
-            HomeWitnessVersion::Typed7
-        },
+        coverage,
         owner,
         execution_source_sha256,
         finalized_module_sha256,
         groups,
-        site_metadata,
         sources,
         interface_requirements,
         packages,
@@ -11273,7 +11160,15 @@ fn validate_home_witness_structure(witness: &HomeCertification) -> CertResult<()
     }
     let mut ordinals = BTreeSet::new();
     let mut binders_seen = BTreeSet::new();
-    for (ordinal, binders, _) in &witness.groups {
+    if witness.coverage == ModuleProductCoverage::Selected && witness.groups.is_empty() {
+        return Err(CertificationError::Receipt(
+            "empty selected HOME fragment roster",
+        ));
+    }
+    for HomeFragment {
+        ordinal, binders, ..
+    } in &witness.groups
+    {
         if !ordinals.insert(*ordinal) {
             return Err(CertificationError::Receipt("duplicate group ordinal"));
         }
@@ -11287,8 +11182,12 @@ fn validate_home_witness_structure(witness: &HomeCertification) -> CertResult<()
             return Err(CertificationError::Receipt("home witness binders"));
         }
     }
-    for ((unit, module), source) in &witness.sources {
-        if unit.is_empty() || module.is_empty() || unit != &source.unit || module != &source.module
+    for ((unit, module, version), source) in &witness.sources {
+        if unit.is_empty()
+            || module.is_empty()
+            || unit != &source.unit
+            || module != &source.module
+            || version != &source.module_version
         {
             return Err(CertificationError::Receipt("empty home owner"));
         }
@@ -11318,7 +11217,7 @@ fn validate_home_witness_structure(witness: &HomeCertification) -> CertResult<()
     }
     let mut used_sources = BTreeSet::new();
     let mut used_packages = BTreeSet::new();
-    for (_, _, globals) in &witness.groups {
+    for HomeFragment { globals, .. } in &witness.groups {
         for global in globals {
             match &global.owner {
                 ReceiptImportOwner::Source {
@@ -11328,7 +11227,13 @@ fn validate_home_witness_structure(witness: &HomeCertification) -> CertResult<()
                     binder,
                     ..
                 } => {
-                    let key = (unit.clone(), module.clone());
+                    let key = (
+                        unit.clone(),
+                        module.clone(),
+                        module_version
+                            .clone()
+                            .ok_or(CertificationError::Mismatch("home source version"))?,
+                    );
                     let source = witness
                         .sources
                         .get(&key)
@@ -11995,7 +11900,12 @@ fn certified_native_requirements_with_operation(
 fn native_requirements_from_witness(witness: &HomeCertification) -> CertifiedNativeRequirements {
     use crate::artifact_inventory::ArtifactDependency;
     let mut requirements = Vec::new();
-    for (dependent_ordinal, _, globals) in &witness.groups {
+    for HomeFragment {
+        ordinal: dependent_ordinal,
+        globals,
+        ..
+    } in &witness.groups
+    {
         for global in globals {
             let (owner, dependency) = match &global.owner {
                 ReceiptImportOwner::Source {
@@ -12040,11 +11950,7 @@ fn native_requirements_from_witness(witness: &HomeCertification) -> CertifiedNat
     requirements.sort();
     requirements.dedup();
     CertifiedNativeRequirements {
-        group_ordinals: witness
-            .groups
-            .iter()
-            .map(|(ordinal, _, _)| *ordinal)
-            .collect(),
+        group_ordinals: witness.groups.iter().map(|group| group.ordinal).collect(),
         artifact_edges: requirements,
     }
 }
@@ -12498,6 +12404,7 @@ pub fn encode_home_certification_with_module(
     let mut validation = PackageInterfaceValidation::default();
     let (groups, sources) = nominal_pending_groups(groups, &validation.inventory)?;
     let witness = issue_home_certification_with_validation(
+        ModuleProductCoverage::Complete,
         owner,
         &groups,
         &sources,
@@ -12519,6 +12426,7 @@ fn encode_home_certification_with_validation(
 ) -> CertResult<Vec<u8>> {
     let (groups, sources) = nominal_pending_groups(groups, &validation.inventory)?;
     let witness = issue_home_certification_with_validation(
+        ModuleProductCoverage::Complete,
         owner,
         &groups,
         &sources,
@@ -12532,6 +12440,7 @@ fn encode_home_certification_with_validation(
 }
 
 fn issue_home_certification_with_validation(
+    coverage: ModuleProductCoverage,
     owner: &CachedHomeOwner,
     groups: &[Arc<AuthenticatedOriginalGroup>],
     sources: &HomeSourceMetadata,
@@ -12544,12 +12453,11 @@ fn issue_home_certification_with_validation(
     #[cfg(test)]
     HOME_CERTIFICATION_ISSUES.with(|count| count.set(count.get() + 1));
     let mut witness = HomeCertification {
-        version: HomeWitnessVersion::Typed7,
+        coverage,
         owner: owner.clone(),
         execution_source_sha256,
         finalized_module_sha256,
-        groups: Vec::new(),
-        site_metadata: BTreeMap::new(),
+        groups: Vec::with_capacity(groups.len()),
         sources: BTreeMap::new(),
         interface_requirements: interface_requirements.clone(),
         packages: BTreeMap::new(),
@@ -12583,7 +12491,7 @@ fn issue_home_certification_with_validation(
                         binder,
                         &validation.inventory,
                     )?;
-                    let key = (unit.clone(), module.clone());
+                    let key = (unit.clone(), module.clone(), owner.module_version.clone());
                     if witness
                         .sources
                         .insert(key, owner.clone())
@@ -12620,15 +12528,14 @@ fn issue_home_certification_with_validation(
         }
         if let Some(metadata) = &group.site_metadata {
             metadata.validate_for(&group.group)?;
-            witness
-                .site_metadata
-                .insert(group.group.original_ordinal(), metadata.clone());
         }
-        witness.groups.push((
-            group.group.original_ordinal(),
-            group.group.binders().to_vec(),
+        witness.groups.push(HomeFragment {
+            ordinal: group.group.original_ordinal(),
+            tpgrp: *group.group.fragment_sha256(),
+            binders: group.group.binders().to_vec(),
             globals,
-        ));
+            sites: group.site_metadata.clone(),
+        });
     }
     validate_home_witness_structure(&witness)?;
     for package in witness.packages.values() {
@@ -14179,25 +14086,17 @@ fn authenticate_original_imports(
     witness: &HomeCertification,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<Vec<Vec<ReceiptImportOwner>>> {
-    let mut scoped_owners = BTreeMap::new();
-    for owner in std::iter::once(&witness.owner).chain(witness.sources.values()) {
-        let key = (owner.unit.clone(), owner.module.clone());
-        if scoped_owners
-            .insert(key, owner)
-            .is_some_and(|old| old != owner)
-        {
-            return Err(CertificationError::Mismatch(
-                "ambiguous recovery source owner",
-            ));
-        }
-    }
+    let scoped_owners = std::iter::once(&witness.owner)
+        .chain(witness.sources.values())
+        .map(|owner| (&owner.unit, &owner.module))
+        .collect::<BTreeSet<_>>();
     let index = RecoveryModuleGroups::index(product, &validation.inventory)?;
     let mut group_imports = Vec::with_capacity(product.groups.len());
-    for (group, (_, _, globals)) in product.groups.iter().zip(&witness.groups) {
+    for (group, HomeFragment { globals, .. }) in product.groups.iter().zip(&witness.groups) {
         let mut imports = Vec::with_capacity(globals.len());
         for (declaration, selected) in group.globals().iter().zip(globals) {
             if let ReceiptImportOwner::Package { unit, module, .. } = &selected.owner {
-                if scoped_owners.contains_key(&(unit.clone(), module.clone())) {
+                if scoped_owners.contains(&(unit, module)) {
                     return Err(CertificationError::Mismatch(
                         "home owner downgraded to package",
                     ));
@@ -14239,8 +14138,21 @@ fn validate_inherited_group_headers(
             "inherited original group count",
         ));
     }
-    for (group, (ordinal, binders, globals)) in product.groups.iter().zip(&witness.groups) {
-        if let Some(metadata) = witness.site_metadata.get(ordinal) {
+    for (
+        group,
+        HomeFragment {
+            ordinal,
+            tpgrp,
+            binders,
+            globals,
+            sites,
+        },
+    ) in product.groups.iter().zip(&witness.groups)
+    {
+        if group.fragment_sha256() != tpgrp {
+            return Err(CertificationError::Mismatch("HOME fragment commitment"));
+        }
+        if let Some(metadata) = sites {
             metadata.validate_for(group)?;
         }
         if group.original_ordinal() != *ordinal
@@ -14332,7 +14244,7 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
         if shared.contains_key(&key) {
             continue;
         }
-        for (group, (ordinal, _, _)) in product.groups.iter().zip(&witness.groups) {
+        for (group, HomeFragment { ordinal, .. }) in product.groups.iter().zip(&witness.groups) {
             for binder in group.binders() {
                 sources.insert_unique(
                     (owner.clone(), *ordinal, binder.clone()),
@@ -14355,7 +14267,9 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
         let shared_rows = shared.get(&(witness.owner.unit.clone(), witness.owner.module.clone()));
         let index = RecoveryModuleGroups::index(&product, &validation.inventory)?;
         // validate_inherited_group_headers already checked the complete ordered pair.
-        for (group, (_, _, globals)) in product.groups.iter().cloned().zip(&witness.groups) {
+        for (group, HomeFragment { globals, sites, .. }) in
+            product.groups.iter().cloned().zip(&witness.groups)
+        {
             let imports = group
                 .globals()
                 .iter()
@@ -14414,19 +14328,14 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
                 let current = rows
                     .get(&group.original_ordinal())
                     .ok_or(CertificationError::Mismatch("shared original home groups"))?;
-                if current.imports() != imports
-                    || current.site_metadata.as_ref()
-                        != witness.site_metadata.get(&group.original_ordinal())
+                if current.imports() != imports || current.site_metadata.as_ref() != sites.as_ref()
                 {
                     return Err(CertificationError::Mismatch("shared home import ownership"));
                 }
                 continue;
             }
             result.push(PendingCertifiedGroup {
-                site_metadata: witness
-                    .site_metadata
-                    .get(&group.original_ordinal())
-                    .cloned(),
+                site_metadata: sites.clone(),
                 origin: ProductOrigin::Cached,
                 owner: witness.owner.clone(),
                 group: Arc::new(group),
@@ -15618,10 +15527,14 @@ fn certify_products_with_support(
                     validation,
                 )?;
                 if original.groups.len() != accepted.groups.len()
-                    || accepted.groups.iter().any(|group| {
-                        group.site_metadata.as_ref()
-                            != original.site_metadata.get(&group.original_ordinal)
-                    })
+                    || accepted
+                        .groups
+                        .iter()
+                        .zip(&original.groups)
+                        .any(|(selected, stored)| {
+                            selected.original_ordinal != stored.ordinal
+                                || selected.site_metadata != stored.sites
+                        })
                 {
                     return Err(CertificationError::Mismatch("cached typed-site companion"));
                 }
@@ -16620,6 +16533,7 @@ fn certify_products_with_support(
                     ProductOrigin::RetainedCore => None,
                 };
                 let witness = issue_home_certification_with_validation(
+                    coverage,
                     &owner,
                     &original,
                     &source_metadata,
@@ -17381,7 +17295,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn typed_site_home_codec_preserves_legacy_absence_and_issued_empty_census() {
+    fn fragment_leaves_are_independent_of_exact_edge_choices() {
+        let owner = inherited_owner("Parent");
+        let issue = |version| {
+            let mut child = inherited_owner("Child");
+            child.module_version = ModuleVersion([version; 32]);
+            let group = inherited_group(
+                &owner,
+                PendingImportOwner::Source {
+                    owner: child,
+                    original_ordinal: 7,
+                    binder: testing::identity("Child", "entry"),
+                },
+            );
+            let bytes = encode_home_certification(&owner, &[group], &BTreeMap::new()).unwrap();
+            let op = InventoryOperation::new(Default::default());
+            let parts = split_fragment_receipt(&bytes, &op).unwrap();
+            assert_eq!(
+                join_fragment_receipt(&parts.header, &parts.groups, &op).unwrap(),
+                bytes
+            );
+            let typed = decode_home_witness(&bytes).unwrap();
+            assert_eq!(
+                typed.sources.values().next().unwrap().module_version,
+                ModuleVersion([version; 32])
+            );
+            parts
+        };
+        let [a, b] = [1, 2].map(issue);
+        assert_eq!(a.groups, b.groups);
+        assert_ne!(a.header, b.header);
+        for bad in [vec![], vec![a.groups[0].clone(), a.groups[0].clone()]] {
+            let op = InventoryOperation::new(Default::default());
+            let bytes = join_fragment_receipt(&a.header, &bad, &op).unwrap();
+            assert!(matches!(
+                decode_home_witness(&bytes),
+                Err(CertificationError::Mismatch("HOME fragment roster"))
+            ));
+        }
+    }
+
+    #[test]
+    fn fragment_codec_distinguishes_absent_and_issued_empty_sites_and_rejects_old_receipts() {
         let owner = inherited_owner("TypedCodec");
         let mut group = inherited_group(
             &owner,
@@ -17398,29 +17353,22 @@ pub(crate) mod tests {
         let issued = encode_home_certification(&owner, &[group.clone()], &BTreeMap::new()).unwrap();
         assert_ne!(sha(&legacy), sha(&issued));
         let parsed = decode_home_witness(&issued).unwrap();
-        assert_eq!(parsed.site_metadata.get(&7), Some(&empty));
+        assert_eq!(parsed.groups[0].sites.as_ref(), Some(&empty));
         assert_eq!(encode_home_witness(&parsed).unwrap(), issued);
         let mut value: Value = ciborium::de::from_reader(legacy.as_slice()).unwrap();
         let Value::Array(fields) = &mut value else {
             unreachable!()
         };
-        fields[1] = Value::Integer(6.into());
-        let Value::Array(groups) = &mut fields[3] else {
-            unreachable!()
-        };
-        for group in groups {
-            let Value::Array(row) = group else {
-                unreachable!()
-            };
-            row.pop();
+        for obsolete in [6u64, 7] {
+            fields[1] = Value::Integer(obsolete.into());
+            let mut old = Vec::new();
+            ciborium::ser::into_writer(&Value::Array(fields.clone()), &mut old).unwrap();
+            assert!(
+                matches!(decode_home_witness(&old), Err(CertificationError::UnsupportedVersion {
+                format: CertificationFormat::HomeOwners, found, expected: 8,
+            }) if found == obsolete)
+            );
         }
-        let mut legacy6 = Vec::new();
-        ciborium::ser::into_writer(&value, &mut legacy6).unwrap();
-        let mut parsed_legacy = decode_home_witness(&legacy6).unwrap();
-        assert!(parsed_legacy.site_metadata.is_empty());
-        assert_eq!(encode_home_witness(&parsed_legacy).unwrap(), legacy6);
-        parsed_legacy.site_metadata.insert(7, empty);
-        assert!(encode_home_witness(&parsed_legacy).is_err());
         let raw = RawModuleProduct {
             unit: owner.unit.clone(),
             module: owner.module.clone(),
@@ -17429,9 +17377,7 @@ pub(crate) mod tests {
         };
         validate_inherited_group_headers(&raw, &parsed).unwrap();
         let mut wrong = parsed;
-        wrong
-            .site_metadata
-            .insert(7, typed_site_companion_fixture(99, "Foreign.helper", false));
+        wrong.groups[0].sites = Some(typed_site_companion_fixture(99, "Foreign.helper", false));
         assert!(
             validate_inherited_group_headers(&raw, &wrong).is_err(),
             "unused crossed metadata refuses before pending issuance"
@@ -17465,14 +17411,16 @@ pub(crate) mod tests {
         );
         let legacy = fixture_finalized_product(draft, [1; 32]);
         let mut witness = decode_home_witness(legacy.certification_bytes()).unwrap();
-        witness.site_metadata.insert(
-            7,
-            typed_site_companion_fixture(17, "TypedRecovery.first", true),
-        );
-        witness.site_metadata.insert(
-            11,
-            typed_site_companion_fixture(19, "TypedRecovery.second", true),
-        );
+        witness.groups[0].sites = Some(typed_site_companion_fixture(
+            17,
+            "TypedRecovery.first",
+            true,
+        ));
+        witness.groups[1].sites = Some(typed_site_companion_fixture(
+            19,
+            "TypedRecovery.second",
+            true,
+        ));
         let binding = validate_module_binding(
             &witness,
             legacy.module_interface(),
@@ -17522,7 +17470,7 @@ pub(crate) mod tests {
             ),
         ] {
             let mut crossed = decode_home_witness(issued.certification_bytes()).unwrap();
-            crossed.site_metadata.insert(7, metadata);
+            crossed.groups[0].sites = Some(metadata);
             assert!(
                 validate_inherited_group_headers(&raw, &crossed).is_err(),
                 "{label} must refuse before issuing any selected or unused group"
@@ -17541,9 +17489,7 @@ pub(crate) mod tests {
         let certificate_path = materialized.path().join(&reference.certification_path);
         crate::recovery_artifacts::verify_materialized_ref(materialized.path(), reference).unwrap();
         let mut changed = decode_home_witness(issued.certification_bytes()).unwrap();
-        changed
-            .site_metadata
-            .insert(7, typed_site_companion_fixture(17, "Foreign.first", true));
+        changed.groups[0].sites = Some(typed_site_companion_fixture(17, "Foreign.first", true));
         let changed = encode_home_witness(&changed).unwrap();
         assert_ne!(changed.as_slice(), issued.certification_bytes());
         std::fs::write(&certificate_path, changed).unwrap();
@@ -18421,7 +18367,7 @@ pub(crate) mod tests {
                     let witness = decode_home_witness(&certification).unwrap();
                     assert_eq!(witness.packages, packages);
                     assert_eq!(witness.groups.len(), 1);
-                    assert_eq!(witness.groups[0].2.len(), 1);
+                    assert_eq!(witness.groups[0].globals.len(), 1);
                     crate::recovery_artifacts::OriginalDraft::from_certification(
                         owner,
                         interface.interface_bytes().to_vec(),
@@ -19236,6 +19182,7 @@ pub(crate) mod tests {
         assert_eq!(row.coverage(), ModuleProductCoverage::Selected);
         let mut witness = decode_home_witness(complete.certification_bytes()).unwrap();
         witness.owner.product_sha256 = *row.framing_sha256();
+        witness.coverage = row.coverage();
         let binding = validate_module_binding(
             &witness,
             complete.module_interface(),
@@ -28205,6 +28152,7 @@ pub(crate) mod tests {
         );
         let native = consumer.original_native();
         let witness = issue_home_certification_with_validation(
+            ModuleProductCoverage::Complete,
             consumer.owner(),
             &native.groups,
             &metadata,
@@ -28216,9 +28164,11 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(
-            witness
-                .sources
-                .get(&(promoted.unit.clone(), promoted.module.clone())),
+            witness.sources.get(&(
+                promoted.unit.clone(),
+                promoted.module.clone(),
+                promoted.module_version.clone()
+            )),
             Some(&promoted)
         );
         let bytes = encode_home_witness_with_operation(&witness, &validation.inventory).unwrap();
@@ -28333,6 +28283,7 @@ pub(crate) mod tests {
         );
         let native = consumer.original_native();
         let witness = issue_home_certification_with_validation(
+            ModuleProductCoverage::Complete,
             consumer.owner(),
             &native.groups,
             &metadata,
@@ -28344,9 +28295,11 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(
-            witness
-                .sources
-                .get(&(old.owner().unit.clone(), old.owner().module.clone())),
+            witness.sources.get(&(
+                old.owner().unit.clone(),
+                old.owner().module.clone(),
+                old.owner().module_version.clone()
+            )),
             Some(old.owner())
         );
         let bytes = encode_home_witness_with_operation(&witness, &validation.inventory).unwrap();
@@ -33086,8 +33039,8 @@ pub(crate) mod tests {
         // remains canonical but disagrees with the unchanged TPMOD group.
         let bytes = std::fs::read(root.path().join(&references[1].certification_path)).unwrap();
         let mut witness = decode_home_witness(&bytes).unwrap();
-        assert_eq!(witness.groups[0].0, 11);
-        witness.groups[0].0 = 12;
+        assert_eq!(witness.groups[0].ordinal, 11);
+        witness.groups[0].ordinal = 12;
         let bytes = encode_home_witness(&witness).unwrap();
         let mut tampered = references[1].clone();
         tampered.certification_sha256 = sha(&bytes);
@@ -34777,7 +34730,7 @@ pub(crate) mod tests {
             .packages
             .values_mut()
             .for_each(|witness| witness.sha256 = wrong_digest);
-        for (_, _, globals) in &mut wrong_seal.groups {
+        for HomeFragment { globals, .. } in &mut wrong_seal.groups {
             for global in globals {
                 if let ReceiptImportOwner::Package {
                     interface_digest, ..
@@ -35025,7 +34978,7 @@ pub(crate) mod tests {
         let (product, mut witness) = inherited_parsed(&ga, &packages);
         witness
             .sources
-            .get_mut(&(b.unit.clone(), b.module.clone()))
+            .get_mut(&(b.unit.clone(), b.module.clone(), b.module_version.clone()))
             .unwrap()
             .product_sha256 = [99; 32];
         assert!(matches!(
@@ -35040,7 +34993,7 @@ pub(crate) mod tests {
         let (product, mut witness) = inherited_parsed(&ga, &packages);
         if let ReceiptImportOwner::Source {
             original_ordinal, ..
-        } = &mut witness.groups[0].2[0].owner
+        } = &mut witness.groups[0].globals[0].owner
         {
             *original_ordinal = 8;
         }
@@ -35052,7 +35005,7 @@ pub(crate) mod tests {
             Err(CertificationError::Mismatch("source binder/group closure"))
         ));
         let (product, mut witness) = inherited_parsed(&ga, &packages);
-        witness.groups[0].1[0].occurrence = "rebound".into();
+        witness.groups[0].binders[0].occurrence = "rebound".into();
         assert!(matches!(
             certify_inherited_inventory(
                 vec![(product, witness), inherited_parsed(&gb, &packages)],
@@ -35119,7 +35072,11 @@ pub(crate) mod tests {
             ))
         ));
         let sealed = encode_home_certification(&a, &[fake_package.clone()], &packages).unwrap();
-        let accepted = decode_home_witness(&sealed).unwrap().groups.remove(0).2;
+        let accepted = decode_home_witness(&sealed)
+            .unwrap()
+            .groups
+            .remove(0)
+            .globals;
         let target = prepared_target_fixture(&accepted);
         let home = full_native_fixture("B", vec![(7, vec![])], 7);
         let native = Arc::new(
@@ -42146,6 +42103,7 @@ pub(crate) mod tests {
             })
             .collect::<Vec<_>>();
         let witness = issue_home_certification_with_validation(
+            ModuleProductCoverage::Complete,
             draft.owner(),
             &groups,
             source_metadata,
@@ -42816,6 +42774,7 @@ pub(crate) mod tests {
             imports: vec![reference.clone()].into(),
         });
         let witness = issue_home_certification_with_validation(
+            ModuleProductCoverage::Complete,
             draft.owner(),
             &[group],
             &HomeSourceMetadata::default(),
@@ -42828,7 +42787,7 @@ pub(crate) mod tests {
         .unwrap();
         let bytes = encode_home_witness(&witness).unwrap();
         let cold = decode_home_witness(&bytes).unwrap();
-        assert_eq!(cold.groups[0].2[0].owner, reference);
+        assert_eq!(cold.groups[0].globals[0].owner, reference);
         assert!(native_requirements_from_witness(&cold)
             .artifact_edges
             .is_empty());
