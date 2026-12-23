@@ -10255,7 +10255,7 @@ mod admission_pair_tests {
         (resident, recipe, root)
     }
 
-    fn alias_observer(
+    fn bind_unrelated_value(
         resident: &mut RuntimeTestSession,
         ordinal: u64,
     ) -> Arc<crate::session::RuntimeLexicalScopeLease> {
@@ -10265,30 +10265,7 @@ mod admission_pair_tests {
             "unrelatedObservation",
             9500 + ordinal,
         );
-        let id = entry.id;
         resident.state.bind_in(owner.scope(), entry).unwrap();
-        let source = resident.state.bindings().get(id).unwrap();
-        let generation = 19500 + ordinal;
-        let name = tidepool_repr::BindingName("unrelatedAlias".into());
-        let module = tidepool_repr::SessionModule::val(Generation(generation));
-        let mut value = source.value.clone();
-        value.identity.module = module.module_name();
-        value.identity.occurrence = name.0.clone();
-        let alias = tidepool_codegen::binding_table::BindingEntry {
-            name,
-            id: tidepool_repr::SessionVarId::from_extract(generation),
-            module,
-            value,
-            type_display: source.type_display.clone(),
-            defining_expr: None,
-            scope: owner.scope(),
-        };
-        tidepool_testing::with_settlement(|settlement| {
-            resident
-                .state
-                .publish_alias_in(owner.scope(), alias, id, settlement)
-        })
-        .unwrap();
         owner
     }
 
@@ -10296,10 +10273,10 @@ mod admission_pair_tests {
         let visibility = resident.public_visibility_snapshot_in(private).unwrap();
         let private_key = resident.state.compile_view_key_in(private).unwrap();
         source_action(resident, |resident, _| {
-            let observed = alias_observer(resident, ordinal * 2);
+            let observed = bind_unrelated_value(resident, ordinal * 2);
             let scope = observed.scope();
             let key = resident.state.compile_view_key_in(scope).unwrap();
-            let sibling = alias_observer(resident, ordinal * 2 + 1);
+            let sibling = bind_unrelated_value(resident, ordinal * 2 + 1);
             assert_eq!(
                 resident.state.compile_view_key_in(scope).as_ref(),
                 Some(&key)

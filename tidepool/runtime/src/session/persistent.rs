@@ -6064,27 +6064,7 @@ pub(super) mod checkpoint_scope_tests {
         assert_eq!(session.lib().scope_tip(scope), tip);
     }
 
-    fn source_action<T>(
-        session: &mut PersistentSession,
-        source: &Arc<super::super::RuntimeLexicalScopeLease>,
-        action: impl FnOnce(&mut PersistentSession) -> T,
-    ) -> T {
-        let settled = session
-            .with_source_compiler_transaction(
-                source.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                crate::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, _| action(session),
-            )
-            .unwrap();
-        assert_eq!(
-            settled.close(),
-            &crate::CompilerTransactionClose::NotStarted
-        );
-        settled.into_outcome().action
-    }
+    use super::super::admission::native_source_action as source_action;
 
     #[test]
     fn scoped_view_commitment_reuses_unchanged_binding_owner_witness() {
@@ -7518,7 +7498,7 @@ pub(super) mod checkpoint_scope_tests {
     }
 
     #[test]
-    fn certified_source_plan_ignores_unrelated_sibling_observation_changes() {
+    fn certified_source_plan_ignores_sibling_binding_withdrawal() {
         use super::super::prepared::tests::compile_source_publication_fixture;
         let targets = compile_source_publication_fixture();
         let compiled =
@@ -7549,27 +7529,7 @@ pub(super) mod checkpoint_scope_tests {
                         "observation",
                         922,
                     );
-                    let id = observation.id;
                     session.bind_in(scope, observation).unwrap();
-                    let source_entry = session.bindings.get(id).unwrap();
-                    let mut alias = tidepool_codegen::binding_table::BindingEntry {
-                        name: source_entry.name.clone(),
-                        id: source_entry.id,
-                        module: source_entry.module,
-                        value: source_entry.value.clone(),
-                        type_display: source_entry.type_display.clone(),
-                        defining_expr: None,
-                        scope: source_entry.scope,
-                    };
-                    alias.id = SessionVarId::from_extract(9922);
-                    alias.name = tidepool_repr::BindingName("sourceAlias".into());
-                    alias.module = SessionModule::val(Generation(9922));
-                    alias.value.identity.module = alias.module.module_name();
-                    alias.value.identity.occurrence = alias.name.0.clone();
-                    tidepool_testing::with_settlement(|settlement| {
-                        session.publish_alias_in(scope, alias, id, settlement)
-                    })
-                    .unwrap();
                     let resolved = session
                         .resolve_closed_turn_in(
                             scope,
@@ -7595,25 +7555,12 @@ pub(super) mod checkpoint_scope_tests {
                         );
                     let sibling_id = sibling_observation.id;
                     session.bind_in(sibling, sibling_observation).unwrap();
-                    let source_entry = session.bindings.get(sibling_id).unwrap();
-                    let mut alias = tidepool_codegen::binding_table::BindingEntry {
-                        name: source_entry.name.clone(),
-                        id: source_entry.id,
-                        module: source_entry.module,
-                        value: source_entry.value.clone(),
-                        type_display: source_entry.type_display.clone(),
-                        defining_expr: None,
-                        scope: source_entry.scope,
-                    };
-                    alias.id = SessionVarId::from_extract(9923);
-                    alias.name = tidepool_repr::BindingName("siblingAlias".into());
-                    alias.module = SessionModule::val(Generation(9923));
-                    alias.value.identity.module = alias.module.module_name();
-                    alias.value.identity.occurrence = alias.name.0.clone();
-                    tidepool_testing::with_settlement(|settlement| {
-                        session.publish_alias_in(sibling, alias, sibling_id, settlement)
-                    })
-                    .unwrap();
+                    let lease = session.acquire_binding_leases([sibling_id]);
+                    assert_eq!(session.retire_binding_owner(sibling_id), Some(sibling));
+                    assert!(session.resolve_in(sibling, "sibling").is_none());
+                    assert!(session.bindings().get(sibling_id).is_some());
+                    assert_eq!(session.settle_binding_leases(lease), 1);
+                    assert!(session.bindings().get(sibling_id).is_none());
                     assert_eq!(
                         session
                             .bindings()

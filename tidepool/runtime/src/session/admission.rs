@@ -7804,30 +7804,32 @@ impl PersistentSession {
     }
 }
 
+/// Exercise native-only fixtures under the actual source owner. No GHC request is expected.
+#[cfg(test)]
+pub(super) fn native_source_action<T>(
+    session: &mut PersistentSession,
+    source: &Arc<RuntimeLexicalScopeLease>,
+    action: impl FnOnce(&mut PersistentSession) -> T,
+) -> T {
+    let settled = session
+        .with_source_compiler_transaction(
+            source.original_source().clone(),
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |session, _| action(session),
+        )
+        .unwrap()
+        .into_outcome();
+    assert_eq!(settled.close, crate::CompilerTransactionClose::NotStarted);
+    settled.action
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::{ModuleEnv, SessionId, SessionLib};
-
-    fn native_source_action<T>(
-        session: &mut PersistentSession,
-        source: &Arc<RuntimeLexicalScopeLease>,
-        action: impl FnOnce(&mut PersistentSession) -> T,
-    ) -> T {
-        let settled = session
-            .with_source_compiler_transaction(
-                source.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                crate::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, _| action(session),
-            )
-            .unwrap()
-            .into_outcome();
-        assert_eq!(settled.close, crate::CompilerTransactionClose::NotStarted);
-        settled.action
-    }
 
     #[test]
     fn source_traversal_metrics_count_shared_diamond_and_repeated_roots() {
@@ -8301,21 +8303,22 @@ mod tests {
     }
 
     #[test]
-    fn raw_interface_owner_tracks_hidden_binding_leases_without_checked_admission() {
+    fn raw_interface_owner_follows_frozen_binding_without_checked_admission() {
         let root = tempfile::tempdir().unwrap();
         let lib =
             SessionLib::open(SessionId(988), root.path(), ModuleEnv::standalone_default()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
-        let mut value = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session,
-            "captured",
-            910,
-        );
-        value.value.identity.module = value.module.module_name();
-        let module = value.module;
-        let id = value.id;
-        session.bind_in(public, value).unwrap();
+        let owner = session.mint_isolated_scope_with_lease().unwrap();
+        let public = owner.scope();
+        let (id, module) = native_source_action(&mut session, &owner, |session| {
+            let mut value = crate::session::prepared::tests::rooted_publication_fixture(
+                session, "captured", 910,
+            );
+            let identity = (value.id, value.module);
+            value.value.identity.module = value.module.module_name();
+            session.bind_in(public, value).unwrap();
+            identity
+        });
         let scratch = tempfile::tempdir().unwrap();
         let input = scratch.path().join("interface.hi");
         std::fs::write(&input, [1, 2, 3]).unwrap();
@@ -8324,22 +8327,6 @@ mod tests {
         let bytes: Arc<[u8]> = std::fs::read(input).unwrap().into();
         let weak = Arc::downgrade(&bytes);
         session.retain_fixture_value_interface(module, bytes.clone());
-        let source = session.bindings().get(id).unwrap();
-        let mut alias_value = source.value.clone();
-        alias_value.identity.occurrence = "capturedAlias".into();
-        let alias = tidepool_codegen::binding_table::BindingEntry {
-            name: tidepool_repr::BindingName("capturedAlias".into()),
-            id: tidepool_repr::SessionVarId::from_extract(911),
-            module,
-            value: alias_value,
-            type_display: source.type_display.clone(),
-            defining_expr: None,
-            scope: public,
-        };
-        tidepool_testing::with_settlement(|settlement| {
-            session.publish_alias_in(public, alias, id, settlement)
-        })
-        .unwrap();
         let captured_lease = session.retain_lexical_scope(public).unwrap();
         drop(bytes);
         drop(scratch);
@@ -8351,7 +8338,14 @@ mod tests {
         assert!(session.bindings().get(id).is_some());
         assert!(session.retained_value_interface(module).is_some());
         session.reap_admission_leases();
-        // The captured alias keeps the hidden original and its type evidence.
+        // The captured scope still selects the original binding and type evidence.
+        assert_eq!(
+            session
+                .resolve_in(captured_lease.scope(), "captured")
+                .unwrap()
+                .id,
+            id
+        );
         assert!(session.bindings().get(id).is_some());
         assert!(session.retained_value_interface(module).is_some());
         drop(captured_lease);

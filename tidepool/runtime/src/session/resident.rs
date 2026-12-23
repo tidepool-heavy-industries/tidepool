@@ -11982,61 +11982,24 @@ mod custody_release_tests {
         assert_live_binding(&mut session, scope, id);
     }
 
-    fn bind_alias_fixture(
-        session: &mut TestSession,
-        owner: &Arc<super::super::RuntimeLexicalScopeLease>,
-        original: SessionVarId,
-        generation: u64,
-    ) -> SessionVarId {
-        let scope = owner.scope();
-        let id = SessionVarId::from_extract(generation);
-        session
-            .with_source_compiler_transaction(
-                owner.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                crate::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, settlement| {
-                    let source_entry = session.state.bindings().get(original).unwrap();
-                    let mut alias = tidepool_codegen::binding_table::BindingEntry {
-                        name: source_entry.name.clone(),
-                        id,
-                        module: SessionModule::val(Generation(generation)),
-                        value: source_entry.value.clone(),
-                        type_display: source_entry.type_display.clone(),
-                        defining_expr: None,
-                        scope: source_entry.scope,
-                    };
-                    alias.value.identity.module = alias.module.module_name();
-                    session
-                        .state
-                        .publish_alias_in(scope, alias, original, settlement)
-                        .unwrap();
-                },
-            )
-            .unwrap();
-        id
-    }
-
     #[test]
-    fn retiring_an_absent_scope_does_not_collect_sibling_observations() {
+    fn retiring_an_absent_scope_preserves_live_sibling_owners() {
         let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
         let source = session.mint_isolated_scope_with_lease().unwrap();
         let scope = source.scope();
         let dead = session.mint_isolated_scope();
         assert_eq!(session.retire_scope(dead).scopes_retired, 1);
         let original = bind_fixture(&mut session, &source, scope, 590);
-        let alias = bind_alias_fixture(&mut session, &source, original, 591);
-        bind_fixture(&mut session, &source, scope, 592);
+        let current = bind_fixture(&mut session, &source, scope, 592);
         let before = session
             .state
             .prepare_public_visibility_advance(scope)
             .unwrap();
-        assert!(session.state.bindings().get(alias).is_some());
         for absent in [ScopeId::ROOT, dead] {
             assert_eq!(session.retire_scope(absent), ScopeRetirement::default());
-            assert!(session.state.bindings().get(alias).is_some());
+            assert_eq!(session.state.settle_binding_leases([]), 0);
+            assert!(session.state.bindings().get(original).is_some());
+            assert_live_binding(&mut session, scope, current);
             assert_eq!(
                 session
                     .state
@@ -12045,58 +12008,61 @@ mod custody_release_tests {
                 before
             );
         }
-        session.state.settle_binding_leases([]);
-        assert!(session.state.bindings().get(alias).is_none());
-        assert!(session.state.bindings().get(original).is_some());
+    }
+
+    #[test]
+    fn reserved_binding_outlives_withdrawal_until_last_lease_drops() {
+        let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let scope = source.scope();
+        let reserved = SessionVarId::from_extract(601);
+        assert!(session.state.bindings().get(reserved).is_none());
+        let lease = Arc::new(session.state.lease_binding_ids([reserved]));
+        let shared = Arc::clone(&lease);
+        assert_eq!(bind_fixture(&mut session, &source, scope, 601), reserved);
+        let handle = session
+            .state
+            .bindings()
+            .get(reserved)
+            .unwrap()
+            .value
+            .handle
+            .raw();
+        let current = bind_fixture(&mut session, &source, scope, 602);
+        session.retire_binding_owner(reserved);
+        let withdrawn = session
+            .state
+            .prepare_public_visibility_advance(scope)
+            .unwrap();
+        major_collect(&mut session);
+        assert!(session
+            .state
+            .prepared_mut()
+            .unwrap()
+            .inspect_retained(handle)
+            .is_ok());
+        assert_eq!(session.outstanding_custody(), 1);
+        drop(lease);
+        assert_eq!(session.outstanding_custody(), 1);
+        assert!(session.state.bindings().get(reserved).is_some());
+        drop(shared);
+        assert_eq!(session.outstanding_custody(), 0);
+        assert!(session.state.bindings().get(reserved).is_none());
+        major_collect(&mut session);
+        assert!(session
+            .state
+            .prepared()
+            .unwrap()
+            .prepared_handle_of(handle)
+            .is_none());
+        assert_live_binding(&mut session, scope, current);
         assert_eq!(
             session
                 .state
                 .prepare_public_visibility_advance(scope)
                 .unwrap(),
-            before + 1
+            withdrawn
         );
-    }
-
-    #[test]
-    fn exact_reserved_binding_lease_survives_alias_shadowing_then_releases() {
-        let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
-        let scope = session.mint_scope(ScopeId::ROOT).unwrap();
-        let source = session.adopt_initial_notebook_scope(scope).unwrap();
-        let original = bind_fixture(&mut session, &source, scope, 599);
-        let dependency = bind_alias_fixture(&mut session, &source, original, 600);
-        // Reserve the future alias before publication; its source alias is retained transitively.
-        let reserved = SessionVarId::from_extract(601);
-        assert!(session.state.bindings().get(reserved).is_none());
-        let lease = Arc::new(session.state.lease_binding_ids([reserved]));
-        let shared = Arc::clone(&lease);
-        let actual = bind_alias_fixture(&mut session, &source, dependency, 601);
-        assert_eq!(actual, reserved);
-        bind_fixture(&mut session, &source, scope, 602);
-        major_collect(&mut session);
-        for id in [actual, dependency] {
-            let entry = session
-                .state
-                .bindings()
-                .get(id)
-                .expect("exact leased alias or source");
-            let handle = entry.value.handle.raw();
-            assert!(session
-                .state
-                .prepared_mut()
-                .unwrap()
-                .inspect_retained(handle)
-                .is_ok());
-        }
-        assert_eq!(session.outstanding_custody(), 1);
-        drop(lease);
-        assert_eq!(session.outstanding_custody(), 1);
-        assert!(session.state.bindings().get(actual).is_some());
-        drop(shared);
-        assert_eq!(session.outstanding_custody(), 0);
-        assert!(session.state.bindings().get(actual).is_none());
-        assert!(session.state.bindings().get(dependency).is_none());
-        assert!(session.state.bindings().get(original).is_some());
-        major_collect(&mut session);
     }
 
     #[test]

@@ -6993,88 +6993,76 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn exact_handle_alias_custody_survives_capture_and_distinct_handle_retirement() {
+    fn shared_handle_custody_survives_capture_and_distinct_handle_retirement() {
         use tidepool_repr::{BindingName, Generation, SessionModule};
 
         for capture_first in [false, true] {
             let mut state = super::super::PersistentSession::new(None, 64 * 1024);
-            let original_scope = state.mint_isolated_scope();
-            let alias_scope = state.mint_isolated_scope();
-            let distinct_scope = state.mint_isolated_scope();
-            let original = evaluated_publication_fixture(&mut state, "original", 901);
-            let original_id = original.id;
-            let handle = original.value.handle;
-            let shared_value = original.value.clone();
-            let distinct = state
-                .prepared_mut()
-                .unwrap()
-                .retain_handle_value(handle, RealmId::ROOT)
-                .unwrap();
-            assert_ne!(handle.raw(), distinct.raw());
-            {
-                let engine = state.prepared_mut().unwrap();
-                // Independent handles keep independent cells for one object.
-                let first = engine.handle_slot(handle.raw()).unwrap();
-                let second = engine.handle_slot(distinct.raw()).unwrap();
-                assert_ne!(first.addr(), second.addr());
-                assert_eq!(first.current(), second.current());
-            }
-            state.bind_in(original_scope, original).unwrap();
-            state
-                .bind_in(
-                    distinct_scope,
-                    BindingEntry {
-                        name: BindingName("distinct".into()),
-                        id: SessionVarId::from_extract(902),
-                        module: SessionModule::val(Generation(902)),
-                        value: BoundValue {
-                            handle: distinct,
-                            identity: shared_value.identity.clone(),
-                        },
-                        type_display: None,
-                        defining_expr: None,
-                        scope: distinct_scope,
-                    },
-                )
-                .unwrap();
-            let mut alias_value = shared_value;
-            alias_value.identity.occurrence = "alias".into();
-            tidepool_testing::with_settlement(|settlement| {
-                state.publish_alias_in(
-                    original_scope,
-                    BindingEntry {
-                        name: BindingName("alias".into()),
-                        id: SessionVarId::from_extract(903),
-                        module: SessionModule::val(Generation(903)),
-                        value: alias_value,
-                        type_display: None,
-                        defining_expr: None,
-                        scope: original_scope,
-                    },
-                    original_id,
-                    settlement,
-                )
-            })
-            .unwrap();
-            let sibling_value = state
-                .resolve_in(original_scope, "alias")
-                .unwrap()
-                .value
-                .clone();
-            state
-                .bind_in(
-                    alias_scope,
-                    BindingEntry {
-                        name: BindingName("sibling".into()),
-                        id: SessionVarId::from_extract(905),
-                        module: SessionModule::val(Generation(905)),
-                        value: sibling_value,
-                        type_display: None,
-                        defining_expr: None,
-                        scope: alias_scope,
-                    },
-                )
-                .unwrap();
+            let original_owner = state.mint_isolated_scope_with_lease().unwrap();
+            let sibling_owner = state.mint_isolated_scope_with_lease().unwrap();
+            let distinct_owner = state.mint_isolated_scope_with_lease().unwrap();
+            let original_scope = original_owner.scope();
+            let sibling_scope = sibling_owner.scope();
+            let distinct_scope = distinct_owner.scope();
+            let (original_id, handle, distinct) = super::super::admission::native_source_action(
+                &mut state,
+                &original_owner,
+                |state| {
+                    let original = evaluated_publication_fixture(state, "original", 901);
+                    let original_id = original.id;
+                    let handle = original.value.handle;
+                    let shared_value = original.value.clone();
+                    let distinct = state
+                        .prepared_mut()
+                        .unwrap()
+                        .retain_handle_value(handle, RealmId::ROOT)
+                        .unwrap();
+                    assert_ne!(handle.raw(), distinct.raw());
+                    {
+                        let engine = state.prepared_mut().unwrap();
+                        // Independent handles keep independent cells for one object.
+                        let first = engine.handle_slot(handle.raw()).unwrap();
+                        let second = engine.handle_slot(distinct.raw()).unwrap();
+                        assert_ne!(first.addr(), second.addr());
+                        assert_eq!(first.current(), second.current());
+                    }
+                    state.bind_in(original_scope, original).unwrap();
+                    state
+                        .bind_in(
+                            distinct_scope,
+                            BindingEntry {
+                                name: BindingName("distinct".into()),
+                                id: SessionVarId::from_extract(902),
+                                module: SessionModule::val(Generation(902)),
+                                value: BoundValue {
+                                    handle: distinct,
+                                    identity: shared_value.identity.clone(),
+                                },
+                                type_display: None,
+                                defining_expr: None,
+                                scope: distinct_scope,
+                            },
+                        )
+                        .unwrap();
+                    let mut sibling_value = shared_value;
+                    sibling_value.identity.occurrence = "sibling".into();
+                    state
+                        .bind_in(
+                            sibling_scope,
+                            BindingEntry {
+                                name: BindingName("sibling".into()),
+                                id: SessionVarId::from_extract(905),
+                                module: SessionModule::val(Generation(905)),
+                                value: sibling_value,
+                                type_display: None,
+                                defining_expr: None,
+                                scope: sibling_scope,
+                            },
+                        )
+                        .unwrap();
+                    (original_id, handle, distinct)
+                },
+            );
             let capture = state.mint_detached_scope(original_scope).unwrap();
             let roots = state.persistent_roots_count();
             assert_eq!(state.value_handle_count(), 2);
@@ -7091,9 +7079,9 @@ pub(super) mod tests {
                 .is_none());
             assert_eq!(state.persistent_roots_count(), roots - 1);
             let order = if capture_first {
-                [capture, alias_scope]
+                [capture, sibling_scope]
             } else {
-                [alias_scope, capture]
+                [sibling_scope, capture]
             };
             assert_eq!(state.retire_scope(order[0]).roots_released, 0);
             {
@@ -7102,7 +7090,7 @@ pub(super) mod tests {
                 let CodegenPreparedOuter::Constructor { identity, fields } = engine
                     .machine
                     .inspect_outer(handle, RealmId::ROOT)
-                    .expect("surviving alias or frozen capture retains the original value");
+                    .expect("surviving binding or frozen capture retains the original value");
                 assert_eq!(identity, tidepool_repr::DataConId(980));
                 assert!(matches!(fields.as_slice(), [PreparedResult::Scalar(99)]));
             }
@@ -7122,11 +7110,13 @@ pub(super) mod tests {
                 ))
             ));
             // A later admission cannot revive the stale handle identity.
-            let fresh = evaluated_publication_fixture(&mut state, "fresh", 904);
-            let fresh_handle = fresh.value.handle;
-            assert_ne!(fresh_handle.raw(), handle.raw());
-            let fresh_scope = state.mint_isolated_scope();
-            state.bind_in(fresh_scope, fresh).unwrap();
+            let fresh_owner = state.mint_isolated_scope_with_lease().unwrap();
+            let fresh_scope = fresh_owner.scope();
+            super::super::admission::native_source_action(&mut state, &fresh_owner, |state| {
+                let fresh = evaluated_publication_fixture(state, "fresh", 904);
+                assert_ne!(fresh.value.handle.raw(), handle.raw());
+                state.bind_in(fresh_scope, fresh).unwrap();
+            });
             assert!(state
                 .prepared()
                 .unwrap()
