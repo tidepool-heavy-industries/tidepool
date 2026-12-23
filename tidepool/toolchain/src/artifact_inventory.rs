@@ -13350,23 +13350,159 @@ mod tests {
         assert_eq!((after.0 - before.0, after.1 - before.1), (1, 0));
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum PrefixUse {
+        SealTarget,
+        RetainSource,
+        ProjectDisplayInput,
+    }
+
     #[test]
     fn compiler_source_retention_preserves_issued_groups_in_cumulative_prefix() {
-        assert_target_group_choice_in_prefix(2, 0, false, 1, true, true);
+        assert_target_group_choice_in_prefix(2, 0, false, 1, PrefixUse::ProjectDisplayInput);
     }
 
     #[test]
     fn target_sealing_preserves_exact_group_choice_in_cumulative_prefix() {
-        assert_target_group_choice_in_prefix(2, 0, false, 1, false, false);
+        assert_target_group_choice_in_prefix(2, 0, false, 1, PrefixUse::SealTarget);
     }
 
     proptest::proptest! {
         #[test]
         fn target_group_choice_survives_cumulative_issued_histories(
-            branches in 2usize..7, chosen in 0usize..7, reversed in proptest::bool::ANY, repetitions in 1usize..5,
+            branches in 2usize..7,
+            chosen in 0usize..7,
+            reversed in proptest::bool::ANY,
+            repetitions in 1usize..5,
+            usage in proptest::sample::select(vec![PrefixUse::RetainSource, PrefixUse::ProjectDisplayInput]),
         ) {
-            assert_target_group_choice_in_prefix(branches, chosen, reversed, repetitions, true, false);
+            assert_target_group_choice_in_prefix(branches, chosen, reversed, repetitions, usage);
         }
+    }
+
+    fn assert_value_filter_preserves_prefix(
+        context: &crate::declaration_context::ExactDeclarationContext,
+        carrier: ArtifactId,
+        branches: &[ArtifactView],
+        chosen: &BTreeSet<NativeGroupBinding>,
+    ) {
+        let producer = context.toolchain_identity_sha256();
+        let module = "Tidepool.Session.ProjectionAudit.G100";
+        let fixture = crate::certified_products::fixture_module_interface(
+            producer,
+            "main",
+            module,
+            BTreeMap::new(),
+        );
+        let value = Arc::new(ArtifactEntry::interface(
+            CertifiedJoinedInterface::from_certification(
+                producer,
+                "main".into(),
+                module.into(),
+                fixture.interface_bytes().to_vec(),
+                fixture.package_imports_bytes().to_vec(),
+            )
+            .unwrap(),
+            JoinedInterfaceRole::ValueInterface,
+            Vec::new(),
+        ));
+        let value_id = value.descriptor.id;
+        let excluded = BTreeSet::from([value_id]);
+        let fresh = context
+            .artifact_view()
+            .inventory()
+            .admit_shared_with_demand(
+                context.artifact_view(),
+                vec![value],
+                NativeArtifactDemand::ScopeInterfaces,
+            )
+            .unwrap();
+        let binding = fresh.namespace()[&value_id];
+        let root = ArtifactBindingNode::Artifact(binding);
+        let group_roots = |roots: &[ArtifactBindingNode]| {
+            roots
+                .iter()
+                .filter_map(|node| match node {
+                    ArtifactBindingNode::Group(group) => Some(*group),
+                    ArtifactBindingNode::Artifact(_) => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+
+        // Each branch issues a distinct binding for the same carrier and
+        // ordinal. Adding the value keeps all of those exact roots.
+        let issued = fresh.capture_graph_selection();
+        assert!(issued.roots.contains(&root));
+        assert!(!issued.custody_roots.contains(&root));
+        let all = branches
+            .iter()
+            .flat_map(|branch| branch.capture_graph_selection().native_groups)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(group_roots(&issued.roots), all);
+        assert_eq!(
+            all.iter()
+                .filter(|group| group.binding.artifact() == carrier && group.original_ordinal == 7)
+                .count(),
+            branches.len()
+        );
+        assert!(chosen.len() > 1 && chosen.is_subset(&all));
+
+        // Custody contributes no compiler role. Merging the admitted rows
+        // selects the chosen branch and keeps the other issuers in custody.
+        let support = context
+            .compiler_source_support()
+            .retain_custody(&fresh)
+            .unwrap();
+        let expanded = context
+            .clone()
+            .extend_issued_compiler_support(&support)
+            .unwrap();
+        assert_eq!(
+            expanded.compiler_input_projection(),
+            context.compiler_input_projection()
+        );
+        let merged = expanded.artifact_view().capture_graph_selection();
+        assert!(!merged.roots.contains(&root));
+        assert!(!merged.namespace.contains(&binding));
+        assert!(merged.custody_roots.contains(&root));
+        assert_eq!(&group_roots(&merged.roots), chosen);
+        assert_eq!(
+            group_roots(&merged.custody_roots),
+            all.difference(chosen).copied().collect()
+        );
+        assert_eq!(merged.native_groups, issued.native_groups);
+
+        let check_projection = |view: &ArtifactView, projected: &ArtifactView| {
+            let mut expected = view.capture_graph_selection();
+            expected.roots.retain(|node| *node != root);
+            expected.custody_roots.retain(|node| *node != root);
+            expected.bindings.retain(|row| *row != binding);
+            expected.namespace.retain(|row| *row != binding);
+            let after = projected.capture_graph_selection();
+            assert_eq!(after.roots, expected.roots);
+            assert_eq!(after.custody_roots, expected.custody_roots);
+            assert_eq!(after.bindings, expected.bindings);
+            assert_eq!(after.namespace, expected.namespace);
+            assert_eq!(after.native_groups, expected.native_groups);
+            assert_eq!(
+                projected.selected_native_binding_rows().1,
+                view.selected_native_binding_rows().1
+            );
+            assert_eq!(
+                projected.binding_dependencies(),
+                view.binding_dependencies()
+            );
+            assert!(!projected.artifact_ids().contains(&value_id));
+        };
+        check_projection(
+            &fresh,
+            &fresh.without_value_interface_roots(&excluded).unwrap(),
+        );
+        let projected = expanded
+            .compiler_source_support()
+            .without_value_roots(&excluded)
+            .unwrap();
+        check_projection(expanded.artifact_view(), projected.artifacts());
     }
 
     fn assert_target_group_choice_in_prefix(
@@ -13374,16 +13510,14 @@ mod tests {
         chosen: usize,
         reversed: bool,
         repetitions: usize,
-        retain_source: bool,
-        test_value_projection: bool,
+        usage: PrefixUse,
     ) {
         let producer = b"target-prefix-issued-history";
         let producer_sha256 = CanonicalProducerIdentity::from_producer_bytes(producer).sha256();
         let inventory = ArtifactInventory::default();
-        let home_unit = if test_value_projection {
-            "main"
-        } else {
-            "fixture"
+        let home_unit = match usage {
+            PrefixUse::ProjectDisplayInput => "main",
+            PrefixUse::SealTarget | PrefixUse::RetainSource => "fixture",
         };
         let child = Arc::new(issued_native_groups_in_unit(
             home_unit,
@@ -13593,7 +13727,7 @@ mod tests {
             assert_eq!(inventory.metrics().issued_scope_nodes, before);
             prefix = target.artifacts().clone();
         }
-        if retain_source {
+        if !matches!(usage, PrefixUse::SealTarget) {
             assert!(
                 matches!(prefix.select_roots(vec![id]), Err(CompileError::ArtifactInventory(error))
                 if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { .. }))
@@ -13620,108 +13754,8 @@ mod tests {
                     .native_groups,
                 prefix.capture_graph_selection().native_groups,
             );
-            if test_value_projection {
-                let expanded = crate::activation_preview::native_declaration_input_tests::admit_irrelevant_value_root(
-                    &Arc::new(context.clone()),
-                    "Tidepool.Session.ProjectionAudit.G100",
-                );
-                let before = expanded.artifact_view().capture_graph_selection();
-                let irrelevant_value = expanded
-                    .artifact_view()
-                    .entries()
-                    .into_iter()
-                    .find(|entry| {
-                        matches!(
-                            &entry.payload,
-                            ArtifactPayload::Interface(_, JoinedInterfaceRole::ValueInterface)
-                        ) && entry.descriptor.owner.module
-                            == "Tidepool.Session.ProjectionAudit.G100"
-                    })
-                    .expect("the display input carries one irrelevant value root");
-                let irrelevant_binding = before
-                    .bindings
-                    .iter()
-                    .copied()
-                    .find(|binding| binding.artifact == irrelevant_value.descriptor.id)
-                    .unwrap();
-                let irrelevant_root = ArtifactBindingNode::Artifact(irrelevant_binding);
-                assert!(before.roots.contains(&irrelevant_root));
-                assert!(
-                    !before.native_groups.is_empty(),
-                    "selected exact group bindings are present"
-                );
-                assert!(
-                    !expanded.artifact_view().selected_native_groups().is_empty(),
-                    "the prefix carries nonempty target demand"
-                );
-                let demanded = before
-                    .roots
-                    .iter()
-                    .filter_map(|root| match root {
-                        ArtifactBindingNode::Group(binding) => Some(*binding),
-                        ArtifactBindingNode::Artifact(_) => None,
-                    })
-                    .collect::<BTreeSet<_>>();
-                assert!(
-                    demanded.len() > 1,
-                    "the prefix carries multiple issued exact group roots"
-                );
-                let same_carrier = before
-                    .native_groups
-                    .iter()
-                    .filter(|group| group.binding.artifact() == id && group.original_ordinal == 7)
-                    .collect::<Vec<_>>();
-                assert!(
-                    same_carrier.len() > 1,
-                    "multiple exact group bindings share one carrier/ordinal"
-                );
-                assert!(same_carrier.iter().all(|group| demanded.contains(group)));
-                let projected = expanded
-                    .artifact_view()
-                    .without_value_interface_roots(&BTreeSet::from([irrelevant_value
-                        .descriptor
-                        .id]))
-                    .unwrap();
-                assert!(projected.entries().iter().all(|entry| !matches!(
-                    entry.payload,
-                    ArtifactPayload::Interface(_, JoinedInterfaceRole::ValueInterface)
-                )));
-                assert_eq!(
-                    projected.selected_native_groups(),
-                    expanded.artifact_view().selected_native_groups(),
-                    "value-root projection preserves the exact nonempty demand"
-                );
-                let after = projected.capture_graph_selection();
-                let expected_roots = before
-                    .roots
-                    .iter()
-                    .copied()
-                    .filter(|root| *root != irrelevant_root)
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    after.roots, expected_roots,
-                    "only the irrelevant value root is removed"
-                );
-                assert_eq!(
-                    after.bindings,
-                    before
-                        .bindings
-                        .iter()
-                        .copied()
-                        .filter(|binding| *binding != irrelevant_binding)
-                        .collect::<Vec<_>>(),
-                    "the value root is the only removed artifact binding"
-                );
-                assert_eq!(
-                    after.native_groups, before.native_groups,
-                    "all exact group bindings survive"
-                );
-                assert_eq!(after.custody_roots, before.custody_roots);
-                assert_eq!(
-                    projected.binding_dependencies(),
-                    expanded.artifact_view().binding_dependencies(),
-                    "exact selected child closures survive"
-                );
+            if matches!(usage, PrefixUse::ProjectDisplayInput) {
+                assert_value_filter_preserves_prefix(&context, id, &issued, &expected);
             }
             let before_retention = inventory.metrics().issued_scope_nodes;
             let value = {

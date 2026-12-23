@@ -406,63 +406,6 @@ pub(crate) fn with_irrelevant_values_named(
     Arc::new(expanded.extend(&[], &[], lexical).unwrap())
 }
 
-pub(crate) fn admit_irrelevant_value_root(
-    context: &Arc<ExactDeclarationContext>,
-    module: &str,
-) -> Arc<ExactDeclarationContext> {
-    let producer = context.toolchain_identity_sha256();
-    let bytes = vec![0x6b];
-    let package_roots = array([
-        text("TPPKGROOTS"),
-        text("2"),
-        array([text("main"), text(module), text(hash(&bytes))]),
-        array([]),
-        array([]),
-    ]);
-    let mut packages = Vec::new();
-    ciborium::into_writer(&package_roots, &mut packages).unwrap();
-    let interface = Arc::new(crate::artifact_inventory::ArtifactEntry::interface(
-        crate::recovery_artifacts::CertifiedJoinedInterface::from_certification(
-            producer,
-            "main".into(),
-            module.into(),
-            bytes,
-            packages,
-        )
-        .unwrap(),
-        crate::artifact_inventory::JoinedInterfaceRole::ValueInterface,
-        Vec::new(),
-    ));
-    let interface_id = interface.descriptor.id;
-    let view = context
-        .artifact_view()
-        .inventory()
-        .admit_shared_with_demand(
-            context.artifact_view(),
-            vec![interface],
-            crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
-        )
-        .unwrap();
-    let support = context
-        .compiler_source_support()
-        .retain_custody(&view)
-        .unwrap();
-    let expanded = context
-        .as_ref()
-        .clone()
-        .extend_issued_compiler_support(&support)
-        .unwrap();
-    assert!(expanded
-        .artifact_view()
-        .artifact_ids()
-        .contains(&interface_id));
-    assert_eq!(
-        expanded.compiler_input_projection(),
-        context.compiler_input_projection()
-    );
-    Arc::new(expanded)
-}
-
 fn retained_history_property_config() -> proptest::test_runner::Config {
     let mut config = property_config();
     config.cases = 64;
