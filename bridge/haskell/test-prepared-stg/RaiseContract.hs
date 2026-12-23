@@ -32,9 +32,17 @@ bottomingPartial :: Int
 bottomingPartial = partialConsumer partialApplication
 
 partialApplication :: Int -> Int
-partialApplication = bottomingBinary 1
+partialApplication = case partialInput of
+  Left function -> function
+  Right first -> bottomingBinary first
 {-# NOINLINE partialApplication #-}
 {-# NOINLINE bottomingPartial #-}
+
+-- A branch returning an unknown function keeps the sibling partial call
+-- from acquiring the arity of bottomingBinary through eta expansion.
+partialInput :: Either (Int -> Int) Int
+partialInput = Right 1
+{-# NOINLINE partialInput #-}
 
 bottomingCalled :: Int
 bottomingCalled = bottomingUnary 1
