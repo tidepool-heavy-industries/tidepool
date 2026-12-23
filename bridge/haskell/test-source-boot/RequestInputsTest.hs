@@ -7195,18 +7195,16 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                 (withWorldStageInputs (Just inputs) rawProducts)
                               currentInventory <- maybe (fail "metadata control lost its admitted inventory") pure
                                 (preparedCurrentOriginalInventory admittedProducts)
-                              let freshModules = [value | value <- NativeInventory.inventoryEmittedModules
-                                      (currentNativeInventory currentInventory)
-                                    , NativeInventory.emittedModuleOrigin value == NativeInventory.CurrentHomeModule]
-                              let hasSeals value =
+                              let deliveries = NativeInventory.inventoryEmittedModules (currentNativeInventory currentInventory)
+                                  hasSeals value =
                                     let body = NativeInventory.emittedModuleEncoding value
                                         (_,_,iface,_) = moduleProductInput body
                                         seals = NativeInventory.emittedModuleSeals value
                                         matches seal bytes = sha256HexText seal == T.pack (artifactSha256 (captureArtifactBytes bytes))
                                     in matches (NativeInventory.emittedInterfaceSeal seals) iface
                                       && matches (NativeInventory.emittedNativeSeal seals) (moduleProductBytes body)
-                              unless (not (null freshModules) && all hasSeals freshModules)
-                                (fail "fresh World products lost their physical interface or native seals")
+                              unless (not (null deliveries) && all hasSeals deliveries)
+                                (fail "World products lost their physical interface or native seals")
                               let ownMetadata = currentOriginalGroupMetadata currentInventory
                                   metadataIdentity (constructors,sites) =
                                     (map issuedConstructorIdentity constructors,sites)

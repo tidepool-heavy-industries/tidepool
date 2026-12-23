@@ -165,8 +165,7 @@ import Tidepool.CompilerProducts
   , preparedCurrentOriginalInventory, currentOriginalBinders, currentNativeInventory
   , preparedProductInventory
   , writeCertifiedProductsKeepingWithOriginals, certifiedOriginalProducts
-  , validateStagedNativeInputs, stagedOriginalBinders, writeCertifiedSegmentProducts, publishStagedOriginalProducts, validateStagedPriorHomeGroups
-  , exactProgramProductVersionFromDigest )
+  , validateStagedNativeInputs, stagedOriginalBinders, writeCertifiedSegmentProducts, publishStagedOriginalProducts, validateStagedPriorHomeGroups )
 import Tidepool.CertifiedProducts (encodeCertifiedProducts, resolvePackageGlobal, resolvePackageGlobals, captureSelectedPackageWitnesses)
 import Tidepool.FinalizedModuleArtifacts
   ( captureFinalizedModuleArtifacts, emptyFinalizedModuleArtifacts, finalizedLocalAdmissions, localFinalizedInterface

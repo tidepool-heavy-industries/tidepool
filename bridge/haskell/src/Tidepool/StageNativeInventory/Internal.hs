@@ -14,7 +14,6 @@ import Tidepool.ExecutionSchema
   , Generation, Sha256Hex, ProjectedGroup, GlobalWitnessFor )
 import Tidepool.ExecutionEncode (ModuleProductEncoding)
 import Tidepool.FinalizedModuleArtifacts (FinalizedModuleArtifacts)
-import Tidepool.Timing (ProjectionObservation)
 import Tidepool.ExactScope
   ( ExactScope, ExactProduct, ExactOriginalGroup, CanonicalInterfaceProof
   , WorldOriginalReference, NativeCoverage )
@@ -77,9 +76,6 @@ data HomeModuleProjectionScope = HomeModuleProjectionScope
 
 data HomeProjection = InitialHome | ExtendHome !(Map.Map Word32 [SymbolIdentity]) deriving (Eq)
 
-data EmittedModuleOrigin = CurrentHomeModule | RecoveredHomeModule
-  deriving (Eq, Ord, Show)
-
 -- A local row has no borrowed version. Rust binds the delivered singleton
 -- to its independently authenticated canonical original during admission.
 data EmittedModuleSeals = EmittedModuleSeals
@@ -96,11 +92,8 @@ data BorrowedBackingIdentity = BorrowedBackingIdentity
 
 data AdmittedEmittedModule = AdmittedEmittedModule
   { emittedModuleOwner :: !ModuleOwnerKey
-  , emittedModuleOrigin :: !EmittedModuleOrigin
   , emittedModuleEncoding :: !ModuleProductEncoding
   , emittedModuleSeals :: !EmittedModuleSeals
-  , emittedModuleCanonicalProof :: !(Maybe CanonicalInterfaceProof)
-  , emittedModuleObservation :: !(Maybe ProjectionObservation)
   }
 
 data CertifiedPackageOwner = CertifiedPackageOwner

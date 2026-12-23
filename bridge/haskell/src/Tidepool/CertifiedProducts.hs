@@ -10,7 +10,7 @@ module Tidepool.CertifiedProducts
   , encodeCertifiedItemProductsWithInputs
   , bindPackageTargets, packageTargetOwners, issuePackageLinkIndex, historicalHomeGroups
   , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
-  , resolvePackageGlobal, resolvePackageGlobals, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
+  , resolvePackageGlobal, resolvePackageGlobals, captureSelectedPackageWitnesses, homeInterfaceUsageOwners
   , PackageLinkIndex, emptyPackageLinkIndex, packageLinkIndexRelation
   , validatePackageTargetRoots
   , OriginalUseClosureFailure(..), validateOriginalUseClosure, retainedInputClosureFromWitnesses

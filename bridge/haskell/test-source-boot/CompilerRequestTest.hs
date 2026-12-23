@@ -56,6 +56,7 @@ import Tidepool.GhcPipeline
 import Tidepool.ExecutionEncode (projectedGroupEncodingBytes)
 import Tidepool.ExecutionProjection (packageTargetGroups, projectedPackageEncoding, projectedPackageModule, projectedPackageInterfaceBody, projectedPackageDefiningVersion, projectedPackageInterfaceSha256)
 import qualified Tidepool.ExecutionSchema as Wire
+import qualified Tidepool.StageNativeInventory.Internal as NativeInventory
 import Tidepool.ExecutionSchema (WireProgram(..), SymbolIdentity(..), Group(..), TopBinding(..))
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..))
 import Tidepool.PackageWitness (requireObservationPackageEnvironment, observationPackageSource)
@@ -174,15 +175,25 @@ originalUseClosureChecks = do
       == Right historicalGroups)
   -- Observe the physical carrier at a group coordinate. Independent local
   -- ordinals of one owner may arrive with different native deliveries.
-  let observed = Map.singleton (coordinate 0) (groups Map.! coordinate 0, (1,2,3) :: (Int,Int,Int))
-      next = Map.singleton (coordinate 1) (groups Map.! coordinate 1,(1,2,4))
+  let seal c = either (fail . show) pure (Wire.parseSha256Hex (Text.replicate 64 (Text.singleton c)))
+      owner = Wire.ModuleOwnerKey (Text.pack "main") (Text.pack "Observed")
+      record ordinal binder backing = Map.singleton (coordinate ordinal)
+        (NativeInventory.CertifiedNativeGroup (CertifiedGroup [binder] []) backing)
+  iface <- seal '1'
+  native <- seal '2'
+  alternate <- seal '3'
+  let key ordinal = Wire.NativeGroupKey owner Nothing (Wire.groupOrdinal ordinal)
+      backing = NativeInventory.BorrowedBackingIdentity (key 0) iface native
+      observed = record 0 root backing
+      next = record 1 middle (NativeInventory.BorrowedBackingIdentity (key 1) iface alternate)
   forM_ [(observed,next),(next,observed)] $ \(first,second) ->
     require "disjoint local groups were conflated by module owner"
       (mergeCertifiedGroupObservations first second == Right (Map.union observed next))
-  forM_ [(2,2,3),(1,3,3),(1,2,4)] $ \changed ->
+  forM_ [backing {NativeInventory.borrowedGroupKey=(key 0) {Wire.ngkVersion=Just alternate}}
+        ,backing {NativeInventory.borrowedInterfaceSeal=alternate}
+        ,backing {NativeInventory.borrowedNativeSeal=alternate}] $ \changed ->
     require "an overlapping coordinate accepted a changed version, interface or physical carrier"
-      (case mergeCertifiedGroupObservations observed
-          (Map.singleton (coordinate 0) (groups Map.! coordinate 0,changed)) of
+      (case mergeCertifiedGroupObservations observed (record 0 root changed) of
         Left _ -> True
         Right _ -> False)
   -- Fixed-point set expansion is an independent oracle for all root subsets,

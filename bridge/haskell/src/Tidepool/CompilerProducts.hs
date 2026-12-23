@@ -20,7 +20,7 @@ module Tidepool.CompilerProducts
   , DeclarationPublicationRoots, issueDeclarationPublicationRoots, declarationPublicationBinders
   , stagedDeclarationInputReferences
   , publishStagedOriginalProducts
-  , prepareCompilerProjectionContext, exactProgramProductVersionFromDigest
+  , prepareCompilerProjectionContext
   , OriginalProjectionCollector, newOriginalProjectionCollector, observeOriginalProjection
   , prepareOriginalProductsWithCollector
   , prepareOriginalProductsWithCache, prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsForRoots
@@ -993,15 +993,11 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
       let encoding = originalProductEncoding product
           packages = originalPackageSidecar product
           (unit,name,_,_) = moduleProductInput encoding
-          owner = mkModule (stringToUnit (T.unpack unit)) (mkModuleName (T.unpack name))
-          retained = Map.lookup owner (preparedRetainedOriginals context)
       seals <- NativeInventory.EmittedModuleSeals
         <$> shape (Execution.parseSha256Hex (T.pack (artifactSha256 (originalProductInterface product))))
         <*> shape (Execution.parseSha256Hex (T.pack (digestHex (moduleProductDigest encoding))))
         <*> shape (Execution.parseSha256Hex (T.pack (artifactSha256 packages)))
-      pure (NativeInventory.AdmittedEmittedModule (Execution.ModuleOwnerKey unit name)
-        (if isJust retained then NativeInventory.RecoveredHomeModule else NativeInventory.CurrentHomeModule)
-        encoding seals (admittedOriginalProof <$> retained) (originalObservation product))
+      pure (NativeInventory.AdmittedEmittedModule (Execution.ModuleOwnerKey unit name) encoding seals)
     insertCurrent key known identity
       | Map.member identity known = Left (NativeInventoryBinderConflict identity)
       | otherwise = Right (Map.insert identity (NativeInventory.NativeHomeBinding key) known)
