@@ -27,7 +27,7 @@ import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Tidepool.ExecutionSchema
   ( SymbolIdentity(..), NativeGroupKey(..), ModuleOwnerKey(..), NativeCoordinateError, NativeInputRow(..)
   , groupOrdinalWord, sha256HexText )
-import Tidepool.ExactScope (WorldOriginalReference, NativeCoverage(..))
+import Tidepool.ExactScope (WorldOriginalReference, nativeFragmentGroups)
 import Tidepool.HomeProducts (CanonicalOriginalInput)
 import Tidepool.StageNativeInventory.Internal
 
@@ -94,9 +94,9 @@ basisRecoverableCanonicalSource basis owner = do
 homeModuleProjectionScope :: StageNativeInputBasis -> Module
   -> Either NativeInventoryError HomeModuleProjectionScope
 homeModuleProjectionScope basis owner =
-  case Map.lookup owner (inputBasisImportedModules basis) of
+  case Map.lookup owner (inputBasisCoverage basis) of
     Nothing -> Right (HomeModuleProjectionScope basis owner InitialHome)
-    Just (PriorNativeModule (NativeFragments groups)) ->
+    Just coverage | Just groups <- nativeFragmentGroups coverage ->
       Right (HomeModuleProjectionScope basis owner (ExtendHome groups))
     Just _ -> Left (ImportedModuleCannotEmitHome owner)
 

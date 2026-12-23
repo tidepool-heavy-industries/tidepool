@@ -83,7 +83,7 @@ import qualified Tidepool.EffectSchema as Effect
 import Tidepool.CborEncode (encodeAsks)
 import Tidepool.NativeOriginalCensus qualified as Native
 import Tidepool.OriginalProductRoots
-  ( ReconciledOriginalProducts, reconcileOriginalProducts, unrecoveredExactProducts
+  ( OriginalProduction(..), ReconciledOriginalProducts, reconcileOriginalProducts, unrecoveredExactProducts
   , PriorHomeGroup )
 import Tidepool.ModuleCandidates
   ( CandidateGlobal(..), CandidateGroup(..), ModuleCandidate(..) )
@@ -836,7 +836,7 @@ encodeCertifiedProducts
   -> IO (Either String BS.ByteString)
 encodeCertifiedProducts env sourceRecipe interfaces finalized cached exact fresh targets evidence productBytes evidenceBytes =
   case reconcileOriginalProducts exact
-      [(T.unpack unit,T.unpack name,map originalGroupFromProjected groups) | (unit,name,_,groups) <- fresh] of
+      [(T.unpack unit,T.unpack name,CompleteProduction (map originalGroupFromProjected groups)) | (unit,name,_,groups) <- fresh] of
     Left reason -> pure (Left reason)
     Right reconciled -> encodeDataProducts reconciled
   where

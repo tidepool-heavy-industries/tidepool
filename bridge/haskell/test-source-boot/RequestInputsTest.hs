@@ -1756,7 +1756,7 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
       name <- worldFixtureField "module" owner
       fact <- worldFixtureLink reference >>= worldFixtureBlock blockPairs
       binding <- case fact of
-        TList [TString "TPCWPRIMARY2",TList (_:interface:_),_] -> pure interface
+        TList [TString "TPCWPRIMARY3",TList (_:interface:_),_] -> pure interface
         _ -> fail "dependency census control needs a genuine primary interface binding"
       row <- case [row | row@(TList [TList [u,n,_,_,_,_,_,_],_]) <- base
           , (u,n) == (unit,name)] of
@@ -2400,11 +2400,20 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
     factCID <- worldFixtureLink reference
     fact <- worldFixtureBlock blockPairs factCID
     case fact of
-      TList [TString "TPCWPRIMARY2",binding,semantic@(TList (_:semanticFields))] -> do
+      TList [TString "TPCWPRIMARY3",binding,semantic@(TList (_:semanticFields))] -> do
         let changedSemantic = TList (TString "other-unit":semanticFields)
-        forM_ [("old-primary-product",TList [TString "TPCWPRIMARY1",binding,semantic])
-              ,("primary-binding-role",TList [TString "TPCWPRIMARY2",TList [TInt 2],semantic])
-              ,("primary-semantic-owner",TList [TString "TPCWPRIMARY2",binding,changedSemantic])] $ \(label,changed) -> do
+        TList (_:interface:_) <- pure binding
+        let binder name = TList [TString "value",TString name,TNull]
+            group ordinal binders = TList [TInt ordinal,TList binders]
+            first = group 1 [binder "a"]
+            alter groups = TList [TString "TPCWPRIMARY3",TList [TInt 2,interface,interface,TList groups],semantic]
+        forM_ [("empty-fragment-group",alter [group 2 []])
+              ,("repeated-fragment-symbol",alter [first,group 2 [binder "a"]])
+              ,("repeated-fragment-ordinal",alter [first,group 1 [binder "b"]])
+              ,("unsorted-fragment-ordinals",alter [first,group 0 [binder "b"]])
+              ,("old-primary-product",TList [TString "TPCWPRIMARY2",binding,semantic])
+              ,("primary-binding-role",TList [TString "TPCWPRIMARY3",TList [TInt 2],semantic])
+              ,("primary-semantic-owner",TList [TString "TPCWPRIMARY3",binding,changedSemantic])] $ \(label,changed) -> do
           (roots,changedPairs) <- rewriteWorldFixtureBlock factCID changed [primary,emptyBinding,lexical] blockPairs
           case roots of
             [selected,occurrences,surface] | surface == lexical ->
@@ -2480,9 +2489,9 @@ worldFixturePrimaryBinding pairs primary (unit,name) = do
     if (actualUnit,actualModule) /= (TString (T.pack unit),TString (T.pack name)) then pure [] else do
       fact <- worldFixtureLink reference >>= worldFixtureBlock pairs
       case fact of
-        TList [TString "TPCWPRIMARY2",TList (TInt kind:interface:_),_] -> do
+        TList [TString "TPCWPRIMARY3",TList (TInt kind:interface:_),_] -> do
           (artifact,selection) <- worldValueBindingOrder interface
-          pure [(kind == 1,artifact,selection)]
+          pure [(kind `elem` [1,2],artifact,selection)]
         _ -> fail "lexical control needs an actual selected primary variant"
   case bindings of
     [binding] -> pure binding
@@ -2542,15 +2551,16 @@ worldPrimaryCoverage published root pairs = do
     name <- worldFixtureField "module" owner
     fact <- worldFixtureLink reference >>= worldFixtureBlock pairs
     case fact of
-      TList [TString "TPCWPRIMARY2",TList (TInt kind:bindings),TList [actualUnit,actualName,_,_,_,_]]
+      TList [TString "TPCWPRIMARY3",TList (TInt kind:bindings),TList [actualUnit,actualName,_,_,_,_]]
         | (unit,name) == (actualUnit,actualName)
-        , (kind == 0 && length bindings == 1) || (kind == 1 && length bindings == 2) -> do
-            forM_ bindings $ \binding -> forM_ ["artifact","selection"] $ \field -> do
+        , (kind == 0 && length bindings == 1) || (kind == 1 && length bindings == 2)
+          || (kind == 2 && length bindings == 3) -> do
+            forM_ (take 2 bindings) $ \binding -> forM_ ["artifact","selection"] $ \field -> do
               value <- worldFixtureField field binding
               case value of
                 TList bytes | length bytes == 32,all validByte bytes -> pure ()
                 _ -> fail "selected primary binding omitted its fixed artifact/scope identity"
-            pure [T.unpack moduleName | kind == 1,TString moduleName <- [name]]
+            pure [T.unpack moduleName | kind `elem` [1,2],TString moduleName <- [name]]
       _ -> fail "selected primary key, variant and semantic row disagree"
   unless (not (null rows)) (fail "selected primary coverage requires actual rows")
   forM_ published $ \expected -> unless (Set.fromList expected `Set.isSubsetOf` Set.fromList (concat originals))
@@ -2582,7 +2592,14 @@ worldPrimaryChargeOracle root pairs = do
       size cid = maybe (fail "primary charge oracle omitted a block") (pure . toInteger . BS.length) (lookup cid pairs)
   (nodes,rows) <- visit Set.empty [root] []
   bytes <- sum <$> mapM size (Set.toList nodes ++ rows)
-  pure (bytes,Set.size nodes + 3 * length rows)
+  retained <- forM rows $ \cid -> worldFixtureBlock pairs cid >>= \case
+    TList [TString "TPCWPRIMARY3",TList [TInt 2,_,_,TList groups],_] -> do
+      members <- forM groups $ \case
+        TList [_,TList binders] | not (null binders) -> pure (length binders)
+        _ -> fail "fragment charge oracle lacks a nonempty native coordinate"
+      pure (length groups + sum members)
+    _ -> pure 0
+  pure (bytes,Set.size nodes + 3 * length rows + sum retained)
 
 -- The positive parcel comes from the actual Rust Materializer, and each
 -- negative changes those owned node bytes before issuing a new content address.

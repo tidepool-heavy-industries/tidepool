@@ -395,7 +395,7 @@ import Tidepool.ImportSyntax.Internal
   , ImportOccurrenceRoot(..), importOccurrenceRoot, rootImportId, sameImportSourcePolicy )
 import Tidepool.ExactScope
   ( ExactScope , scopeManifestPath, scopeProducerSha256, scopeLexical, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence, ExactScopePurpose(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), extendSourceSelectedOriginals, readExactScope, validateExactScopeEnvironment, scopeInterfaceBytes, scopeOriginalBytes, readScopedInterfaceClosure, scopeValueInterfaces
-  , scopeAvailableOriginalProducts
+  , scopeAvailableNativeInputs
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner, validateExactScopeRequest
   , WorldInputReader, worldIfaceDecoder
   , WorldPrimaryDecoder, newWorldPrimaryDecoder, newWorldAdmissionReader
@@ -407,7 +407,7 @@ import Tidepool.ExactScope
   , worldLexicalObservation, WorldObservationScaffold, worldObservationRequestTypes, worldObservationInputType
   , worldObservationFragment, worldObservationImports
   , worldBindingSymbol, worldBindingSessionVar, worldBindingScope, worldBindingGeneration, worldBindingRow, worldBindingRowFactCID
-  , WorldOriginalReference, worldOriginalReferenceFor
+  , WorldOriginalReference, worldOriginalReferenceFor, worldOriginalInputFor, NativeCoverage(CompleteNative), nativeCoverageContains
   , worldBindingInterfaceArtifact, readWorldBindingInputs, worldInputsPrimaryIsEmpty, worldHasSelectedSource, worldHasSelectedPrimary, worldPrimaryKeysCoveredBy
   , WorldCellOperandInputs, readWorldCellOperandWithOwner, worldCellOperandExposure, WorldCellOperandExposure(..)
   , worldCellOperandBinding, worldCellOperandInterface, worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
@@ -7781,31 +7781,27 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               (\inputs -> lookupCanonicalOriginalInput inputs (ms_mod summary))
           | otherwise = Nothing
     nativeUseLogger <- liftIO (readLogger "tidepool.compiler.native_uses")
-    let nativeReference owner = do
-          WorldSourceInputBasis {wsibFacts=facts} <- pvWorldSources completedVariant
-          worldOriginalReferenceFor facts owner
-        nativeCanonical summary = isJust (canonicalOriginalFor summary)
-          && isJust (nativeReference (ms_mod summary))
-        nativeOriginalInputs = Map.fromListWith Set.union $
-          [(ms_mod summary,Set.singleton reference) | summary <- sourceOrder
-            , isJust (canonicalOriginalFor summary)
-            , reference <- maybe [] pure (nativeReference (ms_mod summary))]
-          ++ [(mi_module iface,Set.singleton reference)
+    let -- Each defining owner has one current compiler role. Imported
+        -- facades and the dependency graph can both lead to that role.
+        nativeOwners = Set.fromList $
+          [ms_mod summary | summary <- sourceOrder, isJust (canonicalOriginalFor summary)]
+          ++ [mi_module (worldTypeEntryInterface entry)
              | WorldSourceInputBasis {wsibImports=imports} <- maybe [] pure (pvWorldSources completedVariant)
-             , entry <- worldImportEntries imports
-             , let iface = worldTypeEntryInterface entry
-             , reference <- maybe [] pure (nativeReference (mi_module iface))]
-        referencesForName name = maybe Set.empty
-          (\owner -> Map.findWithDefault Set.empty owner nativeOriginalInputs) (nameModule_maybe name)
-        uniqueReference name references = case Set.toAscList references of
-          [] -> pure Nothing
-          [reference] -> pure (Just reference)
-          _ -> throwIO (OriginalNativeNameConflict name)
-        referenceForName name = do
-          -- Original association follows the defining Name. A facade export
-          -- cannot substitute its own Original for a package-backed name;
-          -- absent defining custody leaves the symbol on the package path.
-          uniqueReference name (referencesForName name)
+             , entry <- worldImportEntries imports]
+        nativeOriginalInputs = Map.fromList
+          [(owner,input) | WorldSourceInputBasis {wsibFacts=facts} <- maybe [] pure (pvWorldSources completedVariant)
+            , owner <- Set.toAscList nativeOwners
+            , Just input <- [worldOriginalInputFor facts owner]]
+        nativeCanonical summary = Map.member (ms_mod summary) nativeOriginalInputs
+        -- The reference follows the defining Name, never a facade. Only
+        -- physically present binders can resolve through it. The Rust
+        -- holder checks authority for each such demand, including refusals.
+        referenceForIdentifier identifier = do
+          owner <- nameModule_maybe (idName identifier)
+          (reference,coverage) <- Map.lookup owner nativeOriginalInputs
+          if nativeCoverageContains coverage (preparedRootIdentity identifier)
+            then Just reference
+            else Nothing
         -- Observe actual Names on both compilation routes and warm reuse.
         -- This is a bounded census, not an acquisition: even conflicting or
         -- subsequently dead uses must not change admission while tracing.
@@ -7822,13 +7818,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             [("phase",LogText phase),("owner",LogText ownerKey)
             ,("identifier_count",LogInteger (fromIntegral (Map.size identifiers)))
             ,("identifiers_omitted",LogInteger (fromIntegral (max 0 (Map.size identifiers - 64))))
-            ,("native_input_count",LogInteger (fromIntegral (sum (map Set.size (Map.elems nativeOriginalInputs)))))
+            ,("native_input_count",LogInteger (fromIntegral (Map.size nativeOriginalInputs)))
             ,("native_input_sample",LogText (show (take 16
                 [(unitString (moduleUnit inputOwner),moduleNameString (moduleName inputOwner),reference)
-                | (inputOwner,references) <- Map.toAscList nativeOriginalInputs
-                  , reference <- Set.toAscList references])))]
+                | (inputOwner,(reference,_)) <- Map.toAscList nativeOriginalInputs])))]
           when (loggerEnabled nativeUseLogger LogTrace) $ forM_ (take 64 (Map.toAscList identifiers)) $ \(name,identifier) -> do
-            let references = Set.toAscList (referencesForName name)
+            let references = maybe [] pure (referenceForIdentifier identifier)
                 selectedSource = case (pvWorldSources completedVariant,nameModule_maybe name) of
                   (Just (WorldSourceInputBasis {wsibFacts=facts}),Just definingOwner) ->
                     worldHasSelectedSource facts
@@ -7850,12 +7845,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   (Just (WorldSourceInputBasis {wsibFacts=facts}),Just owner) ->
                     worldHasSelectedSource facts (unitString (moduleUnit owner),moduleNameString (moduleName owner))
                   _ -> False
-            uses <- fmap catMaybes $ forM identifiers $ \identifier ->
-              if isSource (idName identifier) && isNothing (isDataConId_maybe identifier) then do
-                reference <- referenceForName (idName identifier)
-                pure ((\selected -> (preparedRootIdentity identifier,selected)) <$> reference)
-              else pure Nothing
-            let previous = case pvWorldCompletedDependencies completedVariant of
+            let uses = [(preparedRootIdentity identifier,selected)
+                  | identifier <- identifiers, isSource (idName identifier), isNothing (isDataConId_maybe identifier)
+                  , Just selected <- [referenceForIdentifier identifier]]
+                previous = case pvWorldCompletedDependencies completedVariant of
                   Nothing -> Map.empty
                   Just (WorldPrivateCompletion _ _ _ outputs _ _) -> outputs
                 inherited = concat
@@ -8659,9 +8652,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             Map.traverseWithKey (\name identity -> case Map.lookup identity groups of
               Nothing -> throwIO (OriginalNativeNameConflict name)
               Just group -> pure (identity,CandidateNativeInput admission group)) bindings
-          nativeBindings <- forM
-            [(scope,original) | scope <- maybe [] pure (pvExactScope completedVariant)
-              , original <- scopeAvailableOriginalProducts scope] $ \(scope,original) -> do
+          let nativeInputs = [(scope,original,coverage) | scope <- maybe [] pure (pvExactScope completedVariant)
+                , (original,coverage) <- scopeAvailableNativeInputs scope]
+          nativeBindings <- forM nativeInputs $ \(scope,original,_) -> do
             let owner = mkModule (stringToUnit (originalUnit original)) (mkModuleName (originalModule original))
                 nativeBinders = Set.fromList
                   [binder | group <- originalGroups original, binder <- originalBinders group]
@@ -8678,20 +8671,18 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               (throwIO (OriginalNativeNameConflict name))
             pure (Map.union known bindings)) worldBindings (candidateBindings ++ nativeBindings)
           let moduleRows =
-                [(ms_mod (admittedCandidateSummary admission), CandidateNativeModule admission)
+                [(ms_mod (admittedCandidateSummary admission), (CandidateNativeModule admission,CompleteNative))
                   | admission <- Map.elems acceptedCandidates]
                 ++ [(mkModule (stringToUnit (originalUnit original)) (mkModuleName (originalModule original)),
-                    ExactNativeModule scope original)
-                  | scope <- maybe [] pure (pvExactScope variant)
-                  , original <- scopeAvailableOriginalProducts scope]
-                ++ [(owner, WorldOriginalNativeModule reference)
-                  | (owner,references) <- Map.toAscList nativeOriginalInputs
-                  , reference <- Set.toAscList references]
+                    (ExactNativeModule scope original,coverage))
+                  | (scope,original,coverage) <- nativeInputs]
+                ++ [(owner, (WorldOriginalNativeModule reference,coverage))
+                  | (owner,(reference,coverage)) <- Map.toAscList nativeOriginalInputs]
           moduleOwners <- foldM (\known (owner,backing) -> do
             when (Map.member owner known || owner `Set.member` sourceOwners)
               (throwIO (OriginalNativeInputOwnerConflict owner))
             pure (Map.insert owner backing known)) Map.empty moduleRows
-          pure (StageNativeInputBasis selected moduleOwners
+          pure (StageNativeInputBasis selected (Map.map fst moduleOwners) (Map.map snd moduleOwners)
             (Map.fromList (maybe [] canonicalOriginalInputEntries canonicalOriginalInputs)))
         retainLoaded pending iface = do
           unless (mi_module iface == ms_mod (pendingSummary pending)) $
@@ -9294,11 +9285,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   pure [identifier | identifier <- typeEnvIds (md_types (hm_details home))
                     , nameModule_maybe (idName identifier) == Just owner
                     , isNothing (nullaryWorkerConstructor identifier)]
-                selected <- fmap catMaybes $ forM identifiers $ \identifier -> do
-                  reference <- referenceForName (idName identifier)
-                  pure ((\value -> (idName identifier,preparedRootIdentity identifier,value)) <$> reference)
                 writeIORef worldNativeInputsRef (Map.fromList
-                  [(name,(identity,WorldOriginalNativeInput reference)) | (name,identity,reference) <- selected])
+                  [(idName identifier,(preparedRootIdentity identifier,WorldOriginalNativeInput reference))
+                  | identifier <- identifiers, Just reference <- [referenceForIdentifier identifier]])
                 writeIORef preparedSiblingsRef (Map.unions (map resolvePreparedSiblings
                   ([cg_binds (finalizedTidyGuts product) | product <- finalized]
                   ++ [cg_binds (privateDriverGuts driver) | Just (PrivateCompletion _ _ _ driver) <- [private]])))

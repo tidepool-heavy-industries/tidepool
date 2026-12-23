@@ -29,7 +29,7 @@ module Tidepool.PreparedStg
   , ActiveOriginals, newActiveOriginals, OriginalLowering(IndependentOriginal), shareOriginalLowering
   , OriginalReceiver, ReboundOriginal, reboundOriginalBodies, OriginalInheritance(..), inheritOriginalVersion
   , PreparedBodySnapshot, mergePreparedBodySnapshots, preparedOriginalAllocations, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, certifiedBodySnapshot, packagePreparedBodySnapshot
-  , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup
+  , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer
   , newPreparedBodyPreparer, newPreparedBodyTaskPreparer, PreparedBodyTask, runPreparedBodyTask
   , PreparedComponents, PreparedComponentTask, newPreparedComponentUnitsPreparer, newPreparedComponentUnitsPreparerWithPackages
   , PackagePreparationContext, PackagePreparationFailure(..), newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext
@@ -1285,14 +1285,8 @@ newPreparedCanonicalModuleTaskPreparer :: HscEnv -> PreparedBodyCache
   -> CanonicalOriginalInputs -> (OriginalReceiver -> OriginalVersion -> IO OriginalLowering)
   -> IO (Map String Id -> Module
     -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
-newPreparedCanonicalModuleTaskPreparer env cache inputs =
-  newPreparedCanonicalModuleTaskPreparerWithLookup env cache (lookupCanonicalOriginalInput inputs)
-
-newPreparedCanonicalModuleTaskPreparerWithLookup :: HscEnv -> PreparedBodyCache
-  -> (Module -> Maybe CanonicalOriginalInput) -> (OriginalReceiver -> OriginalVersion -> IO OriginalLowering)
-  -> IO (Map String Id -> Module
-    -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
-newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupInput inherit = do
+newPreparedCanonicalModuleTaskPreparer env cache inputs inherit = do
+  let lookupInput = lookupCanonicalOriginalInput inputs
   timing <- readTimingEnabled
   prepare <- newPreparedOriginalTaskPreparer env cache inherit
     (\owner -> lookupInput owner >>= canonicalOriginalVersion)

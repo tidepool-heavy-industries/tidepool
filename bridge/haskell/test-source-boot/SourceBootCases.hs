@@ -269,7 +269,7 @@ import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), Candi
   , readModuleCandidates, readModuleCandidatesWithGraphs, candidateExecutionSources, candidateOriginalIdentity
   , candidateNativeCensusPath, candidateNativeCensusSha256
   , candidateCoreDescriptor, captureCandidateManifest, readCapturedModuleCandidatesWithGraphs)
-import Tidepool.OriginalProductRoots (reconcileOriginalProducts, unrecoveredExactProducts)
+import Tidepool.OriginalProductRoots (OriginalProduction(..), reconcileOriginalProducts, unrecoveredExactProducts)
 import Tidepool.PackageWitness (observationPackageSource, PackageImportEvidence(..), PackageImportRoot(..), encodePackageImports, emptyPackageImports, decodeCapturedPackageImports, readPackageImports, revalidatePackageImports
   , packageImportRoot, validatePackageImportRoot, withPackageRootObservations
   , packageImportRootWithin, validatePackageImportRootWithin)
@@ -289,7 +289,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( ExactScope, scopeManifestPath, scopeRequestSha256, scopeProducerSha256
   , scopeLexical, scopeSourceSelectedOwners, scopeProducts, scopeRecipeOriginals, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes
-  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeWithholdsNativeBinders, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
+  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeWithheldNativeBinders, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
   , scopeValueInterfaces, scopeIncludePaths, readExactScope, revalidateExactScope, scopeInterfaceBytes, readScopedInterfaceClosure, validateExactScopeEnvironment
   , ExactScopeRequestFailure(..)
   , CanonicalOrigin(..), canonicalOrigin, isSourceOriginal
@@ -986,7 +986,7 @@ exactScopeBinders = withScratch $ \work -> do
             , TList [TList [TInt ordinal, TList (map identity values), TList []]
               | (ordinal, values) <- zip [0..] groups]
             , TList [text (work </> "original.native-cert.cbor"),sha]
-            , TList [text "full-carrier"], text "compiler-original"]]
+            , TList [text "full-carrier"], text "compiler-original", TBytes (BS.replicate 32 0)]]
         else field | (index,field) <- zip [0::Int ..] fields]
       readGroups groups = do
         BS.writeFile path (toStrictByteString (encodeTerm (term groups)))
@@ -3683,7 +3683,9 @@ originalNativeAvailabilityChecks environment scope emitted = do
       freshOwner = ("main", "ProjectionConsumer")
       productOwner value = (originalUnit value, originalModule value)
       available = scopeAvailableOriginalProducts scope
-      reconcile selected rows = reconcileOriginalProducts (Just selected) rows
+      reconcileAgainst selected rows = reconcileOriginalProducts selected
+        [(unit,name,CompleteProduction groups) | (unit,name,groups) <- rows]
+      reconcile selected = reconcileAgainst (Just selected)
       requireRefused selected rows = case reconcile selected rows of
         Left _ -> pure ()
         Right _ -> fail "new production replaced an admitted native carrier"
@@ -3702,11 +3704,11 @@ originalNativeAvailabilityChecks environment scope emitted = do
             _ -> field
           else field | (index,field) <- zip [0::Int ..] fields])
       replaceRow selected availability entry = case entry of
-        TList [TString unit,TString name,_,_,_,_,_,descriptor,issued,classification]
+        TList [TString unit,TString name,_,_,_,_,_,descriptor,issued,classification,artifact]
           | (T.unpack unit,T.unpack name) == owner -> TList
             [text (originalUnit selected),text (originalModule selected),text (originalVersion selected)
             ,text (originalIfaceSha256 selected),text (originalProductSha256 selected)
-            ,text (originalProductPath selected),TList (map (TInteger . fromIntegral . originalOrdinal) (originalGroups selected)),descriptor,maybe issued id availability,classification]
+            ,text (originalProductPath selected),TList (map (TInteger . fromIntegral . originalOrdinal) (originalGroups selected)),descriptor,maybe issued id availability,classification,artifact]
         _ -> entry
       text = TString . T.pack
       requireInvalid action = action >>= \case
@@ -3742,7 +3744,7 @@ originalNativeAvailabilityChecks environment scope emitted = do
         [if index == 6 then case field of
             TList rows -> TList [case entry of
               TList values@(TString unit:TString name:_)
-                | (T.unpack unit,T.unpack name) == owner -> TList (take 9 values ++ [text classification])
+                | (T.unpack unit,T.unpack name) == owner -> TList (take 9 values ++ [text classification] ++ drop 10 values)
               _ -> entry | entry <- rows]
             _ -> field
           else field | (index,field) <- zip [0::Int ..] fields])
@@ -3794,14 +3796,10 @@ originalNativeAvailabilityChecks environment scope emitted = do
       let declared = Set.fromList (concatMap originalBinders full)
           supplied = Set.fromList (concatMap originalBinders availability)
           withheld = declared `Set.difference` supplied
-          unknown = SymbolIdentity "main" "ProjectionOwner" "value" "undeclared" Nothing
-          isWithheld = scopeWithholdsNativeBinders retained (originalCarrier snapshot)
           other = snapshot {originalVersion=replicate 64 '0'}
-      unless (isWithheld withheld && not (isWithheld supplied)
-          && not (isWithheld (Set.insert unknown withheld))
-          && not (isWithheld (Set.union supplied withheld) && not (Set.null supplied))
-          && not (scopeWithholdsNativeBinders fullSelection (originalCarrier snapshot) withheld)
-          && not (scopeWithholdsNativeBinders retained (originalCarrier other) withheld)) $
+      unless (scopeWithheldNativeBinders retained (originalCarrier snapshot) == withheld
+          && Set.null (scopeWithheldNativeBinders fullSelection (originalCarrier snapshot))
+          && Set.null (scopeWithheldNativeBinders retained (originalCarrier other))) $
         fail "withheld dependency confused issued, unknown or differently owned binders"
       revalidateExactScope environment retained >>= either fail pure
       reconciled <- either fail pure (reconcile retained [])
@@ -3830,7 +3828,11 @@ originalNativeAvailabilityChecks environment scope emitted = do
   -- Identical canonical provenance or group outlines never authorize a second
   -- native production for the existing owner, including an empty selection.
   forM_ [selectedScope,zeroScope] $ \selection ->
-    forM_ [full,[selected],[]] (requireRefused selection . row)
+    forM_ [full,[selected],[]] $ \groups -> do
+      requireRefused selection (row groups)
+      case reconcileOriginalProducts (Just selection) [(fst owner,snd owner,FragmentProduction groups)] of
+        Left _ -> pure ()
+        Right _ -> fail "a fresh fragment replaced a complete native carrier"
   freshGroups <- groupsOf freshOwner
   freshGroup <- case freshGroups of
     group : _ -> pure group
@@ -3844,10 +3846,10 @@ originalNativeAvailabilityChecks environment scope emitted = do
   requireRefused selectedScope (fresh ++ fresh)
   requireRefused selectedScope [(fst freshOwner,snd freshOwner,freshGroup:freshGroups)]
   requireRefused selectedScope (fresh ++ row full)
-  ordinary <- either fail pure (reconcileOriginalProducts Nothing fresh)
+  ordinary <- either fail pure (reconcileAgainst Nothing fresh)
   unless (null (unrecoveredExactProducts ordinary)) $
     fail "ordinary fresh compilation acquired a retained native carrier"
-  unless (case reconcileOriginalProducts Nothing (fresh ++ fresh) of
+  unless (case reconcileAgainst Nothing (fresh ++ fresh) of
       Left _ -> True; Right _ -> False) $
     fail "ordinary original inventory admitted duplicate fresh owners"
   -- Serialized mutations reach admission against the issuer's original census.
@@ -3897,7 +3899,7 @@ originalNativeCensusRoundTripChecks environment scope owner available = do
             _ -> pure entry)
           _ -> fail "genuine scope has no native rows"
       replaceNativeField index edit values
-        | length values /= 10 = fail "genuine native row has another layout"
+        | length values /= 11 = fail "genuine native row has another layout"
         | otherwise = case splitAt index values of
             (before,value:after) -> do
               replacement <- edit value
@@ -3919,7 +3921,7 @@ originalNativeCensusRoundTripChecks environment scope owner available = do
       [values | (6,TList rows) <- zip [0::Int ..] fields
         , TList values@(TString unit:TString name:_) <- rows
         , (T.unpack unit,T.unpack name) == owner] of
-    [[_,_,_,_,_,_,_,TList [TString path,TString sha],TList [TString "full-carrier"],_]] -> pure (T.unpack path,T.unpack sha)
+    [[_,_,_,_,_,_,_,TList [TString path,TString sha],TList [TString "full-carrier"],_,_]] -> pure (T.unpack path,T.unpack sha)
     _ -> fail "genuine native owner lacks its unique full-carrier descriptor"
   nativeBytes <- BS.readFile descriptorPath
   nativeTerm <- decode nativeBytes
@@ -4074,7 +4076,7 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
   unless (toStrictByteString (encodeTerm (scopeCodecTerm fixture)) == original) $
     fail "unmodified issued resolution scope did not decode and reencode identically"
   fields <- case scopeCodecField ScopeCodecOriginalResolutions fixture of
-    TList [TList values] | length values == 12 -> pure values
+    TList [TList values] | length values == 13 -> pure values
     _ -> fail "issued resolution fixture lacks its unique complete Original binding row"
   observations <- either fail pure (scopeAvailableNativeGroupObservations scope)
   let references = [(product,group,index,global)
@@ -4122,6 +4124,13 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
   noRootObservations <- either fail pure (scopeAvailableNativeGroupObservations noRoots)
   unless (all (null . originalGroups) (scopeProducts noRoots) && noRootObservations == observations) $
     fail "removing executable roots changed available Original dependency observations"
+  case fields !! 12 of
+    TBytes artifact | BS.length artifact == 32 -> do
+      refused "source-artifact" "available census observations"
+        (row (change 12 (TBytes (BS.map (`xor` 1) artifact))))
+      refused "source-artifact-width" "invalid Original artifact"
+        (row (change 12 (TBytes (BS.drop 1 artifact))))
+    _ -> fail "native resolution has no exact source artifact"
   refused "missing-resolution" "available census observations" (rows [])
   refused "duplicate-resolution" "duplicate native Original resolution" (rows [TList fields,TList fields])
   refused "conflicting-resolution" "duplicate native Original resolution"
@@ -4157,7 +4166,7 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
   forM_ [3,4,11] $ \position ->
     refused ("index-overflow-" ++ show position) "index exceeds u32" (row (change position (TInteger 4294967296)))
   refused "old-scope-version" "unsupported exact scope"
-    (replaceScopeCodecField ScopeCodecVersion (TString "16") fixture)
+    (replaceScopeCodecField ScopeCodecVersion (TString "18") fixture)
   let withGroups owner ordinals = case scopeCodecField ScopeCodecNativeProducts fixture of
         TList entries -> replaceScopeCodecField ScopeCodecNativeProducts (TList
           [case entry of
@@ -4186,7 +4195,7 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
         _ -> error "native fixture lost its owner table"
   childDescriptor <- case scopeCodecField ScopeCodecNativeProducts fixture of
     TList entries -> case [fields | entry@(TList fields) <- entries, isChild entry] of
-      [[u,m,v,iface,body,_,_,census,_,_]] -> pure [u,m,v,iface,body,census]
+      [[u,m,v,iface,body,_,_,census,_,_,_]] -> pure [u,m,v,iface,body,census]
       _ -> fail "genuine child lacks its unique native descriptor"
     _ -> fail "issued Original fixture lost its product table"
   childArtifact <- case Native.nativeGlobalImport global of
@@ -4236,8 +4245,16 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
     fail "disjoint direct and historical ordinals of the same carrier lost their separate grants"
   refused "historical-artifact" "differs from its historical Original artifact"
     (withArtifact (BS.map (`xor` 1) childArtifact) childDescriptor [7,11] (withoutChild ScopeCodecNativeProducts fixture))
-  refused "short-historical-artifact" "invalid historical Original artifact"
+  refused "short-historical-artifact" "invalid Original artifact"
     (withArtifact (BS.drop 1 childArtifact) childDescriptor [7,11] (withoutChild ScopeCodecNativeProducts fixture))
+  -- A second valid-looking delivery of exactly the same physical groups
+  -- cannot authorize a missing target or inherit somebody else's edge.
+  let another = BS.map (`xor` 1) childArtifact
+  refused "historical-alternate-withheld" "exact available group binder"
+    (withArtifact another childDescriptor [7,11] (withGroups childOwner []))
+  let alias id_ = TList (childDescriptor ++ [TList [TInt 7,TInt 11],TBytes id_])
+  refused "historical-unreached-alias" "exceed the reached"
+    (replaceScopeCodecField ScopeCodecHistoricalGroups (TList [alias childArtifact,alias another]) offered)
   refused "historical-overlap" "historical native groups overlap the direct selection"
     (withHistorical childDescriptor [11] zeroRoots)
   refused "historical-missing-source" "sealed destination group" (historical childDescriptor [7] fixture)
@@ -4265,8 +4282,8 @@ historicalOriginalResolutionAlternatives work = do
         products <- items ScopeCodecNativeProducts fixture
         resolutions <- items ScopeCodecOriginalResolutions fixture
         case (filter childRow products,resolutions) of
-          ([TList [u,m,v,iface,native,_,_,census,_,_]],[TList row])
-            | [_,_,_,_,_,_,_,_,TList [artifact,_],_,version,TInt 7] <- row
+          ([TList [u,m,v,iface,native,_,_,census,_,_,_]],[TList row])
+            | [_,_,_,_,_,_,_,_,TList [artifact,_],_,version,TInt 7,_] <- row
             , version == v -> do
               child <- case filter ((== "OverlayChild") . originalModule) (scopeProducts scope) of
                 [product] -> pure (originalCarrier product)
@@ -4298,8 +4315,8 @@ historicalOriginalResolutionAlternatives work = do
       && Set.fromList [(owner,ordinal) | (owner,ordinal,_) <- admitted] == Set.fromList [(childA,7),(childB,7)]) $
     fail "each direct parent must independently reach its own historical physical child group"
   case splitAt 10 rowA of
-    (unchanged,[_version,ordinal]) ->
-      admit "inconsistent-historical-destination.cbor" [unchanged ++ [TString (T.pack versionB),ordinal],rowB] >>= \case
+    (unchanged,[_version,ordinal,source]) ->
+      admit "inconsistent-historical-destination.cbor" [unchanged ++ [TString (T.pack versionB),ordinal,source],rowB] >>= \case
         Left reason | "differs from its historical Original artifact" `isInfixOf` reason -> pure ()
         other -> fail ("changed Original destination must fail artifact correspondence: " ++ show (fmap (const ()) other))
     _ -> fail "issued Original resolution changed its wire shape"

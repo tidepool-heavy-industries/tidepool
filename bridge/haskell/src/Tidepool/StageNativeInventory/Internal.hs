@@ -63,11 +63,13 @@ data AdmittedNativeModule
   = CandidateNativeModule !AdmittedSourceCandidate
   | ExactNativeModule !ExactScope !ExactProduct
   | WorldOriginalNativeModule !WorldOriginalReference
-  | PriorNativeModule !NativeCoverage
 
 data StageNativeInputBasis = StageNativeInputBasis
   { inputBasisBindings :: !(Map.Map Name (SymbolIdentity, AdmittedNativeInput))
   , inputBasisImportedModules :: !(Map.Map Module AdmittedNativeModule)
+  -- Physical occupancy includes the current imports and all earlier stages.
+  -- Only imports and certified binder witnesses supply authority.
+  , inputBasisCoverage :: !(Map.Map Module NativeCoverage)
   , inputBasisCanonicalSources :: !(Map.Map Module CanonicalOriginalInput)
   }
 

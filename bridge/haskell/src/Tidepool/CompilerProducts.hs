@@ -79,7 +79,7 @@ import Tidepool.CertifiedProducts
   , bindPackageTargets, packageTargetOwners, issuePackageLinkIndex, historicalHomeGroups
   , PackageLinkIndex, emptyPackageLinkIndex, packageLinkIndexRelation )
 import Tidepool.OriginalProductRoots
-  ( ReconciledOriginalProducts, reconcileOriginalProducts, PriorHomeGroup )
+  ( OriginalProduction(..), ReconciledOriginalProducts, reconcileOriginalProducts, PriorHomeGroup )
 import Tidepool.DependencyEvidence
 import qualified Tidepool.WorldSources as WorldSources
 import Tidepool.ExactHydration
@@ -89,9 +89,9 @@ import Tidepool.ImportAdmission
   , ExactCompilationPublication(..), writeCheckedExactCompilationWithOutputsAndPublication
   )
 import Tidepool.ExactScope
-  ( NativeCoverage(..), WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
+  ( NativeCoverage(CompleteNative), nativeFragments, extendNativeCoverage, nativeFragmentGroups, WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
-  , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations, scopeActivationPreview, scopeWithholdsNativeBinders
+  , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations, scopeActivationPreview, scopeWithheldNativeBinders
   , acquireWorldPackageRelation, chargeHeldProducts, FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
   , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
@@ -161,7 +161,7 @@ import Tidepool.WorkerServer (NativeDemandExchange, requireNativeDemandOwner)
 import Tidepool.PreparedStg
   ( PreparedModule, pmModule, pmSitedSiblings, runPreparedModuleTask
   , HomeSource(PublishedSource), prepareSourceHome, resolvePreparedSiteEnvironment
-  , HomeSupport, HomeSharing, HomeWork(..), homeWorkFor, supportPlan, homePlanOwner, homePlanGroupCount
+  , HomeSupport, HomeSharing(PrivateHomes), HomeWork(..), homeWorkFor, supportPlan, homePlanOwner, homePlanGroupCount
   , FatPreparationUnit(..), pmHomeUnit, newPreparedCanonicalHome, newPreparedExactHome
   , PreparedBodyCache, PreparedBodyReuse(..), newPreparedBodyCache, newPreparedOriginalModuleTaskPreparer )
 import Tidepool.CompilerExecution (CompilerExecutor, withCompilerExecutor, serialCompilerExecutionGrant, runCompilerWorklistWithAttempt)
@@ -811,8 +811,13 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
       validateWorldRowSizes (map originalProductEncoding products)
       reconciled <- either (ioError . userError) pure (reconcileOriginalProducts
         (compilationScope <$> preparedExactCompilation prepared)
-        [(T.unpack unit, T.unpack name, map originalGroupFromProjected groups)
-          | product <- products, let (unit,name,_,groups) = moduleProductInput (originalProductEncoding product)])
+        [(T.unpack unit, T.unpack name, production (map originalGroupFromProjected groups))
+          | product <- products
+          , let encoded = originalProductEncoding product
+                (unit,name,_,groups) = moduleProductInput encoded
+                production = case moduleProductGroups encoded of
+                  CompleteModuleGroups{} -> CompleteProduction
+                  SelectedModuleGroups{} -> FragmentProduction])
       priorNames <- maybe (pure Map.empty) (stagedOriginalBindings prepared)
         (preparedPriorOriginalProducts productContext)
       externalNames <- mergeOriginalBindings priorNames (pprOriginalBindings prepared)
@@ -949,7 +954,7 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
       , NativeInventory.inventoryCurrentNames = indexedHomeNames homeIndex
       , NativeInventory.inventoryHomeUnits = homeUnits
       , NativeInventory.inventoryNativeModules = Set.fromList
-          (map NativeInventory.emittedModuleOwner emitted ++ map moduleKey (Map.keys (NativeInventory.inputBasisImportedModules basis)))
+          (map NativeInventory.emittedModuleOwner emitted ++ map moduleKey (Map.keys (NativeInventory.inputBasisCoverage basis)))
       , NativeInventory.inventoryNativeCoverage = coverage
       , NativeInventory.inventoryEmittedModules = emitted
       , NativeInventory.inventoryFinalized = finalized
@@ -976,14 +981,12 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
       let payload = NativeInventory.emittedModuleEncoding module_
           (unit,name,_,groups) = moduleProductInput payload
           key = (unit,name)
-          fragments = Map.fromList [(projectedOriginalOrdinal group,projectedBinders group)
-            | group <- groups]
-      coverage <- case (Map.lookup key known,moduleProductGroups payload) of
-        (Nothing,CompleteModuleGroups{}) -> pure CompleteNative
-        (Nothing,SelectedModuleGroups{}) -> pure (NativeFragments fragments)
-        (Just (NativeFragments previous),SelectedModuleGroups{})
-          | Map.disjoint fragments previous -> pure (NativeFragments (Map.union previous fragments))
-        _ -> Left (NativeInventoryBackingFailure "overlapping or complete prior HOME coverage")
+      let require = either (Left . NativeInventoryBackingFailure) Right
+      issued <- case moduleProductGroups payload of
+        CompleteModuleGroups{} -> pure CompleteNative
+        SelectedModuleGroups{} -> require (nativeFragments
+          [(projectedOriginalOrdinal group,projectedBinders group) | group <- groups])
+      coverage <- maybe (pure issued) (require . (`extendNativeCoverage` issued)) (Map.lookup key known)
       pure (Map.insert key coverage known)
     borrowedIdentity key iface native = NativeInventory.BorrowedBackingIdentity key
       <$> shape (Execution.parseSha256Hex iface) <*> shape (Execution.parseSha256Hex native)
@@ -1284,7 +1287,6 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
   workRef <- newIORef (0 :: Integer,0 :: Integer)
   reuseRef <- newIORef Map.empty
   reportedRef <- newIORef False
-  originalPreparerRef <- newIORef Nothing
   modulesRef <- newIORef Map.empty
   admittedRef <- newIORef acquired
   let extendInterfaces owner original = Map.insertWith (\_ previous -> previous) (moduleName owner)
@@ -1334,21 +1336,31 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
               forM_ result $ \_ -> emitCount timing "world.cell.canonical_body_acquisitions" 1
               pure result
             Nothing -> priorSupport siblings owner
-    _ -> pure $ \siblings owner -> case exact of
-      Nothing -> pure Nothing
+    _ -> case exact of
+      Nothing -> pure (\_ _ -> pure Nothing)
       Just scope -> do
-        existing <- readIORef originalPreparerRef
-        prepare <- case existing of
-          Just ready -> pure ready
-          Nothing -> do
-            ready <- case demand of
-              ActivationExecutable sharing -> withBodies units <$> newPreparedExactHome env cache sharing scope
-              _ -> withBodies whole <$> newPreparedOriginalModuleTaskPreparer env cache scope
-            writeIORef originalPreparerRef (Just ready)
-            forM_ reuse $ \identity ->
-              emitReuse timing identity OriginalRecovery ReuseWork Recovery Nothing 1 Nothing
-            pure ready
-        prepare siblings owner
+        let deferred initialize = do
+              preparer <- newIORef Nothing
+              pure $ \siblings owner -> do
+                existing <- readIORef preparer
+                prepare <- case existing of
+                  Just ready -> pure ready
+                  Nothing -> do
+                    ready <- initialize
+                    writeIORef preparer (Just ready)
+                    forM_ reuse $ \identity ->
+                      emitReuse timing identity OriginalRecovery ReuseWork Recovery Nothing 1 Nothing
+                    pure ready
+                prepare siblings owner
+            selected sharing = deferred (withBodies units <$> newPreparedExactHome env cache sharing scope)
+        case demand of
+          ActivationExecutable sharing -> selected sharing
+          _ -> do
+            extend <- selected PrivateHomes
+            ordinary <- deferred (withBodies whole <$> newPreparedOriginalModuleTaskPreparer env cache scope)
+            pure $ \siblings owner -> case Map.lookup owner (NativeInventory.inputBasisCoverage basis) of
+              Just coverage | isJust (nativeFragmentGroups coverage) -> extend siblings owner
+              _ -> ordinary siblings owner
   let canonicalVersion = maybe (const Nothing) originalVersionLookup exact
       ownerVersion selected owner =
         let unit = unitString (moduleUnit owner)
@@ -1361,14 +1373,17 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
             _ -> Nothing
       report stage decision reason owner bytes = forM_ reuse $ \identity ->
         emitReuse timing identity stage decision reason owner 1 bytes
-      -- Check withheld inputs on every new demand, even when an earlier
-      -- group from this exact owner was intentionally left unresolved.
-      withheld owner missing
-        | ActivationExecutable{} <- demand
-        , Just (NativeInventory.ExactNativeModule scope product) <-
-            Map.lookup owner (NativeInventory.inputBasisImportedModules basis)
-        = scopeWithholdsNativeBinders scope (originalCarrier product) missing
-        | otherwise = False
+      -- An exact preview can omit unavailable code. Only genuinely absent
+      -- symbols may trigger extension. Reserved, withheld bodies stay missing,
+      -- even when a recursive demand also reaches an uncovered export.
+      recoverable owner wanted = case Map.lookup owner (NativeInventory.inputBasisImportedModules basis) of
+        Just (NativeInventory.ExactNativeModule scope product) -> do
+          let missing = Set.difference wanted (scopeWithheldNativeBinders scope (originalCarrier product))
+          case demand of
+            ActivationExecutable{} -> pure missing
+            _ | missing /= wanted -> throwIO (ImportedModuleCannotEmitHome owner)
+              | otherwise -> pure wanted
+        _ -> pure wanted
       acquireOriginal owner = do
         _ <- either throwIO pure (homeModuleProjectionScope basis owner)
         siblings <- readIORef siblingsRef
@@ -1510,8 +1525,9 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
                 , let owner = symbolOwner identity
                 , toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
                 , owner `Set.notMember` sourceOwners]
-        fmap concat $ forM (Map.toAscList byOwner) $ \(owner,wanted) ->
-          if withheld owner wanted then pure [] else do
+        fmap concat $ forM (Map.toAscList byOwner) $ \(owner,reachedHere) -> do
+          wanted <- recoverable owner reachedHere
+          if Set.null wanted then pure [] else do
             current <- Map.lookup owner <$> readIORef supportRef
             case current of
               Just NoSupport -> pure []
@@ -1637,15 +1653,20 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
               forM_ (Map.elems names) $ \identity -> unless (backed identity)
                 (throwIO (PriorNativeBindingWithoutCertificate identity))
               _ <- mergeOriginalBindings (basisOriginalBindings selected) names
-              let modules = Map.fromList
-                    [(mkModule (stringToUnit (T.unpack unit)) (mkModuleName (T.unpack name)),
-                        NativeInventory.PriorNativeModule coverage)
-                    | ((unit,name),coverage) <- Map.toAscList (NativeInventory.certifiedNativeCoverage store)]
+              coverage <- foldM reserve (NativeInventory.inputBasisCoverage selected)
+                (Map.toAscList (NativeInventory.certifiedNativeCoverage store))
               pure selected {NativeInventory.inputBasisBindings = Map.union
                 (Map.map (\identity -> (identity,NativeInventory.PriorNativeInput store)) names)
                 (NativeInventory.inputBasisBindings selected)
-                , NativeInventory.inputBasisImportedModules = Map.union
-                    (NativeInventory.inputBasisImportedModules selected) modules}
+                , NativeInventory.inputBasisCoverage = coverage}
+      where
+        reserve known ((unit,name),previous) = do
+          let owner = mkModule (stringToUnit (T.unpack unit)) (mkModuleName (T.unpack name))
+          coverage <- case Map.lookup owner known of
+            Nothing -> pure previous
+            Just incoming -> either (throwIO . PriorNativeInputConflict) pure
+              (extendNativeCoverage incoming previous)
+          pure (Map.insert owner coverage known)
     stageCanonicalInputs (WorldStageInputs _ prior _ _ current _ _) =
       completedCanonicalInputs prior ++ [current]
     completedCanonicalInputs previous = collect previous []
