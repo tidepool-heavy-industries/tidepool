@@ -257,6 +257,23 @@ pub struct RecoverySymbolIdentity {
     pub record_parent: Option<Box<RecoverySymbolIdentity>>,
 }
 
+/// A new declaration replaces its parent's head in this lexical slot.
+/// Retractions and compiler evidence still refer to a full original identity.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct LexicalSlot<'a> {
+    namespace: &'a str,
+    occurrence: &'a str,
+}
+
+impl RecoverySymbolIdentity {
+    fn lexical_slot(&self) -> LexicalSlot<'_> {
+        LexicalSlot {
+            namespace: &self.namespace,
+            occurrence: &self.occurrence,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryExport {
@@ -376,6 +393,16 @@ pub(crate) enum RecoveryHead {
     },
     Tombstone(RecoveryTombstone),
 }
+
+impl RecoveryHead {
+    fn identity(&self) -> &RecoverySymbolIdentity {
+        match self {
+            Self::Available { export, .. } => &export.identity,
+            Self::Tombstone(tombstone) => &tombstone.identity,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum RecoveryAvailability {
     Interface,
@@ -607,13 +634,20 @@ impl RecoveryGraph {
         else {
             return Ok(BTreeMap::new());
         };
-        let mut visible = BTreeMap::new();
+        let chain = self.ancestry(root)?;
+        let mut selected = BTreeMap::<_, RecoveryHead>::new();
         let mut memo = BTreeMap::new();
-        for node in self.ancestry(root)? {
+        for node in &chain {
             let recoverability =
                 self.node_recoverability(node.id, losses, availability, &mut memo)?;
             for identity in &node.retracts {
-                visible.remove(identity);
+                let slot = identity.lexical_slot();
+                if selected
+                    .get(&slot)
+                    .is_some_and(|head| head.identity() == identity)
+                {
+                    selected.remove(&slot);
+                }
             }
             for export in &node.exports {
                 let head = match &recoverability {
@@ -627,10 +661,18 @@ impl RecoveryGraph {
                         reason: reason.clone(),
                     }),
                 };
-                visible.insert(export.identity.clone(), head);
+                let prior = selected.insert(export.identity.lexical_slot(), head);
+                // A join is already a complete selection. Folding two originals
+                // into one here would hide a disagreement with its interface.
+                if node.kind == RecoveryNodeKind::Join && prior.is_some() {
+                    return Err(error("joined declaration repeats a lexical export"));
+                }
             }
         }
-        Ok(visible)
+        Ok(selected
+            .into_values()
+            .map(|head| (head.identity().clone(), head))
+            .collect())
     }
     fn node_recoverability(
         &self,

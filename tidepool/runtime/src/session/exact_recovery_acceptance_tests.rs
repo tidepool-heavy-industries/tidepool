@@ -806,6 +806,25 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         &admission,
         "data HiddenResult = PublicResult deriving Show",
     );
+    // A captured child can make the authored tip durable before the parent's
+    // join flattens the history. Its lexical heads must match that exact tip.
+    let producer = &mut world.resident.state;
+    let (captured, _) = capture_earned_context(producer, admission.private_scope(), owner(45));
+    let authored_tip = producer.lib().scope_tip(captured);
+    let certified_heads = producer
+        .lib()
+        .log
+        .certified_exports_at(authored_tip)
+        .unwrap()
+        .iter()
+        .map(|export| crate::session::authored_identity(&export.head))
+        .collect::<std::collections::BTreeSet<_>>();
+    let projected_heads = graph(producer.lib())
+        .interface_projection(&owner(45), &Default::default())
+        .unwrap()
+        .into_keys()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(projected_heads, certified_heads);
     publish_recovery_world(&mut world, &admission, owner(1));
     let producer = &mut world.resident.state;
     let expected = producer.public_visibility_snapshot_in(public).unwrap();
@@ -1063,6 +1082,9 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
         assert!(child_snapshot.bindings.is_empty());
         recovered_scopes.push((child_scope, child_owner));
     }
+    let captured = consumer.recover_public_scope(&owner(45)).unwrap();
+    let captured_tip = consumer.lib().scope_tip(captured);
+    assert_ne!(captured_tip, Generation(spec.declaration_tip));
     assert_same_content(&recovery, &before);
     let view = consumer.compile_view_in(public).unwrap();
     let context = view.exact_declaration_context().unwrap().clone();
@@ -1098,6 +1120,17 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
         assert!(heads.iter().all(|head| head.occurrence != name
             || head.module != SessionModule::lib(original).module_name()));
     }
+    assert_eq!(
+        consumer
+            .lib()
+            .log
+            .certified_exports_at(captured_tip)
+            .unwrap()
+            .iter()
+            .map(|export| &export.head)
+            .collect::<std::collections::BTreeSet<_>>(),
+        heads.iter().copied().collect()
+    );
     let original_module = SessionModule::lib(original).module_name();
     let replacement_module = &heads
         .iter()

@@ -1733,6 +1733,94 @@ mod tests {
     }
 
     #[test]
+    fn recovered_shadow_selects_one_original_per_namespace_even_when_unavailable() {
+        let (_directory, base) = fixture();
+        let mut candidate = base.candidate();
+        let root = context(&mut candidate);
+        let export = |module: &str, namespace: &str, kind| RecoveryExport {
+            identity: RecoverySymbolIdentity {
+                unit: "main".into(),
+                module: module.into(),
+                namespace: namespace.into(),
+                occurrence: "%%".into(),
+                record_parent: None,
+            },
+            kind,
+            children: vec![],
+        };
+        let ty = export("A", "type", RecoveryExportKind::Type);
+        let old = export("A", "value", RecoveryExportKind::Value);
+        let new = export("B", "value", RecoveryExportKind::Value);
+        let mut first = node(1, None, root.clone(), "A");
+        first.exports = vec![ty.clone(), old.clone()];
+        let mut shadow = node(2, Some(1), root.clone(), "B");
+        shadow.exports = vec![new.clone()];
+        shadow.state = RecoveryNodeState::LiveValueDependency {
+            reason: "captured value".into(),
+        };
+        let mut stale = node(3, Some(2), root.clone(), "C");
+        stale.retracts = vec![old.identity.clone()];
+        let mut withdraw = node(4, Some(3), root.clone(), "D");
+        withdraw.retracts = vec![new.identity.clone()];
+        let mut joined = node(5, None, root.clone(), "E");
+        joined.kind = RecoveryNodeKind::Join;
+        joined.exports = vec![ty.clone(), new.clone()];
+        let mut ambiguous = node(6, None, root.clone(), "F");
+        ambiguous.kind = RecoveryNodeKind::Join;
+        ambiguous.exports = vec![old.clone(), new.clone()];
+        for node in [first, shadow, stale, withdraw, joined, ambiguous] {
+            let mut surface = RecoveryPublicSurface::empty(owner(node.id.0));
+            surface.declaration_root = Some(node.id);
+            surface.context_root = Some(root.clone());
+            candidate.insert_node(node).unwrap();
+            candidate.replace_surface(surface).unwrap();
+        }
+        let graph = reopened(&publish(candidate, &base));
+        let interface = |id| {
+            graph
+                .interface_projection(&owner(id), &BTreeMap::new())
+                .unwrap()
+        };
+        let available = |id, export: &RecoveryExport| {
+            (
+                export.identity.clone(),
+                RecoveryHead::Available {
+                    winner: Generation(id),
+                    export: export.clone(),
+                },
+            )
+        };
+        assert_eq!(
+            interface(1),
+            BTreeMap::from([available(1, &ty), available(1, &old)])
+        );
+        let selected = BTreeMap::from([available(1, &ty), available(2, &new)]);
+        assert_eq!(interface(2), selected);
+        assert_eq!(interface(3), selected);
+        assert_eq!(interface(4), BTreeMap::from([available(1, &ty)]));
+        assert_eq!(
+            interface(5),
+            BTreeMap::from([available(5, &ty), available(5, &new)])
+        );
+        assert!(graph
+            .interface_projection(&owner(6), &BTreeMap::new())
+            .is_err());
+        let native = graph.projection(&owner(2), &BTreeMap::new()).unwrap();
+        assert_eq!(
+            native.keys().collect::<Vec<_>>(),
+            selected.keys().collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            &native[&new.identity],
+            RecoveryHead::Tombstone(RecoveryTombstone {
+                winner: Generation(2),
+                reason: RecoveryLossReason::LiveValueDependency(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn selected_domain_observation_retains_roots_and_refuses_selected_damage() {
         let (_directory, base) = fixture();
         let mut first = base.candidate();
