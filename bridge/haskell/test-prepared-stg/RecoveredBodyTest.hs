@@ -525,7 +525,6 @@ assertAllRecoveredBodies = do
   assertRecoveredKindRep root
   assertPatErrorBody root
   assertRaiseContracts root
-  assertBottomingApplications root
   where
     callerEntry prepared = case
       [ identity
@@ -1035,13 +1034,14 @@ assertRaiseContracts root = do
     found -> ioError (userError
       ("raise-contract raise# did not preserve NoSuccess: " ++ show found
         ++ "; all operations: " ++ show (programOperations program)))
+  assertBottomingApplications context (pprModules prepared)
   where
     unSignatureId (SignatureId value) = value
     groupItems (NonRecursive item) = [item]
     groupItems (Recursive items) = items
 
-assertBottomingApplications :: FilePath -> IO ()
-assertBottomingApplications root = do
+assertBottomingApplications :: ProjectionContext -> [PreparedModule] -> IO ()
+assertBottomingApplications basis modules = do
   partial <- projectEntry "bottomingPartial"
   assertPartialBottoming partial
   called <- projectEntry "bottomingCalled"
@@ -1051,63 +1051,37 @@ assertBottomingApplications root = do
     [IntRep 64, FloatRep 64]
   voidCalled <- projectEntry "bottomingVoidCalled"
   assertSaturatedBottoming voidCalled "bottomingVoidCalled" "bottomingVoid" [VoidRep]
+  refuseWrongEntry
   where
-    projectEntry occurrence = do
-      prepared <- runPipelineSelected PreparedStg
-        (root </> "test-prepared-stg" </> "RaiseContract.hs")
-        [root </> "test-prepared-stg"]
-      let context = ProjectionContext
-            { projectionProfile = Text.pack "w5-result-contract-arity"
-            , projectionToolchain = Text.pack "ghc-9.12.2"
-            , projectionTarget = TargetDescriptor X86_64 LittleEndian 64 64
-                (Text.pack "sysv64") []
-            , projectionRetainedGenerations = mempty
-            , projectionCurrentOriginals = mempty
-            , projectionEntry = SymbolIdentity (Text.pack "main")
-                (Text.pack "RaiseContract") (Text.pack "value")
-                (Text.pack occurrence) Nothing
-            , projectionAuxiliaryRoots = []
-            , projectionFormattingAuthority = Nothing
-            , projectionTimeAuthority = Nothing
-            , projectionJsonAuthority = Nothing
-            , projectionTextUnit = Nothing
-            }
-          modules = if occurrence == "bottomingPartial"
-            then map preservePartialCall (pprModules prepared)
-            else pprModules prepared
-      case projectPreparedTarget context modules of
-        Left failure -> ioError (userError
-          ("bottoming " ++ occurrence ++ " projection failed: " ++ show failure))
-        Right program -> pure program
-
-    -- The authored partial application gives this calibration one exact
-    -- binder. Restore its unsaturated worker application after CorePrep.
-    preservePartialCall prepared = prepared
-      { preparedBindings = bindings
+    context occurrence = basis
+      { projectionProfile = Text.pack "w5-result-contract-arity"
+      , projectionEntry = (projectionEntry basis) {symbolOccurrence=Text.pack occurrence}
       }
-      where
-        bindings = map restore (pmBindings prepared)
-        restore (Stg.StgTopLifted (Stg.StgNonRec binder
-                 (Stg.StgRhsClosure captures ccs update [_]
-                   (Stg.StgCase _ _ _ [Stg.GenStgAlt _ _
-                     (Stg.StgApp worker [first, _])]) _)), annotations)
-          | occNameString (nameOccName (varName binder)) == "partialApplication"
-          , occNameString (nameOccName (varName worker)) == "$wbottomingBinary" =
-              (Stg.StgTopLifted (Stg.StgNonRec binder
-                (Stg.StgRhsClosure captures ccs update []
-                  (Stg.StgApp worker [first]) (varType binder))), annotations)
-        restore (Stg.StgTopLifted (Stg.StgNonRec binder
-                 (Stg.StgRhsClosure captures ccs update [_]
-                   (Stg.StgApp worker [first, _]) _)), annotations)
-          | occNameString (nameOccName (varName binder)) == "partialApplication"
-          , occNameString (nameOccName (varName worker)) == "bottomingBinary" =
-              (Stg.StgTopLifted (Stg.StgNonRec binder
-                (Stg.StgRhsClosure captures ccs update []
-                  (Stg.StgApp worker [first]) (varType binder))), annotations)
-        restore (Stg.StgTopLifted (Stg.StgNonRec binder rhs), _)
-          | occNameString (nameOccName (varName binder)) == "partialApplication" =
-              error ("unexpected prepared partialApplication: " ++ showSDocUnsafe (ppr rhs))
-        restore binding = binding
+    projectEntry occurrence = case projectPreparedTarget (context occurrence) modules of
+      Left failure -> fail ("bottoming " ++ occurrence ++ " projection failed: " ++ show failure)
+      Right program -> pure program
+
+    -- Both source values have type Int -> Int. The interface requires a
+    -- unary function for bottomingUnary, so substituting the real PAP thunk
+    -- must fail even when its source type and declaring module agree.
+    refuseWrongEntry = do
+      [(source,rhs,uses)] <- pure
+        [(binder,body,refs) | owner <- modules
+          , (Stg.StgTopLifted (Stg.StgNonRec binder body),refs) <- pmBindings owner
+          , preparedRootIdentity binder == projectionEntry (context "partialApplication")]
+      let target = projectionEntry (context "bottomingUnary")
+          replace (Stg.StgTopLifted (Stg.StgNonRec binder _),_)
+            | preparedRootIdentity binder == target, eqType (varType source) (varType binder) =
+                (Stg.StgTopLifted (Stg.StgNonRec binder rhs),uses)
+          replace other = other
+          crossed owner = owner {preparedBindings=map replace (pmBindings owner)}
+      case projectPreparedTarget (context "bottomingCalled") (map crossed modules) of
+        Left (RecoveredEntryContractMismatch symbol
+          (Just (Signature [LiftedRefRep] NoSuccess)) True
+          (Just (Signature [] (Returns [LiftedRefRep]))) False)
+          | symbol == target -> pure ()
+        Left failure -> fail ("PAP substitution failed under a different contract: " ++ show failure)
+        Right _ -> fail "a PAP thunk silently replaced a unary bottoming function"
 
     assertPartialBottoming program = do
       let consumerCalls = allCalls (topBody program "bottomingPartial")
@@ -1117,7 +1091,7 @@ assertBottomingApplications root = do
       let entry = signatureAt program (topSignature program "bottomingBinary")
       assert (signatureArguments entry == [LiftedRefRep, LiftedRefRep]
           && signatureResults entry == NoSuccess)
-        ("$wbottomingBinary entry did not retain its two-argument bottoming contract: "
+        ("bottomingBinary entry did not retain its two-argument bottoming contract: "
           ++ show entry)
       let partialCalls =
             [ (callee, signatureAt program signature, arguments)
