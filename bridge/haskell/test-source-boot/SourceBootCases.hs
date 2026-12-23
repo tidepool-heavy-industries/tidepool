@@ -306,6 +306,7 @@ import Tidepool.ExactScope
   )
 import Tidepool.CheckedPrefixImports (hydrateCompletedValueAliases, completedValueAliasIds)
 import Tidepool.CheckedCell (CheckedSignature(..), RequestTypeSignatures(..), RequestHelperRecipe(..), captureCheckedSignature, encodeCheckedSignature, decodeCheckedSignature, encodeRequestTypeSignatures
+  , readNativeAnnotations, nativeAnnotationHomeOwners
   , captureCheckedTypeWitness, sealCheckedTypeWitness, encodeCheckedTypeWitness, validateCheckedTypeWitnessBytes, resolveCheckedSignature, rewriteHostInputType, rewriteRequestTypes, resolveNativeAnnotations, annotateNativeModule, NativeParsedModule, nativeParsedModule, nativeTypeUses, unannotatedModule, typecheckNativeModule, typecheckNativeModuleWithDiagnostics)
 import Tidepool.TurnSource (replaceTemplateMarker, spliceTemplate, preambleImportMarker
   , literalImportRendering, appendImportRendering, replaceImportRendering, importRenderingSource)
@@ -6277,7 +6278,7 @@ nativeCheckedSignaturesTest = withScratch $ \work -> do
             , not (null (signatureNames signature))]
       liftIO $ when (null damaged) (fail "native signature fixture lacks a Name-inventory refusal control")
       liftIO $ forM_ damaged $ \signature -> do
-        refused <- try (void (resolveCheckedSignature (crHscEnv checked) signature))
+        refused <- try (void (readNativeAnnotations (crHscEnv checked) Nothing (Just signature)))
           :: IO (Either SomeException ())
         unless (case refused of Left _ -> True; Right _ -> False)
           (fail "native signature admitted a substituted Name inventory")
@@ -6299,7 +6300,11 @@ nativeCheckedSignaturesTest = withScratch $ \work -> do
         ])
       -- Demand renaming and final checking consume the SAME resolved native
       -- product. The raw placeholder must fail before that annotation.
-      nativeSlots <- liftIO (resolveNativeAnnotations (crHscEnv checked) Nothing (Just (1,signature)))
+      let nominalOwners = Set.singleton ("main","CheckedNativeTypeOwner")
+      inputSlots <- liftIO (readNativeAnnotations (crHscEnv checked) Nothing (Just signature))
+      liftIO $ unless (nativeAnnotationHomeOwners inputSlots == nominalOwners)
+        (fail "observation input did not isolate its nominal HOME type owner")
+      nativeSlots <- liftIO (resolveNativeAnnotations (crHscEnv checked) inputSlots)
       native <- liftIO (annotateNativeModule nativeSlots slot)
       source <- liftIO (readFile target)
       let slotFlags = ms_hspp_opts (pm_mod_summary (nativeParsedModule slot))
@@ -6352,7 +6357,7 @@ nativeCheckedSignaturesTest = withScratch $ \work -> do
         (fail "native type owner lacks GHC usage evidence or acquired a source import")
       forM_ ["Int", "Missing.TidepoolActivationInput", "(TidepoolActivationInput, TidepoolActivationInput)"] $ \bad -> do
         malformed <- parseSlot ("__result :: " ++ bad ++ "\n__result = undefined\n")
-        refusedSlot <- liftIO (try (rewriteHostInputType (crHscEnv checked) 1 signature malformed)
+        refusedSlot <- liftIO (try (rewriteHostInputType (crHscEnv checked) signature malformed)
           :: IO (Either SomeException NativeParsedModule))
         liftIO $ unless (case refusedSlot of Left _ -> True; Right _ -> False)
           (fail "host input admitted a missing, qualified or duplicated native slot")
@@ -6375,6 +6380,13 @@ nativeCheckedSignaturesTest = withScratch $ \work -> do
       forM_ [Nothing, Just progress] $ \maybeProgress -> do
         let contract = RequestTypeSignatures (presentationOnly reply) (presentationOnly <$> maybeProgress)
             progressSlot = "TidepoolRequestProgress" <$ maybeProgress
+        liftIO $ do
+          let roots recipe = nativeAnnotationHomeOwners <$> readNativeAnnotations (crHscEnv checked)
+                (Just (recipe,contract)) Nothing
+          active <- roots ActorReplyHelpers
+          dormant <- roots NoRequestHelpers
+          unless (active == nominalOwners && Set.null dormant)
+            (fail "native slot TYPE demand confused request custody with the generated helper recipe")
         requestParsed <- parseSlot (requestBody "TidepoolRequestReply" progressSlot)
         requestNative <- liftIO (rewriteRequestTypes (crHscEnv checked) ActorReplyHelpers contract requestParsed)
         requestChecked <- typecheckNativeModule requestNative

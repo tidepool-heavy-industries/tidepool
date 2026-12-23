@@ -31,7 +31,7 @@ import Tidepool.Binders (sourceModuleFlags, analyzeOrderedCellWithFlags, prepare
   preparedTypedSegmentPlan, preparedTypedSegmentSource, preparedTypedSegmentOperations, SegmentTemplate(..), cellPlanItems)
 import Tidepool.GhcPipeline (CompilePurpose(..))
 import TypedSegmentCases (typedSegmentFixturePurpose)
-import Tidepool.CheckedCell (applyNativeAnnotations, resolveNativeAnnotations,
+import Tidepool.CheckedCell (applyNativeAnnotations, readNativeAnnotations, resolveNativeAnnotations,
   mapNativeModule, unannotatedModule, typecheckSegmentExpressionWithDiagnostics,
   checkedSegmentType, checkedSegmentEvidence)
 import Tidepool.ExactHydration
@@ -367,7 +367,7 @@ demandScopeChecks = withDemandScope $ \directory -> do
                 unless (demanded == Right [("old",0),("pure",1)] && after == Right [("old",0)])
                   (fail ("shadowed terminal demand changed: " ++ show (demanded,after)))
                 putStrLn ("shadowed terminal demand (lexical,lowered) " ++ show (demanded,after))
-                noSlots <- resolveNativeAnnotations environment Nothing Nothing
+                noSlots <- readNativeAnnotations environment Nothing Nothing >>= resolveNativeAnnotations environment
                 (unchanged,_) <- applyNativeAnnotations noSlots original
                 before <- evaluate original >>= makeStableName
                 afterSlots <- evaluate unchanged >>= makeStableName

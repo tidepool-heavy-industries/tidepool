@@ -257,6 +257,7 @@ import Tidepool.CborEncode (encodeCellOut)
 import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentOperations, SegmentTemplate(..), issueTypedSegmentScaffold, prepareWorldTypedSegmentSource, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), GeneratedInstanceFailure(..), retryCellInstancePlan, cellAnalysisSource, cellPlanGenericDeclarations, cellPlanStructuralDisplayTargets)
 import Tidepool.CheckedCell (CheckedSignature, captureCheckedSignature, rewriteHostInputType, rewriteRequestTypes
   , NativeParsedModule, unannotatedModule, nativeParsedModule, nativeImportSyntax, mapNativeModule, typecheckNativeModuleWithDiagnostics, typecheckSegmentExpressionWithDiagnostics
+  , NativeAnnotations, readNativeAnnotations, nativeAnnotationHomeOwners
   , ResolvedNativeSlots, resolveNativeAnnotations, annotateNativeModule)
 import Tidepool.FinalizedModule (FinalizedModule, sameFinalizedInterfaceOwner, CompletedModuleInterface, newFinalizedModule, finalizedHomeModInfo, finalizedTidyGuts, homeInterfaceUsageOwners)
 import Tidepool.FinalizedModule.Internal (retainCompletedModuleInterface)
@@ -4281,12 +4282,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   setSession (hydratedExactEnvironment importHydrated)
   traceStage "import-basis-hydrated" []
   resolvedRef <- liftIO (newIORef Nothing)
-  acquiredRef <- liftIO (newIORef Nothing)
-  nativeRef <- liftIO (newIORef Nothing)
-  let requireNative = readIORef nativeRef >>= maybe (do
-        traceStageIO "native-inputs-missing" []
-        throwIO WorldCellCorrupt) pure
-      requireResolved = readIORef resolvedRef >>= maybe (do
+  let requireResolved = readIORef resolvedRef >>= maybe (do
         traceStageIO "resolved-inputs-missing" []
         throwIO WorldCellCorrupt) pure
   importsRef <- liftIO (newIORef Nothing)
@@ -4324,7 +4320,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         , pvTransformParsed = \sourceBasis admitted target environment summary parsed -> do
             completed <- requireWorldSourceInputBasis sourceBasis
             let quoteInputs = worldModuleQuoteInputs operation (wsibDemand completed) (wsibImports completed) (wsibAccumulated completed)
-            annotated <- if ms_mod_name summary /= target
+            if ms_mod_name summary /= target
               then pvTransformParsed variant (pvWorldSources variant) admitted target environment summary parsed
               else do
                 transformed <- case originalPurpose purpose of
@@ -4333,14 +4329,12 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                   OriginalDeclarationCompile -> pure parsed
                   _ -> installResidentBody parsedDemand parsed
                     >>= pvTransformParsed variant (pvWorldSources variant) admitted target environment summary
-                annotations <- requireNative
-                annotateNativeModule annotations transformed
-            if ms_mod_name summary /= target then pure annotated else do
-              resolved <- requireResolved
-              declared <- refineDeclarationImports environment annotated
-              aliased <- transformCompletedValueAliases (worldResolvedAliases resolved) environment declared
-              (quoteAdmissions,quoteCaptures) <- quoteInputs admitted
-              lowerModuleBashQuotes (CapturedSources namespace) quoteAdmissions quoteCaptures environment parsedDemand aliased
+                resolved <- requireResolved
+                annotated <- annotateNativeModule (worldResolvedAnnotations resolved) transformed
+                declared <- refineDeclarationImports environment annotated
+                aliased <- transformCompletedValueAliases (worldResolvedAliases resolved) environment declared
+                (quoteAdmissions,quoteCaptures) <- quoteInputs admitted
+                lowerModuleBashQuotes (CapturedSources namespace) quoteAdmissions quoteCaptures environment parsedDemand aliased
         , pvPlan = \sourceBasis directory enabled target observation@(SourceGraphObservation graph _ _) loadGraph exact matched -> do
             completed <- liftIO (requireWorldSourceInputBasis sourceBasis)
             let importBasis = wsibImports completed
@@ -4363,6 +4357,12 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
               imported <- restoreWorldImportBasis directory observation importHydrated operandImports importBasis prefixEnvironment
               restoreWorldCellOperandFor directory observation operandProjection imported
             setSession ready
+            let inputAnnotation = case operation of
+                  WorldCellSource {} -> Nothing
+                  WorldObservationSource _ (WorldObservationStage scaffold _ _ _ _ _ _ _ _) ->
+                    worldObservationInputType scaffold
+                requestTypes = worldLexicalObservation (worldInputsLexicalSurface facts) >>= worldObservationRequestTypes
+            annotations <- liftIO (readNativeAnnotations ready requestTypes inputAnnotation)
             planned <- pvPlan variant (pvWorldSources variant) directory enabled target observation loadGraph exact matched
             let sourceOwners = Set.fromList
                   [(unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary))
@@ -4377,7 +4377,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                   , wmpInputOwner=reader,wmpFacts=facts
                   , wmpAccumulated=accumulated,wmpPath=path,wmpOffset=offset
                   , wmpPurpose=purpose,wmpDeclarationImports=declarationImports
-                  , wmpParsedDemand=parsedDemand,wmpAcquired=acquiredRef,wmpResolved=resolvedRef,wmpNative=nativeRef
+                  , wmpParsedDemand=parsedDemand,wmpResolved=resolvedRef,wmpAnnotations=annotations
                   , wmpTiming=enabled,wmpPolicy=policy
                   }
               }
@@ -5005,6 +5005,7 @@ data AcquiredWorldTargetInputs = AcquiredWorldTargetInputs
 
 data WorldCellResolvedInputs = WorldCellResolvedInputs
   { worldResolvedAcquired :: AcquiredWorldTargetInputs
+  , worldResolvedAnnotations :: ResolvedNativeSlots
   , worldResolvedAliases :: CompletedValueAliases
   , worldResolvedSelectedPhase :: HydratedExactInterfaces
   }
@@ -5038,14 +5039,14 @@ worldResolvedReferences resolved = map reference (awtiBindings acquired)
       WorldCellInputReference (WorldPriorInput producer (fromIntegral consumer)) name symbol variable scope generation
         (SHA256.hash (snd (capturedSessionInterface capture)))
 
-resolveWorldTargetAliases :: AcquiredWorldTargetInputs -> HydratedExactInterfaces -> HydratedExactInterfaces -> IO WorldCellResolvedInputs
-resolveWorldTargetAliases acquired selected phase = do
+resolveWorldTargetAliases :: AcquiredWorldTargetInputs -> ResolvedNativeSlots -> HydratedExactInterfaces -> HydratedExactInterfaces -> IO WorldCellResolvedInputs
+resolveWorldTargetAliases acquired annotations selected phase = do
   let requested = [(name,worldDemandSymbol binding,worldDemandArtifact binding)
         | (name,binding) <- awtiBindings acquired,worldNeedsAlias binding]
   aliases <- hydrateCompletedValueAliases requested selected >>= either reject pure
   pure WorldCellResolvedInputs
     { worldResolvedAcquired=acquired {awtiHydratedInterfaces=selected},worldResolvedAliases=aliases
-    , worldResolvedSelectedPhase=phase }
+    , worldResolvedAnnotations=annotations,worldResolvedSelectedPhase=phase }
   where
     reject reason = emitWorldAcquisitionRejection "world value phase binding" "<target input projection>" reason
       >> throwIO WorldCellCorrupt
@@ -5053,9 +5054,10 @@ resolveWorldTargetAliases acquired selected phase = do
 data WorldSourceDemand = WorldCellInputDemand | WorldObservationInputDemand
 
 acquireWorldCellInputs :: WS.WorldSources -> WorldInputReader -> WorldInputFacts -> IORef HydratedInterfaceClosure -> FilePath -> Int -> Set.Set (String,String)
-  -> PhaseHomeAuthority -> Map.Map (String,String) CanonicalInterfaceAdmission -> CapturedInterfaceInputs -> SegmentDemandScope WorldDemandBinding -> ParsedModuleDemand -> WorldSourceDemand
+  -> PhaseHomeAuthority -> Map.Map (String,String) WorldTypeClosureEntry
+  -> Map.Map (String,String) CanonicalInterfaceAdmission -> CapturedInterfaceInputs -> SegmentDemandScope WorldDemandBinding -> ParsedModuleDemand -> WorldSourceDemand
   -> IO (PhaseHomeAuthority,AcquiredWorldTargetInputs)
-acquireWorldCellInputs namespace owner facts accumulated path consumer sourceOwners authority admitted capturedInterfaces scope parsedDemand mode = do
+acquireWorldCellInputs namespace owner facts accumulated path consumer sourceOwners authority annotationTypes admitted capturedInterfaces scope parsedDemand mode = do
   let environment = phaEnvironment authority
   demand <- moduleInputOccurrencesWithBash (CapturedSources namespace) environment admitted capturedInterfaces scope parsedDemand
   demanded <- either (\failure -> case failure of
@@ -5074,7 +5076,7 @@ acquireWorldCellInputs namespace owner facts accumulated path consumer sourceOwn
   let inputs = demanded
       prior = [value | (_,WorldPriorBinding value) <- inputs]
       operands = [value | (_,WorldOperandBinding value) <- inputs]
-      typeContributions = typeInputs:[worldCellOperandTypes value | WorldCellOperandProjection value _ _ _ <- operands]
+      typeContributions = annotationTypes:typeInputs:[worldCellOperandTypes value | WorldCellOperandProjection value _ _ _ <- operands]
   allTypes <- either reject pure (mergeWorldTypeInputs
     (map snd selectedBindings ++ [worldCellOperandBinding value | WorldCellOperandProjection value _ _ _ <- operands])
     typeContributions)
@@ -5658,7 +5660,7 @@ transformFor InspectionTypeCompile target _ summary
   | ms_mod_name summary == target = mapNativeModule (pure . normalizeInspectionWildcards)
   | otherwise = pure
 transformFor (HostActivationPreviewCompile signature) target env summary
-  | ms_mod_name summary == target = rewriteHostInputType env 1 signature
+  | ms_mod_name summary == target = rewriteHostInputType env signature
   | otherwise = pure
 transformFor (TypedSegmentCompile plan operations inner) target env summary
   | ms_mod_name summary == target = \parsed ->
@@ -5757,9 +5759,8 @@ data WorldPhasePlan result = WorldPhasePlan
   , wmpPurpose :: CompilePurpose
   , wmpDeclarationImports :: [(Module,Fingerprint,[DeclarationExport])]
   , wmpParsedDemand :: ParsedModuleDemand
-  , wmpAcquired :: IORef (Maybe AcquiredWorldTargetInputs)
   , wmpResolved :: IORef (Maybe WorldCellResolvedInputs)
-  , wmpNative :: IORef (Maybe ResolvedNativeSlots)
+  , wmpAnnotations :: NativeAnnotations
   , wmpTiming :: Bool
   , wmpPolicy :: RetainedContext
   }
@@ -5805,7 +5806,7 @@ afterLoadPhaseEnvironment plan admitted authority = case pepRegime plan of
     (operandAuthority,operandSupport) <- liftIO (restoreWorldCellOperandForPhase
       (wmpViews world) (wmpObservation world) (wmpOperand world) importAuthority)
     setSession (phaEnvironment operandAuthority)
-    acquired <- liftIO (readIORef (wmpAcquired world))
+    acquired <- liftIO (readIORef (wmpResolved world))
     forM_ acquired $ \_ -> do
       (selected,resolved) <- liftIO (resolveWorldModuleInputs world operandAuthority (prefixSupport ++ (importSupport : operandSupport)) admitted)
       settled <- liftIO (advancePhaseAuthorityEnvironment selected (installRetainedUnfoldingsPlugin
@@ -6058,25 +6059,36 @@ translateHeldWorldInputFailure path (WorldInputsFailure cause detail) = do
     [("stage",LogText "import-refused"),("target",LogText path),("detail",LogText detail)]
   throwIO (case cause of WorldInputsUnavailable -> WorldCellUnavailable; WorldInputsCorrupt -> WorldCellCorrupt)
 
+-- The demand probe itself contains native type annotations. Their exact TYPE
+-- closure must therefore precede renaming. It belongs to the target's acquired
+-- inputs, never to the source import graph or the native Original selection.
+hydrateWorldAnnotationTypes :: WorldPhasePlan result -> PhaseHomeAuthority
+  -> IO (PhaseHomeAuthority, Map.Map (String,String) WorldTypeClosureEntry)
+hydrateWorldAnnotationTypes plan authority
+  | Set.null roots = pure (authority,Map.empty)
+  | otherwise = do
+      entries <- readWorldTypeInputs (wmpInputOwner plan) (phaEnvironment authority) (wmpFacts plan)
+        (Set.toAscList roots) >>= either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
+      inputs <- either throwIO pure (capturedInterfaceInputs (map worldTypeEntryVerifiedInterface (Map.elems entries)))
+      prior <- readIORef (wmpAccumulated plan)
+      selected <- hydrateInterfaceInputsWithPriorForPhase authority prior inputs
+      advanced <- advancePhaseHomeAuthority authority selected
+      accumulateHydratedInterfaces (wmpAccumulated plan) (hydratedExactInputs selected)
+      pure (advanced,entries)
+  where roots = nativeAnnotationHomeOwners (wmpAnnotations plan)
+
 resolveWorldModuleInputs :: WorldPhasePlan result -> PhaseHomeAuthority -> [HydratedExactInterfaces]
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> IO (PhaseHomeAuthority,WorldCellResolvedInputs)
 resolveWorldModuleInputs plan authority support admitted = do
-  let environment = phaEnvironment authority
-      inputAnnotation = case operation of
-        WorldCellSource {} -> Nothing
-        WorldObservationSource _ (WorldObservationStage scaffold _ _ _ _ _ _ _ _) ->
-          (\signature -> (1,signature)) <$> worldObservationInputType scaffold
-      requestTypes = worldLexicalObservation (worldInputsLexicalSurface facts) >>= worldObservationRequestTypes
-  annotations <- resolveNativeAnnotations environment requestTypes inputAnnotation
-  writeIORef nativeRef (Just annotations)
-  existing <- readIORef acquiredRef
-  (selectedAuthority,acquired) <- case existing of
+  existing <- fmap worldResolvedAcquired <$> readIORef resolvedRef
+  (selectedAuthority,acquired,annotations) <- case existing of
     Just previous -> do
       emitCount timing "world.cell.demand_rebindings" 1
       selected <- installCompletedInterfaceInputsForPhase authority
         (hydratedExactInputs (awtiHydratedInterfaces previous))
       advanced <- advancePhaseHomeAuthority authority selected
-      pure (advanced,previous {awtiHydratedInterfaces=selected})
+      annotations <- resolveNativeAnnotations (phaEnvironment advanced) (wmpAnnotations plan)
+      pure (advanced,previous {awtiHydratedInterfaces=selected},annotations)
     Nothing -> do
       baseScope <- case operation of
         WorldCellSource _ _ (WorldCellPrefix _ _ _ _ _ scope _ _) _ _ _ -> pure scope
@@ -6086,7 +6098,9 @@ resolveWorldModuleInputs plan authority support admitted = do
           associateSegmentDemandName name (operandAlias value) (WorldOperandBinding projection) baseScope
         Nothing -> pure baseScope
       emitCount timing "world.cell.demand_resolutions" 1
-      let available = environment
+      (annotatedAuthority,annotationTypes) <- hydrateWorldAnnotationTypes plan authority
+      let available = phaEnvironment annotatedAuthority
+      annotations <- resolveNativeAnnotations available (wmpAnnotations plan)
       annotatedDemand <- annotateModuleDemand annotations parsedDemand
       refinedDemand <- case matched of
         MatchedImportDriver (ScopedImportAdmission (GeneratedImportCapture whole) _ _) driver _ _ -> do
@@ -6096,10 +6110,10 @@ resolveWorldModuleInputs plan authority support admitted = do
         _ -> throwIO WorldCellCorrupt
       (quoteAdmissions,quoteCaptures) <- quoteInputs admitted
       (selectedAuthority,acquired) <- acquireWorldCellInputs (wmpNamespace plan) (wmpInputOwner plan) facts accumulated path
-        offset sourceOwners authority quoteAdmissions quoteCaptures demandScope refinedDemand (case operation of
+        offset sourceOwners annotatedAuthority annotationTypes quoteAdmissions quoteCaptures demandScope refinedDemand (case operation of
           WorldCellSource {} -> WorldCellInputDemand
           WorldObservationSource {} -> WorldObservationInputDemand)
-      pure (selectedAuthority,acquired)
+      pure (selectedAuthority,acquired,annotations)
   let selected = awtiHydratedInterfaces acquired
       artifacts = nub [worldDemandArtifact binding | (_,binding) <- awtiBindings acquired]
   installed <- installLexicalInterfaces (wmpViews plan) selected
@@ -6107,16 +6121,13 @@ resolveWorldModuleInputs plan authority support admitted = do
     >>= either (throwIO . InterfaceCapturedSelectionFailure) pure
   settled <- advancePhaseAuthorityEnvironment selectedAuthority (installedLexicalEnvironment installed)
   (bound,phase) <- bindAndMergeHydratedInterfacePhases (phaEnvironment settled) selected support
-  resolved <- resolveWorldTargetAliases acquired bound phase
-  writeIORef acquiredRef (Just (worldResolvedAcquired resolved))
+  resolved <- resolveWorldTargetAliases acquired annotations bound phase
   writeIORef resolvedRef (Just resolved)
   pure (settled,resolved)
 
   where
     operation = wmpOperation plan
     resolvedRef = wmpResolved plan
-    acquiredRef = wmpAcquired plan
-    nativeRef = wmpNative plan
     operandProjection = wmpOperand plan
     timing = wmpTiming plan
     facts = wmpFacts plan

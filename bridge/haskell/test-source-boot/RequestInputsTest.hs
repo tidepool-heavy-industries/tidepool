@@ -16,7 +16,7 @@ import Tidepool.Identity (nameSymbolIdentity)
 
 import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, evaluate, bracket, bracket_, bracketOnError, onException, fromException, throwIO, try, finally, mask)
 import Control.Concurrent (ThreadId, forkIO, forkFinally, killThread, myThreadId, throwTo, newMVar, newEmptyMVar, putMVar, takeMVar, readMVar, tryPutMVar, tryReadMVar, threadDelay)
-import Control.Monad (filterM, (>=>), foldM, forM, forM_, unless, void, when)
+import Control.Monad (filterM, (>=>), foldM, forM, forM_, replicateM_, unless, void, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString as BS
 import qualified Crypto.Hash.SHA256 as SHA
@@ -78,6 +78,7 @@ import GHC.Tc.Types (tcg_mod, tcg_dus)
 import GHC.Types.TypeEnv (typeEnvIds, typeEnvTyCons)
 import GHC.Types.Avail (availNames)
 import GHC.Core.TyCon (tyConName, tyConDataCons)
+import GHC.Core.Type (mkTyConApp)
 import GHC.Core.DataCon (dataConName, dataConOrigArgTys)
 import GHC.Core.Multiplicity (scaledThing)
 import GHC.Core.TyCo.Compare (eqType)
@@ -175,7 +176,7 @@ import Tidepool.ImportSyntax
   , matchDriverImports, driverImportOccurrences, importOccurrenceId, importOccurrenceDescriptor
   , describeImport, beginImportRefinement, refinedParsedModule, refinedImportOccurrences
   , ImportLineage(..), importOccurrenceLineage, ImportSyntaxError(..) )
-import Tidepool.CheckedCell (encodeCheckedTypeWitness, nativeImportSyntax, nativeParsedModule, unannotatedModule, mapNativeModule)
+import Tidepool.CheckedCell (captureCheckedSignature, encodeCheckedSignature, encodeCheckedTypeWitness, nativeImportSyntax, nativeParsedModule, unannotatedModule, mapNativeModule)
 import Tidepool.CheckedPrefixImports (refineParsedDeclarationImports)
 import Tidepool.ImportSyntax.Internal (ImportRefinement(..), mapRefinedImportsM)
 import Tidepool.ImportAdmission
@@ -3315,10 +3316,11 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
           ,"__tidepool_cell_check :: Eff '[] ()"
           ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
         lexical = lexicalWithSurface TNull
-        lexicalWithSurface surface lines' parcel = case deserialiseFromBytes decodeTerm (BL.fromStrict parcel) of
+        lexicalWithSurface = lexicalWithObservation observation TNull
+        lexicalWithObservation fragment native surface lines' parcel = case deserialiseFromBytes decodeTerm (BL.fromStrict parcel) of
           Right (remaining,TList [context,primary,rows,durable,TList blocks,_]) | BL.null remaining -> do
             let body = encode (TList [TString "TPCWLEX2",TList (map (TString . T.pack) lines'),surface
-                  ,TList [TInt 0,TString (T.pack observation),TList [],TNull]])
+                  ,TList [TInt 0,TString (T.pack fragment),TList [],native]])
             cid <- worldFixtureCID body
             pure (encode (TList [context,primary,rows,durable
               ,TList (TList [TBytes cid,TBytes body]:blocks),TBytes cid]))
@@ -3425,27 +3427,53 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
         _ -> fail "carried operand controls collapsed distinct issued leaves or historical TYPE versions"
       pure (Just (matching,foreignOperand,operandModule,operandTerms))
     rooted <- canonicalizePath rootB
+    let typeOnlyCounters = ["finalized_core_admitted_seeds","finalized_core_encoding_attempts"
+          ,"world.cell.canonical_body_acquisitions","world.cell.canonical_make_view_core_reads"]
+        inspect compiler selected reference expression expected = do
+          let query = WorldQueryRequest (worldInputsIdentity selected) reference
+                (WorldScopedQuery (WorldObservationExpression (InspectionProvenance 1 "carried-import") expression))
+                (rootB </> "query.bin")
+          args <- decodeWorldArgs [WorldQuery query]
+          answer <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldQuery
+          case deserialiseFromBytes decodeTerm (BL.fromStrict (BS.drop 12 answer)) of
+            Right (remaining,TList [_,_,_,_,TList [TString "answer",TBytes payload]])
+              | BL.null remaining,expected `BS.isInfixOf` payload -> pure ()
+            other -> fail ("source-less observation did not typecheck: " ++ show other)
+        typeOnly count action = do
+          (_,counterEvidence,_) <- captureDiagnosticsWithCounters [(name,count) | name <- typeOnlyCounters] action
+          forM_ typeOnlyCounters $ \counter ->
+            unless (fmap sum (capturedDiagnosticCounterValues counterEvidence counter) == Just 0)
+              (fail ("TYPE-only observation demanded Core or lacked complete evidence: " ++ counter))
+    -- Only the activation annotation names CanonicalPartial. The consumer
+    -- has neither an import nor a stored value to load that owner for it.
+    forM_ originalCapture $ \(environment,_) -> do
+      home <- maybe (fail "observation fixture lacks its defining module") pure
+        (lookupHpt (hsc_HPT environment) (mkModuleName "CanonicalPartial"))
+      family <- case [tycon | tycon <- typeEnvTyCons (md_types (hm_details home))
+          , occNameString (nameOccName (tyConName tycon)) == "CanonicalFamily"] of
+        [tycon] -> pure tycon
+        _ -> fail "observation fixture lost CanonicalFamily"
+      signature <- captureCheckedSignature environment "activation-input" (mkTyConApp family [boolTy])
+      native <- worldFixtureTerm (toStrictByteString (encodeCheckedSignature signature))
+      let fragment = observation ++ "sessionInput :: TidepoolActivationInput\nsessionInput = undefined\n"
+          directory = rootB </> "annotation-only"
+      createDirectory directory
+      annotated <- lexicalWithObservation fragment (TList [TNull,native]) TNull [] parcel
+      (path,_) <- writeWorldCellAdmissionPacket handles directory producer profile annotated
+      selected <- readWorldInputsWithOwner owner path
+      withRootedCompilerEnvironment rooted $ withQuietStdout $
+        withResidentCompilerScopes [] $ \runScope ->
+          replicateM_ 2 $ runScope (pure ()) $ \compiler -> do
+            reference <- scopedEnsureWorld compiler (ExactInputsRequest (worldInputsIdentity selected)
+              (CompleteExactInputs path)) >>= requireReady
+            typeOnly 1 $ inspect compiler selected reference "sessionInput" "CanonicalFamily"
     withRootedCompilerEnvironment rooted $ withQuietStdout $
       withResidentCompilerScopes [] $ \runScope -> do
         predecessor <- runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest (worldInputsIdentity facts) (CompleteExactInputs packetPath))
             >>= requireReady
-          let typeOnlyCounters = ["finalized_core_admitted_seeds","finalized_core_encoding_attempts"
-                ,"world.cell.canonical_body_acquisitions","world.cell.canonical_make_view_core_reads"]
-          (_,counterEvidence,_) <- captureDiagnosticsWithCounters [(name,2) | name <- typeOnlyCounters] $
-            forM_ ["(1 :: Int)","CanonicalPartialFacadeAgain.usePartial"] $ \expression -> do
-              let query = WorldQueryRequest (worldInputsIdentity facts) reference
-                    (WorldScopedQuery (WorldObservationExpression (InspectionProvenance 1 "carried-import") expression))
-                    (rootB </> "query.bin")
-              args <- decodeWorldArgs [WorldQuery query]
-              answer <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldQuery
-              case deserialiseFromBytes decodeTerm (BL.fromStrict (BS.drop 12 answer)) of
-                Right (remaining,TList [_,_,_,_,TList [TString "answer",TBytes payload]])
-                  | BL.null remaining,"Int" `BS.isInfixOf` payload -> pure ()
-                other -> fail ("source-less carried import did not typecheck: " ++ show other)
-          forM_ typeOnlyCounters $ \counter ->
-            unless (fmap sum (capturedDiagnosticCounterValues counterEvidence counter) == Just 0)
-              (fail ("TYPE-only carried import demanded Core or lacked complete evidence: " ++ counter))
+          typeOnly 2 $ forM_ ["(1 :: Int)","CanonicalPartialFacadeAgain.usePartial"] $ \expression ->
+            inspect compiler facts reference expression "Int"
           when literalBash $ forM_ [("literal-bash-cold",119),("literal-bash-warm",120)] $ \(label,generation) -> do
             quoted <- compileDeclarationWith (\completed -> do
               let prepared = completedCompilerResult completed

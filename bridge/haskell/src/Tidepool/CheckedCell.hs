@@ -14,6 +14,7 @@ module Tidepool.CheckedCell
   , typecheckNativeModuleWithDiagnostics, typecheckSegmentExpressionWithDiagnostics
   , CheckedSegmentExpression, checkedSegmentEnvironment, checkedSegmentPlan
   , checkedSegmentBody, checkedSegmentType, checkedSegmentEvidence, checkedSegmentFixities
+  , NativeAnnotations, readNativeAnnotations, nativeAnnotationHomeOwners
   , ResolvedNativeSlots, resolveNativeAnnotations, applyNativeAnnotations, annotateNativeModule
   , rewriteHostInputType, rewriteRequestTypes
   ) where
@@ -27,6 +28,8 @@ import Codec.CBOR.Read (deserialiseFromBytes)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
+import Tidepool.NameCacheIdentity (NameCacheIdentity, nameCacheIdentity)
 import Tidepool.ExactHydration (OriginalInterfaceArtifacts, originalInterfaceSha256
   , exactHomeInstancesFor, withExactHomeInstances)
 import Data.Maybe (catMaybes)
@@ -413,7 +416,11 @@ rewriteSyntax transform value = case cast value :: Maybe (HsType GhcPs) of
   _ -> gmapM (rewriteSyntax transform) value >>= transform
 
 resolveCheckedSignature :: HscEnv -> CheckedSignature -> IO (Type, NameSet)
-resolveCheckedSignature env signature = do
+resolveCheckedSignature env signature =
+  readSignatureInterface env signature >>= resolveSignatureInterface env
+
+readSignatureInterface :: HscEnv -> CheckedSignature -> IO IfaceDecl
+readSignatureInterface env signature = do
   unless (not (BS.null bytes) && BS.length bytes <= 4 * 1024 * 1024)
     (fail "checked signature interface bound")
   buffer <- unsafeUnpackBinBuffer bytes
@@ -426,6 +433,11 @@ resolveCheckedSignature env signature = do
     _ -> fail "checked signature contains a non-signature declaration"
   unless (interfaceNames interface == signatureNames signature)
     (fail "checked signature interface Name inventory mismatch")
+  pure interface
+  where bytes = signatureInterface signature
+
+resolveSignatureInterface :: HscEnv -> IfaceDecl -> IO (Type, NameSet)
+resolveSignatureInterface env interface = do
   -- Resolve the complete interface dependency inventory before type hydration.
   -- A hidden home dependency must already have been admitted; package Names
   -- retain normal interface loading under the pinned package environment.
@@ -452,7 +464,6 @@ resolveCheckedSignature env signature = do
       unless (isEmptyVarSet (tyCoVarsOfType ty)) (fail "checked signature resolved free type/coercion variables")
       pure (ty, freeNamesIfDecl interface)
     _ -> fail "checked signature did not resolve to an Id"
-  where bytes = signatureInterface signature
 
 -- Reserved leaves belong to admitted generated templates. Resolve each native
 -- signature once, then rewrite all its occurrences in a single syntax walk.
@@ -469,40 +480,56 @@ slotOccurrence RequestProgressSlot = "TidepoolRequestProgress"
 newtype ResolvedNativeSlots = ResolvedNativeSlots
   [(String, (Int, Maybe (Type, NameSet)))]
 
-resolveNativeSlots
-  :: HscEnv -> [(NativeTypeSlot, Int, Maybe CheckedSignature)]
-  -> IO ResolvedNativeSlots
-resolveNativeSlots env slots = do
-  unless (Map.size (Map.fromList [(slot, ()) | (slot, _, _) <- slots]) == length slots)
-    (fail "generated recipe repeats a native type slot")
-  resolved <- forM slots $ \(slot, expected, signature) -> do
-    unless (expected >= 0 && (expected == 0) == maybe True (const False) signature)
-      (fail "generated recipe has invalid native type slot evidence")
-    native <- traverse (resolveCheckedSignature env) signature
-    pure (slotOccurrence slot, (expected, native))
-  pure (ResolvedNativeSlots resolved)
+-- Demand comes from the validated native declarations of active slots.
+-- A request can carry signatures even when the recipe has no helpers.
+data NativeAnnotations = NativeAnnotations !NameCacheIdentity
+  !(Set.Set (String,String)) !(Map.Map NativeTypeSlot (Maybe IfaceDecl))
+
+nativeAnnotationHomeOwners :: NativeAnnotations -> Set.Set (String,String)
+nativeAnnotationHomeOwners (NativeAnnotations _ owners _) = owners
+
+-- The recipe determines multiplicity. Reply appears in sessionReply and
+-- respond; a progress or observation input annotation occurs only once.
+slotCount :: NativeTypeSlot -> Int
+slotCount RequestReplySlot = 2
+slotCount RequestProgressSlot = 1
+slotCount ActivationInputSlot = 1
 
 requestNativeSlots :: RequestHelperRecipe -> RequestTypeSignatures
-  -> [(NativeTypeSlot, Int, Maybe CheckedSignature)]
-requestNativeSlots recipe signatures = case recipe of
+  -> Map.Map NativeTypeSlot (Maybe CheckedSignature)
+requestNativeSlots recipe signatures = Map.fromList $ case recipe of
   NoRequestHelpers ->
-    [ (RequestReplySlot, 0, Nothing)
-    , (RequestProgressSlot, 0, Nothing)
-    ]
+    [(RequestReplySlot, Nothing), (RequestProgressSlot, Nothing)]
   ActorReplyHelpers ->
-    [ (RequestReplySlot, 2, Just (requestReplySignature signatures))
-    , (RequestProgressSlot, maybe 0 (const 1) (requestProgressSignature signatures),
-        requestProgressSignature signatures)
+    [ (RequestReplySlot, Just (requestReplySignature signatures))
+    , (RequestProgressSlot, requestProgressSignature signatures)
     ]
 
--- Counts are selected by the actual closed generated recipe: observation input
--- has one type slot, while a mounted cell input normally infers its carrier type.
-resolveNativeAnnotations :: HscEnv
+readNativeAnnotations :: HscEnv
   -> Maybe (RequestHelperRecipe, RequestTypeSignatures)
-  -> Maybe (Int, CheckedSignature) -> IO ResolvedNativeSlots
-resolveNativeAnnotations env request input = resolveNativeSlots env
-  (maybe [] (uncurry requestNativeSlots) request
-    ++ maybe [] (\(count, signature) -> [(ActivationInputSlot, count, Just signature)]) input)
+  -> Maybe CheckedSignature -> IO NativeAnnotations
+readNativeAnnotations env request input = do
+  let helpers = maybe Map.empty (uncurry requestNativeSlots) request
+      slots = case input of
+        Nothing -> helpers
+        Just signature -> Map.insert ActivationInputSlot (Just signature) helpers
+  decoded <- traverse (traverse (readSignatureInterface env)) slots
+  let owners = Set.fromList
+        [ (unitString (moduleUnit owner), moduleNameString (moduleName owner))
+        | Just interface <- Map.elems decoded
+        , name <- nonDetEltsUniqSet (freeNamesIfDecl interface)
+        , Just owner <- [nameModule_maybe name]
+        , isHomeUnit (hsc_home_unit env) (moduleUnit owner) ]
+  pure (NativeAnnotations (nameCacheIdentity (hsc_NC env)) owners decoded)
+
+resolveNativeAnnotations :: HscEnv -> NativeAnnotations -> IO ResolvedNativeSlots
+resolveNativeAnnotations env (NativeAnnotations issuer _ slots) = do
+  unless (issuer == nameCacheIdentity (hsc_NC env))
+    (fail "native annotations belong to another NameCache")
+  resolved <- forM (Map.toList slots) $ \(slot, signature) -> do
+    native <- traverse (resolveSignatureInterface env) signature
+    pure (slotOccurrence slot, (maybe 0 (const (slotCount slot)) native, native))
+  pure (ResolvedNativeSlots resolved)
 
 applyNativeAnnotations :: ResolvedNativeSlots -> ParsedSource -> IO (ParsedSource, NameSet)
 -- Even a zero-count slot must be checked for unauthorized occurrences.
@@ -537,17 +564,15 @@ annotateNativeModule resolved (NativeParsedModule parsed uses) = do
   next <- mapImportPreservingSource (const (pure source)) parsed
   pure (NativeParsedModule next (unionNameSets [uses, names]))
 
-rewriteHostInputType :: HscEnv -> Int -> CheckedSignature -> NativeParsedModule -> IO NativeParsedModule
-rewriteHostInputType env expected signature parsed = do
-  resolved <- resolveNativeSlots env [(ActivationInputSlot, expected, Just signature)]
+rewriteHostInputType :: HscEnv -> CheckedSignature -> NativeParsedModule -> IO NativeParsedModule
+rewriteHostInputType env signature parsed = do
+  resolved <- readNativeAnnotations env Nothing (Just signature) >>= resolveNativeAnnotations env
   annotateNativeModule resolved parsed
 
--- Reply occurs in both sessionReply and respond; progress occurs only in
--- reportProgress. No presentation string participates in these annotations.
 rewriteRequestTypes
   :: HscEnv -> RequestHelperRecipe -> RequestTypeSignatures -> NativeParsedModule -> IO NativeParsedModule
 rewriteRequestTypes env recipe signatures parsed = do
-  resolved <- resolveNativeSlots env (requestNativeSlots recipe signatures)
+  resolved <- readNativeAnnotations env (Just (recipe,signatures)) Nothing >>= resolveNativeAnnotations env
   annotateNativeModule resolved parsed
 
 -- The rendering is presentation only; canonical equality is the complete

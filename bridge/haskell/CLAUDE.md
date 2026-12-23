@@ -742,7 +742,11 @@ interface codec and type hydration, including binder kinds and coercions.
 The enclosing checked receipt pins producer identity and the complete payload.
 Only those admitted bytes reach the native GHC decoder. Before hydration, the
 worker verifies the signature declaration identity and its complete Name census
-against the receipt; home Names must already exist in the admitted environment.
+against the receipt. World cells and observations hydrate the selected HOME
+TYPE closure of the active native slots before demand renaming. A request
+without helpers contributes no reply or progress roots. Restore the acquired
+closure before resolving those Names in each subsequent compiler phase.
+Annotation demand grants no lexical import or native execution authority.
 The canonical activation witness remains a separate semantic equality contract:
 GHC binary bytes are not a canonical type fingerprint.
 
