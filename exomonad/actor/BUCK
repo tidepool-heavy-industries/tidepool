@@ -25,6 +25,9 @@ rust_filegroup(
         "src/fixtures/AwaitRuntime.hs": "exomonad/actor/src/fixtures/AwaitRuntime.hs",
         "src/fixtures/RetainedNominal.hs": "exomonad/actor/src/fixtures/RetainedNominal.hs",
         "src/fixtures/RetainedNominalLeaf.hs": "exomonad/actor/src/fixtures/RetainedNominalLeaf.hs",
+        "src/fixtures/activation-input-nominal.hs": "exomonad/actor/src/fixtures/activation-input-nominal.hs",
+        "src/fixtures/activation-nominal-publish.hs": "exomonad/actor/src/fixtures/activation-nominal-publish.hs",
+        "src/fixtures/activation-nominal-reuse.hs": "exomonad/actor/src/fixtures/activation-nominal-reuse.hs",
         "src/fixtures/captured-replacement-installers-bind.hs": "exomonad/actor/src/fixtures/captured-replacement-installers-bind.hs",
         "src/fixtures/captured-spec-installer-bind.hs": "exomonad/actor/src/fixtures/captured-spec-installer-bind.hs",
         "src/fixtures/captured-spec-installer.hs": "exomonad/actor/src/fixtures/captured-spec-installer.hs",
@@ -261,6 +264,9 @@ rust_filegroup(
         "src/fixtures/AwaitRuntime.hs": "exomonad/actor/src/fixtures/AwaitRuntime.hs",
         "src/fixtures/RetainedNominal.hs": "exomonad/actor/src/fixtures/RetainedNominal.hs",
         "src/fixtures/RetainedNominalLeaf.hs": "exomonad/actor/src/fixtures/RetainedNominalLeaf.hs",
+        "src/fixtures/activation-input-nominal.hs": "exomonad/actor/src/fixtures/activation-input-nominal.hs",
+        "src/fixtures/activation-nominal-publish.hs": "exomonad/actor/src/fixtures/activation-nominal-publish.hs",
+        "src/fixtures/activation-nominal-reuse.hs": "exomonad/actor/src/fixtures/activation-nominal-reuse.hs",
         "src/fixtures/captured-replacement-installers-bind.hs": "exomonad/actor/src/fixtures/captured-replacement-installers-bind.hs",
         "src/fixtures/captured-spec-installer-bind.hs": "exomonad/actor/src/fixtures/captured-spec-installer-bind.hs",
         "src/fixtures/captured-spec-installer.hs": "exomonad/actor/src/fixtures/captured-spec-installer.hs",
@@ -1872,6 +1878,9 @@ filegroup(
         "exomonad/actor/src/fixtures/AwaitRuntime.hs": "src/fixtures/AwaitRuntime.hs",
         "exomonad/actor/src/fixtures/RetainedNominal.hs": "src/fixtures/RetainedNominal.hs",
         "exomonad/actor/src/fixtures/RetainedNominalLeaf.hs": "src/fixtures/RetainedNominalLeaf.hs",
+        "exomonad/actor/src/fixtures/activation-input-nominal.hs": "src/fixtures/activation-input-nominal.hs",
+        "exomonad/actor/src/fixtures/activation-nominal-publish.hs": "src/fixtures/activation-nominal-publish.hs",
+        "exomonad/actor/src/fixtures/activation-nominal-reuse.hs": "src/fixtures/activation-nominal-reuse.hs",
         "exomonad/actor/src/fixtures/captured-replacement-installers-bind.hs": "src/fixtures/captured-replacement-installers-bind.hs",
         "exomonad/actor/src/fixtures/captured-spec-installer-bind.hs": "src/fixtures/captured-spec-installer-bind.hs",
         "exomonad/actor/src/fixtures/captured-spec-installer.hs": "src/fixtures/captured-spec-installer.hs",
@@ -2131,6 +2140,27 @@ export_file(
     name = "haskell_test_fixture_7372632f66697874757265732f52657461696e65644e6f6d696e616c4c6561662e6873",
     src = "src/fixtures/RetainedNominalLeaf.hs",
     out = "RetainedNominalLeaf.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f66697874757265732f61637469766174696f6e2d696e7075742d6e6f6d696e616c2e6873",
+    src = "src/fixtures/activation-input-nominal.hs",
+    out = "activation-input-nominal.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f66697874757265732f61637469766174696f6e2d6e6f6d696e616c2d7075626c6973682e6873",
+    src = "src/fixtures/activation-nominal-publish.hs",
+    out = "activation-nominal-publish.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f66697874757265732f61637469766174696f6e2d6e6f6d696e616c2d72657573652e6873",
+    src = "src/fixtures/activation-nominal-reuse.hs",
+    out = "activation-nominal-reuse.hs",
     visibility = ["PUBLIC"],
 )
 

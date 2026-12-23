@@ -632,7 +632,7 @@ mod retention_tests {
         crate::resident_workbench::with_test_compiler_owner(|preparation| async move {
             let fixture = Fixture::start().await;
             let (mut session, mut context, source, mut parked, _root) =
-                crate::resident_workbench::request_tests::activation_session_fixture_counted(|_| {}, true);
+                crate::resident_workbench::request_tests::renderer_activation_session_fixture();
             context.actor = fixture.actor.identity();
             let (hole, input) = parked.remove(0);
             let id = hole.cont_id().to_owned();

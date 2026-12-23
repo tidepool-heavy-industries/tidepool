@@ -25267,6 +25267,17 @@ let private = Arc::new(private);
             captured: crate::CheckpointSourceLayer,
             source_owner: Arc<WorldQueryTestSource>,
         ) -> (Self, crate::ActorSessionContext, ActivationPrivateGuard) {
+            self.admit_private_source_for_test(public, captured, source_owner, None)
+                .await
+        }
+
+        async fn admit_private_source_for_test(
+            self,
+            public: crate::ActorSessionContext,
+            captured: crate::CheckpointSourceLayer,
+            source_owner: Arc<WorldQueryTestSource>,
+            activation: Option<&tidepool_runtime::session::RuntimeActivationInput>,
+        ) -> (Self, crate::ActorSessionContext, ActivationPrivateGuard) {
             workbench_runner_for_test(&self)
                 .adopt_final_source_scope(public.clone())
                 .await
@@ -25283,12 +25294,18 @@ let private = Arc::new(private);
             let owner =
                 crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
                     .expect("fixture has an ephemeral public owner");
-            let (private, _private_cleanup) = workbench_runner_for_test(&self)
+            let frontend = self.with_compilation_authority(authority);
+            let observation = activation.map(|input| {
+                frontend
+                    .capture_activation_observation_scaffold(&context, input)
+                    .unwrap()
+            });
+            let (private, _private_cleanup) = workbench_runner_for_test(&frontend)
                 .begin_activation_private_execution(
                     context.clone(),
                     owner,
                     tidepool_runtime::session::PublicationDecision::new(),
-                    None,
+                    observation,
                     crate::RetainedActorExit::new(),
                 )
                 .await
@@ -25297,8 +25314,7 @@ let private = Arc::new(private);
             let mut context = context;
             context.placement.lexical_scope = private.private_scope;
             (
-                self.with_compilation_authority(authority)
-                    .with_private_execution(private),
+                frontend.with_private_execution(private),
                 context,
                 _private_cleanup,
             )
@@ -36201,13 +36217,27 @@ let execution = Arc::new(execution);
     pub(crate) fn activation_session_fixture(
         configure: impl FnOnce(&mut tidepool_runtime::session::SessionLib),
     ) -> ActivationSessionFixture {
-        activation_session_fixture_counted(configure, false)
+        activation_session_fixture_for(configure, ActivationPayload::Functions).0
     }
 
-    pub(crate) fn activation_session_fixture_counted(
+    pub(crate) fn renderer_activation_session_fixture() -> ActivationSessionFixture {
+        activation_session_fixture_for(|_| {}, ActivationPayload::Renderers).0
+    }
+
+    #[derive(Clone, Copy)]
+    enum ActivationPayload {
+        Functions,
+        Renderers,
+        Nominal,
+    }
+
+    fn activation_session_fixture_for(
         configure: impl FnOnce(&mut tidepool_runtime::session::SessionLib),
-        renderer_values: bool,
-    ) -> ActivationSessionFixture {
+        payload: ActivationPayload,
+    ) -> (
+        ActivationSessionFixture,
+        Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>,
+    ) {
         use tidepool_runtime::session::{ModuleEnv, SessionLib};
         let _source_closure_trace =
             (std::env::var("TIDEPOOL_KEEP_TEST_LOGS").as_deref() == Ok("1")).then(|| {
@@ -36253,8 +36283,21 @@ let execution = Arc::new(execution);
         ] {
             preamble = insert_preamble_imports(&preamble, import);
         }
-        let (fixture_sources, _fixture_sources_owner) =
-            world_query_test_source_files_with_support(&[], &include);
+        let authored = match payload {
+            ActivationPayload::Nominal => vec![vec![
+                (
+                    "RetainedNominal.hs",
+                    include_str!("fixtures/RetainedNominal.hs"),
+                ),
+                (
+                    "RetainedNominalLeaf.hs",
+                    include_str!("fixtures/RetainedNominalLeaf.hs"),
+                ),
+            ]],
+            _ => vec![],
+        };
+        let (fixture_sources, source_owner) =
+            world_query_test_source_files_with_support(&authored, &include);
         context.source_layer = crate::ActorSourceRoots::Complete(fixture_sources.clone());
         context.haskell_effects_alias = "'[Replies]".into();
         context.effect_policy = tidepool_effect::EffectRunPolicy::SuspendAll;
@@ -36349,8 +36392,14 @@ let execution = Arc::new(execution);
         let source = ActorWorkbenchSource::new(preamble, include);
         let view = actor_compile_view(&session, &context, &source).unwrap();
         let prepared = source.prepare(&view);
+        let preamble = match payload {
+            ActivationPayload::Nominal => {
+                insert_preamble_imports(&prepared.preamble, "qualified RetainedNominal as Nominal")
+            }
+            _ => prepared.preamble.clone(),
+        };
         let templates = resident_workbench_templates(
-            &prepared.preamble,
+            &preamble,
             context.haskell_effects_alias.expression(),
             &prepared.imports,
         );
@@ -36358,20 +36407,29 @@ let execution = Arc::new(execution);
             prepared.injected.is_empty(),
             "ordinary producer has no session imports"
         );
-        let include = source
-            .base_include
+        let include = source_owner.paths[..authored.len()]
             .iter()
+            .chain(source.base_include.iter())
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
         let producer_started = std::time::Instant::now();
-        let producer_text = if renderer_values {
-            tidepool_testing::fixture_source(
-                "tidepool/runtime/src/session/fixtures/activation-input-twenty-renderers.hs",
-            )
-        } else {
-            tidepool_testing::fixture_source(
-                "tidepool/runtime/src/session/fixtures/activation-input-function.hs",
-            )
+        let (producer_text, requests) = match payload {
+            ActivationPayload::Functions => (
+                tidepool_testing::fixture_source(
+                    "tidepool/runtime/src/session/fixtures/activation-input-function.hs",
+                ),
+                2,
+            ),
+            ActivationPayload::Renderers => (
+                tidepool_testing::fixture_source(
+                    "tidepool/runtime/src/session/fixtures/activation-input-twenty-renderers.hs",
+                ),
+                20,
+            ),
+            ActivationPayload::Nominal => (
+                include_str!("fixtures/activation-input-nominal.hs").to_owned(),
+                1,
+            ),
         };
         struct ProducerFixture {
             compiled: CompiledTurn,
@@ -36387,10 +36445,11 @@ let execution = Arc::new(execution);
         // to select a different nominal interface for the receiver.
         static FUNCTION_PRODUCER: std::sync::OnceLock<ProducerFixture> = std::sync::OnceLock::new();
         static RENDERER_PRODUCER: std::sync::OnceLock<ProducerFixture> = std::sync::OnceLock::new();
-        let producer_fixture = if renderer_values {
-            &RENDERER_PRODUCER
-        } else {
-            &FUNCTION_PRODUCER
+        let nominal_producer = std::sync::OnceLock::new();
+        let producer_fixture = match payload {
+            ActivationPayload::Functions => &FUNCTION_PRODUCER,
+            ActivationPayload::Renderers => &RENDERER_PRODUCER,
+            ActivationPayload::Nominal => &nominal_producer,
         }
         .get_or_init(|| {
             let compile_root = tempfile::tempdir().unwrap();
@@ -36718,7 +36777,6 @@ let execution = Arc::new(execution);
             .unwrap(),
         );
         let mut inputs = Vec::new();
-        let requests = if renderer_values { 20 } else { 2 };
         for request in 1_i64..=requests {
             let submission = suspend(
                 fixture_execution(&mut session, &fixture_source, |session, settlement| {
@@ -36781,7 +36839,10 @@ let execution = Arc::new(execution);
                 break;
             }
         }
-        (session, context, source, inputs, root)
+        (
+            (session, context, source, inputs, root),
+            producer.original_execution_context().unwrap(),
+        )
     }
 
     /// Authentic retained input for request-settlement component histories.
@@ -37133,6 +37194,226 @@ let execution = Arc::new(execution);
     }
 
     #[tokio::test]
+    #[ignore = "requires the dedicated rooted compiler-world service execution group"]
+    async fn shared_input_activation_uses_recipient_dependency_and_publishes_result() {
+        with_test_compiler_owner(|client| async move {
+            use tidepool_toolchain::declaration_join::{
+                ExactDeclarationContext, ExactModuleIdentity,
+            };
+
+            let ((mut session, producer, source, mut parked, _root), sender) =
+                activation_session_fixture_for(|_| {}, ActivationPayload::Nominal);
+            assert_eq!(parked.len(), 1);
+            let (hole, input) = parked.pop().unwrap();
+            session.abort_continuation(hole.cont_id()).unwrap();
+
+            let placement = crate::ActorPlacement {
+                lexical_scope: session.mint_isolated_scope(),
+                ..producer.placement
+            };
+            let descriptor = crate::ActorDescriptor::new("nominal-recipient", placement)
+                .admit_independent_world();
+            let mut public = descriptor.session_context(crate::ActorRef::first(crate::ActorId(31)));
+            public.haskell_effects_alias = producer.haskell_effects_alias.clone();
+            public.effect_policy = producer.effect_policy;
+            public.live_payload = producer.live_payload;
+            let (captured, source_owner) = world_query_test_source_files_with_support(
+                &[vec![(
+                    "RetainedNominalLeaf.hs",
+                    include_str!("fixtures/RetainedNominalLeaf.hs"),
+                )]],
+                &source.base_include,
+            );
+            public.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
+            let machines = Arc::new(ActorMachineRegistry::new());
+            machines.insert_idle(public.placement.session, Box::new(session));
+            let runner = ResidentActorRunner::new(
+                machines,
+                source
+                    .with_imports("qualified RetainedNominalLeaf as Helper")
+                    .bind_preparation(client),
+            );
+            let workbench = runner.application_workbench();
+            let private_cell = || {
+                workbench
+                    .shared_view()
+                    .admit_private_cell_with_source_for_test(
+                        public.clone(),
+                        captured.clone(),
+                        source_owner.clone(),
+                    )
+            };
+
+            // A declaration makes the recipient's Leaf binding part of its primary graph.
+            // A value alone would carry only an independent stored-value closure.
+            let (writer, context, _writer_cleanup) = private_cell().await;
+            writer
+                .execute_cell_for_test(context.clone(), "data Recipient = Recipient Helper.Leaf")
+                .await
+                .unwrap();
+            writer
+                .execute_cell_for_test(context.clone(), "recipientLeaf <- pure (Helper.Leaf 5)")
+                .await
+                .unwrap();
+            writer
+                .publish_completed_cell_for_test(context)
+                .await
+                .unwrap();
+            drop(writer);
+
+            let leaf_binding = |context: &ExactDeclarationContext| {
+                let id = context
+                    .compiler_roles()
+                    .get(&ExactModuleIdentity {
+                        unit: "main".into(),
+                        module: "RetainedNominalLeaf".into(),
+                    })
+                    .expect("an independently compiled Leaf role")
+                    .interface();
+                context
+                    .artifact_view()
+                    .capture_graph_selection()
+                    .namespace
+                    .into_iter()
+                    .find(|binding| binding.artifact == id)
+                    .unwrap()
+            };
+            let recipient_binding = || {
+                workbench
+                    .access
+                    .with_machine(public.clone(), move |session, context, _| {
+                        let view = session
+                            .compile_view_in(context.placement.lexical_scope)
+                            .unwrap();
+                        let recipient = view.exact_declaration_context().unwrap();
+                        assert!(
+                            recipient
+                                .compiler_roles()
+                                .iter()
+                                .all(|(owner, role)| owner.module != "RetainedNominal"
+                                    || role.original().is_none()),
+                            "the recipient has no source authority for Token"
+                        );
+                        Ok(leaf_binding(recipient))
+                    })
+            };
+            let recipient_leaf = recipient_binding().await.unwrap();
+            let original_leaf = leaf_binding(&sender);
+            assert_eq!(original_leaf.artifact, recipient_leaf.artifact);
+            assert_ne!(original_leaf.selection, recipient_leaf.selection);
+
+            let requests = Arc::new(crate::request::RequestRegistry::default());
+            let request = requests.reserve(producer.actor, public.actor);
+            requests
+                .mark_queued(producer.actor, public.actor, request)
+                .unwrap();
+            requests
+                .present_with_progress_type(public.actor, request, None)
+                .unwrap();
+            let evidence = input.type_evidence().clone();
+            let reply = evidence.request_types().signatures().reply();
+            for signature in [input.type_prototype().signature(), reply] {
+                let names = signature.names();
+                assert!(
+                    names
+                        .iter()
+                        .any(|name| name.module() == "RetainedNominal"
+                            && name.occurrence() == "Token")
+                );
+                assert!(
+                    !names
+                        .iter()
+                        .any(|name| name.module() == "RetainedNominalLeaf"),
+                    "the common Leaf dependency must be reached through Token"
+                );
+            }
+            let reply = reply.presentation().to_owned();
+            let frontend = runner.workbench(ResponseExpectation::new(&reply), request, evidence);
+            let (frontend, private, _frontend_cleanup) = frontend
+                .admit_private_source_for_test(
+                    public.clone(),
+                    captured.clone(),
+                    source_owner.clone(),
+                    Some(&input),
+                )
+                .await;
+            let original = input.original_source();
+            let prepared = frontend
+                .mount_activation_input(private.clone(), input, None, reply, None, vec![])
+                .await
+                .expect("the original runtime input can mount against the recipient's Leaf");
+            assert!(Arc::ptr_eq(
+                &prepared.admission.original_source(),
+                &original
+            ));
+            let publication = runner
+                .publish_activation_input(
+                    private,
+                    &prepared,
+                    requests,
+                    request,
+                    crate::RetainedActorExit::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let ActivationInputPublication::Published(completion) = publication else {
+                panic!("activation must publish through the recipient World");
+            };
+            assert_eq!(completion.publish_if_current(|| request).unwrap(), request);
+            drop(prepared);
+            drop(frontend);
+
+            let (consumer, context, _consumer_cleanup) = private_cell().await;
+            consumer
+                .execute_cell_for_test_observing(
+                    context.clone(),
+                    include_str!("fixtures/activation-nominal-publish.hs"),
+                    |prepared| {
+                        let [item] = prepared.items.as_slice() else {
+                            panic!("the two values must be used in a single item");
+                        };
+                        let selected = item.ready.item.world_selected_runtime_inputs();
+                        for (name, module) in [
+                            ("sessionInput", "RetainedNominal"),
+                            ("recipientLeaf", "RetainedNominalLeaf"),
+                        ] {
+                            let row = selected
+                                .inputs()
+                                .iter()
+                                .find(|input| input.occurrence() == name)
+                                .and_then(|input| input.checked_row())
+                                .unwrap_or_else(|| panic!("missing checked binding for {name}"));
+                            assert!(row
+                                .certified_interface()
+                                .requirements()
+                                .iter()
+                                .any(|owner| owner.module == module));
+                        }
+                    },
+                )
+                .await
+                .expect("the private Token and recipient Leaf compose in one expression");
+            consumer
+                .publish_completed_cell_for_test(context)
+                .await
+                .unwrap();
+            drop(consumer);
+            let (reader, context, _reader_cleanup) = private_cell().await;
+            reader
+                .execute_cell_for_test(
+                    context,
+                    include_str!("fixtures/activation-nominal-reuse.hs"),
+                )
+                .await
+                .expect("a fresh cell uses the promoted Token after the writer retires");
+            assert_eq!(leaf_binding(&sender), original_leaf);
+            assert_eq!(recipient_binding().await.unwrap(), recipient_leaf);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn activation_inputs_preserve_durable_private_admission_across_replacement() {
         with_test_compiler_owner(|preparation_client| activation_inputs_preserve_durable_private_admission_across_replacement_with_compiler_owner(preparation_client.clone(), )).await
     }
@@ -37480,8 +37761,7 @@ let execution = Arc::new(execution);
         Vec<tidepool_runtime::session::RuntimeActivationInput>,
         tempfile::TempDir,
     ) {
-        let (mut session, context, source, parked, root) =
-            activation_session_fixture_counted(|_| {}, true);
+        let (mut session, context, source, parked, root) = renderer_activation_session_fixture();
         let inputs = parked
             .into_iter()
             .map(|(hole, input)| {
