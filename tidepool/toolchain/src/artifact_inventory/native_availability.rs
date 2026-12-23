@@ -4341,6 +4341,18 @@ impl IssuedNativeOffer {
             if contributes {
                 return Ok(Some(self.clone()));
             }
+            // A private supplement with no selected dependents contributes
+            // no offer to this projection. The direct role keeps its grants.
+            if role.interface() == self.0.interface
+                && namespace.observed_payload(&original).is_some_and(|direct| {
+                    crate::certified_products::is_retained_extension(
+                        direct,
+                        self.original_acquisition(),
+                    )
+                })
+            {
+                return Ok(None);
+            }
             return Err(admission_failure(
                 ArtifactInventoryFailure::NativeOfferSelectionConflict {
                     owner: self.0.owner.clone(),

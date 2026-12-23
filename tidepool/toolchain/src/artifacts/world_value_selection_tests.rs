@@ -2538,7 +2538,9 @@ fn direct_partial_original_and_new_retained_group_link_in_one_target() {
     };
     assert!(has(product, "plainNumber"));
     assert!(!has(product, "textNumber"));
-    for file in ["Other.hs", "Module.hs"] {
+    let run = |primary: &Arc<crate::declaration_context::ExactDeclarationContext>,
+               file: &str,
+               generation: u64| {
         let mut issued = None;
         let (prepared, admission) = settle(|| {
             let (endpoint, world, source) = open_world_with_named_module(
@@ -2557,7 +2559,7 @@ fn direct_partial_original_and_new_retained_group_link_in_one_target() {
                 &source,
                 r#"let combined = Module.plainNumber (Module.textNumber "two")"#.into(),
                 None,
-                &[(152, "combined")],
+                &[(generation, "combined")],
                 template.clone(),
             )?;
             assert_eq!(
@@ -2650,6 +2652,71 @@ fn direct_partial_original_and_new_retained_group_link_in_one_target() {
         );
         assert!(product.is_retained_by(retained.artifact_view()));
         assert!(issued.is_retained_by(retained.artifact_view()));
+        let continuation = Arc::clone(combined.items()[0].compiler_context());
+        let value = combined.items()[0]
+            .native()
+            .unwrap()
+            .value_interface_certificate()
+            .unwrap()
+            .certified_interface()
+            .clone();
+        // Value admission also assembles a narrower compiler namespace.
+        // Re-adding this exact checked value must not select its private
+        // supplemental carrier as a second direct Original.
+        assert!(retained
+            .compiler_source_support()
+            .native_offers()
+            .iter()
+            .any(|offer| offer.original() == issued.artifact_id()));
+        for view in [
+            retained.compiler_source_support(),
+            continuation.compiler_source_support(),
+        ] {
+            let reduced = view
+                .without_value_roots(&BTreeSet::from([value.artifact_id()]))
+                .unwrap()
+                .retain_custody(continuation.artifact_view())
+                .unwrap();
+            assert!(reduced
+                .artifacts()
+                .artifact_ids()
+                .contains(&value.artifact_id()));
+            let reissued = reduced
+                .admit_value_interfaces(std::slice::from_ref(&value))
+                .unwrap();
+            assert_eq!(
+                reissued
+                    .compiler_roles()
+                    .original_selection(&owner)
+                    .unwrap()
+                    .0,
+                direct
+            );
+        }
+        (retained, issued, continuation)
+    };
+    let (_, physical, _) = run(&primary, "Module.hs", 154);
+    let (retained, issued, published) = run(&primary, "Other.hs", 155);
+    assert_eq!(physical.owner(), issued.owner());
+    let scratch = test_support::compiler_input_directory().unwrap();
+    let restored = Arc::new(test_support::restore_context(
+        &retained,
+        &scratch.path().join("recovery"),
+    ));
+    assert_eq!(retained.semantic_sha256(), restored.semantic_sha256());
+    assert_eq!(
+        restored
+            .compiler_roles()
+            .original_selection(&owner)
+            .unwrap()
+            .0,
+        direct
+    );
+    assert!(product.is_retained_by(restored.artifact_view()));
+    assert!(issued.is_retained_by(restored.artifact_view()));
+    for (ctx, generation) in [(&restored, 156), (&retained, 157), (&published, 158)] {
+        let (_, repeated, _) = run(ctx, "Other.hs", generation);
+        assert_eq!(issued.owner(), repeated.owner());
     }
 }
 
