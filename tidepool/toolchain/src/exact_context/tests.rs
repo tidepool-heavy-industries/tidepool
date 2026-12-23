@@ -1456,23 +1456,62 @@ fn recorded_row_codec_refuses_type_choices_and_duplicate_ordinals() {
     let group: crate::artifact_inventory::NativeGroupBinding = serde_json::from_value(
         serde_json::json!({"binding": {"artifact": vec![2u8; 32], "selection": vec![3u8; 32]}, "original_ordinal": 7}),
     ).unwrap();
+    let group = crate::artifact_inventory::RecordedNativeGroup::Missing(group);
+    // Keep the shape of the actual CBOR fields, while allowing impossible
+    // choice lists and combinations of fields in the wire fixture.
+    #[derive(Serialize)]
+    struct RawChoices {
+        kind: &'static str,
+        groups: Vec<(u32, crate::artifact_inventory::RecordedNativeGroup)>,
+    }
+    #[derive(Serialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum RawRow {
+        InterfaceOnly {
+            interface: ArtifactId,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            native_choices: Option<RecordedNativeChoices>,
+        },
+        Original {
+            interface: ArtifactId,
+            original: ArtifactId,
+            provenance: OriginalProvenanceWire,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            native_choices: Option<RawChoices>,
+        },
+    }
+    let interface = ArtifactId([1; 32]);
+    let original = |groups: Option<Vec<_>>| RawRow::Original {
+        interface,
+        original: ArtifactId([2; 32]),
+        provenance: OriginalProvenanceWire::Reusable,
+        native_choices: groups.map(|groups| RawChoices {
+            kind: "issued",
+            groups,
+        }),
+    };
+    let decode = |record: &RawRow| {
+        let mut writer = Materializer::new(&store);
+        let cid = writer.materialize_value(record).unwrap();
+        install(&store, writer.finish().unwrap());
+        CompilerRowCodec::decode(&SnapshotHydrator::new(&store), cid)
+    };
+    decode(&RawRow::InterfaceOnly {
+        interface,
+        native_choices: None,
+    })
+    .unwrap();
+    decode(&original(Some(vec![(7, group)]))).unwrap();
     let malformed = [
-        serde_json::json!({"kind":"interface_only", "interface": vec![1u8;32],
-            "native_choices":{"kind":"unissued"}}),
-        serde_json::json!({"kind":"original", "interface": vec![1u8;32], "original":vec![2u8;32],
-            "provenance":{"kind":"reusable"},
-            "native_choices":{"kind":"issued", "groups":[[7, group], [7, group]]}}),
-        serde_json::json!({"kind":"original", "interface": vec![1u8;32], "original":vec![2u8;32],
-            "provenance":{"kind":"reusable"}}),
+        RawRow::InterfaceOnly {
+            interface,
+            native_choices: Some(RecordedNativeChoices::Unissued),
+        },
+        original(Some(vec![(7, group), (7, group)])),
+        original(None),
     ];
     for record in malformed {
-        let mut writer = Materializer::new(&store);
-        let cid = writer.materialize_value(&record).unwrap();
-        install(&store, writer.finish().unwrap());
-        assert!(matches!(
-            CompilerRowCodec::decode(&SnapshotHydrator::new(&store), cid),
-            Err(SnapshotError::Malformed(_))
-        ));
+        assert!(matches!(decode(&record), Err(SnapshotError::Malformed(_))));
     }
 }
 

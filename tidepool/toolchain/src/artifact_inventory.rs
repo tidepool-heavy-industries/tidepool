@@ -14410,18 +14410,35 @@ mod tests {
             )
             .unwrap();
             let facts = completed.native_fact_owner();
-            let unselected = CompilerSourceSupport::authenticate_recorded_rows(
-                historical
-                    .retain_issued_offer_custody(completed.native_offers().iter().cloned())
-                    .unwrap(),
-                previous.recorded_rows(),
-                &facts.offers,
-                &facts.native_availability,
-                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-            )
-            .unwrap()
-            .close_request(None, &ProtectedScaffoldRequirements::default())
-            .unwrap();
+            let custody = historical
+                .retain_issued_offer_custody(completed.native_offers().iter().cloned())
+                .unwrap();
+            let reopen = |support: &CompilerSourceSupport| {
+                CompilerSourceSupport::authenticate_recorded_rows(
+                    custody.clone(),
+                    support.recorded_rows(),
+                    &facts.offers,
+                    &facts.native_availability,
+                    &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+                )
+            };
+            let previous = if physical_choice {
+                let owner = &native.descriptor.owner;
+                let binding = previous.recorded_input_decisions()[owner][&key.original_ordinal];
+                // A dangling reference fails recovery. An explicitly unsupported
+                // choice survives recovery and must fail later target selection.
+                assert!(
+                    matches!(reopen(&previous), Err(CompileError::ArtifactInventory(error))
+                    if error.native_refusal == Some(NativeAdmissionRefusal::InputIssuedSupportMissing { candidate: binding }))
+                );
+                previous.fixture_without_selected_offer(owner, binding)
+            } else {
+                previous
+            };
+            let unselected = reopen(&previous)
+                .unwrap()
+                .close_request(None, &ProtectedScaffoldRequirements::default())
+                .unwrap();
             let context = ExactDeclarationContext::new(&[], &[], vec![])
                 .unwrap()
                 .extend_issued_compiler_support(&unselected)
