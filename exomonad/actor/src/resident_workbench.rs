@@ -392,7 +392,7 @@ impl ActorWorkbenchSource {
         {
             let progress_type = "TidepoolRequestProgress";
             let report = bindings.body(|| format!(
-                "\\value -> do\n  outcome <- TidepoolReplies.reportRequestProgress (TidepoolReplies.ProgressSink (TidepoolReplies.RequestId {})) value\n  case outcome of\n    Left failure -> TidepoolPrelude.error (TidepoolPrelude.show failure)\n    Right () -> pure ()", request.0,
+                "\\value -> do\n  outcome <- TidepoolReplies.reportRequestProgress (TidepoolReplies.ProgressSink (TidepoolReplies.RequestId {})) value\n  case outcome of\n    TidepoolPrelude.Left failure -> TidepoolPrelude.error (TidepoolPrelude.show failure)\n    TidepoolPrelude.Right () -> TidepoolPrelude.pure ()", request.0,
             ));
             preamble.push_str(&format!(
                 "\nreportProgress :: ({progress_type}) -> Eff {effects_alias} ()\nreportProgress = {report}\n",
@@ -11501,7 +11501,7 @@ where
             JsonCarrierPlan::Check(target) => target,
         };
         let cell = format!(
-            "{binding} <- pure (({}) :: {})",
+            "{binding} <- TidepoolHostPrelude.pure (({}) :: {})",
             JSON_INPUT_ANCHOR, JSON_INPUT_TYPE_NAME
         );
         let mut installer = Self::from_access(self.access.sharing(), None);
@@ -17653,12 +17653,19 @@ where
 fn json_input_carrier_imports() -> SourceImports {
     SourceImports::from_specs([
         "qualified Tidepool.Aeson as TidepoolHostJson",
-        "Tidepool.Aeson (object, (.=), toJSON)",
+        "qualified Prelude as TidepoolHostPrelude",
     ])
 }
 
 const JSON_INPUT_TYPE_NAME: &str = "TidepoolHostJson.Value";
-const JSON_INPUT_ANCHOR: &str = "object [\"anchor\" .= toJSON [TidepoolHostJson.String \"\", TidepoolHostJson.Number (TidepoolHostJson.scientific 0 0), TidepoolHostJson.Bool True, TidepoolHostJson.Null]]";
+// Name each constructor directly. This generated expression is checked in
+// the user's World, where even "pure" or "object" can be ordinary values.
+const JSON_INPUT_ANCHOR: &str = concat!(
+    "TidepoolHostJson.object [(\"anchor\", TidepoolHostJson.Array [",
+    "TidepoolHostJson.String \"\", ",
+    "TidepoolHostJson.Number (TidepoolHostJson.scientific 0 0), ",
+    "TidepoolHostJson.Bool TidepoolHostPrelude.True, TidepoolHostJson.Null])]",
+);
 
 /// The verdict for a generated pattern bind.  The compiler owns each name's
 /// stable identity and type; Rust supplies only the fixed tuple shape that it
@@ -19558,6 +19565,30 @@ pub(crate) mod request_tests {
             crate::capabilities::CompilerOwnerScope::current().and_then(|scope| scope.admit_work()),
             Err(ResidentActorWorkbenchError::CompilerCleanupOwnerUnavailable)
         ));
+    }
+
+    #[tokio::test]
+    async fn host_json_carrier_ignores_shadowed_library_names() {
+        with_test_compiler_owner(|client| async move {
+            let (machines, public, source, _root) = actor_registry_fixture();
+            let workbench =
+                ResidentActorWorkbench::new(machines, source.bind_preparation(client), None);
+            workbench
+                .publish_cell_for_test(
+                    public.clone(),
+                    "let pure = (7 :: Int)\nlet object = pure\nlet toJSON = object",
+                )
+                .await
+                .expect("publish ordinary bindings that shadow the library");
+            let (workbench, context, _cleanup) =
+                workbench.admit_private_cell_for_test(public).await.unwrap();
+            let prepared = workbench
+                .prepare_json_input(context, JsonCarrierRequest::Discover(None))
+                .await
+                .expect("the generated carrier uses its own imports");
+            assert!(prepared.carrier.checked_binding().is_ok());
+        })
+        .await
     }
 
     #[tokio::test]

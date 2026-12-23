@@ -1169,9 +1169,11 @@ async fn actor_sources_capture_current_then_deliver_every_publication_and_settle
     campaign.await_native_activation(
         child.actor.identity(), "source child request activation", Duration::from_secs(240),
     ).await;
+    // The request helper must use Prelude.pure while the next user cell
+    // resolves the notebook's binding of the same name.
     let first = dispatch_haskell_script(
         child.policy.as_ref(),
-        "reportProgress (ProgressNote 1 (+ sessionInput))",
+        "let pure = (42 :: Int)\nreportProgress (ProgressNote 1 (+ sessionInput))",
     )
     .await;
     assert_eq!(first["status"], "committed", "{first:?}");
@@ -1184,7 +1186,7 @@ async fn actor_sources_capture_current_then_deliver_every_publication_and_settle
     for item in installed["items"].as_array().unwrap() {
         assert_eq!(item["status"], "committed", "{installed:?}");
     }
-    let published = dispatch_haskell_script(child.policy.as_ref(), "reportProgress (ProgressNote 2 (* sessionInput))\nreportProgress (ProgressNote 3 (subtract sessionInput))\nrespond (42 :: Int)").await;
+    let published = dispatch_haskell_script(child.policy.as_ref(), "reportProgress (ProgressNote 2 (* sessionInput))\nreportProgress (ProgressNote 3 (subtract sessionInput))\nrespond pure").await;
     assert_eq!(published["status"], "replied", "{published:?}");
     let settled = dispatch_haskell_script(root.as_ref(), "settled <- watch Nothing (result answer)").await;
     assert_eq!(settled["status"], "committed", "{settled:?}");
