@@ -5,7 +5,7 @@
 module RequestInputsTest (unusedArgumentBoundaries, unusedPackageEvidence, worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadInterruption, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, concurrentWorldCells, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.Logging (withCompilerDiagnostics, captureDiagnosticScope, diagnosticSink)
-import Tidepool.GhcPipeline (withConcurrentCompilerScopes, WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
+import Tidepool.GhcPipeline (withConcurrentCompilerScopes, WorldCellStageIdentity(..), encodeWorldCellStageIdentity, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
@@ -157,7 +157,6 @@ import Tidepool.TypedSegment (typedSegmentPlanItems, TypedItemPlan(..), TypedIte
 import Tidepool.GhcPipeline
   ( CompilerScope, PipelineSelection(..), CompilePurpose(..), pprPipelineResult, pprPackageSource, prHscEnv, prWarningDiagnostics, runPipelineSessionSelected
   , scopedCompile, scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
-  , compiledWorldProductIdentity, worldProductIdentityDigests
   , completedCompilerWorldStage, compilerPreparedBodies, compilerOriginalProjections, withCompiledWorldStage
   , completedCompilerResult, completedCompilerWorldCompletion, worldCompilerCompletionInputs
   , worldCellExactImports, worldCellTypeInterfaces, worldCellSelectedInterfaces, worldCellSourceSelection, worldCellSources, pprOriginalBindings, pprOriginalReferences
@@ -195,7 +194,7 @@ import Tidepool.OwnedInputTransport (OriginalInputKind(..), inputImageDigest, in
 import Tidepool.OwnedInputTransport qualified as Transport
 import Tidepool.Session (SessionScope(..), emptySessionScope, SessionModule(..), SessionModuleKind(..), Generation(..), scaffoldTargetName
   , capturedSessionInterface, capturedSessionInterfaceEvidence)
-import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), capturedPreparedNames, writeGenuineMetadataScope, writeGenuineCandidateManifestFor, writeGenuineAuthoredDeclarationScope, writeGenuineExecutionScope, writeGenuineExecutionScopeWithContext, writeGenuineMetadataScopeWithContext, writeGenuinePublishedScopeWithContext)
+import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), capturedPreparedNames, capturedCertifiedProducts, writeGenuineMetadataScope, writeGenuineCandidateManifestFor, writeGenuineAuthoredDeclarationScope, writeGenuineExecutionScope, writeGenuineExecutionScopeWithContext, writeGenuineMetadataScopeWithContext, writeGenuinePublishedScopeWithContext)
 import Tidepool.ModuleCandidates
   ( ModuleCandidate(..), readModuleCandidates, candidateOriginalIdentity
   , candidateCertificatePath, candidateCertificateSha256, candidateCoreDescriptor
@@ -207,7 +206,7 @@ import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodec
 import Tidepool.Test.FixturePacket (PacketProducer(..), completedPacketOutput, newPacketDirectory, runPacketProducer, issueCodecFixturePacket)
 import Tidepool.Timing (CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..), withCompilerTiming, measureCompilerTimingPhase, countCompilerWork, readSummaryTimingEnabled, withValidationTiming, TaskAttempt(..), newTimingRequestIdentity)
 import Tidepool.CompilerExecution (compilerExecutionGrant, withCompilerExecutor, runCompilerTasksWithAttempt)
-import Tidepool.CompilerProducts (productVersionFromDigests, prepareCompilerProjectionContext, prepareOriginalProductsWithCacheAndReuse, retainTypeInterfaceCaptures
+import Tidepool.CompilerProducts (prepareCompilerProjectionContext, prepareOriginalProductsWithCacheAndReuse, retainTypeInterfaceCaptures
   , newPreparedOriginalInterfaceArtifactsWithPrior, writeCertifiedSegmentProducts, withStagedOriginalBindings, StagedProductFailure(..)
   , bindWorldStageInputs, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
   , withWorldStageInputs, stageWorldProducts, pendingWorldNative, completeWorldProducts
@@ -4794,7 +4793,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                   rebuilt = "exact_scope.typechecked_interfaces"
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters [(homes,4),(rebuilt,8)] $
                 prepareSlice compiler declarationIdentity reference rootB label generation "CanonicalPartialConsumer.usePartial 7"
-              requireSelectedProducts expected result `onException` hPutStrLn stderr diagnostics
+              requireProducts expected result `onException` hPutStrLn stderr diagnostics
               (,,) <$> either (fail . show) pure result <*> observed evidence homes <*> observed evidence rebuilt
         (first,initial,cold) <- run "declared-cold" 136
         (second,borrowed,warm) <- run "declared-warm" 137
@@ -4814,7 +4813,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             lowered = "original_home_prepared_core_groups"
         prepareIn identity packetPath $ \compiler reference -> do
           rows <- prepareSlice compiler identity reference rootB "disjoint-first" 181 narrow
-          requireSelectedProducts expected rows
+          requireProducts expected rows
         prepareIn partialIdentity partialPath $ \compiler reference -> do
           rows <- issueCanonical compiler partialIdentity reference (rootB </> "disjoint-second") 182
             ["import qualified CanonicalPartialConsumer"] "let answer = CanonicalPartialConsumer.independent 5 7"
@@ -4831,7 +4830,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                 let counters = [lowered,scanned,donorRank consumer]
                 (result,evidence,diagnostics) <- captureDiagnosticsWithCounters [(key,8) | key <- counters] $
                   prepareSlice compiler siblingIdentity reference rootB label generation wide
-                requireSelectedProducts expected result `onException` hPutStrLn stderr diagnostics
+                requireProducts expected result `onException` hPutStrLn stderr diagnostics
                 work <- observed evidence lowered
                 tickets <- observed evidence scanned
                 borrowed <- sort <$> observed evidence (donorRank consumer)
@@ -4888,7 +4887,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                     ++ [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters counters $
                 prepareSlice compiler world reference rootB label generation expression
-              requireSelectedProducts expected result `onException` hPutStrLn stderr diagnostics
+              requireProducts expected result `onException` hPutStrLn stderr diagnostics
               noSelectedFrontends names evidence
               fresh <- observed evidence projected
               offers <- observed evidence offered
@@ -5178,17 +5177,13 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             _ -> fail "fresh source interface changed within one World history"
         _ -> fail "fresh source did not issue a compiled product"
       Left refusal -> fail ("fresh source refused: " ++ show refusal)
-    requireProducts = checkProducts (==)
-    requireSelectedProducts = checkProducts (\actual issued -> case (actual,issued) of
-      (TBytes body,TBytes reference) -> sameGroupDefinition body reference
-      _ -> False)
-    checkProducts matches expected actual = case fmap (Map.delete "FreshCanonicalBridge") actual of
+    requireProducts expected actual = case fmap (Map.delete "FreshCanonicalBridge") actual of
       Right products | Map.keysSet products == Map.keysSet expected ->
         forM_ (Map.toList products) $ \(name,rows) -> case Map.lookup name expected of
           Just [TList [TString "main",TString owner,TBytes iface,TList issuedGroups]] -> do
             selected <- fmap concat $ forM rows $ \row -> case row of
               TList [TString "main",TString actualOwner,TBytes actualIface,TList groups]
-                | owner == actualOwner,iface == actualIface,all (\group -> any (matches group) issuedGroups) groups -> pure groups
+                | owner == actualOwner,iface == actualIface,all (`elem` issuedGroups) groups -> pure groups
               _ -> fail "relocated native output replaced an issued interface, body, or import"
             let occurrence = if name == "CanonicalPartial" then "partial" else "usePartial"
             unless (any (defines name occurrence) selected)
@@ -6155,22 +6150,8 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
       TList [TString "TPCWPKG",TInt 1,TList (_:_),TList (_:_)] <- readCodecTerm (inlineStage </> file)
       pure ()
 
--- A trailing declaration needs a previously unreached export. Its preceding
--- executable stage supplies an independent complete inventory for comparison.
--- A complete module and a component selection have different carriers.
--- Re-encode the complete group at the selected ordinal and compare every
--- byte, including the binder roster, code and ordered external references.
-sameGroupDefinition :: BS.ByteString -> BS.ByteString -> Bool
-sameGroupDefinition selected complete = case (group selected,group complete) of
-  (Just (ordinal,_),Just (_,fields)) -> selected == toStrictByteString (encodeTerm
-    (TList (TString "TPGRP":TInt 2:TInt ordinal:fields)))
-  _ -> False
-  where
-    group bytes = case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-      Right (rest,TList (TString "TPGRP":TInt 2:TInt ordinal:fields))
-        | BL.null rest -> Just (ordinal,fields)
-      _ -> Nothing
-
+-- Compare staged selections to an independently certified ordinary module,
+-- including an unrelated export reached only by a later declaration.
 worldSelectedHomeSupport :: IO ()
 worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
   generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
@@ -6201,6 +6182,18 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
         ,"__tidepool_cell_check :: Eff '[] ()"
         ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
+  let completeRoot = work </> "complete-module"
+  createDirectory completeRoot
+  BS.writeFile (completeRoot </> "Selection.hs") support
+  BS.writeFile (completeRoot </> "SelectionEvidence.hs") evidence
+  original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+    Nothing (completeRoot </> "Selection.hs") [completeRoot] Nothing
+  fixture <- capturePreparedFixture completeRoot original
+  [encoded] <- pure [moduleProductBytes row | row <- certifiedOriginalProducts (capturedCertifiedProducts fixture)
+    , ("main","Selection",_,_) <- [moduleProductInput row]]
+  TList [TString "TPMOD",TInt 1,TList
+    [TList [TString "main",TString "Selection",TBytes wholeIface,TList allGroups]]] <- worldFixtureTerm encoded
+  allRows <- traverse readGroup allGroups
   (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel
     (("Selection.hs",support):("SelectionEvidence.hs",evidence)
       :("SelectionExtra.hs","module SelectionExtra where\n"):generated)
@@ -6273,7 +6266,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                     _ -> False
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
                 [(hits,stageCount),(rows,stageCount),(projected,4),(roster,stageCount),(prior,1),(committed,stageCount)
-                ,(prepared,4),(selected,4),(available,1)
+                ,(prepared,4),(selected,4),(available,stageCount)
                 ,(encodings,4*stageCount),(captures,4*stageCount),(preparedHits,stageCount)
                 ,(direct,stageCount),(extended,stageCount),(digests,stageCount)
                 ,(resolutions,stageCount),(rebindings,2*stageCount)]
@@ -6319,9 +6312,10 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
               -- separately from retained projection and artifact coverage.
               let ((coverage,_,groups),_) = result
                   size name = sum <$> capturedDiagnosticCounterValues counts name
-                  checkWork = case coverage of
-                    CompleteWorldModule -> totals selected == Just [] && totals prepared == Just []
-                    SelectedWorldGroups -> size selected == Just (fromIntegral (length groups))
+                  -- Each trailing stage here is a declaration reaching laterOnly.
+                  trailingGroups = stageCount - executableOffset - 1
+                  checkWork = coverage == SelectedWorldGroups
+                      && size selected == Just (fromIntegral (length groups + trailingGroups))
                       && size prepared == Just (sum newGroups)
                       && size available > size selected
               unless (checkWork && stageCounter executableOffset hits == Just expectedHits
@@ -6388,9 +6382,36 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
       imported = [("import qualified Selection as Prior",PlannedPrologue 40)
         ,("let answer = Prior.supportEntry True",PlannedBind 41)
         ,("let otherAnswer = Prior.independent False",PlannedBind 42)]
-  -- Compute the oracle in a separate compiler to avoid sharing any of
-  -- the selected evidence with the eager projection under comparison.
-  [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling,later],0,[],0)]
+  -- The same source is reached through a new group and a prior group
+  -- after a declaration boundary. Only the new group belongs in the pack.
+  let checkStaged issue = do
+        let label = "staged-extensions"
+            marker = ("data Separator = Separator", PlannedDeclaration 42)
+            another = ("let newer = Selection.supportEntry (Selection.independent False)",PlannedBind 43)
+            groups stage = do
+              products <- readUnofferedWorldProducts (work </> label </> ("stage-" ++ show stage))
+              forM [(coverage,body)
+                  | (coverage,_,TList [TString "main",TString "Selection",_,TList issued]) <- products
+                  , body <- issued] $ \(coverage,body) -> do
+                (ordinal,binders,_) <- readGroup body
+                pure (coverage,ordinal,binders)
+        _ <- issue False 0 label [entry,marker,another] 3 0
+        history@(initial:_) <- traverse groups [0..2 :: Int]
+        let demand = map (sort . concatMap (\(_,_,names) -> names)) history
+            ordinals = [ordinal | (_,ordinal,_) <- concat history]
+        unless (demand == [["supportEntry","supportLeaf"],[],["independent"]]
+            && all (\(coverage,_,_) -> coverage == SelectedWorldGroups) (concat history)
+            && length (nub ordinals) == 3) $
+          fail ("staged HOME emission differs from first demand: " ++ show history)
+        let receipts = work </> label </> "observations"
+        createDirectory receipts
+        observed <- readCertificateCodecFacts receipts (work </> label </> "stage-2" </> "certified-products.cbor")
+        unless (or [symbolOccurrence binder == "supportEntry" && fromIntegral ordinal == previous
+          | CodecSourceOwner "main" "Selection" _ ordinal binder <- codecCertificateOwners observed
+          , (_,previous,["supportEntry"]) <- initial]) $
+            fail "second stage did not retain the preceding group coordinate"
+  [] <- runHistoryChecking (const False) checkStaged []
+  [beforeLater] <- runHistory [("trailing",[entry,sibling,later],0,[4],0)]
   [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3],0)]
   -- The import stage checks Selection. Its consumer uses the prior source
   -- capture. A later direct demand must promote and retain that checked body.
@@ -6400,21 +6421,21 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
     ,("direct-demand",[("let late = Selection.laterOnly True False",PlannedBind 41)],0,[1],0)
     ,("repeat-demand",[("let again = Selection.laterOnly False True",PlannedBind 41)],1,[0],1)]
   unless (demanded == again) (fail "promoted HOME support changed between direct demands")
-  [afterDeclaration] <- runHistory [("declared-items",[earlier,entry,sibling],0,[],0)]
-  unless (afterDeclaration == complete)
-    (fail "an earlier declaration was treated as an import prologue")
-  [first,replayed,repeated,joint,otherOnly,expanded,rechecked,afterComplete] <- runHistoryChecking (const False) checkDiagnostics
+  [afterDeclaration] <- runHistory [("declared-items",[earlier,entry,sibling],0,[3],0)]
+  unless (afterDeclaration == separate && beforeLater == separate)
+    (fail "declaration stages changed an unrelated executable demand")
+  [first,replayed,repeated,joint,otherOnly,expanded,rechecked,afterExpansion] <- runHistoryChecking (const False) checkDiagnostics
     [("first",[entry],0,[2],0),("direct-replay",[entry],1,[0],2),("repeat",[repeatEntry],1,[0],1)
     ,("grow",[both],0,[1],0),("later",[sibling],1,[0],0)
-    ,("complete",[entry,sibling,later],0,[],0),("repeat-complete",[entry,sibling,later],1,[],0)
-    ,("after-complete",[entry],1,[0],1)]
+    ,("expanded",[entry,sibling,later],1,[1],0),("repeat-expanded",[entry,sibling,later],1,[0],0)
+    ,("after-expansion",[entry],1,[0],1)]
   [reverseFirst,reverseJoint,reverseOther] <- runHistoryWith (== 1)
     [("reverse",[sibling],0,[1],0),("reverse-grow",[both],0,[2],0),("reverse-later",[entry],1,[0],0)]
   coldProducts <- readUnofferedWorldProducts (work </> "first" </> "stage-0")
   warmProducts <- readUnofferedWorldProducts (work </> "direct-replay" </> "stage-0")
-  -- Full declaration coverage and earlier partial selections have separate
-  -- owners. A subsequent narrow request can still reuse the exact units.
-  afterProducts <- readUnofferedWorldProducts (work </> "after-complete" </> "stage-0")
+  -- Extending a later declaration must leave the early executable support
+  -- unchanged and reusable by a subsequent narrow request.
+  afterProducts <- readUnofferedWorldProducts (work </> "after-expansion" </> "stage-0")
   unless (coldProducts == afterProducts) (fail "narrowing HOME demand changed an earlier cell's rows")
   let dependencies label = BS.readFile (work </> label </> "stage-0" </> "dependencies.cbor")
   coldDependencies <- dependencies "first"
@@ -6423,31 +6444,25 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
     fail "extended World driver changed the dependency base, insertion order or target evidence"
   unless (coldProducts == warmProducts && first == replayed) $
     fail "the direct driver changed a module payload relative to cold Make"
-  unless (complete == expanded && complete == rechecked && first == repeated && first == afterComplete && first == reverseOther
+  unless (beforeLater == expanded && beforeLater == rechecked && first == repeated && first == afterExpansion && first == reverseOther
       && otherOnly == reverseFirst && joint == reverseJoint && joint == separate && joint == afterImport && first == afterPrologue)
     (fail "HOME selection changed with demand order or worker history")
-  let (whole,_,_) = complete
-      (_,_,reached) = first
+  let (_,_,reached) = first
       (_,_,paired) = joint
       (_,_,other) = otherOnly
-  unless (whole == CompleteWorldModule && any (\(_,names,_) -> "laterOnly" `elem` names) allRows
+  unless (any (\(_,names,_) -> "laterOnly" `elem` names) allRows
       && all (\(coverage,iface,_) -> coverage == SelectedWorldGroups && iface == wholeIface)
         [first,joint,otherOnly,separate])
     (fail "single-stage and multi-stage World products lost their coverage or defining interface")
-  -- Coordinates belong to the particular sealed product. Compare identical
-  -- coordinates and bytes across independent selection histories, then compare
-  -- the complete compiler's bytes after changing only its ordinal field.
+  -- A selected row must be byte-identical to the corresponding full row,
+  -- including the ordinal, after growth, narrowing and a compiler restart.
   unless (sort paired == sort (reached ++ other))
     (fail "HOME selection growth relabeled an existing component")
   let check names actual = do
         let wanted = [row | row@(_,binders,_) <- allRows, any (`elem` names) binders]
             ordinals = [ordinal | (ordinal,_,_) <- actual]
-            matches (_,binders,body) = case
-                [bytes | (_,declared,bytes) <- wanted, binders == declared] of
-              [bytes] -> sameGroupDefinition body bytes
-              _ -> False
         unless (sort (concat [binders | (_,binders,_) <- actual]) == sort names
-            && length (nub ordinals) == length names && all matches actual)
+            && length (nub ordinals) == length names && sort actual == sort wanted)
           (fail ("selected HOME groups differ from complete definitions for "
             ++ show names ++ "; actual=" ++ show [(n,bs) | (n,bs,_) <- actual]
             ++ "; available=" ++ show [(n,bs) | (n,bs,_) <- allRows]))
@@ -6456,6 +6471,14 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   check ["supportEntry","supportLeaf","independent"] paired
   let (_,_,promoted) = demanded
   check ["laterOnly"] promoted
+  forM_ ["trailing","expanded","repeat-expanded"] $ \label -> do
+    -- Stage directories use the input statement offset. The two leading
+    -- bindings share one executable stage before this declaration.
+    issued <- readUnofferedWorldProducts (work </> label </> "stage-2")
+    case [(coverage,iface,rows) | (coverage,_,TList [TString "main",TString "Selection",TBytes iface,TList rows]) <- issued] of
+      [(SelectedWorldGroups,iface,rows)] | iface == wholeIface ->
+        traverse readGroup rows >>= check ["laterOnly"]
+      _ -> fail ("trailing declaration lost its distinct HOME group for " ++ label)
   privateWorldDrivers facts directory packet [body | (_,_,body) <- reached]
   where
     readGroup (TBytes bytes) = case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
@@ -7175,21 +7198,15 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                               let freshModules = [value | value <- NativeInventory.inventoryEmittedModules
                                       (currentNativeInventory currentInventory)
                                     , NativeInventory.emittedModuleOrigin value == NativeInventory.CurrentHomeModule]
-                              digests <- worldProductIdentityDigests <$> compiledWorldProductIdentity stage
-                              let dependencies = preparedFreshDependencies prepared
-                                  hasBasis value = case NativeInventory.emittedVersionBasis
-                                      (NativeInventory.emittedModuleSeals value) of
-                                    Nothing -> False
-                                    Just (NativeInventory.EmittedVersionBasis issuer semantic source) ->
-                                      let (unit,name,_,_) = moduleProductInput (NativeInventory.emittedModuleEncoding value)
-                                      in (issuer,semantic) == digests && [sha256HexText source] ==
-                                        [T.pack (dependencySourceSha256 input)
-                                        | node <- dependencyModules dependencies, not (dependencyModuleBoot node)
-                                        , (dependencyModuleUnit node,dependencyModuleName node) == (T.unpack unit,T.unpack name)
-                                        , input <- dependencySources dependencies
-                                        , dependencySourcePath input == dependencyModuleSource node]
-                              unless (not (null freshModules) && all hasBasis freshModules)
-                                (fail "fresh World products lost their paired producer, stage or source identity")
+                              let hasSeals value =
+                                    let body = NativeInventory.emittedModuleEncoding value
+                                        (_,_,iface,_) = moduleProductInput body
+                                        seals = NativeInventory.emittedModuleSeals value
+                                        matches seal bytes = sha256HexText seal == T.pack (artifactSha256 (captureArtifactBytes bytes))
+                                    in matches (NativeInventory.emittedInterfaceSeal seals) iface
+                                      && matches (NativeInventory.emittedNativeSeal seals) (moduleProductBytes body)
+                              unless (not (null freshModules) && all hasSeals freshModules)
+                                (fail "fresh World products lost their physical interface or native seals")
                               let ownMetadata = currentOriginalGroupMetadata currentInventory
                                   metadataIdentity (constructors,sites) =
                                     (map issuedConstructorIdentity constructors,sites)
@@ -9660,47 +9677,28 @@ candidateNativeCensusTransport = withTiming $ withScratch $ \work -> do
       (fail "continued census transport changed the offered native identities")
   putStrLn "candidate native census transport: genuine file capture, sealed-arena reader, descriptor/role/seal refusals and scratch removal passed; native admission remains separate"
 
--- Fixed vectors use independent manual CBOR/framing, shared with the Rust
--- admission tests. Mutations cover every input to the version context.
+-- These exact receipt bytes also feed the host's product context tests.
 worldProductIdentityVectors :: IO ()
 worldProductIdentityVectors = do
-  let world = BS.replicate 32 1
-      plan = BS.replicate 32 2
-      admission = BS.replicate 32 3
-      producer = SHA.hash "producer-vector"
-      executable = WorldExecutableStage (concat (replicate 32 "ab"))
+  let executable = WorldExecutableStage (concat (replicate 32 "ab"))
       declaration = WorldDeclarationStage 7 "main" "Fixture.Declaration"
       prologue = WorldPrologueStage 7 "main" "Fixture.Declaration"
-      context = worldProductContextDigest world plan admission
-      version digest = productVersionFromDigests producer digest "main" "Fixture.Product"
-        (concat (replicate 32 "04")) "interface-vector" "native-vector" "packages-vector"
+      encoded = toStrictByteString . encodeWorldCellStageIdentity
       vectors =
-        [(executable,"3db9e69e7bd1d416676c91e3693141f83def0bb748bc9a5226dd947c306ba2f7"
-          ,"f10294ba3c36e7c36a75cb756bc9eddb84f8e963b8947eae671898a3ff0d5983")
-        ,(declaration,"71a5a90015f31d5fe71c71a8cafe7f4fe281a10b7bf72d7a332dcc1761909bec"
-          ,"55640ed75b3dcd8dd4ec77a75d3b835b8220f918d08edb52b4bbd6e763ff8749")
-        ,(prologue,"bc53c651eae97b81feea6a9f5e34361ac6e8f4ff913537719bfdaac661546f74"
-          ,"130be92d6ad1c80101b066788630cfcbf135732391889f89ad2f7634843033d0")]
-  forM_ vectors $ \(identity,expectedContext,expectedVersion) -> do
-    expected <- rawWorldHex expectedContext
-    unless (context identity producer == expected && version expected == expectedVersion)
-      (fail ("World product identity vector differs: " ++ show identity))
-  let original = context declaration producer
-      mutated =
-        [worldProductContextDigest (BS.replicate 32 9) plan admission declaration producer
-        ,worldProductContextDigest world (BS.replicate 32 9) admission declaration producer
-        ,worldProductContextDigest world plan (BS.replicate 32 9) declaration producer
-        ,context declaration (SHA.hash producer)
-        ,context (WorldDeclarationStage 8 "main" "Fixture.Declaration") producer
-        ,context (WorldDeclarationStage 7 "other-unit" "Fixture.Declaration") producer
-        ,context (WorldDeclarationStage 7 "main" "Fixture.Other") producer
-        ,context prologue producer,context executable producer]
-  unless (all (/= original) mutated && Set.size (Set.fromList mutated) == length mutated)
-    (fail "World product identity erased a context coordinate")
-  -- Digest text and unsigned ordinals are the existing receipt grammar.
-  expectedDeclaration <- rawWorldHex "846b6465636c61726174696f6e07646d61696e73466978747572652e4465636c61726174696f6e"
-  unless (toStrictByteString (encodeWorldCellStageIdentity declaration) == expectedDeclaration)
-    (fail "World stage identity changed its receipt encoding")
+        [(executable,"8264657865637840" ++ concat (replicate 32 "6162"))
+        ,(declaration,"846b6465636c61726174696f6e07646d61696e73466978747572652e4465636c61726174696f6e")
+        ,(prologue,"846870726f6c6f67756507646d61696e73466978747572652e4465636c61726174696f6e")]
+  forM_ vectors $ \(identity,expectedHex) -> do
+    expected <- rawWorldHex expectedHex
+    unless (encoded identity == expected)
+      (fail ("World stage identity differs from its receipt vector: " ++ show identity))
+  let variants = [declaration,prologue,executable
+        ,WorldDeclarationStage 8 "main" "Fixture.Declaration"
+        ,WorldDeclarationStage 7 "other-unit" "Fixture.Declaration"
+        ,WorldDeclarationStage 7 "main" "Fixture.Other"
+        ,WorldExecutableStage (concat (replicate 32 "af"))]
+  unless (Set.size (Set.fromList (map encoded variants)) == length variants)
+    (fail "World stage receipt erased an identity coordinate")
 
 -- Independent Rust/Python canonical-CBOR vectors; no production receipt issuer.
 worldOperandIdentityVectors :: IO ()

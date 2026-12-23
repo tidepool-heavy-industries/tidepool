@@ -9,7 +9,7 @@ module Tidepool.StageNativeInventory
   , AdmittedSourceCandidate
   , basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
   , basisRecoverableCanonicalSource, homeModuleProjectionScope
-  , homeProjectionKeepsGroup
+  , homeProjectionKeepsGroup, HomeProjection(..), homeProjectionMode
   , NativeInventoryError(..)
   ) where
 
@@ -19,7 +19,7 @@ import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Maybe (isNothing, mapMaybe)
-import Data.Word (Word64)
+import Data.Word (Word32, Word64)
 import GHC.Types.Name (Name, nameModule_maybe)
 import GHC.Unit.Module (Module, moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Types (unitString)
@@ -27,7 +27,7 @@ import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Tidepool.ExecutionSchema
   ( SymbolIdentity(..), NativeGroupKey(..), ModuleOwnerKey(..), NativeCoordinateError, NativeInputRow(..)
   , groupOrdinalWord, sha256HexText )
-import Tidepool.ExactScope (WorldOriginalReference)
+import Tidepool.ExactScope (WorldOriginalReference, NativeCoverage(..))
 import Tidepool.HomeProducts (CanonicalOriginalInput)
 import Tidepool.StageNativeInventory.Internal
 
@@ -35,6 +35,7 @@ data NativeInventoryError
   = ImportedModuleCannotEmitHome !Module
   | ForeignHomeGroupBinder !Module !Name
   | MixedHomeGroupOwnership !Module
+  | ConflictingHomeGroup !Module !Word32
   | PriorNativeBindingWithoutCertificate !SymbolIdentity
   | PriorNativeInputConflict !String
   | NativeInventoryCoordinateError !NativeCoordinateError
@@ -57,6 +58,8 @@ instance Show NativeInventoryError where
     ++ showSDocUnsafe (ppr owner) ++ ": " ++ showSDocUnsafe (ppr name)
   show (MixedHomeGroupOwnership owner) = "HOME recursive group mixes local and admitted native binders in "
     ++ showSDocUnsafe (ppr owner)
+  show (ConflictingHomeGroup owner ordinal) = "HOME fragment differs from the admitted coordinate in "
+    ++ showSDocUnsafe (ppr owner) ++ ": " ++ show ordinal
   show (PriorNativeBindingWithoutCertificate symbol) = "prior native Name lacks certified backing: " ++ show symbol
 
   show (PriorNativeInputConflict reason) = "prior native input conflict: " ++ reason
@@ -80,31 +83,40 @@ basisWorldOriginalReferences :: StageNativeInputBasis
 basisWorldOriginalReferences basis = Map.fromList
   [(symbol, reference) | (symbol, WorldOriginalNativeInput reference) <- Map.elems (inputBasisBindings basis)]
 
--- Canonical interface observation remains available independently. Only the
--- HOME recovery view excludes owners already supplied by native inputs.
+-- A physical fragment reserves its complete coordinate, including private
+-- binders that are absent from GHC's interface. The canonical owner can still
+-- supply other groups. Complete imported products are terminal.
 basisRecoverableCanonicalSource :: StageNativeInputBasis -> Module -> Maybe CanonicalOriginalInput
-basisRecoverableCanonicalSource basis owner
-  | importedModule basis owner = Nothing
-  | otherwise = Map.lookup owner (inputBasisCanonicalSources basis)
+basisRecoverableCanonicalSource basis owner = do
+  _ <- either (const Nothing) Just (homeModuleProjectionScope basis owner)
+  Map.lookup owner (inputBasisCanonicalSources basis)
 
 homeModuleProjectionScope :: StageNativeInputBasis -> Module
   -> Either NativeInventoryError HomeModuleProjectionScope
-homeModuleProjectionScope basis owner
-  | importedModule basis owner = Left (ImportedModuleCannotEmitHome owner)
-  | otherwise = Right (HomeModuleProjectionScope basis owner)
+homeModuleProjectionScope basis owner =
+  case Map.lookup owner (inputBasisImportedModules basis) of
+    Nothing -> Right (HomeModuleProjectionScope basis owner InitialHome)
+    Just (PriorNativeModule (NativeFragments groups)) ->
+      Right (HomeModuleProjectionScope basis owner (ExtendHome groups))
+    Just _ -> Left (ImportedModuleCannotEmitHome owner)
 
-importedModule :: StageNativeInputBasis -> Module -> Bool
-importedModule basis owner = Map.member owner (inputBasisImportedModules basis)
+homeProjectionMode :: HomeModuleProjectionScope -> HomeProjection
+homeProjectionMode (HomeModuleProjectionScope _ _ projection) = projection
 
--- Ownership is checked before retained-generation filtering. A recursive
--- group remains atomic; partial native ownership cannot authorize its bodies.
-homeProjectionKeepsGroup :: HomeModuleProjectionScope -> [(Name, Maybe Word64)]
-  -> Either NativeInventoryError Bool
-homeProjectionKeepsGroup (HomeModuleProjectionScope basis owner) binders = do
+-- Check source ownership before retained-generation filtering. A recursive
+-- group remains atomic. An inherited ordinal must still have exactly its
+-- issued binders, even if none of them is a public Name in this module.
+homeProjectionKeepsGroup :: HomeModuleProjectionScope -> Word32
+  -> [(Name, Maybe Word64)] -> [SymbolIdentity] -> Either NativeInventoryError Bool
+homeProjectionKeepsGroup (HomeModuleProjectionScope basis owner projection) ordinal binders identities = do
+  let reserved = case projection of InitialHome -> Map.empty; ExtendHome groups -> groups
   imported <- traverse classify (map fst binders)
-  if and imported then Right False
-    else if or imported then Left (MixedHomeGroupOwnership owner)
-    else Right (any (isNothing . snd) binders)
+  case Map.lookup ordinal reserved of
+    Just expected | identities == expected -> Right False
+                  | otherwise -> Left (ConflictingHomeGroup owner ordinal)
+    Nothing | and imported -> Right False
+            | or imported -> Left (MixedHomeGroupOwnership owner)
+            | otherwise -> Right (any (isNothing . snd) binders)
   where
     classify name
       | Map.member name (inputBasisBindings basis) = Right True

@@ -55,8 +55,9 @@ data HomeCoordinates = HomeCoordinates !FatPreparationUnit !Word64
 data PreparedCoverage = CompleteSourceModule | ExactBodySubset | HomeComponent !HomeCoordinates
   deriving (Eq, Show)
 
--- A view retains the coordinates it was issued but cannot certify coverage.
-data BindingRoster = OriginalRoster | BindingView [Word32] deriving (Eq)
+-- A complete HOME roster retains the coordinates of its constituent units.
+-- A view keeps its original coordinates but cannot certify coverage.
+data BindingRoster = OriginalRoster | CompleteHomeRoster ![Word32] | BindingView [Word32] deriving (Eq)
 
 -- Direct typed Core adapters may carry provisional entries. Canonical units
 -- retain their exact declaring owner; assembly never accepts provisional maps.

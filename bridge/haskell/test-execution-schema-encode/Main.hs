@@ -12,12 +12,15 @@ import Data.ByteString.Lazy qualified as BL
 import Data.Text qualified as T
 import Data.List.NonEmpty qualified as NE
 import Data.IntMap.Strict qualified as IntMap
+import Data.Set qualified as Set
 import Data.Maybe (isNothing)
 import Data.Word (Word32)
 import Tidepool.ExecutionEncode
   ( encodeConstructorIdentity, encodeWireProgram, encodeProjectedGroup, encodeModuleProducts
   , prepareModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductSize
   , encodeModuleProductInventory, moduleProductDigest, prepareProjectedGroupEncoding
+  , moduleFragments, fragmentManifest, fragmentPack, fragmentBodyCount
+  , logicalFragmentSizes, fragmentEnvelopeSizes, projectedGroupEncodingDigest
   , ModuleProductGroups(..), prepareModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor )
 import Tidepool.ExecutionSchema
 
@@ -32,6 +35,7 @@ tests = testGroup "execution-schema-encode"
   [ testCase "canonical constructor identity bytes" canonicalIdentityChecks
   , testCase "module product encoding" moduleProductEncodingChecks
   , testCase "selected module product encoding" selectedModuleProductEncodingChecks
+  , testCase "sparse World fragment inventory" fragmentInventoryChecks
   , testCase "prepared wire structure and identities" encodingChecks
   ]
 
@@ -249,6 +253,42 @@ moduleProductEncodingChecks = do
   assert (unit == "m3-fixture" && name == "Lazy" && interface == BS.singleton 42
       && map projectedOriginalOrdinal groups == [7])
     "retaining canonical bytes eagerly demanded projected bodies"
+
+fragmentInventoryChecks :: IO ()
+fragmentInventoryChecks = do
+  let iface = BS.singleton 1
+      groups = [projectedGroup 7 representative,projectedGroup 2 evidenceRepresentative]
+      leaves = map prepareProjectedGroupEncoding groups
+      groupBytes = map encodeProjectedGroup groups
+      selected = prepareModuleProductEncodingFromGroups "u" "M" iface (SelectedModuleGroups (NE.fromList leaves))
+      empty = prepareModuleProductEncoding ("u","N",iface,[])
+      issue offered = moduleFragments offered [selected,empty]
+      cold = issue Set.empty
+      expected = zipWith3 (\n body leaf -> TList [TInt n,TInt (BS.length body),TBytes (projectedGroupEncodingDigest leaf)])
+        [7,2] groupBytes leaves
+      check plan bodies = do
+        let (size,pack) = fragmentPack plan
+            bytes = toStrictByteString pack
+        assert (fragmentBodyCount plan == length bodies && size == toInteger (BS.length bytes)
+             && decode bytes == TList [TString "TPFRAGPACK",TInt 1,TList (map TBytes bodies)]
+             && fragmentManifest plan == fragmentManifest cold)
+          "sparse transport changed content order, size or the semantic inventory"
+  case decode (fragmentManifest cold) of
+    TList [TString "TPFRAGMAN",TInt 1,TList
+      [TList [TString "u",TString "M",TString "selected",ifaceRef@(TList [TInt 1,TBytes digest]),TList rows]
+      ,TList [TString "u",TString "N",TString "complete",otherRef,TList []]]] -> do
+        assert (ifaceRef == otherRef && BS.length digest == 32 && rows == expected)
+          "manifest lost exact ordinals, payload references or shared interface"
+        check cold (iface:groupBytes)
+        check (issue (Set.singleton (digest,2))) (iface:groupBytes)
+        let offered = Set.fromList [(digest,1),(projectedGroupEncodingDigest (head leaves),fromIntegral (BS.length (head groupBytes)))]
+        check (issue offered) (tail groupBytes)
+    _ -> fail "unexpected sparse manifest grammar"
+  let (count,bytes) = logicalFragmentSizes selected
+      standalone = moduleFragments Set.empty [selected]
+  assert (count == 3 && bytes + fragmentEnvelopeSizes 1 count ==
+      toInteger (BS.length (fragmentManifest standalone)) + fst (fragmentPack standalone))
+    "logical admission counted different headers than the emitted pack"
 
 selectedModuleProductEncodingChecks :: IO ()
 selectedModuleProductEncodingChecks = do

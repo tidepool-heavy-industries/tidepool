@@ -48,7 +48,7 @@ module Tidepool.ExactScope
   , worldCellOperandExposure, worldCellOperandBinding, worldCellOperandInterface
   , worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
   , worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsProducer, worldInputsProfile, worldInputsSources
-  , WorldOriginalReference, worldOriginalReferenceFor, worldOriginalReferenceOwner, worldOriginalReferenceBindings
+  , NativeCoverage(..), WorldOriginalReference, worldOriginalReferenceFor, worldOriginalReferenceOwner, worldOriginalReferenceBindings
   , worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputCharges, WorldInputCharges(..), worldInputsPrimaryIsEmpty
   , WorldLexicalSurface, WorldDeclarationSurface, worldInputsLexicalSurface
   , WorldObservationProfile(..), WorldObservationScaffold, worldLexicalObservation
@@ -514,6 +514,13 @@ data ScopeInterfaceInput = ScopeInterfaceInput InterfaceRow !ExactInterfaceEvide
   deriving (Eq, Show)
 -- Native availability is an immutable projection of the original receipt. It
 -- adds no selected executable groups to the scope.
+-- Physical coverage constrains extension, independently of which groups
+-- the issuer grants to an execution. No number of fragments proves completeness.
+data NativeCoverage
+  = CompleteNative
+  | NativeFragments !(Map.Map Word32 [SymbolIdentity])
+  deriving (Eq, Show)
+
 data NativeAvailability = FullCarrier | IssuedGroups [ExactOriginalGroup]
   deriving (Eq, Show)
 data AdmittedOriginalCensus = AdmittedOriginalCensus
@@ -609,16 +616,14 @@ data HeldRow = HeldRow !ModuleProductDonor !Integer
 data RowEntries = RowEntries !Integer !Integer !Integer !(Map.Map RowOwner HeldRow) !(Map.Map Integer RowOwner)
   !HeldEncodings
 
--- The support file omits the stage seals. Its derived module versions also
--- bind the producer and each ordered native and package digest. The worker
--- still resolves every witness and selects current groups before lookup.
+-- Cache only the encoded support table. Its rows have already passed
+-- closure checks. Physical products and compiler admission stay independent.
 type SupportEncodingKey =
-  (BS.ByteString,[((T.Text,T.Text,T.Text,T.Text,[(T.Text,T.Text,T.Text)]),
-    (T.Text,T.Text),[(Word,[Schema.GlobalWitnessFor WorldOriginalReference],Maybe BS.ByteString)])])
-type SupportEncoding = (ArtifactBytes, Map.Map RowOwner T.Text)
+  [((T.Text,T.Text,T.Text,T.Text,[(T.Text,T.Text,T.Text)]),
+    [(Word,[Schema.GlobalWitnessFor WorldOriginalReference],Maybe BS.ByteString)])]
 data HeldEncoding key body = HeldEncoding !key !body !Integer
 data HeldEncodings = HeldEncodings
-  { heldSupport :: !(Maybe (HeldEncoding SupportEncodingKey SupportEncoding))
+  { heldSupport :: !(Maybe (HeldEncoding SupportEncodingKey ArtifactBytes))
   , heldPackage :: !(Maybe (HeldEncoding PackageRelationKey PackageRelation))
   , heldDependencies :: !(Maybe (HeldEncoding WorldDependencyKey ArtifactBytes))
   , heldSelection :: !(Maybe (HeldEncoding WorldDependencyKey ArtifactBytes))
@@ -627,16 +632,15 @@ data HeldEncodings = HeldEncodings
 -- Charge every occurrence including repeated references, list cells, boxed
 -- coordinates and up to four UTF-8 bytes per character. Traversing each field
 -- here also detaches lazy projections from the compiler environment.
-supportCharge :: SupportEncodingKey -> SupportEncoding -> Maybe Integer
-supportCharge (producer,modules) (body,versions) = do
-  keyBytes <- foldM chargeModule (2048 + toInteger (BS.length producer)) modules
-  pure (Map.foldlWithKey' chargeVersion (keyBytes + toInteger (BS.length (artifactBytes body))) versions)
+supportCharge :: SupportEncodingKey -> ArtifactBytes -> Maybe Integer
+supportCharge modules body = do
+  keyBytes <- foldM chargeModule 2048 modules
+  pure (keyBytes + toInteger (BS.length (artifactBytes body)))
   where
     text value = 64 + 4 * toInteger (T.length value)
-    chargeVersion total (unit,name) version = total + 128 + text unit + text name + text version
-    chargeModule total ((unit,name,source,iface,requirements),(native,packages),groups) =
+    chargeModule total ((unit,name,source,iface,requirements),groups) =
       let cost = foldl' (\n (u,m,s) -> n + 96 + text u + text m + text s)
-            (total + 160 + text unit + text name + text source + text iface + text native + text packages) requirements
+            (total + 160 + text unit + text name + text source + text iface) requirements
       in cost `seq` foldM chargeGroup cost groups
     chargeGroup total (ordinal,globals,metadata) =
       let cost = total + 160 + maybe 0 (toInteger . BS.length) metadata
@@ -659,8 +663,8 @@ supportCharge (producer,modules) (body,versions) = do
       Schema.FloatRep width -> width `seq` 64
       _ -> 64
 
-reuseSupportEncoding :: Maybe ExactInputOwner -> SupportEncodingKey -> SupportEncoding
-  -> IO (Bool,SupportEncoding)
+reuseSupportEncoding :: Maybe ExactInputOwner -> SupportEncodingKey -> ArtifactBytes
+  -> IO (Bool,ArtifactBytes)
 reuseSupportEncoding = reuseEncoding heldSupport
   (\entry held -> held {heldSupport=Just entry}) supportCharge
 

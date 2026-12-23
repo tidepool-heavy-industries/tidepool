@@ -44,7 +44,7 @@ import System.IO (withBinaryFile, IOMode(WriteMode,ReadMode))
 import GHC (Ghc)
 import GHC.Conc (getNumCapabilities, setNumCapabilities)
 import GHC.Driver.Session (DynFlags)
-import Tidepool.GhcPipeline (PhasePreparationWork, pprPhasePreparationWork, pprNativeInputBasis, encodeWorldCellStageIdentity, worldProductStageIdentity)
+import Tidepool.GhcPipeline (PhasePreparationWork, pprPhasePreparationWork, pprNativeInputBasis, encodeWorldCellStageIdentity)
 import Tidepool.CheckedAdmission (matchesInspectionAdmission)
 import Tidepool.CompilerExecution
   ( CompilerExecutionGrant, CompilerExecutor, compilerExecutionGrant
@@ -1598,7 +1598,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         -- Actual certification completes before exposing any private item table.
         -- Nothing here adopts a runtime value or updates an actor-current world.
         _ <- measureCompilerTimingPhase stageTiming PublishStageProducts (publishStagedOriginalProducts prepared staged)
-        identity <- encodeWorldCellStageIdentity . worldProductStageIdentity <$> worldStageProductIdentity inputs
+        identity <- encodeWorldCellStageIdentity <$> worldStageProductIdentity inputs
         finishStage stageTiming stageDirectory identity (map (plannedItemOrdinal . typedItemPlan) items)
           rendered (map fst preparedItemsWithInputs) [typedPlan] completion pendingProducts
           (concatMap paDependencyTerminals artifacts)
@@ -1665,7 +1665,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         publicationInputs <- stagedDeclarationInputReferences prepared staged inventory publicationRoots >>= either (\reason -> do
           emitWorldAcquisitionRejection "world declaration native publication" stageDirectory reason
           throwIO WorldCellUnsupported) pure
-        identity <- encodeWorldCellStageIdentity . worldProductStageIdentity <$> worldStageProductIdentity inputs
+        identity <- encodeWorldCellStageIdentity <$> worldStageProductIdentity inputs
         let description = toStrictByteString (encodeListLen 8 <> text "TPCWORIGINAL1"
               <> encodeBytes base <> encodeBytes planDigest <> encodeBytes admission
               <> encodeWord64 ordinal <> encodeWord64 generation

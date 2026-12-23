@@ -94,7 +94,7 @@ import Tidepool.PreparedBuiltins
 import Tidepool.ExactScope (ExactInputOwner, WorldOriginalReference, lookupModuleRowDonor, publishModuleRowDonor, moduleRowRetention)
 import Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope, NativeInventoryError(..), basisOriginalBindings
-  , homeModuleProjectionScope, homeProjectionKeepsGroup
+  , homeModuleProjectionScope, homeProjectionKeepsGroup, HomeProjection(..), homeProjectionMode
   , TargetProjectionScope, privateTargetEntries, targetLocalBinders, targetOriginalBindings
   , OriginalDemandSeed(..), OriginalExternalDemand, originalExternalHomeGroups, originalExternalHomeImports
   , originalExternalPriorHomeGroups, originalExternalHistoricalHomeImports )
@@ -465,7 +465,7 @@ observeRawOriginalGroupWork True context stage raw = case rawOriginalProductGrou
 -- neither a nominal owner nor a request identifier admits a hit.
 data OriginalProjectionEntry
   = OriginalProjectionEntry !(StableName PreparedModule) !OriginalStructure
-      ProjectionContext (Set UnitId) Bool (Either NativeInventoryError ()) OriginalProjectionResult
+      ProjectionContext (Set UnitId) Bool (Either NativeInventoryError HomeProjection) OriginalProjectionResult
   | ReboundStructure !(StableName PreparedModule) !OriginalStructure
 
 entryStructure :: OriginalProjectionEntry -> (StableName PreparedModule, OriginalStructure)
@@ -643,9 +643,9 @@ inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalPr
   identity <- evaluate prepared >>= makeStableName
   let offers =
         [singletonOriginalProjection (OriginalProjectionEntry identity structure context homes True
-            (Right ()) (SiblingProjection checked))
+            (Right projection) (SiblingProjection checked))
         | null (pmPreparedSites prepared)
-        , OriginalProjectionEntry _ structure context homes True (Right ()) result <- donors
+        , OriginalProjectionEntry _ structure context homes True (Right projection) result <- donors
         , let checked = Map.fromList (mapMaybe group (donorGroups result)), not (Map.null checked)]
   case offers of
     [] -> do
@@ -757,7 +757,7 @@ lookupOriginalProjection basis (OriginalProjectionCache _ entries) env interface
       hit = listToMaybe
         [result | OriginalProjectionEntry _ _ oldContext oldHomes oldInterface oldEligibility result <- candidates
           , homes == oldHomes, hasInterface == oldInterface
-          , (() <$ homeModuleProjectionScope basis owner) == oldEligibility, normalized == oldContext]
+          , (homeProjectionMode <$> homeModuleProjectionScope basis owner) == oldEligibility, normalized == oldContext]
   enabled <- readTimingEnabled
   when enabled $ do
     emitCount enabled (if isNothing donor then "original_structure_misses" else "original_structure_hits") 1
@@ -802,7 +802,7 @@ projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) en
     when (isNothing (pmHomeUnit prepared)) $
       modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
         (singletonOriginalProjection (OriginalProjectionEntry identity structure normalized homes hasInterface
-          (() <$ homeModuleProjectionScope basis owner) (CompleteProjection raw))))
+          (homeProjectionMode <$> homeModuleProjectionScope basis owner) (CompleteProjection raw))))
     pure (False,indexedOriginal prepared raw structure)
 
 originalProjectionBasis :: StageNativeInputBasis -> ProjectionContext -> PreparedModule
@@ -835,6 +835,8 @@ projectOriginalHomeModuleInputs :: StageNativeInputBasis -> HscEnv -> Map Module
 projectOriginalHomeModuleInputs basis env interfaces context prepared inputs request = case request of
   WholeModuleProjection reusable -> RawModuleProducts (case requireWholeOwner prepared >> original of
     Left reason -> RejectedOriginalModule owner reason
+    Right (Just (OriginalHomeProduct scope _)) | ExtendHome{} <- homeProjectionMode scope ->
+      RejectedOriginalModule owner (NativeInventoryProjectionError (ImportedModuleCannotEmitHome owner))
     Right (Just purpose) -> OriginalModuleSemantics WholeOriginal owner (lower purpose reusable Nothing)
     Right Nothing -> ExecutableModuleSemantics owner executable) Nothing
   SupportRoster -> case original of
@@ -854,7 +856,6 @@ projectOriginalHomeModuleInputs basis env interfaces context prepared inputs req
     owner = pmModule prepared
     isHome modul = toUnitId (moduleUnit modul) `Set.member` hsc_all_home_unit_ids env
     original = do
-      -- Imported owners cannot emit even when the supplied view is empty.
       let originalInterface = case pmCoverage prepared of
             ExactBodySubset -> Nothing
             CompleteSourceModule -> declared
@@ -1055,7 +1056,7 @@ beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interf
                 [(ordinal,(binders,evidence)) | (ordinal,binders,Right evidence) <- Map.elems added])
           modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
             (singletonOriginalProjection (OriginalProjectionEntry identity structure normalized homes True
-              (Right ()) (SupportProjection available))))
+              (homeProjectionMode <$> homeModuleProjectionScope basis owner) (SupportProjection available))))
         let token = if Map.size groups == Map.size added then observation else Nothing
         pure (hit,indexedOriginal prepared (raw groups token) structure)
   case previous of
@@ -1432,12 +1433,14 @@ projectGroups strategy purpose context inherited identities codeOrdinal prepared
       [item@(binding,_)]
         | maybe True (Set.member ordinal) selection
         , not (null (topBinders binding))
-        , keep binding -> Just (ordinal,item,onlyGroup)
+        , keep ordinal item -> Just (ordinal,item,onlyGroup)
       _ -> Nothing
-    keep binding = case purpose of
+    keep ordinal item@(binding,_) = case purpose of
       ExecutableTarget -> keepPreparedTop context binding
-      OriginalHomeProduct scope _ -> either (const True) id (homeProjectionKeepsGroup scope
-        [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding])
+      OriginalHomeProduct scope _ -> either (const True) id (eligible scope ordinal item)
+    eligible scope ordinal item@(binding,_) = homeProjectionKeepsGroup scope ordinal
+      [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding]
+      (groupBinderSymbols item)
     groupBinderSymbols (binding, _) =
       mapMaybe (lookupVarEnv identities) (topBinders binding)
     owner = (Text.pack (unitString (moduleUnit (pmModule prepared))),
@@ -1450,12 +1453,11 @@ projectGroups strategy purpose context inherited identities codeOrdinal prepared
           then Set.singleton owner else Set.empty)
         (projectionFormattingAuthority context) (projectionTimeAuthority context)
         (projectionJsonAuthority context) (projectionTextUnit context) scope purpose FinalEntryContracts [] []
-    projectOne recipes ordinal (binding, _) onlyGroup = do
+    projectOne recipes ordinal item@(binding, _) onlyGroup = do
       case purpose of
         ExecutableTarget -> pure ()
         OriginalHomeProduct scope _ -> either (Left . NativeInventoryProjectionError) (const (Right ()))
-          (homeProjectionKeepsGroup scope
-            [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding])
+          (eligible scope ordinal item)
       refuseUnelaboratedIntrinsics [prepared] [onlyGroup]
       case [ srMessage rejection
            | rejection <- selectOwnedEvidence (topBinders binding)
@@ -2574,12 +2576,11 @@ detachModuleTops :: VarEnv SymbolIdentity -> Map Name SymbolIdentity -> ModuleTo
 detachModuleTops identities names = ModuleTops identities names
   (mkUniqSet (map getUnique (Map.keys names))) (indexHomeSeeds names)
 
--- Independently indexed HOME components have fixed private spellings.
--- Other modules still require ordered assignment for overlapping namespaces,
--- explicit spelling overrides or shared compiler Names.
+-- Both complete and selected HOME rosters have fixed private spellings.
+-- Only compose when each indexed roster already owns its exact spellings.
 assembleOriginalHomeIndex :: [IndexedOriginal] -> (PreparedHomeIndex, Int)
 assembleOriginalHomeIndex rows
-  | any (not . Map.null . pmStableTopSpellings) ordinary
+  | not (and (zipWith issued home byName))
       || Set.size namespaces /= length ordinary
       || any ((`Set.member` namespaces) . namespace) components
       || Map.size names /= sum (map Map.size byName) = (prepareHomeIndex home, 0)
@@ -2591,7 +2592,9 @@ assembleOriginalHomeIndex rows
     namespace prepared = let owner = pmModule prepared
       in (unitString (moduleUnit owner),moduleNameString (moduleName owner))
     namespaces = Set.fromList (map namespace ordinary)
-    spellings = Map.unions (map pmStableTopSpellings components)
+    issued prepared = Map.isSubmapOfBy (\spelling identity -> spelling == symbolOccurrence identity)
+      (pmStableTopSpellings prepared)
+    spellings = Map.unions (map pmStableTopSpellings home)
     indexes = [index | IndexedOriginal _ _ _ index <- rows]
     byName = [entries | ModuleTops _ entries _ _ <- indexes]
     names = Map.unions byName
@@ -3077,9 +3080,9 @@ lookupEvidenceRecipe (ModuleEvidencePlan nodes) index = maybe
 
 -- Replay publication in each group's original order. The plan shares physical
 -- facts, never local IDs, conflict decisions, arenas or rollback state.
-validatePlannedConstructorEvidence :: ModuleEvidencePlan -> TypePolicy.TypeGraph -> P ()
-validatePlannedConstructorEvidence plan graph =
-  forM_ (IntMap.keys (TypePolicy.tgNodes graph)) $ \index -> do
+validatePlannedConstructorEvidence :: ModuleEvidencePlan -> SelectedTypeGraph -> P ()
+validatePlannedConstructorEvidence plan (SelectedTypeGraph _ nodes) =
+  forM_ nodes $ \(index,_) -> do
     recipe <- lift (lookupEvidenceRecipe plan index)
     validateConstructorActions
       [lift checked >>= internCheckedConstructor | checked <- recipeConstructors recipe]
@@ -3105,7 +3108,7 @@ instantiateEvidenceNode plan index rewritten = do
 
 data SelectedPreparedEvidence = SelectedPreparedEvidence
   { selectedIdentityResolver :: IdentityResolver
-  , selectedEvidenceGraph :: TypePolicy.TypeGraph
+  , selectedEvidenceGraph :: SelectedTypeGraph
   , selectedEvidenceSites :: [PreparedSite]
   , selectedEvidencePlan :: Maybe ModuleEvidencePlan
   }
@@ -3425,65 +3428,67 @@ lowerTypeGraph base graph roots = do
   selected <- lift (selectTypeGraph graph roots)
   lowerSelectedTypeGraph base selected
 
-selectTypeGraph :: TypePolicy.TypeGraph -> [TypeNodeId]
-  -> Either ProjectionError TypePolicy.TypeGraph
-selectTypeGraph _ [] = Right TypePolicy.emptyTypeGraph
-selectTypeGraph graph roots = do
-  reachable <- reachableTypeNodes graph roots
-  -- Reachability already authenticated every node and edge. Select those
-  -- original ascending keys without scanning unrelated module evidence.
-  nodes <- traverse (\index -> case IntMap.lookup index (TypePolicy.tgNodes graph) of
-      Just node -> Right (index, node)
-      Nothing -> Left (UnsupportedPreparedShape
-        "finite type graph contains an out-of-range node")) (Set.toAscList reachable)
-  pure (TypeGraph (IntMap.fromDistinctAscList nodes)
-    (IntMap.fromDistinctAscList
-      [(index, edges) | index <- Set.toAscList reachable
-      , Just edges <- [IntMap.lookup index (TypePolicy.tgEdges graph)]]))
+-- A node number is local to its acquisition arena. A complete module can
+-- already have interned a declaration through a different site. Traverse
+-- from the ordered roots instead, keeping original keys only for lookups.
+-- Validation, constructor interning and emission must all use this order.
+data SelectedTypeGraph = SelectedTypeGraph TypePolicy.TypeGraph [(Int,TypePolicy.TypeNodeG)]
 
-lowerSelectedTypeGraph :: Int -> TypePolicy.TypeGraph
+selectTypeGraph :: TypePolicy.TypeGraph -> [TypeNodeId]
+  -> Either ProjectionError SelectedTypeGraph
+selectTypeGraph _ [] = Right (SelectedTypeGraph TypePolicy.emptyTypeGraph [])
+selectTypeGraph graph roots = go Set.empty [] roots
+ where
+  go _ ordered [] = Right (SelectedTypeGraph graph (reverse ordered))
+  go visited ordered (node : pending)
+    | index `Set.member` visited = go visited ordered pending
+    | Just value <- IntMap.lookup index (TypePolicy.tgNodes graph) =
+        go (Set.insert index visited) ((index,value) : ordered)
+          (map snd (graphOutgoing graph index) ++ pending)
+    | otherwise = Left (UnsupportedPreparedShape "finite type graph contains an out-of-range node")
+   where index = typeNodeIndex node
+
+lowerSelectedTypeGraph :: Int -> SelectedTypeGraph
   -> P (TypeGraph, TypeNodeId -> P TypeNodeId)
 lowerSelectedTypeGraph = lowerSelectedTypeGraphWithPlan Nothing
 
-lowerSelectedTypeGraphWithPlan :: Maybe ModuleEvidencePlan -> Int -> TypePolicy.TypeGraph
+lowerSelectedTypeGraphWithPlan :: Maybe ModuleEvidencePlan -> Int -> SelectedTypeGraph
   -> P (TypeGraph, TypeNodeId -> P TypeNodeId)
-lowerSelectedTypeGraphWithPlan plan base original = do
-  rewritten <- traverseWithKey rewriteDeclaration (TypePolicy.tgNodes original)
-  let roots = [TypeNodeId (fromIntegral index)
-        | (index, TypeRoot{}) <- IntMap.toAscList rewritten]
-      outgoing = IntMap.mapWithKey (\index edges -> case IntMap.lookup index rewritten of
-        Just (TypeDeclaration _ _ (OpaqueDeclaration _ _) _) ->
-          [(role, target) | (role, target) <- edges, not (isConstructorEdge role)]
-        _ -> edges) (TypePolicy.tgEdges original)
-      rewrittenGraph = TypeGraph rewritten outgoing
-  selected <- lift (selectTypeGraph rewrittenGraph roots)
-  let ordered = IntMap.keys (TypePolicy.tgNodes selected)
-      mapping = IntMap.fromAscList
-        [(old, TypeNodeId (fromIntegral (base + offset))) | (offset, old) <- zip [0 :: Int ..] ordered]
+lowerSelectedTypeGraphWithPlan plan base (SelectedTypeGraph original entries) = do
+  rewritten <- forM entries $ \(index,node) -> (index,) <$> rewriteDeclaration index node
+  let roots = [TypeNodeId (fromIntegral index) | (index,TypeRoot{}) <- rewritten]
+      outgoing (TypeDeclaration _ _ (OpaqueDeclaration _ _) _) edges =
+        [(role,target) | (role,target) <- edges, not (isConstructorEdge role)]
+      outgoing _ edges = edges
+      rewrittenGraph = TypeGraph (IntMap.fromList rewritten) (IntMap.fromList
+        [(index,outgoing node edges) | (index,node) <- rewritten
+          , Just edges <- [IntMap.lookup index (TypePolicy.tgEdges original)]])
+  SelectedTypeGraph selected ordered <- lift (selectTypeGraph rewrittenGraph roots)
+  let mapping = IntMap.fromList
+        [(old, TypeNodeId (fromIntegral (base + offset))) | (offset, (old,_)) <- zip [0 :: Int ..] ordered]
       rebase (TypeNodeId raw) = maybe
         (failShape "finite type graph selection omitted a referenced node") pure
         (IntMap.lookup (fromIntegral raw) mapping)
-  nodes <- traverse (\(index, node) -> do
-      converted <- case plan of
-        Nothing -> lowerEvidenceNode internConstructor node
-        Just owner -> instantiateEvidenceNode owner index node
-      target <- rebase (TypeNodeId (fromIntegral index))
-      pure (typeNodeIndex target, converted)) (IntMap.toAscList (TypePolicy.tgNodes selected))
-  edges <- traverse (\(index, outgoing') -> do
-      source <- rebase (TypeNodeId (fromIntegral index))
-      converted <- case plan of
-        Nothing -> traverse (\(role, target) -> (,) <$> lowerEvidenceRole role <*> rebase target) outgoing'
-        Just owner -> do
-          recipe <- lift (lookupEvidenceRecipe owner index)
-          let keepConstructors = any (isConstructorEdge . fst) outgoing'
-          traverse (\(_, target, role) -> (,) <$> lift role <*> rebase target)
-            [edge | edge@(role, _, _) <- recipeEdges recipe
-              , not (isConstructorEdge role) || keepConstructors]
-      pure (typeNodeIndex source, converted)) (IntMap.toAscList (TypePolicy.tgEdges selected))
-  pure (TypeGraph (IntMap.fromAscList nodes) (IntMap.fromAscList edges), rebase)
+  nodes <- forM ordered $ \(index, node) -> do
+    converted <- case plan of
+      Nothing -> lowerEvidenceNode internConstructor node
+      Just owner -> instantiateEvidenceNode owner index node
+    target <- rebase (TypeNodeId (fromIntegral index))
+    pure (typeNodeIndex target, converted)
+  edges <- forM [(index, targets) | (index,_) <- ordered
+      , Just targets <- [IntMap.lookup index (TypePolicy.tgEdges selected)]] $ \(index, targets) -> do
+    source <- rebase (TypeNodeId (fromIntegral index))
+    converted <- case plan of
+      Nothing -> traverse (\(role, target) -> (,) <$> lowerEvidenceRole role <*> rebase target) targets
+      Just owner -> do
+        recipe <- lift (lookupEvidenceRecipe owner index)
+        let keepConstructors = any (isConstructorEdge . fst) targets
+        traverse (\(_, target, role) -> (,) <$> lift role <*> rebase target)
+          [edge | edge@(role, _, _) <- recipeEdges recipe
+            , not (isConstructorEdge role) || keepConstructors]
+    pure (typeNodeIndex source, converted)
+  pure (TypeGraph (IntMap.fromDistinctAscList nodes) (IntMap.fromDistinctAscList edges), rebase)
  where
-  traverseWithKey action = fmap IntMap.fromAscList . traverse (\(index, node) ->
-    (index,) <$> action index node) . IntMap.toAscList
   isConstructorEdge TypeConstructor{} = True
   isConstructorEdge _ = False
   rewriteDeclaration index node = case node of
@@ -3597,8 +3602,8 @@ constructorsForTypeGraph :: TypePolicy.TypeGraph -> [TypeNodeId]
   -> Either ProjectionError [DataCon]
 constructorsForTypeGraph graph roots = constructorsForSelectedTypeGraph <$> selectTypeGraph graph roots
 
-constructorsForSelectedTypeGraph :: TypePolicy.TypeGraph -> [DataCon]
-constructorsForSelectedTypeGraph = concatMap constructorsForEvidenceNode . IntMap.elems . TypePolicy.tgNodes
+constructorsForSelectedTypeGraph :: SelectedTypeGraph -> [DataCon]
+constructorsForSelectedTypeGraph (SelectedTypeGraph _ nodes) = concatMap (constructorsForEvidenceNode . snd) nodes
 
 constructorsForEvidenceNode :: TypeNodeF DataCon GHC.TyCon GHC.PrimRep -> [DataCon]
 constructorsForEvidenceNode (TypeConstructorTemplate constructor) = [constructor]
@@ -3608,18 +3613,6 @@ constructorsForEvidenceNode (TypeDeclaration constructor _ form _) = case form o
     NaturalDeclaration -> GHC.tyConDataCons constructor
     _ -> []
 constructorsForEvidenceNode _ = []
-
-reachableTypeNodes :: TypePolicy.TypeGraph -> [TypeNodeId]
-  -> Either ProjectionError (Set Int)
-reachableTypeNodes graph = go Set.empty
- where
-  go visited [] = Right visited
-  go visited (node : pending)
-    | index `Set.member` visited = go visited pending
-    | IntMap.member index (TypePolicy.tgNodes graph) =
-        go (Set.insert index visited) (map snd (graphOutgoing graph index) <> pending)
-    | otherwise = Left (UnsupportedPreparedShape "finite type graph contains an out-of-range node")
-   where index = typeNodeIndex node
 
 graphOutgoing :: TypeGraphF constructor identity rep -> Int -> [(TypeEdgeRoleF rep, TypeNodeId)]
 graphOutgoing graph index = IntMap.findWithDefault [] index (typeGraphEdges graph)
