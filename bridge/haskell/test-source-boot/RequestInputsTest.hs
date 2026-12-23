@@ -214,7 +214,7 @@ import Tidepool.CompilerProducts (prepareCompilerProjectionContext, prepareOrigi
   , lookupStageGroupMetadata, selectStageGroupMetadata
   , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts, certifiedSourceOriginals
   , stagedOriginalReference, stagedOriginalBinders, validateStagedPriorHomeGroups, preparedProductInventory)
-import Tidepool.ExecutionProjection (omitAbsentArguments, ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
+import Tidepool.ExecutionProjection (omitAbsentArguments, ProjectionContext(..), ProjectionError(..), projectOriginalHomeModuleProducts, preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
 import System.Mem (performMajorGC)
 import System.Mem.Weak qualified as Weak
 import System.Mem.StableName (makeStableName)
@@ -227,7 +227,7 @@ import Tidepool.StageNativeInventory
 import qualified Tidepool.StageNativeInventory.Internal as NativeInventory
 import Tidepool.ConstructorIdentity (issuedConstructorIdentity)
 import Tidepool.EffectSchema qualified as Effect
-import Tidepool.PreparedStg (newPreparedBodyCache, pmModule, pmIdentityResolver, filterPreparedBindings)
+import Tidepool.PreparedStg (newPreparedBodyCache, pmModule, pmHomeUnit, pmIdentityResolver, filterPreparedBindings)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(DiagError), InputRejection(..), SourceRejection(SourceDiagnostics))
 import Tidepool.SessionArtifacts (prepareTypedSegmentSessionBindings, typedSegmentSessionEnvironment
   , typedSegmentSessionGlobals, typedSegmentSessionInterfaces, resolveTypedSegmentBindings
@@ -7490,7 +7490,12 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                     priorOwners = Set.fromList
                                       [module_ | (module_,Right groups) <- preparedModuleProductOutcomes (preparedProductInventory rawProducts)
                                         , any (any (`Set.member` priorBinders) . projectedBinders) groups]
-                                    priorModules = filter ((`Set.member` priorOwners) . pmModule) projectedModules
+                                    -- Only the compiler's source inputs can be replayed as
+                                    -- whole modules. The worklist also returns support
+                                    -- components selected while resolving those inputs.
+                                    isPrior = (`Set.member` priorOwners) . pmModule
+                                    priorModules = filter isPrior (pprModules prepared)
+                                    components = filter (\body -> isPrior body && isJust (pmHomeUnit body)) projectedModules
                                     emitted context = Set.fromList
                                       [binder | (_,Right groups) <- preparedModuleProductOutcomes (preparedProductInventory context)
                                         , group <- groups, binder <- projectedBinders group]
@@ -7524,6 +7529,12 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                 either fail pure (validateStagedPriorHomeGroups (Just staged) groups)
                                 unless (not (null priorModules) && not (Set.null (emitted rawProducts `Set.intersection` priorBinders)))
                                   (fail "prior projection control has no genuinely emitted certified binders")
+                                when (null components) (fail "prior projection control lacks a selected support component")
+                                forM_ components $ \body -> case preparedModuleProductOutcomes
+                                    (projectOriginalHomeModuleProducts (pprNativeInputBasis prepared) environment
+                                      (pprProductInterfaces prepared) projection Set.empty [body]) of
+                                  [(actual, Left (InvalidPreparedRepresentation _))] | actual == pmModule body -> pure ()
+                                  _ -> fail "a selected support component was accepted as a whole source module"
                                 (_,withoutPrior) <- replay Nothing priorModules
                                 unless (not (Set.null (emitted withoutPrior `Set.intersection` priorBinders)))
                                   (fail "same-input HOME control did not emit without certified prior standing")
