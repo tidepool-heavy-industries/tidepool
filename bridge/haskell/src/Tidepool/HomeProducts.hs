@@ -93,7 +93,7 @@ import Tidepool.ExactScope
 import Tidepool.FinalizedCore (FinalizedCoreFailure, attachFinalizedCore, decodeFinalizedCore, captureFinalizedCore)
 import Tidepool.FinalizedModule (FinalizedModule, finalizedHomeModInfo, captureFinalizedInterface)
 import Tidepool.FinalizedModuleArtifacts
-  ( LocalFinalizedAdmission, localFinalizedInterface, localFinalizedCore, matchesCapturedFinalization
+  ( LocalFinalizedAdmission, localFinalizedInterface, localFinalizedCore, localCaptureIssuer, captureIssuer
   , FinalizedModuleCapture, detachFinalizedModuleCapture )
 import Tidepool.PackageWitness (PackageImportEvidence, encodePackageImports)
 import System.Directory (getModificationTime, getTemporaryDirectory, removeDirectoryRecursive)
@@ -354,10 +354,11 @@ data SourceReceipt = SourceReceipt
   }
 
 matchSourceReceipt :: String -> Maybe CanonicalInterfaceProof -> LocalFinalizedAdmission
-  -> FinalizedModule -> PackageImportEvidence -> IO (Maybe SourceReceipt)
-matchSourceReceipt producer certificate local original packages = do
-  same <- matchesCapturedFinalization local original packages
-  pure $ if same then Just (SourceReceipt (detachFinalizedModuleCapture local) live) else Nothing
+  -> FinalizedModule -> PackageImportEvidence -> Maybe SourceReceipt
+matchSourceReceipt producer certificate local original packages
+  | localCaptureIssuer local == captureIssuer original packages =
+      Just (SourceReceipt (detachFinalizedModuleCapture local) live)
+  | otherwise = Nothing
   where
     live = do
       let owner = mi_module (hm_iface (finalizedHomeModInfo original))

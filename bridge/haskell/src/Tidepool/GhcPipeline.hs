@@ -265,7 +265,7 @@ import Tidepool.FinalizedModuleArtifacts
   ( FinalizedModuleArtifacts, FinalizedModuleCapture
   , LocalFinalizedAdmission, finalizedLocalAdmissions, localFinalizedInterface
   , localFinalizedRequirements, localFinalizedCore
-  , matchesCapturedFinalization, localFinalizedPackageEvidence, finalizedInterfaceSeals )
+  , CaptureIssuer, captureIssuer, localCaptureIssuer, localFinalizedPackageEvidence, finalizedInterfaceSeals )
 import Tidepool.HomeProducts (canonicalOriginalInputEntries)
 import Tidepool.HomeProducts.Internal
   ( CycleInterfaceViews, withCompilerInterfaceViews, compilerInterfaceDirectory
@@ -683,29 +683,18 @@ acquireWorldSourceOriginal prepared owner proof = case ownedPprDependencies prep
         environment = prHscEnv (pprPipelineResult prepared)
     unless (selectedDomain == domain && (exactUnit artifact,exactModule artifact) ==
         (unitString (moduleUnit owner),moduleNameString (moduleName owner))) (throwIO WorldCellCorrupt)
-    case Map.lookup owner versions of
-      Nothing -> throwIO WorldCellCorrupt
-      Just byIngress -> do
-        selected <- foldM (\known node -> do
-          let payload = gmePayload (completedModuleEntry node)
-              original = payloadFinalized payload
-          matches <- matchesCapturedFinalization proof original
-            (moduleFactPackageImports (payloadFacts payload))
-          if not matches then pure known else case known of
-            Nothing -> pure (Just original)
-            -- Every match was checked against the same captured finalization
-            -- identity and package witness by its owning admission above.
-            Just _ -> pure known) Nothing (concatMap Map.elems (Map.elems byIngress))
-        case selected of
-          Just original -> do
-            let home = finalizedHomeModInfo original
-            current <- maybe (throwIO WorldCellCorrupt) pure (lookupHpt (hsc_HPT environment) (moduleName owner))
-            unless (mi_module (hm_iface home) == owner && sameWorldCellHome current home
-                && mi_hsc_src (hm_iface home) == HsSrcFile && mi_hsc_src (hm_iface current) == HsSrcFile)
-              (throwIO WorldCellCorrupt)
-            pure (if isJust (localFinalizedCore proof)
-              then Just (WorldSourceOriginal original proof) else Nothing)
-          _ -> throwIO WorldCellCorrupt
+    let match node = memoIssuer (completedModuleEntry node) == localCaptureIssuer proof
+    node <- maybe (throwIO WorldCellCorrupt) pure $ do
+      byIngress <- Map.lookup owner versions
+      find match (concatMap Map.elems (Map.elems byIngress))
+    let original = payloadFinalized (gmePayload (completedModuleEntry node))
+        home = finalizedHomeModInfo original
+    current <- maybe (throwIO WorldCellCorrupt) pure (lookupHpt (hsc_HPT environment) (moduleName owner))
+    unless (mi_module (hm_iface home) == owner && sameWorldCellHome current home
+        && mi_hsc_src (hm_iface home) == HsSrcFile && mi_hsc_src (hm_iface current) == HsSrcFile)
+      (throwIO WorldCellCorrupt)
+    pure (if isJust (localFinalizedCore proof)
+      then Just (WorldSourceOriginal original proof) else Nothing)
   _ -> pure Nothing
 
 -- Source capture shares the exact issuer with checked compilation. Required
@@ -2683,9 +2672,11 @@ stageHeldWorldDependencies executor
               byValidity <- Map.lookup (memoSelectionKey validity) bySelection
               Map.lookup validity byValidity
         in case previousVersion of
-          Just node | gmeCycle (completedModuleEntry node) == gmeCycle entry
-                    , completedModuleEpoch node == epoch -> Left node
+          Just node | completedModuleEpoch node == epoch
+                    , memoIssuer (completedModuleEntry node) == memoIssuer entry
+                    , allocation (completedModuleEntry node) == allocation entry -> Left node
           _ -> Right entry
+      allocation = fmap productAllocation . payloadProduct . gmePayload
       (reusable,fresh) = Map.mapEither classify eligible
   additions <- Map.fromListWith Map.union <$> forM (Map.elems fresh) (\entry -> do
     let owner = payloadOwner (gmePayload entry)
@@ -2750,26 +2741,24 @@ compiledWorldFinalizations stage = withCompiledWorldStage stage $ \_ completion 
 -- artifacts. Upgrade that exact entry only when its first capture succeeds.
 attachWorldFinalizations :: String -> Map.Map (String,String) CanonicalInterfaceProof
   -> FinalizedModuleArtifacts -> WorldModuleVersions
-  -> Map.Map Module CompletedModuleVersion -> IO WorldModuleVersions
-attachWorldFinalizations producer certified artifacts additions reusable = do
-  let admissions = finalizedLocalAdmissions artifacts
-      attach node = do
-        let payload = gmePayload (completedModuleEntry node)
-            owner = payloadOwner payload
-            key = (unitString (moduleUnit owner),moduleNameString (moduleName owner))
-        case Map.lookup key admissions of
-          Just proof | isNothing (completedModuleCapture node) -> do
-            receipt <- matchSourceReceipt producer (Map.lookup key certified) proof (payloadFinalized payload)
-              (moduleFactPackageImports (payloadFacts payload))
-            pure node {completedModuleCapture=receipt}
-          _ -> pure node
-  fresh <- traverse (traverse (traverse attach)) additions
-  let uncaptured = Map.filter (isNothing . completedModuleCapture) (Map.difference reusable additions)
-  upgrades <- traverse attach uncaptured
-  let singleton node = do
-        _ <- completedModuleCapture node
-        pure (singleModuleVersion node)
-  pure (Map.union fresh (Map.mapMaybe singleton upgrades))
+  -> Map.Map Module CompletedModuleVersion -> WorldModuleVersions
+attachWorldFinalizations producer certified artifacts additions reusable =
+  Map.union fresh (Map.mapMaybe upgrade (Map.difference reusable additions))
+  where
+    admissions = finalizedLocalAdmissions artifacts
+    attach node = node {completedModuleCapture=completedModuleCapture node <|> capture node}
+    capture node = do
+      let payload = gmePayload (completedModuleEntry node)
+          owner = payloadOwner payload
+          key = (unitString (moduleUnit owner),moduleNameString (moduleName owner))
+      proof <- Map.lookup key admissions
+      matchSourceReceipt producer (Map.lookup key certified) proof (payloadFinalized payload)
+        (moduleFactPackageImports (payloadFacts payload))
+    fresh = Map.map (Map.map (Map.map attach)) additions
+    upgrade node = do
+      guard (isNothing (completedModuleCapture node))
+      receipt <- capture node
+      pure (singleModuleVersion node {completedModuleCapture=Just receipt})
 
 -- Only actual demanded canonical versions retain body acceleration. The
 -- pending owner is still private; successful output publication commits it.
@@ -2778,9 +2767,9 @@ sealWorldCanonicalRecovery :: PendingWorldDependencies -> [OriginalVersion]
 sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ (WorldDependencyPolicy _ producer _ domain)
     _ recovery _ pending) versions certified artifacts = do
   staged <- pendingWorldVersions pending
-  captured <- attachWorldFinalizations (hexBytes producer) certified artifacts
-    (stagedSourceVersions staged) (reusedSourceVersions staged)
-  let bodies = compilerPreparedBodies recovery
+  let captured = attachWorldFinalizations (hexBytes producer) certified artifacts
+        (stagedSourceVersions staged) (reusedSourceVersions staged)
+      bodies = compilerPreparedBodies recovery
       receipts = [receipt | bySelection <- Map.elems captured, byVersion <- Map.elems bySelection
         , node <- Map.elems byVersion
         , Just receipt <- [completedModuleCapture node >>= sourceOriginal]]
@@ -6887,9 +6876,7 @@ data GutsMemoEntry = GutsMemoEntry
     -- Core before the compact output below is derived.
   , gmePayload :: MemoPayload
   , gmeCycle :: Word64
-    -- ^ Process-local identity of the producing cycle. Recovery and
-    -- capture can extend an existing HMI knot only within this identity.
-    -- Semantic validity is checked separately against the selected inputs.
+    -- ^ Diagnostic correlation with the cycle that recorded this entry.
   , gmeDirectWitnesses :: !(Map.Map HomeDependency HomeDependencyWitness)
     -- ^ Diagnostic only (TIDEPOOL_MEMO_TRACE): this module's direct
     -- dependency witnesses (selected path, content fingerprint) at the
@@ -12360,10 +12347,16 @@ residentCompileOne guard producer selection retained universe active interpreter
         writeIORef (universeOrdinaryVersions universe) next
   pure (CompletedOrdinaryCompilerResult result recovery guard pending)
 
+memoIssuer :: GutsMemoEntry -> CaptureIssuer
+memoIssuer entry = captureIssuer (payloadFinalized payload) (moduleFactPackageImports (payloadFacts payload))
+  where payload = gmePayload entry
+
 sameModuleIssuer :: CompletedModuleVersion -> CompletedModuleVersion -> Bool
 sameModuleIssuer left right = completedModuleEpoch left == completedModuleEpoch right
-  && sameFinalizedInterfaceOwner (original left) (original right)
-  where original = payloadFinalized . gmePayload . completedModuleEntry
+  && memoIssuer (completedModuleEntry left) == memoIssuer (completedModuleEntry right)
+
+hasLoadedCode :: HomeModInfo -> Bool
+hasLoadedCode = not . null . homeLinkables
 
 -- A transaction can hold several completions and publish them in any order.
 -- Interpreter rotations retire earlier linkables. Only results from the
@@ -12382,7 +12375,8 @@ mergeSourceVersion incoming previous
   | sameIssuer = selected
       { completedModuleRecovery=mergeHomeRecovery products
           (completedModuleRecovery previous) (completedModuleRecovery incoming)
-      , completedModuleProducts=products }
+      , completedModuleProducts=products
+      , completedModuleCapture=completedModuleCapture previous <|> completedModuleCapture incoming }
   | otherwise = selected
   where
     -- Equal memo validity does not identify the HMI knot. Recovery,
@@ -12390,18 +12384,15 @@ mergeSourceVersion incoming previous
     sameIssuer = sameModuleIssuer incoming previous
     products = foldl' addProduct (completedModuleProducts previous) (completedModuleProducts incoming)
     selected
-      | hasCode (completedModuleHome incoming)
-          && not (hasCode (completedModuleHome previous)) = incoming
+      | hasLoadedCode (completedModuleHome incoming)
+          && not (hasLoadedCode (completedModuleHome previous)) = incoming
       | isJust (payloadProduct (gmePayload (completedModuleEntry incoming)))
           && isNothing (payloadProduct (gmePayload (completedModuleEntry previous))) = incoming
-      | isNothing (completedModuleCapture previous), Just capture <- completedModuleCapture incoming
-      , sameIssuer = previous {completedModuleCapture=Just capture}
       | otherwise = previous
     addProduct existing product'
       | not (preparedSiteDependenciesEquivalent (productPrepared product') (productPrepared product')) = existing
       | any (preparedSiteDependenciesEquivalent (productPrepared product') . productPrepared) existing = existing
       | otherwise = existing ++ [product']
-    hasCode home = isJust (homeMod_bytecode (hm_linkable home)) || isJust (homeMod_object (hm_linkable home))
 
 preferOriginalVersion :: CompletedOriginalVersion -> CompletedOriginalVersion -> CompletedOriginalVersion
 preferOriginalVersion = mergeInLatestEpoch completedOriginalEpoch mergeOriginalRecovery
@@ -12413,9 +12404,8 @@ preferOriginalVersion = mergeInLatestEpoch completedOriginalEpoch mergeOriginalR
           (completedOriginalRecovery previous) (completedOriginalRecovery incoming) }
       where
         selected
-          | hasCode (completedOriginalHome incoming) && not (hasCode (completedOriginalHome previous)) = incoming
+          | hasLoadedCode (completedOriginalHome incoming) && not (hasLoadedCode (completedOriginalHome previous)) = incoming
           | otherwise = previous
-    hasCode home = isJust (homeMod_bytecode (hm_linkable home)) || isJust (homeMod_object (hm_linkable home))
 
 -- Keep all compatible loaded code, including inactive private graphs. Only a
 -- same-owner executable replacement invalidates that owner and its retained

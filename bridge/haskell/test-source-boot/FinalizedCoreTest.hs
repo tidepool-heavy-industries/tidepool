@@ -79,7 +79,7 @@ import Tidepool.ExactScope
   , ExactScope, scopeManifestPath, scopeInterfaces, readExactScope, scopeModuleInterfaceProofs
   , canonicalCertificatePath, canonicalCertificateSha256, readScopedInterfaces, revalidateExactScope, captureCanonicalProofs, captureCanonicalMetadata, captureRecompiledMetadata, CanonicalInterfaceUse(..)
   , validateCanonicalInterfaceProof, admittedInterfaceCoreBytes, admittedInterfaceCoreBody, canonicalProofOriginalBytes, extendExactScopeInputs, ExactInterfaceEvidence(..) )
-import Tidepool.FinalizedModuleArtifacts (FinalizedPayloadKind(..), chargeFinalizedPayload, emptyFinalizedPayloadUsage, localFinalizedRequirements, localFinalizedSourceSha256, captureFinalizedModuleArtifacts, captureWithCompletedFinalizations, detachFinalizedModuleCapture, captureFinalizedModuleTypeInterfaces, emptyFinalizedModuleArtifacts, finalizedTypeInterfaces, materializeFinalizedModuleArtifactsWithOutputs, finalizedLocalAdmissions, materializeFinalizedModuleArtifacts, localFinalizedInterface, localFinalizedCore, localFinalizedCoreBody, localFinalizedInterfaceBody, localFinalizedPackageBody, localFinalizedPackageEvidence, matchesCapturedFinalization, revalidateLocalFinalizedAdmission, FinalizedModuleArtifacts, FinalizedArtifactFailure(..))
+import Tidepool.FinalizedModuleArtifacts (FinalizedPayloadKind(..), chargeFinalizedPayload, emptyFinalizedPayloadUsage, localFinalizedRequirements, localFinalizedSourceSha256, captureFinalizedModuleArtifacts, captureWithCompletedFinalizations, detachFinalizedModuleCapture, captureFinalizedModuleTypeInterfaces, emptyFinalizedModuleArtifacts, finalizedTypeInterfaces, materializeFinalizedModuleArtifactsWithOutputs, finalizedLocalAdmissions, materializeFinalizedModuleArtifacts, localFinalizedInterface, localFinalizedCore, localFinalizedCoreBody, localFinalizedInterfaceBody, localFinalizedPackageBody, localFinalizedPackageEvidence, localCaptureIssuer, captureIssuer, revalidateLocalFinalizedAdmission, FinalizedModuleArtifacts, FinalizedArtifactFailure(..))
 import Tidepool.HomeProducts (AdmittedFinalizedOriginal, admitCompiledCanonicalOriginal, admittedOriginalModule, admittedOriginalProof, CandidateCoreFailure(..))
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencySource(..), DependencyModule(..), ProductAvailability(..))
 import Tidepool.CompilerProducts (certifiedFinalizedArtifacts, newPreparedOriginalInterfaceArtifacts, retainTypeInterfaceCaptures, retainedTypeInterfaceBody)
@@ -417,8 +417,8 @@ finalizedCoreChecks = bracket scratch removeDirectoryRecursive $ \work -> do
     assert (artifactBytes body == encodePackageImports iface packages
         && localFinalizedPackageEvidence admission == packages)
       "issued package body differs from the original codec and compiler facts"
-    valid <- matchesCapturedFinalization admission original packages
-    assert valid "genuine same-owner package facts did not match their capture"
+    assert (localCaptureIssuer admission == captureIssuer original packages)
+      "genuine same-owner package facts did not match their capture"
     let change transform facts = facts {packageInterfaces = case packageInterfaces facts of
           [] -> []
           root:rest -> root {packagePath = transform (packagePath root)}:rest}
@@ -426,8 +426,8 @@ finalizedCoreChecks = bracket scratch removeDirectoryRecursive $ \work -> do
     changed <- maybe (fail "changed-map control lost its original module key") pure
       (Map.lookup moduleName' changedMap)
     assert (changed /= packages) "package-map refusal control did not change a real selected package"
-    refused <- matchesCapturedFinalization admission original changed
-    assert (not refused) "same finalized object accepted a changed current package map"
+    assert (localCaptureIssuer admission /= captureIssuer original changed)
+      "same finalized object accepted a changed current package map"
     let completed = Map.singleton module' (detachFinalizedModuleCapture admission)
         evidence = preparedFreshDependencies prepared
         moved = work </> "relocated-capture"
@@ -456,6 +456,8 @@ finalizedCoreChecks = bracket scratch removeDirectoryRecursive $ \work -> do
     reissue "source seal" 0 original packages
       evidence {dependencySources=[row {dependencySourceSha256=replicate 64 '7'} | row <- dependencySources evidence]}
     separate <- newFinalizedModule env (finalizedHomeModInfo original) (finalizedTidyGuts original)
+    assert (localCaptureIssuer admission /= captureIssuer separate packages)
+      "a fresh finalization inherited a previous issuer's capture"
     reissue "distinct finalization" 0 separate packages evidence
   capture <- captureCompilerFixture (FixtureCompilerInput work source [work]) prepared
   scopePath <- writeGenuineMetadataScope work ["FinalizedCoreFixture"] capture

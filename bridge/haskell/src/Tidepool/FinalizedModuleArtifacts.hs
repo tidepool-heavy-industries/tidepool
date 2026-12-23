@@ -15,7 +15,7 @@ module Tidepool.FinalizedModuleArtifacts
   , localFinalizedInterface, localFinalizedHomeUnits, localFinalizedSourceSha256
   , localFinalizedRequirements, localFinalizedCore, localFinalizedInterfaceBody, localFinalizedPackageBody, localFinalizedPackageEvidence, localFinalizedCoreBody, revalidateLocalFinalizedAdmission
   , revalidateLocalFinalizedAdmissionWith
-  , matchesCapturedFinalization ) where
+  , CaptureIssuer, captureIssuer, localCaptureIssuer ) where
 
 import Codec.CBOR.Decoding qualified as D
 import Codec.CBOR.Read (deserialiseFromBytes)
@@ -40,14 +40,14 @@ import System.FilePath ((</>), normalise, isAbsolute)
 import System.IO.Error (isAlreadyExistsError)
 import System.IO (openBinaryTempFile, hClose, hIsClosed)
 import System.Posix.Files (createLink, getSymbolicLinkStatus, isRegularFile)
-import System.Mem.StableName (StableName, makeStableName)
 
 import Tidepool.ArtifactBytes
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..), DependencySource(..))
 import Tidepool.BoundedRead (FileObservations, withFileObservations, readFileAtMost)
 import Tidepool.ExactHydration
   ( OriginalInterfaceArtifacts, ExactIfaceArtifact(..), originalInterfaceBody, originalInterfaceSha256, originalRetainedInterface, originalSessionInterfaces, originalProducedSessionInterfaces )
-import Tidepool.FinalizedModule (FinalizedModule, finalizedHomeModInfo, homeInterfaceUsageOwners)
+import Tidepool.FinalizedModule
+  ( FinalizedIdentity, finalizedIdentity, FinalizedModule, finalizedHomeModInfo, homeInterfaceUsageOwners )
 import Tidepool.FinalizedCore (captureFinalizedCore, isUnsupportedFinalizedCore)
 import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..), encodePackageImports, decodeCapturedPackageImports)
 import Tidepool.Timing (readTimingEnabled, emitCount)
@@ -116,18 +116,17 @@ chargePayload budget kind bytes = do
   next <- either throwIO pure (chargeFinalizedPayload used kind bytes)
   writeIORef budget next
 
--- This identity pairs in-memory consumers with the exact compiler object that
--- issued their files and the exact package facts used to encode its sidecar.
--- A stable name retains neither that object nor its Core.
-data FinalizationIdentity = FinalizationIdentity !(StableName FinalizedModule) !PackageImportEvidence
+-- The issuer token survives reboxing without retaining the original or its
+-- Core. The package facts also have to match the sidecar we captured.
+data CaptureIssuer = CaptureIssuer !FinalizedIdentity !PackageImportEvidence
   deriving (Eq)
 
-instance Show FinalizationIdentity where
-  show _ = "FinalizationIdentity"
+instance Show CaptureIssuer where
+  show _ = "CaptureIssuer"
 
 data CapturedModule = CapturedModule
   !T.Text !T.Text !T.Text !ArtifactBytes !ArtifactBytes !(Maybe ArtifactBytes)
-  ![(T.Text,T.Text,T.Text)] !FinalizationIdentity
+  ![(T.Text,T.Text,T.Text)] !CaptureIssuer
   deriving (Eq, Show)
 
 data CapturedModules = CapturedModules FilePath [CapturedModule]
@@ -207,7 +206,6 @@ captureWithCompletedFinalizations completed originals env finalized packages evi
   forM_ (Map.keys (Map.filter ((> 1) . Set.size) selectedPackages)) $
     \(unit,name) -> throwIO (InvalidFinalizedPackage unit name)
   issuedRows <- forM (sortOn originalKey (Map.elems finalized)) $ \original -> do
-    identity <- evaluate original >>= makeStableName
     let iface = hm_iface (finalizedHomeModInfo original)
         owner = mi_module iface
         unit = unitString (moduleUnit owner)
@@ -227,7 +225,7 @@ captureWithCompletedFinalizations completed originals env finalized packages evi
         >>= maybe (throwIO (MissingFinalizedDependency requiredUnit requiredName)) pure
       unless (validDigest sha) $ throwIO (MissingFinalizedDependency requiredUnit requiredName)
       pure (T.pack requiredUnit,T.pack requiredName,T.pack sha)
-    let issued = FinalizationIdentity identity roots
+    let issued = captureIssuer original roots
     case Map.lookup owner completed of
       Just (FinalizedModuleCapture units row@(CapturedModule u n sha body sidecar core dependencies previous))
         | previous == issued && units == homeUnits && u == T.pack unit && n == T.pack name
@@ -257,7 +255,7 @@ captureWithCompletedFinalizations completed originals env finalized packages evi
           Left refusal | isUnsupportedFinalizedCore refusal -> pure Nothing
                        | otherwise -> throwIO refusal
         pure (CapturedModule (T.pack unit) (T.pack name) source interfaceBody package core
-          (force requirements) (FinalizationIdentity identity (force roots)))
+          (force requirements) (captureIssuer original (force roots)))
   let rows = issuedRows
   let required = Set.fromList [(unit,name)
         | CapturedModule _ _ _ _ _ _ dependencies _ <- rows, (unit,name,_) <- dependencies]
@@ -461,11 +459,11 @@ localFinalizedCore :: LocalFinalizedAdmission -> Maybe (FilePath,String)
 localFinalizedCore (LocalFinalizedAdmission _ directory (CapturedModule _ _ _ _ _ core _ _)) =
   (\payload -> (payloadPath directory "core" payload,payloadSha payload)) <$> core
 
-matchesCapturedFinalization :: LocalFinalizedAdmission -> FinalizedModule -> PackageImportEvidence -> IO Bool
-matchesCapturedFinalization (LocalFinalizedAdmission _ _
-    (CapturedModule _ _ _ _ _ _ _ (FinalizationIdentity captured packages))) original currentPackages = do
-  current <- evaluate original >>= makeStableName
-  pure (captured == current && packages == currentPackages)
+captureIssuer :: FinalizedModule -> PackageImportEvidence -> CaptureIssuer
+captureIssuer = CaptureIssuer . finalizedIdentity
+
+localCaptureIssuer :: LocalFinalizedAdmission -> CaptureIssuer
+localCaptureIssuer (LocalFinalizedAdmission _ _ (CapturedModule _ _ _ _ _ _ _ issuer)) = issuer
 
 -- Admission already owns these immutable bodies. Paths are receipt/provenance
 -- views; publishing a new file still requires its independent output checks.
@@ -491,7 +489,7 @@ localFinalizedPackageBody (LocalFinalizedAdmission _ _ (CapturedModule _ _ _ _ b
 
 localFinalizedPackageEvidence :: LocalFinalizedAdmission -> PackageImportEvidence
 localFinalizedPackageEvidence (LocalFinalizedAdmission _ _
-    (CapturedModule _ _ _ _ _ _ _ (FinalizationIdentity _ packages))) = packages
+    (CapturedModule _ _ _ _ _ _ _ (CaptureIssuer _ packages))) = packages
 
 localFinalizedCoreBody :: LocalFinalizedAdmission -> Maybe ArtifactBytes
 localFinalizedCoreBody (LocalFinalizedAdmission _ _ (CapturedModule _ _ _ _ _ body _ _)) = body
