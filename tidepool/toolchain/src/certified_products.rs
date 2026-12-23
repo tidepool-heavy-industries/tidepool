@@ -32936,7 +32936,7 @@ pub(crate) mod tests {
         let issued = recovered_witness_fixtures(&[fixture]).remove(0).product;
         assert_eq!(issued.module_interface().producer_sha256(), [1; 32]);
         assert!(issued.original_native().matches_original(&issued));
-        let draft = crate::recovery_artifacts::OriginalDraft::from_certification(
+        let mut draft = crate::recovery_artifacts::OriginalDraft::from_certification(
             issued.owner().clone(),
             issued.interface_bytes().to_vec(),
             issued.product_bytes().to_vec(),
@@ -32950,6 +32950,7 @@ pub(crate) mod tests {
             ),
             Err(CertificationError::Mismatch("original canonical companion"))
         ));
+        draft.fixture_inputs = packages.clone();
         let mut reconstructed_validation = PackageInterfaceValidation::default();
         let before = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
         let reconstructed = certify_original_draft_with_validation(
@@ -33429,7 +33430,7 @@ pub(crate) mod tests {
         let packages = package(first.clone());
         let originals = recovered_witness_fixtures(&[
             fixture("First", &packages),
-            fixture("Second", &package(second)),
+            fixture("Second", &package(second.clone())),
         ]);
         let first_product = originals[0].product.clone();
         let second_product = originals[1].product.clone();
@@ -33437,7 +33438,8 @@ pub(crate) mod tests {
             first_product.interface_bytes(),
             second_product.interface_bytes()
         );
-        let recertified = |product: &crate::recovery_artifacts::CertifiedRecoveryProduct| {
+        let recertified = |product: &crate::recovery_artifacts::CertifiedRecoveryProduct,
+                           inputs| {
             crate::recovery_artifacts::OriginalDraft::from_certification(
                 product.owner().clone(),
                 product.interface_bytes().to_vec(),
@@ -33447,7 +33449,8 @@ pub(crate) mod tests {
             )
             .with_module_interface(product.module_interface().clone())
             .map_err(CertificationError::CapturedModulePayload)
-            .and_then(|draft| {
+            .and_then(|mut draft| {
+                draft.fixture_inputs = inputs;
                 certify_original_draft_with_validation(
                     draft,
                     &mut PackageInterfaceValidation::default(),
@@ -33458,8 +33461,8 @@ pub(crate) mod tests {
         for products in [
             vec![first_product.clone(), second_product],
             vec![
-                recertified(&first_product),
-                recertified(&originals[1].product),
+                recertified(&first_product, packages.clone()),
+                recertified(&originals[1].product, package(second)),
             ],
         ] {
             // Equal authenticated bytes at two observed locations are one
