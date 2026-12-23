@@ -2446,18 +2446,24 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
     }
 }
 
-#[test]
-#[ignore = "requires the declared rooted compiler service"]
-fn direct_partial_original_and_new_retained_group_link_in_one_target() {
-    use crate::declaration_join::ExactModuleIdentity;
-    let owner = ExactModuleIdentity {
+fn prior_source_owner() -> crate::declaration_join::ExactModuleIdentity {
+    crate::declaration_join::ExactModuleIdentity {
         unit: "main".into(),
         module: "Module".into(),
-    };
-    let template = include_str!("../../tests/fixtures/world-native/CellTemplate.hs").replace(
+    }
+}
+
+fn module_cell_template() -> String {
+    include_str!("../../tests/fixtures/world-native/CellTemplate.hs").replace(
         "{{CELL_IMPORTS}}",
         "import qualified Module\n{{CELL_IMPORTS}}",
-    );
+    )
+}
+
+fn direct_module_primary(
+    first_body: &str,
+) -> Arc<crate::declaration_context::ExactDeclarationContext> {
+    let owner = prior_source_owner();
     let module = include_bytes!("../../tests/fixtures/world-native/PriorSourceModule.hs");
     // A user import supplies lexical scope. The separate template request
     // supplies partial native code. Neither fact implies the other.
@@ -2500,10 +2506,10 @@ fn direct_partial_original_and_new_retained_group_link_in_one_target() {
             &endpoint,
             &world,
             &source,
-            "let firstResult = Module.plainNumber 7".into(),
+            first_body.into(),
             None,
             &[(153, "firstResult")],
-            template.clone(),
+            module_cell_template(),
         )?;
         prepare_world_cell_program(checked)
     });
@@ -2527,6 +2533,39 @@ fn direct_partial_original_and_new_retained_group_link_in_one_target() {
             .unwrap(),
     );
     assert!(primary.source_scope().admits(&owner));
+    primary
+}
+
+fn module_bindings(
+    products: &SealedTurnProducts,
+) -> BTreeMap<String, crate::artifact_inventory::NativeGroupBinding> {
+    let mut grants = BTreeMap::new();
+    for (binding, acquired) in products.linked_native_target().unwrap().acquired_homes() {
+        let NativeCodeBody::Home(body) = acquired.code().body() else {
+            unreachable!()
+        };
+        if body.owner().module != "Module" {
+            continue;
+        }
+        for (symbol, _) in body.exported_values() {
+            if matches!(
+                symbol.occurrence.as_str(),
+                "plainNumber" | "textNumber" | "unusedNumber"
+            ) {
+                assert!(grants.insert(symbol.occurrence.clone(), binding).is_none());
+            }
+        }
+    }
+    grants
+}
+
+#[test]
+#[ignore = "requires the declared rooted compiler service"]
+fn direct_partial_original_and_new_retained_group_link_in_one_target() {
+    let owner = prior_source_owner();
+    let module = include_bytes!("../../tests/fixtures/world-native/PriorSourceModule.hs");
+    let template = module_cell_template();
+    let primary = direct_module_primary("let firstResult = Module.plainNumber 7");
     let (direct, original) = primary
         .compiler_roles()
         .original_selection(&owner)
@@ -2622,25 +2661,10 @@ fn direct_partial_original_and_new_retained_group_link_in_one_target() {
         assert_ne!(issued.artifact_id(), product.artifact_id());
         let products = combined.items()[0].native_products().unwrap();
         assert_first_demand_closure(products);
-        let mut grants = BTreeMap::new();
-        for (binding, acquired) in products.linked_native_target().unwrap().acquired_homes() {
-            let NativeCodeBody::Home(body) = acquired.code().body() else {
-                unreachable!()
-            };
-            if body.owner().module != "Module" {
-                continue;
-            }
-            for (symbol, _) in body.exported_values() {
-                if matches!(
-                    symbol.occurrence.as_str(),
-                    "plainNumber" | "textNumber" | "unusedNumber"
-                ) {
-                    assert!(grants
-                        .insert(symbol.occurrence.clone(), binding.binding.artifact())
-                        .is_none());
-                }
-            }
-        }
+        let grants = module_bindings(products)
+            .into_iter()
+            .map(|(name, binding)| (name, binding.binding.artifact()))
+            .collect::<BTreeMap<_, _>>();
         assert_eq!(
             grants,
             BTreeMap::from([
@@ -2727,6 +2751,243 @@ fn direct_partial_original_and_new_retained_group_link_in_one_target() {
     }
 }
 
+fn admit_prior_source_demands(
+    endpoint: &AdmittedCompilerEndpoint,
+    world: &Arc<CompilerWorld>,
+    source: WorldSourceSelection,
+) -> Result<Arc<CheckedWorldCellProgram>, CompileError> {
+    let template = test_support::bind_cell_template().replace(
+        "{{CELL_IMPORTS}}",
+        "import qualified Module\n{{CELL_IMPORTS}}",
+    );
+    let plan = crate::compiler_world::plan_cell(
+        endpoint,
+        world,
+        Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+            source: include_str!("../../tests/fixtures/world-native/PriorSourceFirstDemands.hs")
+                .into(),
+            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
+        }),
+        None,
+    )?;
+    assert_eq!(plan.items().len(), 7);
+    let origin = CompilerTransactionOrigin::current().unwrap();
+    let subject = WorldCellAdmissionSubject::for_source_transaction(
+        &origin,
+        [19; 16],
+        0,
+        1,
+        1,
+        [b"prior Source first-demand control".to_vec()],
+    )?;
+    use crate::cell_plan::WorldCellReservationRequest as Request;
+    let bind = |generation, name: &str| Request::Bind {
+        value: generation,
+        bindings: vec![(
+            name.to_owned(),
+            tidepool_repr::SessionVarId::from_extract(
+                tidepool_codegen::prepared_program::session_var_id(
+                    &tidepool_repr::SessionModule::val(tidepool_repr::Generation(generation))
+                        .module_name(),
+                    name,
+                ),
+            ),
+        )],
+    };
+    let reservation = plan.reserve(plan.issue_admission_token(
+        subject,
+        vec![
+            bind(71, "priorSeed"),
+            Request::Declaration { declaration: 72 },
+            bind(73, "priorPlain"),
+            bind(74, "priorSibling"),
+            Request::Declaration { declaration: 75 },
+            bind(76, "priorText"),
+            bind(77, "priorAgain"),
+        ],
+    )?)?;
+    let checked = crate::compiler_world::admit_world_cell_program(
+        endpoint,
+        reservation,
+        source.clone(),
+        source,
+        &origin,
+    )?
+    .map_err(|refusal| {
+        CompileError::ExtractFailed(format!("prior Source World producer refused: {refusal:?}"))
+    })?;
+    assert_eq!(checked.stages().len(), 5);
+    Ok(checked)
+}
+
+#[test]
+#[ignore = "requires the declared rooted compiler service"]
+fn direct_partial_original_keeps_both_supplements_private_across_stages() {
+    // Pin the sibling of the first demanded group. Each executable pair must
+    // now use one new delivery and one group from a different issuer.
+    let owner = prior_source_owner();
+    let primary = direct_module_primary("let firstResult = Module.unusedNumber 7");
+    let (direct, entry) = primary.compiler_roles().original_selection(&owner).unwrap();
+    let crate::artifact_inventory::ArtifactPayload::Original(initial) = &entry.payload else {
+        unreachable!()
+    };
+    assert!(!initial.original_native().is_complete());
+    let mut deliveries = BTreeMap::new();
+    let (prepared, admission) = settle(|| {
+        let (endpoint, world, source) = open_world_with_named_module(
+            Some(Arc::clone(&primary)),
+            "Other.hs",
+            b"module Other where\n",
+            Some(capture_declared_scaffold_sources()?),
+        )?;
+        let checked = admit_prior_source_demands(&endpoint, &world, source)?;
+        prepare_world_cell_program_observing_home_contracts(checked, &mut |stage, originals| {
+            let receipt = originals
+                .receipt()
+                .modules
+                .iter()
+                .find(|row| row.module == "Module");
+            if !matches!(stage, 2 | 4) {
+                assert!(receipt.is_none(), "unexpected Module issuance at {stage}");
+                return;
+            }
+            assert_eq!(
+                receipt.unwrap().origin,
+                certified_products::ProductOrigin::RetainedCore
+            );
+            let product = originals.current_products().get("main", "Module").unwrap();
+            assert_eq!(product.module_interface(), initial.module_interface());
+            assert!(!product.original_native().is_complete());
+            assert!(deliveries.insert(stage, product.clone()).is_none());
+        })
+    });
+    let program = prepared.seal(&admission).unwrap();
+    let plain = &deliveries[&2];
+    let text = &deliveries[&4];
+    let mut ordinals = BTreeSet::new();
+    for product in [initial, plain, text] {
+        let groups = product.original_native().group_binders();
+        assert!(groups.len() > 0);
+        for (ordinal, _) in groups {
+            assert!(
+                ordinals.insert(ordinal),
+                "redelivered Module group {ordinal}"
+            );
+        }
+    }
+    let demand = |index: usize,
+                  name: &str,
+                  expected: &crate::recovery_artifacts::CertifiedRecoveryProduct| {
+        let products = program.items()[index].native_products().unwrap();
+        assert_first_demand_closure(products);
+        let grants = module_bindings(products);
+        assert_eq!(grants.len(), 1, "item {index} acquired {grants:?}");
+        let binding = grants[name];
+        assert_eq!(binding.binding.artifact(), expected.artifact_id());
+        binding
+    };
+    let first_plain = demand(2, "plainNumber", plain);
+    demand(3, "unusedNumber", initial);
+    demand(5, "textNumber", text);
+    assert_eq!(demand(6, "plainNumber", plain), first_plain);
+
+    let last = &program.items()[6];
+    let retained = last
+        .native_products()
+        .unwrap()
+        .original_execution_context()
+        .unwrap();
+    let value = last
+        .native()
+        .unwrap()
+        .value_interface_certificate()
+        .unwrap()
+        .certified_interface()
+        .clone();
+    // The last target links the earlier delivery. Its executable custody
+    // alone does not advertise that delivery to the compiler. Exercise both
+    // it and the union of the two actual issuers' source projections.
+    let supplemental_offers = |support: &crate::artifact_inventory::CompilerSourceSupport| {
+        support
+            .native_offers()
+            .iter()
+            .map(|offer| offer.original())
+            .filter(|id| *id == plain.artifact_id() || *id == text.artifact_id())
+            .collect::<BTreeSet<_>>()
+    };
+    assert!(!supplemental_offers(retained.compiler_source_support()).contains(&plain.artifact_id()));
+    let mut joined = retained.as_ref().clone();
+    for (index, supplement) in [(2, plain), (5, text)] {
+        let stage = program.items()[index]
+            .native_products()
+            .unwrap()
+            .original_execution_context()
+            .unwrap();
+        let support = stage
+            .compiler_source_support()
+            .source_support(&BTreeSet::from([owner.clone()]))
+            .unwrap();
+        assert!(
+            supplemental_offers(&support).contains(&supplement.artifact_id()),
+            "item {index} did not issue its supplement"
+        );
+        joined = joined.extend_issued_compiler_support(&support).unwrap();
+    }
+    assert_eq!(
+        supplemental_offers(joined.compiler_source_support()),
+        BTreeSet::from([plain.artifact_id(), text.artifact_id()])
+    );
+
+    let scratch = test_support::compiler_input_directory().unwrap();
+    for (directory, live) in [("target", retained.as_ref()), ("combined", &joined)] {
+        let restored = test_support::restore_context(live, &scratch.path().join(directory));
+        assert_eq!(live.semantic_sha256(), restored.semantic_sha256());
+        let offers = supplemental_offers(live.compiler_source_support());
+        for context in [live, &restored] {
+            assert_eq!(
+                context
+                    .compiler_roles()
+                    .original_selection(&owner)
+                    .unwrap()
+                    .0,
+                direct
+            );
+            for product in [initial, plain, text] {
+                assert!(
+                    product.is_retained_by(context.artifact_view()),
+                    "missing delivery {:?}",
+                    product.owner()
+                );
+            }
+            let reduced = context
+                .compiler_source_support()
+                .without_value_roots(&BTreeSet::from([value.artifact_id()]))
+                .unwrap()
+                .retain_custody(last.compiler_context().artifact_view())
+                .unwrap();
+            assert!(reduced
+                .artifacts()
+                .artifact_ids()
+                .contains(&value.artifact_id()));
+            assert_eq!(supplemental_offers(&reduced), offers);
+            let reissued = reduced
+                .admit_value_interfaces(std::slice::from_ref(&value))
+                .unwrap();
+            assert_eq!(
+                reissued
+                    .compiler_roles()
+                    .original_selection(&owner)
+                    .unwrap()
+                    .0,
+                direct
+            );
+            assert!(reissued
+                .native_availability()
+                .same_recorded_facts(reduced.native_availability()));
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires the declared rooted compiler service"]
 fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
@@ -2739,69 +3000,7 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
             include_bytes!("../../tests/fixtures/world-native/PriorSourceModule.hs"),
             Some(capture_declared_scaffold_sources()?),
         )?;
-        let template = test_support::bind_cell_template().replace(
-            "{{CELL_IMPORTS}}",
-            "import qualified Module\n{{CELL_IMPORTS}}",
-        );
-        let plan = crate::compiler_world::plan_cell(
-            &endpoint,
-            &world,
-            Arc::new(tidepool_extract_cmd::WorldCellRecipe {
-                source: include_str!(
-                    "../../tests/fixtures/world-native/PriorSourceFirstDemands.hs"
-                )
-                .into(),
-                environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
-            }),
-            None,
-        )?;
-        assert_eq!(plan.items().len(), 7);
-        let origin = CompilerTransactionOrigin::current().unwrap();
-        let subject = WorldCellAdmissionSubject::for_source_transaction(
-            &origin,
-            [19; 16],
-            0,
-            1,
-            1,
-            [b"prior Source first-demand control".to_vec()],
-        )?;
-        use crate::cell_plan::WorldCellReservationRequest as Request;
-        let bind = |generation, name: &str| Request::Bind {
-            value: generation,
-            bindings: vec![(
-                name.to_owned(),
-                tidepool_repr::SessionVarId::from_extract(
-                    tidepool_codegen::prepared_program::session_var_id(
-                        &tidepool_repr::SessionModule::val(tidepool_repr::Generation(generation))
-                            .module_name(),
-                        name,
-                    ),
-                ),
-            )],
-        };
-        let reservation = plan.reserve(plan.issue_admission_token(
-            subject,
-            vec![
-                bind(71, "priorSeed"),
-                Request::Declaration { declaration: 72 },
-                bind(73, "priorPlain"),
-                bind(74, "priorSibling"),
-                Request::Declaration { declaration: 75 },
-                bind(76, "priorText"),
-                bind(77, "priorAgain"),
-            ],
-        )?)?;
-        let checked = crate::compiler_world::admit_world_cell_program(
-            &endpoint,
-            reservation,
-            source.clone(),
-            source,
-            &origin,
-        )?
-        .map_err(|refusal| {
-            CompileError::ExtractFailed(format!("prior Source World producer refused: {refusal:?}"))
-        })?;
-        assert_eq!(checked.stages().len(), 5);
+        let checked = admit_prior_source_demands(&endpoint, &world, source)?;
         let mut initial = None;
         let prepared = prepare_world_cell_program_inner(
             Arc::clone(&checked),
