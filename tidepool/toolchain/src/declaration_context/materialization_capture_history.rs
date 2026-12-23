@@ -687,6 +687,8 @@ fn materialization_frontier_preserves_issuer_precedence_and_narrow_release() {
     let selected_file = first_owner.rows[&beta].interface.path.clone();
     let first_weak = Arc::downgrade(first_owner);
     let second_weak = Arc::downgrade(second_owner);
+    // The narrowed view also owns Beta's files. Test the detached capture alone.
+    drop(selected_view);
     drop(first_request);
     drop(second_request);
     drop(first);
