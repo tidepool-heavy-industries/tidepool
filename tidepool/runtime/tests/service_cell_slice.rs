@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use super::compiler_test_support::{capture_world_sources, plan_checked_cell, OwnedEnvironment};
+use super::compiler_test_support::{
+    capture_world_sources, plan_checked_cell, run_checked_turn, source_action, OwnedEnvironment,
+};
 use tidepool_repr::SessionId;
 use tidepool_runtime::session::turn::{
     consume_cell_program_item, finish_cell_program_admitted, prepare_cell_program_admitted,
@@ -10,9 +12,9 @@ use tidepool_runtime::session::turn::{
 };
 use tidepool_runtime::session::{
     finish_admitted_compiler_world, finish_admitted_world_inspection, resident_cell_check_template,
-    run_admitted_compiler_world, run_admitted_world_inspection, ModuleEnv, NameNamespace,
-    NameQuery, NameScope, ResidentOutcome, ResidentSession, RuntimeCompileInputs,
-    RuntimeLexicalScopeLease, SessionLib, SessionRunContext, SourceImports,
+    run_admitted_compiler_world, run_admitted_world_inspection, NameNamespace, NameQuery,
+    NameScope, ResidentOutcome, ResidentSession, RuntimeCompileInputs, RuntimeLexicalScopeLease,
+    SessionLib, SessionRunContext, SourceImports,
 };
 use tidepool_runtime::CompilerTransactionCancellation;
 use tidepool_testing::effect_surface::TestEffectSurface;
@@ -124,13 +126,9 @@ fn service_cell_slice_imports_seed_bind_and_uses_it() {
     let _cache = OwnedEnvironment::set("TIDEPOOL_COMPILE_CACHE_DIR", Some(cache.path()));
     let root = tempfile::tempdir().unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
-    let lib = SessionLib::open(
-        SessionId(20261019),
-        root.path().join("decl-lib"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(20261019), root.path().join("decl-lib"))
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut session = Session::unbootstrapped(
         frunk::HNil,
         tidepool_mcp::CapturedOutput::new(),
@@ -145,18 +143,12 @@ fn service_cell_slice_imports_seed_bind_and_uses_it() {
         })
         .unwrap();
     let published = inspect_seed(&mut session, &source, &effects);
-    let started = session
-        .with_source_compiler_transaction(
-            source.original_source().clone(),
-            CompileWorkload::Foreground,
-            CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |session, _| session.begin_ephemeral_private_execution(source.scope()),
-        )
-        .unwrap();
-    assert!(started.close().resources_retired());
-    let execution = Arc::new(started.into_outcome().action.unwrap());
+    let execution = Arc::new(
+        source_action(&mut session, &source, |session, _| {
+            session.begin_ephemeral_private_execution(source.scope())
+        })
+        .unwrap(),
+    );
     let private = execution.private_scope();
     session
         .set_run_context(SessionRunContext {
@@ -188,48 +180,32 @@ fn service_cell_slice_imports_seed_bind_and_uses_it() {
         .unwrap();
     let (checked, program) = finish_cell_program_admitted(settled).unwrap();
     assert_eq!(checked.items.len(), 2);
-    let ran = session
-        .with_source_compiler_transaction(
-            source.original_source().clone(),
-            CompileWorkload::Foreground,
-            CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |session, report| {
-                let prefix = session.begin_cell_program(program).unwrap().unwrap();
-                for (index, name) in ["x", "y"].into_iter().enumerate() {
-                    let reservation = session
-                        .admit_checked_item(prefix.clone(), checked.checked_item(index).unwrap())
-                        .unwrap();
-                    let TurnResult::Bind {
-                        bound, compiled, ..
-                    } = consume_cell_program_item(reservation.clone()).unwrap()
-                    else {
-                        panic!("expected bind {name}");
-                    };
-                    let [binder] = bound.as_slice() else {
-                        panic!("expected one binder for {name}");
-                    };
-                    assert_eq!(binder.name, name);
-                    let outcome = session
-                        .run_bind_with_sites(
-                            name,
-                            compiled.code(),
-                            binder,
-                            reservation.value_generation().unwrap(),
-                            report,
-                        )
-                        .unwrap();
-                    assert!(
-                        matches!(outcome, ResidentOutcome::Completed { .. }),
-                        "{name}: {outcome:?}"
-                    );
-                    assert_eq!(prefix.snapshot().compiler_prefix().next_item(), index + 1);
-                }
-            },
-        )
+    let prefix = source_action(&mut session, &source, |session, _| {
+        session.begin_cell_program(program).unwrap().unwrap()
+    });
+    for (index, name) in ["x", "y"].into_iter().enumerate() {
+        let reservation = source_action(&mut session, &source, |session, _| {
+            session.admit_checked_item(prefix.clone(), checked.checked_item(index).unwrap())
+        })
         .unwrap();
-    assert!(ran.close().resources_retired());
+        let TurnResult::Bind {
+            bound, compiled, ..
+        } = consume_cell_program_item(reservation.clone()).unwrap()
+        else {
+            panic!("expected bind {name}");
+        };
+        let [binder] = bound.as_slice() else {
+            panic!("expected one binder for {name}");
+        };
+        assert_eq!(binder.name, name);
+        let outcome =
+            run_checked_turn(&mut session, &source, &reservation, &compiled, &bound).unwrap();
+        assert!(
+            matches!(outcome, ResidentOutcome::Completed { .. }),
+            "{name}: {outcome:?}"
+        );
+        assert_eq!(prefix.snapshot().compiler_prefix().next_item(), index + 1);
+    }
     assert_eq!(
         execution.checked_progress(),
         PrivateCheckedItemProgress::Completed

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::session::{
-    resident_cell_check_template, CertifiedDeclarationPublication, ExecutionPublication, ModuleEnv,
+    resident_cell_check_template, CertifiedDeclarationPublication, ExecutionPublication,
     OutputSink, PersistentSession, PreparedRuntimeError, PublicManifestCommit, PublicationDecision,
     RecoveryPublicOwner, ResidentError, ResidentSession, SessionLib, SessionRunContext,
     SourceImports,
@@ -2354,43 +2354,11 @@ where
                         &format!("{label}.native_bind"),
                         Some(index),
                         |resident| {
-                            if bound.is_empty() {
-                                source_action_with_original(
-                                    resident,
-                                    original.clone(),
-                                    |resident, settlement| {
-                                        resident.run_discarding_result(compiled.code(), settlement)
-                                    },
-                                )
-                            } else if bound.len() == 1 {
-                                source_action_with_original(
-                                    resident,
-                                    original.clone(),
-                                    |resident, settlement| {
-                                        resident.run_bind_with_sites(
-                                            &bound[0].name,
-                                            compiled.code(),
-                                            &bound[0],
-                                            reservation.value_generation().unwrap(),
-                                            settlement,
-                                        )
-                                    },
-                                )
-                            } else {
-                                source_action_with_original(
-                                    resident,
-                                    original.clone(),
-                                    |resident, settlement| {
-                                        resident.run_projected_bind_with_sites(
-                                            label,
-                                            compiled.code(),
-                                            &bound,
-                                            reservation.value_generation().unwrap(),
-                                            settlement,
-                                        )
-                                    },
-                                )
-                            }
+                            source_action_with_original(
+                                resident,
+                                original.clone(),
+                                |resident, _| resident.run_checked_fixture(compiled.code(), &bound),
+                            )
                         },
                     )?;
                     if bound.len() != 1 {
@@ -2410,9 +2378,7 @@ where
                             source_action_with_original(
                                 resident,
                                 original.clone(),
-                                |resident, settlement| {
-                                    resident.run_discarding_result(compiled.code(), settlement)
-                                },
+                                |resident, _| resident.run_discarding_result(compiled.code()),
                             )
                         },
                     );
@@ -2701,7 +2667,7 @@ fn growing_prefix_with_publication(prefix: usize, baseline: usize, durable: bool
     let (root_path, root_guard) = scale_workspace(durable);
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let mut lib = SessionLib::open(SessionId(999), &root_path, ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(999), &root_path)
         .unwrap()
         .with_validation_include(effects.include_paths().to_vec());
     let publication = if durable {
@@ -2878,13 +2844,9 @@ fn guarded_integer_capture_rejects_wrong_native_result() {
     let root = tempfile::tempdir().unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1002),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1002), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -3019,7 +2981,7 @@ fn resident_capture_cells(
     let (root_path, root_guard) = scale_workspace(durable);
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let mut lib = SessionLib::open(SessionId(1000), &root_path, ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(1000), &root_path)
         .unwrap()
         .with_validation_include(effects.include_paths().to_vec());
     let publication = if durable {
@@ -3193,13 +3155,9 @@ fn simple_cell_vertical(
     let root = tempfile::tempdir().unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1001),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1001), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -3248,13 +3206,9 @@ fn generic_program_admission_preserves_delayed_capture_prefix() {
     let root = tempfile::tempdir().unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1014),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1014), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -3378,13 +3332,9 @@ fn following_declaration_retains_original_native_binding_inventory() {
     let root = tempfile::tempdir().unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1004),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1004), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -3510,13 +3460,9 @@ fn following_declaration_publishes_current_source_selected_originals() {
     .unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1006),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1006), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -3617,13 +3563,9 @@ fn same_cell_authored_import_retains_completed_quasiquote_support() {
     .unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1008),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1008), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -3702,13 +3644,9 @@ fn following_cells_reprove_template_imports_of_retained_rich_originals() {
     let root = tempfile::tempdir().unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1007),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1007), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -3782,13 +3720,9 @@ fn same_cell_private_support_survives_late_type_error_retry() {
     .unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1018),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1018), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -3857,13 +3791,9 @@ fn following_cells_preserve_quoted_template_original_without_lexical_promotion()
     .unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1017),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1017), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -4080,13 +4010,9 @@ fn private_authored_projection_retains_exact_live_binding_before_publication() {
     .unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let mut lib = SessionLib::open(
-        SessionId(1004),
-        &root.path().join("compiler"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let mut lib = SessionLib::open(SessionId(1004), &root.path().join("compiler"))
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
     let mut persistent =
@@ -4146,13 +4072,9 @@ fn ordinary_exact_scope_retains_transitive_original_binding_capture() {
     .unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let mut lib = SessionLib::open(
-        SessionId(1005),
-        &root.path().join("compiler"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let mut lib = SessionLib::open(SessionId(1005), &root.path().join("compiler"))
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
     let mut persistent =
@@ -4438,7 +4360,7 @@ fn ordinary_exact_scope_retains_transitive_original_binding_capture() {
     let observed = crate::session::world_cell_test_support::source_action_with_original(
         &mut resident,
         original_source,
-        |resident, settlement| resident.run_with_sites("ordinary_k", compiled.code(), settlement),
+        |resident, _| resident.run_with_sites("ordinary_k", compiled.code()),
     );
     assert!(matches!(observed,
         Err(ResidentError::Prepared(PreparedRuntimeError::CertifiedTargetOwners { .. }))),
@@ -4544,13 +4466,9 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
     let _cache = TestEnvGuard::set("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1018),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1018), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -4690,13 +4608,9 @@ fn checked_cell_retained_imports_preserve_value_callable_and_generation() {
     let root = tempfile::tempdir().unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1010),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1010), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -4900,13 +4814,9 @@ fn later_cells_retain_more_than_128_distinct_value_owners() {
     let root = tempfile::tempdir().unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let lib = SessionLib::open(
-        SessionId(1010),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1010), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
@@ -5082,7 +4992,6 @@ mod durable_measurements {
         let mut lib = SessionLib::open(
             SessionId(if child_root.is_some() { 1003 } else { 1002 }),
             &source_root,
-            ModuleEnv::standalone_default(),
         )
         .unwrap()
         .with_validation_include(effects.include_paths().to_vec());

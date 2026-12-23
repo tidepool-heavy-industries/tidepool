@@ -396,13 +396,9 @@ impl SemanticSession {
 
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::reopen(authority);
         let recipe = frozen;
-        let mut lib = SessionLib::open(
-            SessionId(1011),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let mut lib = SessionLib::open(SessionId(1011), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut persistent = PersistentSession::new(Some(lib), 1024 * 1024);

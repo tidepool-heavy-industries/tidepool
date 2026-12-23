@@ -1,7 +1,7 @@
 //! Owning private-publication settlement and scope atomicity.
 
 use super::*;
-use tidepool_runtime::session::{ModuleEnv, SessionLib};
+use tidepool_runtime::session::SessionLib;
 use tidepool_testing::eval_harness;
 
 async fn execute(
@@ -36,9 +36,7 @@ async fn private_three_item_cell_refusal_keeps_receipts_and_actor_live() {
         let include = effects.include_paths().to_vec();
         let library = SessionLib::open(
             session,
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
+            root.path())
         .expect("declaration plane")
         .with_validation_include(include.clone());
         let machine = ResidentSession::unbootstrapped(

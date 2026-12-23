@@ -5,7 +5,7 @@ use crate::{FormHost, FormPublication};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tidepool_bridge_effects::{FormAttempt, FormAttemptId, FormCause, FormTransition};
-use tidepool_runtime::session::{ModuleEnv, SessionLib};
+use tidepool_runtime::session::SessionLib;
 use tidepool_testing::eval_harness;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,7 +191,7 @@ impl Fixture {
         let preamble = tidepool_mcp::build_notebook_preamble(&declarations, false);
         let directory = Arc::new(tempfile::tempdir().expect("session source directory"));
         let session = tidepool_repr::SessionId(u64::from(std::process::id()) * 10_000 + case);
-        let lib = SessionLib::open(session, directory.path(), ModuleEnv::standalone_default())
+        let lib = SessionLib::open(session, directory.path())
             .expect("session declaration environment")
             .with_validation_include(include.clone());
         let machine = ResidentSession::unbootstrapped(

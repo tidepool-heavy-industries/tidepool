@@ -2,7 +2,6 @@
 
 use super::*;
 use harness::store::actor_output::{ActorOutputExecution, ActorOutputOrigin};
-use tidepool_runtime::session::ModuleEnv;
 
 async fn confirmed_post_factory_failure_releases_its_unpublished_host_lease(
     program: Arc<tidepool_runtime::session::PreparedSourceEntry>,
@@ -85,13 +84,9 @@ async fn prepared_first_display_returns_admission_before_consumer_and_survives_f
         );
         let templates = resident_workbench_templates(&preamble, "'[Console]", "");
         let session = tidepool_runtime::session::fresh_session_id();
-        let library = SessionLib::open(
-            session,
-            run_root.path().join("session"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(include.clone());
+        let library = SessionLib::open(session, run_root.path().join("session"))
+            .unwrap()
+            .with_validation_include(include.clone());
         let mut machine = ResidentSession::unbootstrapped(
             host_handlers(
                 run_root.path(),

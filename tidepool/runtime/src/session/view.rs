@@ -262,17 +262,10 @@ pub(super) struct CompileViewProjection {
     /// module would accidentally expose those helpers before the binding store
     /// commits them.
     pub(super) visible_value_names: Vec<(SessionModule, Vec<String>)>,
-    /// The part of `injected_values` a turn compiled at `lexical_scope` can
-    /// actually reach: the value modules owned by the frames its lookup reads
-    /// and by its inherited tip. Every other live module is injected only so
-    /// the whole session stays findable; another actor's binds and releases
-    /// move it without touching what this turn compiled against.
-    ///
-    /// An inherited declaration module can import an ancestor's value
-    /// generation that the ancestor has since shadowed; that module is not
-    /// in this set. Leaving it out is safe only because an ancestor scope
-    /// outlives its descendants, so the ancestor's frame keeps it live for as
-    /// long as this scope exists.
+    /// Exact module projection of the scope's retained bindings. It includes
+    /// shadowed generations, dependencies and frozen inherited bindings even
+    /// after their original scopes retire. Other live modules can remain in
+    /// the ordinary injection inventory without becoming reachable here.
     pub(super) reachable_values: Vec<SessionModule>,
     pub(super) shadowing: Vec<super::ExportItem>,
     pub(super) staged_hiding: Vec<(SessionModule, Vec<super::ExportItem>)>,

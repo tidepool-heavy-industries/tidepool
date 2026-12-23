@@ -142,13 +142,9 @@ impl SemanticSession {
             effects.row().to_owned(),
             includes,
         );
-        let mut lib = SessionLib::open(
-            SessionId(1010),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let mut lib = SessionLib::open(SessionId(1010), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let recovery = durable.then(|| {
             let recovery =
                 crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -365,7 +361,7 @@ fn execute_semantic_cell(
     original_source: Option<Arc<crate::session::RuntimeOriginalSource>>,
     recipe: &InputRecipe,
     durable_owner: Option<RecoveryPublicOwner>,
-    label: &str,
+    _label: &str,
     source: &str,
     declarations: CellDeclarationExpectation,
     checks: SemanticChecks,
@@ -544,26 +540,8 @@ fn execute_semantic_cell(
                     assert_checked_capture_refusals(&compiled, &reservation);
                 }
                 let outcome =
-                    source_action_with_original(resident, original.clone(), |resident, report| {
-                        if bound.is_empty() {
-                            resident.run_discarding_result(compiled.code(), report)
-                        } else if bound.len() == 1 {
-                            resident.run_bind_with_sites(
-                                &bound[0].name,
-                                compiled.code(),
-                                &bound[0],
-                                reservation.value_generation().unwrap(),
-                                report,
-                            )
-                        } else {
-                            resident.run_projected_bind_with_sites(
-                                label,
-                                compiled.code(),
-                                &bound,
-                                reservation.value_generation().unwrap(),
-                                report,
-                            )
-                        }
+                    source_action_with_original(resident, original.clone(), |resident, _| {
+                        resident.run_checked_fixture(compiled.code(), &bound)
                     })?;
                 if bound.len() != 1 {
                     assert!(
@@ -1443,7 +1421,6 @@ fn retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay()
             .exact_exports_in_namespace(session.public, ExportNamespace::Value, &["f"])
             .unwrap()
             .source_module()
-            .expect("an authored function has a published source module")
     };
     for _ in 0..2 {
         let cache = tempfile::tempdir().unwrap();
@@ -1525,8 +1502,7 @@ fn successive_capture_declarations_select_new_value_and_keep_qualified_history()
             &["historyCaptured"],
         )
         .unwrap()
-        .source_module()
-        .expect("the first capture has a published declaration owner");
+        .source_module();
 
     // Different values distinguish a stale unqualified winner from the new
     // declaration. The previous owner remains readable through its qualifier.
@@ -1626,9 +1602,9 @@ fn produced_capture_types_cross_a_declaration_barrier_without_replaying_effects(
         .unwrap();
     assert_eq!(
         declaration_surface.source_module(),
-        Some(tidepool_repr::SessionModule::lib(published.declaration_tip))
+        tidepool_repr::SessionModule::lib(published.declaration_tip)
     );
-    let [declaration] = declaration_surface.declarations().unwrap() else {
+    let [declaration] = declaration_surface.declarations() else {
         panic!("published barrier must retain exactly one certified declaration export");
     };
     assert_eq!(
@@ -2189,24 +2165,15 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
                 ..SessionRunContext::ROOT
             })
             .unwrap();
-        let parked = source_action_with_original(
-            &mut session.resident,
-            original.clone(),
-            |resident, report| {
+        let parked =
+            source_action_with_original(&mut session.resident, original.clone(), |resident, _| {
                 if observing {
                     assert!(bound.is_empty());
-                    return resident.run_discarding_result(compiled.code(), report);
+                    return resident.run_discarding_result(compiled.code());
                 }
-                resident.run_bind_with_sites(
-                    "parkedValue",
-                    compiled.code(),
-                    &bound[0],
-                    reservation.value_generation().unwrap(),
-                    report,
-                )
-            },
-        )
-        .unwrap();
+                resident.run_checked_fixture(compiled.code(), &bound)
+            })
+            .unwrap();
         let crate::session::ResidentOutcome::Suspended { hole, .. } = parked else {
             panic!("the real Console request must park the checked binding");
         };
@@ -2224,12 +2191,11 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
             .unwrap();
         match scenario {
             Scenario::Complete | Scenario::CompleteObservation => {
-                let completed = source_action_with_original(
-                    &mut session.resident,
-                    original,
-                    |resident, report| resident.resume_classified(rewrapped.clone(), (), report),
-                )
-                .unwrap();
+                let completed =
+                    source_action_with_original(&mut session.resident, original, |resident, _| {
+                        resident.resume_classified(rewrapped.clone(), ())
+                    })
+                    .unwrap();
                 assert!(matches!(
                     (observing, completed),
                     (
@@ -2246,9 +2212,7 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
                         .is_some(),
                     !observing
                 );
-                let repeated = tidepool_testing::with_settlement(|report| {
-                    session.resident.resume_classified(rewrapped, (), report)
-                });
+                let repeated = session.resident.resume_classified(rewrapped, ());
                 assert!(matches!(
                     repeated,
                     Err(ResidentResumeError::Rejected(
@@ -2289,8 +2253,8 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
                 let refused = session
                     .resident
                     .with_continuation_observer(observer, |resident| {
-                        source_action_with_original(resident, original, |resident, report| {
-                            resident.resume_classified(rewrapped, (), report)
+                        source_action_with_original(resident, original, |resident, _| {
+                            resident.resume_classified(rewrapped, ())
                         })
                     });
                 assert!(
@@ -2340,9 +2304,7 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
                         .with_source_transition(|transition| transition.advance_epoch(next));
                     SessionTransitionReason::OwnerChanged
                 };
-                let refused = tidepool_testing::with_settlement(|report| {
-                    session.resident.resume_classified(rewrapped, (), report)
-                });
+                let refused = session.resident.resume_classified(rewrapped, ());
                 assert!(
                     matches!(refused, Err(ResidentResumeError::Rejected(ResidentError::Session(SessionError::TransitionRefused(reason)))) if reason == expected)
                 );
@@ -3603,13 +3565,9 @@ mod world_component_controls {
                 roots,
             );
             let images = Arc::new(ImageRegistry::new());
-            let lib = SessionLib::open(
-                SessionId(1010),
-                root.path(),
-                ModuleEnv::standalone_default(),
-            )
-            .unwrap()
-            .with_validation_include(effects.include_paths().to_vec());
+            let lib = SessionLib::open(SessionId(1010), root.path())
+                .unwrap()
+                .with_validation_include(effects.include_paths().to_vec());
             let mut persistent =
                 PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
             let public = persistent.fork_scope(ScopeId::ROOT).unwrap();

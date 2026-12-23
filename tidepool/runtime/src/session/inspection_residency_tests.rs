@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::admission::native_source_action;
 use crate::session::persistent::checkpoint_scope_tests::publication_session;
 
 #[derive(Clone)]
@@ -13,7 +14,7 @@ impl OutputSink for EmptyOutput {
 }
 
 #[test]
-fn world_binding_capture_refuses_visible_stubs_before_missing_rows() {
+fn world_binding_capture_requires_certified_visible_inputs_only() {
     use tidepool_toolchain::timing::{HostWorkCounter, HostWorkObservation};
     let root = tempfile::tempdir().unwrap();
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -24,50 +25,26 @@ fn world_binding_capture_refuses_visible_stubs_before_missing_rows() {
     );
     let residency = resident.acquire_session_residency();
     let session = &mut resident.state;
-    let scope = session.mint_isolated_scope();
-    let original_source = session.adopt_initial_notebook_scope(scope).unwrap();
-    let settled = session
-        .with_source_compiler_transaction(
-            original_source.original_source().clone(),
-            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            crate::CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |session, _| {
-                let legacy = crate::session::prepared::tests::rooted_publication_fixture(
-                    session, "aLegacy", 1300,
-                );
-                let legacy_module = legacy.module;
-                session.bind_in(scope, legacy)?;
-                // Raw retained bytes are deliberately not a checked row.
-                session.retain_fixture_value_interface(legacy_module, Arc::from([1, 2, 3]));
-                session.mark_legacy_value_interface(legacy_module);
-                let stub = crate::session::prepared::tests::rooted_publication_fixture(
-                    session, "zStub", 1301,
-                );
-                let identity = stub.value.identity.clone();
-                let id = stub.id;
-                let module = stub.module;
-                let fresh = session.fresh_stub_module(module.gen())?;
-                session.bind_in(scope, stub)?;
-                session.commit_stub_module(fresh);
-                let hidden = crate::session::prepared::tests::rooted_publication_fixture(
-                    session, "hidden", 1302,
-                );
-                session.bind_with_visibility_in(
-                    scope,
-                    hidden,
-                    crate::session::HostInputVisibility::Hidden,
-                )?;
-                Ok::<_, SessionError>((legacy_module, identity, id, module))
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        settled.close(),
-        &crate::CompilerTransactionClose::NotStarted
-    );
-    let (legacy_module, identity, stub_id, stub_module) = settled.into_outcome().action.unwrap();
+    let original_source = session.mint_isolated_scope_with_lease().unwrap();
+    let scope = original_source.scope();
+    let (id, visible_module) = native_source_action(session, &original_source, |session| {
+        let visible =
+            crate::session::prepared::tests::rooted_publication_fixture(session, "visible", 1300);
+        let id = visible.id;
+        let module = visible.module;
+        session.bind_in(scope, visible)?;
+        // Raw retained bytes do not carry the compiler's checked row.
+        session.retain_fixture_value_interface(module, Arc::from([1, 2, 3]));
+        let hidden =
+            crate::session::prepared::tests::rooted_publication_fixture(session, "hidden", 1302);
+        session.bind_with_visibility_in(
+            scope,
+            hidden,
+            crate::session::HostInputVisibility::Hidden,
+        )?;
+        Ok::<_, SessionError>((id, module))
+    })
+    .unwrap();
     let source = crate::session::GenerationArtifactReference::capture(b"binding source".to_vec());
     let observation = HostWorkObservation::new();
     let refused = observation.scope(|| {
@@ -78,29 +55,22 @@ fn world_binding_capture_refuses_visible_stubs_before_missing_rows() {
             residency.clone(),
         )
     });
-    match refused {
-        Err(SessionError::UnsupportedCompilerWorldBinding {
-            binding,
-            identity: actual,
-            id,
-            scope: actual_scope,
-            module,
-        }) => {
-            assert_eq!(binding.0, "zStub");
-            assert_eq!(actual, identity);
-            assert_eq!(id, stub_id);
-            assert_eq!(actual_scope, scope);
-            assert_eq!(module, stub_module);
-        }
-        _ => panic!("a visible generic stub must refuse the complete namespace first"),
-    }
+    assert!(matches!(
+        refused,
+        Err(SessionError::MissingRetainedValueInterface(module)) if module == visible_module
+    ));
     let work = observation.snapshot();
     assert_eq!(work.get(HostWorkCounter::ColdBootstrap), 1);
     assert!(work.get(HostWorkCounter::WorldKeyFactRead) > 0);
+    assert_eq!(work.get(HostWorkCounter::ValueInterfaceCapture), 1);
+    assert_eq!(work.get(HostWorkCounter::ReachableValueVisit), 1);
     for counter in HostWorkCounter::ALL {
         if !matches!(
             counter,
-            HostWorkCounter::ColdBootstrap | HostWorkCounter::WorldKeyFactRead
+            HostWorkCounter::ColdBootstrap
+                | HostWorkCounter::WorldKeyFactRead
+                | HostWorkCounter::ValueInterfaceCapture
+                | HostWorkCounter::ReachableValueVisit
         ) {
             assert_eq!(
                 work.get(counter),
@@ -109,13 +79,7 @@ fn world_binding_capture_refuses_visible_stubs_before_missing_rows() {
             );
         }
     }
-    assert_eq!(session.retire_binding_owner(stub_id), Some(scope));
-    assert!(matches!(
-        session.capture_inspection_world_in(scope, &source, original_source.original_source(), residency.clone()),
-        Err(SessionError::MissingRetainedValueInterface(module)) if module == legacy_module
-    ));
-    let legacy_id = session.resolve_in(scope, "aLegacy").unwrap().id;
-    assert_eq!(session.retire_binding_owner(legacy_id), Some(scope));
+    assert_eq!(session.retire_binding_owner(id), Some(scope));
     assert!(session.resolve_in(scope, "hidden").is_some());
     let hidden = session
         .capture_inspection_world_in(
@@ -540,13 +504,9 @@ fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let mut library = SessionLib::open(
-        tidepool_repr::SessionId(9111),
-        root.path(),
-        crate::session::ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let mut library = SessionLib::open(tidepool_repr::SessionId(9111), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
     tidepool_testing::with_settlement(|settlement| {
         recovery.attach(

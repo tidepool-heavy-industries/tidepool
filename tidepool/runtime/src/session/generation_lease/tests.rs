@@ -3,7 +3,7 @@ use crate::session::exact_recovery_acceptance_tests::{run_owner, TestRunOwner};
 use crate::session::recovery_store::{
     RecoveryDomainId, RecoveryDomainState, RunRecoveryStore, StoreFault,
 };
-use crate::session::{ModuleEnv, RecoveryRunAuthority, ScopeId, SessionLib};
+use crate::session::{RecoveryRunAuthority, ScopeId, SessionLib};
 use std::sync::Arc;
 
 struct TestRun {
@@ -36,7 +36,7 @@ impl TestRun {
                 .join("children")
                 .join(session.0.to_string()),
         };
-        let mut lib = SessionLib::open(session, &artifact_root, ModuleEnv::standalone_default())?;
+        let mut lib = SessionLib::open(session, &artifact_root)?;
         tidepool_testing::with_settlement(|settlement| {
             lib.attach_owned_recovery_domain(
                 self.store.clone(),
@@ -372,12 +372,8 @@ fn value_refill_uncertainty_revokes_the_shared_lease_for_both_namespaces() {
 fn recovery_attachment_refuses_an_already_issued_ephemeral_value() {
     let run = TestRun::new();
     let artifact_root = run.directory.path().join("root-artifacts");
-    let lib = SessionLib::open(
-        crate::session::registry::fresh_session_id(),
-        &artifact_root,
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap();
+    let lib =
+        SessionLib::open(crate::session::registry::fresh_session_id(), &artifact_root).unwrap();
     let mut session = crate::session::PersistentSession::new(Some(lib), 1024);
     session.reserve_value_generations(1).unwrap();
     let result = tidepool_testing::with_settlement(|settlement| {
@@ -973,32 +969,42 @@ fn checked_declaration_refusal_preserves_prefix_then_installs_prepared_successor
 fn failed_compiler_validation_burns_requested_identity_and_restart_burns_tail() {
     tidepool_testing::eval_harness::require_extract();
     let mut run = TestRun::new();
-    let mut lib = run
+    use crate::session::world_cell_test_support::{
+        begin_state_fixture_execution, check_state_fixture_cell, InputRecipe,
+    };
+    let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    let lib = run
         .root()
-        .with_validation_include(vec![tidepool_testing::eval_harness::prelude_path()]);
-    let receipt = tidepool_testing::with_settlement(|settlement| {
-        lib.declaration_receipt(&["answer :: Int\nanswer = missingHelper"], settlement)
-    })
-    .unwrap()
-    .unwrap();
-    let candidate = lib
-        .render_admitted_candidate_in(
-            ScopeId::ROOT,
-            &crate::session::SourceImports::new(),
-            &receipt,
-            &[],
-            &[],
-        )
-        .unwrap();
-    assert!(tidepool_testing::with_settlement(|settlement| {
-        crate::session::validate_declaration_candidate(candidate, lib.include_dir(), settlement)
-    })
-    .is_err());
+        .with_validation_include(effects.include_paths().to_vec());
+    let mut session = crate::session::PersistentSession::new(Some(lib), 1024 * 1024);
+    let source = session.mint_notebook_scope_with_lease(None).unwrap();
+    let execution = begin_state_fixture_execution(&mut session, &source, &recipe);
+    let result = check_state_fixture_cell(
+        &mut session,
+        &execution,
+        &recipe,
+        "answer :: Int\nanswer = missingHelper",
+    );
+    assert!(
+        matches!(result, Err(crate::CompileError::Diagnostics(ref diagnostics))
+        if diagnostics.iter().any(|diagnostic| diagnostic.message.contains("missingHelper")))
+    );
+    let lib = session.lib();
     assert!(lib.log.is_reserved(Generation(1)));
     assert!(!lib.log.is_reserved(Generation(2)));
-    assert_eq!(lib.scope_tip(ScopeId::ROOT), Generation(0));
-    assert_eq!(store_state(&lib).allocation_ceiling, Generation(64));
-    drop(lib);
+    assert_eq!(lib.scope_tip(execution.private_scope()), Generation(0));
+    assert!(lib
+        .current_declarations_in(execution.private_scope())
+        .is_empty());
+    assert_eq!(store_state(lib).allocation_ceiling, Generation(64));
+    drop(execution);
+    drop(source);
+    drop(session);
     run.reopen();
     let mut restored = run.root();
     assert_eq!(restored.generation(), Generation(64));

@@ -3,8 +3,8 @@ use crate::session::world_cell_test_support::{
     bootstrap_world_for, plan_fixture_cell_for, source_action_with_original, InputRecipe,
 };
 use crate::session::{
-    turn, ModuleEnv, OutputSink, ResidentError, ResidentOutcome, ResidentSession, SessionId,
-    SessionLib, SessionRunContext,
+    turn, OutputSink, ResidentError, ResidentOutcome, ResidentSession, SessionId, SessionLib,
+    SessionRunContext,
 };
 use tidepool_testing::effect_surface::TestEffectSurface;
 
@@ -42,13 +42,9 @@ impl Fixture {
             effects.include_paths().to_vec(),
         );
         let root = tempfile::tempdir().unwrap();
-        let lib = SessionLib::open(
-            SessionId(20281),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let lib = SessionLib::open(SessionId(20281), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let mut session = Session::unbootstrapped(
             frunk::HNil,
             QuietOutput,
@@ -119,14 +115,11 @@ impl Fixture {
         (execution, prefix, checked, cancellation)
     }
 
-    fn action<T>(
-        &mut self,
-        action: impl FnOnce(&mut Session, &mut dyn FnMut(crate::CompilerTransactionClose)) -> T,
-    ) -> T {
+    fn action<T>(&mut self, action: impl FnOnce(&mut Session) -> T) -> T {
         source_action_with_original(
             &mut self.session,
             self.public.original_source().clone(),
-            action,
+            |session, _| action(session),
         )
     }
 }
@@ -148,7 +141,6 @@ fn assert_failed(
 fn run_value(
     session: &mut Session,
     reservation: Arc<RuntimeCheckedItemAdmission>,
-    report: &mut dyn FnMut(crate::CompilerTransactionClose),
 ) -> Result<ResidentOutcome, ResidentError> {
     let turn::TurnResult::Bind {
         bound, compiled, ..
@@ -158,15 +150,9 @@ fn run_value(
     };
     if reservation.item().kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Expression {
         assert!(reservation.item().expression_lift().unwrap().is_some());
-        session.run_discarding_result(compiled.code(), report)
+        session.run_discarding_result(compiled.code())
     } else {
-        session.run_bind_with_sites(
-            "checkedStart",
-            compiled.code(),
-            &bound[0],
-            reservation.value_generation().unwrap(),
-            report,
-        )
+        session.run_checked_fixture(compiled.code(), &bound)
     }
 }
 
@@ -189,7 +175,7 @@ fn completion_error_and_unwind_fail_reserved_with_another_prefix_holder() {
                     super::super::NativeTransitionTestFault::Refuse
                 },
                 || {
-                    fixture.action(|session, _| {
+                    fixture.action(|session| {
                         session.start_checked_item(prefix.clone(), item, |_, _| entered.set(true))
                     })
                 },
@@ -222,7 +208,7 @@ fn callback_error_and_unwind_fail_only_the_original_reserved_item() {
         let before = prefix.snapshot();
         let item = checked.checked_item(0).unwrap();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fixture.action(|session, _| {
+            fixture.action(|session| {
                 session.start_checked_item(prefix, item, |_, admission| -> Result<(), SessionError> {
                     assert!(matches!(&sibling.state.lock().phase, CellPhase::Reserved(current) if Arc::ptr_eq(current, &admission.ticket)));
                     if panic {
@@ -243,11 +229,11 @@ fn callback_error_and_unwind_fail_only_the_original_reserved_item() {
                 fixture.prepare("afterError <- pure (44 :: Int)");
             let retained = next.clone();
             let outcome = fixture
-                .action(|session, report| {
+                .action(|session| {
                     session.start_checked_item(
                         next,
                         checked.checked_item(0).unwrap(),
-                        |session, admission| run_value(session, admission, report),
+                        |session, admission| run_value(session, admission),
                     )
                 })
                 .unwrap()
@@ -269,7 +255,7 @@ fn cancelled_native_start_fails_reserved_and_next_cell_remains_usable() {
     let before = prefix.snapshot();
     let item = checked.checked_item(0).unwrap();
     let result = fixture
-        .action(|session, report| {
+        .action(|session| {
             session.start_checked_item(prefix, item, |session, admission| {
                 let turn::TurnResult::Bind {
                     bound, compiled, ..
@@ -278,13 +264,7 @@ fn cancelled_native_start_fails_reserved_and_next_cell_remains_usable() {
                     panic!("sealed checked bind")
                 };
                 cancellation.cancel();
-                session.run_bind_with_sites(
-                    "cancelledCheckedStart",
-                    compiled.code(),
-                    &bound[0],
-                    admission.value_generation().unwrap(),
-                    report,
-                )
+                session.run_checked_fixture(compiled.code(), &bound)
             })
         })
         .unwrap();
@@ -294,11 +274,11 @@ fn cancelled_native_start_fails_reserved_and_next_cell_remains_usable() {
         fixture.prepare("nextAnswer <- pure (43 :: Int)");
     let retained = next.clone();
     let outcome = fixture
-        .action(|session, report| {
+        .action(|session| {
             session.start_checked_item(
                 next,
                 checked.checked_item(0).unwrap(),
-                |session, admission| run_value(session, admission, report),
+                |session, admission| run_value(session, admission),
             )
         })
         .unwrap()
@@ -316,7 +296,7 @@ fn cancelled_pure_discard_fails_the_original_reservation() {
     let (execution, prefix, checked, cancellation) = fixture.prepare("42 :: Int");
     let before = prefix.snapshot();
     let result = fixture
-        .action(|session, _| {
+        .action(|session| {
             session.start_checked_item(
                 prefix.clone(),
                 checked.checked_item(0).unwrap(),
@@ -348,7 +328,7 @@ fn cancelled_declaration_adoption_fails_reserved_without_publication() {
         .unwrap();
     let requests = tidepool_extract_cmd::extract_spawn_count();
     let result = fixture
-        .action(|session, _| {
+        .action(|session| {
             session.start_checked_item(
                 prefix,
                 checked.checked_item(0).unwrap(),
@@ -390,7 +370,7 @@ fn post_commit_completion_error_preserves_new_prefix_and_authored_progress() {
         1,
         super::super::NativeTransitionTestFault::Refuse,
         || {
-            fixture.action(|session, _| {
+            fixture.action(|session| {
                 session.start_checked_item(
                     prefix,
                     checked.checked_item(0).unwrap(),
@@ -416,7 +396,7 @@ fn post_commit_completion_error_preserves_new_prefix_and_authored_progress() {
         .prepare("type NewReservedMarker = Int\nnewAnswer <- pure (42 :: NewReservedMarker)");
     let sibling = prefix.clone();
     let newer = fixture
-        .action(|session, _| {
+        .action(|session| {
             session.start_checked_item(
                 prefix.clone(),
                 checked.checked_item(0).unwrap(),
@@ -437,9 +417,7 @@ fn post_commit_completion_error_preserves_new_prefix_and_authored_progress() {
         execution.state.lock().authored,
         PrivateAuthoredProgram::Active { .. }
     ));
-    let outcome = fixture
-        .action(|session, report| run_value(session, newer, report))
-        .unwrap();
+    let outcome = fixture.action(|session| run_value(session, newer)).unwrap();
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
     assert!(matches!(sibling.state.lock().phase, CellPhase::Complete(_)));
     assert!(matches!(
@@ -460,13 +438,9 @@ fn assert_running_owner_handoff() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let lib = SessionLib::open(
-        SessionId(20282),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let lib = SessionLib::open(SessionId(20282), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut session = PersistentSession::new(Some(lib), crate::DEFAULT_NURSERY_SIZE);
     let public = session.mint_notebook_scope_with_lease(None).unwrap();
     let execution = begin_state_fixture_execution(&mut session, &public, &recipe);
@@ -525,7 +499,7 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
         assert!(item.binders().is_empty());
         assert_eq!(item.source().is_empty(), source.starts_with("import"));
         fixture
-            .action(|session, _| {
+            .action(|session| {
                 session.start_checked_item(prefix, item, |session, admission| {
                     session.adopt_checked_declaration(admission)
                 })
@@ -541,7 +515,7 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
     let (execution, prefix, checked, _cancellation) = fixture.prepare("43 :: Int");
     let sibling = prefix.clone();
     fixture
-        .action(|session, _| {
+        .action(|session| {
             session.start_checked_item(
                 prefix,
                 checked.checked_item(0).unwrap(),
@@ -579,11 +553,11 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
         .unwrap();
     let sibling = prefix.clone();
     let outcome = fixture
-        .action(|session, report| {
+        .action(|session| {
             session.start_checked_item(
                 prefix,
                 checked.checked_item(0).unwrap(),
-                |session, admission| run_value(session, admission, report),
+                |session, admission| run_value(session, admission),
             )
         })
         .unwrap()
@@ -596,9 +570,7 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
         execution.state.lock().authored,
         PrivateAuthoredProgram::Active { .. }
     ));
-    let outcome = fixture
-        .action(|session, report| session.resume(hole, (), report))
-        .unwrap();
+    let outcome = fixture.action(|session| session.resume(hole, ())).unwrap();
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
     assert!(matches!(sibling.state.lock().phase, CellPhase::Complete(_)));
     assert!(matches!(

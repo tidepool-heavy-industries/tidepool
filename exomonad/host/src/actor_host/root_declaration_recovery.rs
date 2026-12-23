@@ -173,13 +173,11 @@ pub(super) fn attach_child(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidepool_runtime::session::ModuleEnv;
 
     fn library(root: &Path) -> SessionLib {
         SessionLib::open(
             tidepool_runtime::session::fresh_session_id(),
             root.join("session"),
-            ModuleEnv::standalone_default(),
         )
         .unwrap()
     }
@@ -209,8 +207,7 @@ mod tests {
                 .path()
                 .join("haskell-session-children")
                 .join(id.0.to_string());
-            let mut child =
-                SessionLib::open(id, &child_root, ModuleEnv::standalone_default()).unwrap();
+            let mut child = SessionLib::open(id, &child_root).unwrap();
             tidepool_testing::with_settlement(|settlement| {
                 attach_child(
                     &mut child,
@@ -269,7 +266,7 @@ mod tests {
             .path()
             .join("haskell-session-children")
             .join(id.0.to_string());
-        let mut child = SessionLib::open(id, &child_root, ModuleEnv::standalone_default()).unwrap();
+        let mut child = SessionLib::open(id, &child_root).unwrap();
         assert!(tidepool_testing::with_settlement(|settlement| attach_child(
             &mut child,
             foreign.path(),
@@ -287,8 +284,7 @@ mod tests {
             .join("haskell-session-children")
             .join(id.0.to_string());
         let wrong_id = tidepool_runtime::session::fresh_session_id();
-        let mut wrong =
-            SessionLib::open(wrong_id, &wrong_root, ModuleEnv::standalone_default()).unwrap();
+        let mut wrong = SessionLib::open(wrong_id, &wrong_root).unwrap();
         assert!(tidepool_testing::with_settlement(|settlement| attach_child(
             &mut wrong,
             owned.path(),
@@ -327,7 +323,7 @@ mod tests {
             .path()
             .join("haskell-session-children")
             .join(id.0.to_string());
-        let mut first = SessionLib::open(id, &child_root, ModuleEnv::standalone_default()).unwrap();
+        let mut first = SessionLib::open(id, &child_root).unwrap();
         tidepool_testing::with_settlement(|settlement| {
             attach_child(
                 &mut first,
@@ -339,8 +335,7 @@ mod tests {
         })
         .unwrap();
         let before = store.read_domain(RecoveryDomainId::Session(id)).unwrap();
-        let mut reused =
-            SessionLib::open(id, &child_root, ModuleEnv::standalone_default()).unwrap();
+        let mut reused = SessionLib::open(id, &child_root).unwrap();
         assert!(tidepool_testing::with_settlement(|settlement| attach_child(
             &mut reused,
             run.path(),
@@ -388,7 +383,7 @@ mod tests {
             .path()
             .join("haskell-session-children")
             .join(id.0.to_string());
-        let mut child = SessionLib::open(id, &child_root, ModuleEnv::standalone_default()).unwrap();
+        let mut child = SessionLib::open(id, &child_root).unwrap();
         tidepool_testing::with_settlement(|settlement| {
             attach_child(
                 &mut child,
@@ -433,7 +428,7 @@ mod tests {
             .path()
             .join("haskell-session-children")
             .join(id.0.to_string());
-        let mut child = SessionLib::open(id, &child_root, ModuleEnv::standalone_default()).unwrap();
+        let mut child = SessionLib::open(id, &child_root).unwrap();
         tidepool_testing::with_settlement(|settlement| {
             attach_child(
                 &mut child,

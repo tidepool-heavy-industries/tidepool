@@ -4,7 +4,7 @@ use tidepool_effect::dispatch::{EffectContext, EffectDispatch, Response};
 use tidepool_effect::error::EffectError;
 use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
 use tidepool_mcp::CapturedOutput;
-use tidepool_runtime::session::{ModuleEnv, SessionLib};
+use tidepool_runtime::session::SessionLib;
 use tidepool_testing::effect_surface::TestEffectSurface;
 
 use super::*;
@@ -56,7 +56,7 @@ async fn prepare_callback_fixture(
     let surface = TestEffectSurface::minimal(&[tidepool_mcp::console_decl()]).unwrap();
     let root = tempfile::tempdir().unwrap();
     let session_id = tidepool_repr::SessionId((u64::from(std::process::id()) << 16) | 4_247);
-    let lib = SessionLib::open(session_id, root.path(), ModuleEnv::standalone_default())
+    let lib = SessionLib::open(session_id, root.path())
         .unwrap()
         .with_validation_include(surface.include_paths().to_vec());
     let calls = Arc::new(AtomicUsize::new(0));
@@ -262,17 +262,15 @@ async fn expansion_fences_immediate_handler_with_compiler_owner(
     let ordinary = runner
         .access
         .with_machine(context, move |session, context, _| {
-            tidepool_testing::with_settlement(|settlement| {
-                session.run_rooted_entry_borrowed(
+            session
+                .run_rooted_entry_borrowed(
                     "ordinaryDisplayCallback",
                     &callback,
                     0,
                     context.placement.resource_scope,
                     None,
-                    settlement,
                 )
-            })
-            .map_err(ResidentActorWorkbenchError::Resident)
+                .map_err(ResidentActorWorkbenchError::Resident)
         })
         .await
         .unwrap();

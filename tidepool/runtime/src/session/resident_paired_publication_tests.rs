@@ -8,17 +8,17 @@ use super::*;
 use crate::session::paired_publication::{
     tests::{
         assert_allocation_preserves_publication_semantics, assert_original_writes,
-        assert_tip_instance_counts, assert_unfrozen_operator_withdrawal, canonical_join_exports,
-        force_new_join, projection_is_reused, reject_missing_export, reused_projection,
+        assert_tip_instance_counts, canonical_join_exports, force_new_join, projection_is_reused,
+        reject_missing_export, reused_projection,
     },
     AcceptedDeclarationPublication, CertifiedDeclarationPublication,
     DeclarationPublicationRejection, ExecutionPublication, FrozenWorldExecution,
     ProjectionRecompileReason,
 };
 use crate::session::{
-    recovery, turn, Generation, ModuleEnv, PreparedSourceEntry, PublicManifestCommit,
-    PublicationDecision, PublicationPhase, RecoveryPublicOwner, RuntimeOriginalSource, SessionId,
-    SessionLib, SourceAdmissionError,
+    recovery, turn, Generation, PreparedSourceEntry, PublicManifestCommit, PublicationDecision,
+    PublicationPhase, RecoveryPublicOwner, RuntimeOriginalSource, SessionId, SessionLib,
+    SourceAdmissionError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use tidepool_toolchain::declaration_join::{ExactDeclarationContext, ExportNamespace};
@@ -488,13 +488,9 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     let root = tempfile::tempdir().unwrap();
     let (recipe, selection, compiled) = competing_source_publications(root.path());
     let open = |id| {
-        SessionLib::open(
-            SessionId(id),
-            root.path().join("session"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone())
+        SessionLib::open(SessionId(id), root.path().join("session"))
+            .unwrap()
+            .with_validation_include(recipe.include.clone())
     };
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
     let mut lib = open(1008);
@@ -843,13 +839,9 @@ fn initial_family_publication(start: FamilyPublicationStart) {
         .is_empty());
     let root = tempfile::tempdir().unwrap();
     let (recipe, initial_source, _) = initial_family_source(root.path());
-    let mut lib = SessionLib::open(
-        SessionId(1006),
-        &root.path().join("session"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let mut lib = SessionLib::open(SessionId(1006), &root.path().join("session"))
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
@@ -1094,13 +1086,9 @@ fn new_private_execution_preserves_families_added_after_the_public_receipt() {
 fn changed_public_source_family_history(fresh_private: bool) {
     let root = tempfile::tempdir().unwrap();
     let (recipe, source_selection, _) = initial_family_source(root.path());
-    let mut lib = SessionLib::open(
-        SessionId(1007),
-        &root.path().join("session"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let mut lib = SessionLib::open(SessionId(1007), &root.path().join("session"))
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
     tidepool_testing::with_settlement(|report| recovery.attach_root(&mut lib, report)).unwrap();
     let mut resident =
@@ -1394,7 +1382,7 @@ fn paired_independent_authored_rebase_preserves_originals_and_current_winners() 
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(SessionId(994), root.path(), ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(994), root.path())
         .unwrap()
         .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -1518,6 +1506,59 @@ fn paired_independent_authored_rebase_preserves_originals_and_current_winners() 
             .unwrap(),
         PublicManifestCommit::Durable
     ));
+    use super::world_cell_test_support::{assert_world_expression, observation_scaffold};
+    use crate::session::{NameScope, RuntimeCompileInputs, SourceImports};
+    let scaffold = Arc::new(observation_scaffold(&recipe, Vec::new()));
+    let observed = |resident: &PublicationSession, imports: &SourceImports| {
+        resident
+            .capture_inspection_scope_in(
+                public,
+                recipe.reference.bytes(),
+                imports,
+                &RuntimeCompileInputs::default(),
+                None,
+                NameScope::Current,
+            )
+            .unwrap()
+    };
+    let lookup = |resident: &PublicationSession, imports: &SourceImports| {
+        let mut bindings = resident.workbench_bindings_in(public);
+        observed(resident, imports).apply_binding_type_reports(&mut bindings);
+        bindings
+            .into_iter()
+            .find(|binding| binding.name == "answer")
+            .unwrap()
+    };
+    let imports = SourceImports::new();
+    let original = observed(&resident, &imports);
+    let mut before = lookup(&resident, &imports);
+    assert_eq!(before.defining_generation(), Some(first_generation.0));
+    assert_eq!(before.type_query(), Some("answer"));
+    before.type_display = Some(assert_world_expression(
+        &mut resident,
+        &public_source,
+        &recipe,
+        &scaffold,
+        "answer",
+        "Int",
+    ));
+    let fact_revision = resident.state.lib().log.publication_revision();
+    original.retain_binding_type_reports(std::slice::from_ref(&before));
+    assert_eq!(
+        resident.state.lib().log.publication_revision(),
+        fact_revision
+    );
+    let repeated = lookup(&resident, &imports);
+    assert_eq!(repeated.type_display, before.type_display);
+    assert_eq!(repeated.type_query(), None);
+    assert_eq!(
+        lookup(
+            &resident,
+            &SourceImports::from_specs(["qualified Data.Set"])
+        )
+        .type_display,
+        None
+    );
     let first_public = resident
         .state
         .public_visibility_snapshot_in(public)
@@ -1576,7 +1617,7 @@ fn paired_independent_authored_rebase_preserves_originals_and_current_winners() 
         intent_b.clone(),
     );
     assert!(Arc::ptr_eq(retry.intent(), &intent_b));
-    assert_original_writes(retry.intent(), resident.state.lib(), &[(original_b, 0)]);
+    assert_original_writes(retry.intent(), resident.state.lib(), &[original_b]);
     let generation = retry.reserved_generation();
     let proof = retry.accepted_join_for_test().clone();
     for (name, original) in [
@@ -1624,20 +1665,27 @@ fn paired_independent_authored_rebase_preserves_originals_and_current_winners() 
     assert_eq!(published.epoch, first_public.epoch + 1);
     assert!(published.bindings.contains(&("fromA".into(), value_a_id)));
     assert!(published.bindings.contains(&("fromB".into(), value_b_id)));
-    let turn = resident.state.lib().log.turn(generation).unwrap();
+    let turn = &resident.state.lib().log.joined_at(generation).unwrap().turn;
     assert_eq!(turn.items.len(), 4);
-    assert!(turn.sources.is_empty());
-    assert_eq!(
-        turn.value_types.get("answer"),
-        resident
-            .state
-            .lib()
-            .log
-            .turn(original_b)
-            .unwrap()
-            .value_types
-            .get("answer")
-    );
+    // A late result observed on the old public scope cannot supply the
+    // display for the new declaration, even though both spell it answer.
+    original.retain_binding_type_reports(&[before]);
+    let current = observed(&resident, &imports);
+    let mut after = lookup(&resident, &imports);
+    assert_eq!(after.defining_generation(), Some(generation.0));
+    assert_eq!(after.type_display, None);
+    assert_eq!(after.type_query(), Some("answer"));
+    after.type_display = Some(assert_world_expression(
+        &mut resident,
+        &public_source,
+        &recipe,
+        &scaffold,
+        "answer",
+        "Bool",
+    ));
+    current.retain_binding_type_reports(std::slice::from_ref(&after));
+    assert_eq!(lookup(&resident, &imports).type_display, after.type_display);
+    drop((original, current));
     let graph = crate::session::recovery_test_fixture::graph(resident.state.lib());
     let joined = graph.node(generation).unwrap().unwrap();
     let mut expected_refs = vec![original_b, first_generation];
@@ -1728,10 +1776,9 @@ fn paired_independent_authored_rebase_preserves_originals_and_current_winners() 
     drop(execution_a);
     drop(execution_b);
     drop(public_source);
-    let mut reopened_lib =
-        SessionLib::open(SessionId(995), root.path(), ModuleEnv::standalone_default())
-            .unwrap()
-            .with_validation_include(recipe.include.clone());
+    let mut reopened_lib = SessionLib::open(SessionId(995), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let reopened_recovery =
         crate::session::recovery_test_fixture::RecoveryFixture::reopen(recovery.owner.clone());
     tidepool_testing::with_settlement(|settlement| {
@@ -1755,7 +1802,7 @@ fn paired_first_authored_publication_preserves_atomic_visibility() {
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(SessionId(993), root.path(), ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(993), root.path())
         .unwrap()
         .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -2007,17 +2054,7 @@ fn paired_first_authored_publication_preserves_atomic_visibility() {
         .bindings
         .keys()
         .any(|name| name == "answer"));
-    assert!(
-        matches!(resident.state.lib().log.turn(generation), Some(turn) if turn.sources.is_empty())
-    );
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        super::super::render::render_module(
-            &resident.state.lib().log,
-            generation,
-            &ModuleEnv::standalone_default(),
-        )
-    }))
-    .is_err());
+    assert!(resident.state.lib().log.joined_at(generation).is_some());
     let stored = proof.materialize(root.path()).unwrap();
     assert_eq!(
         tidepool_toolchain::recovery_artifacts::verify_materialized_join(root.path(), &stored.join)
@@ -2062,8 +2099,7 @@ fn paired_rich_fixed_suffix_rebases_nonempty_base_and_final_value_winners() {
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib =
-        SessionLib::open(SessionId(996), root.path(), ModuleEnv::standalone_default()).unwrap();
+    let mut lib = SessionLib::open(SessionId(996), root.path()).unwrap();
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
@@ -2141,11 +2177,7 @@ fn paired_rich_fixed_suffix_rebases_nonempty_base_and_final_value_winners() {
     );
     let value_id = binding_id(&resident, a.private_scope(), "retractValue");
     let intent = resident.freeze_private_execution(&a).unwrap();
-    let expected_writes = a_writes
-        .iter()
-        .map(|generation| (*generation, 0))
-        .collect::<Vec<_>>();
-    assert_original_writes(&intent, resident.state.lib(), &expected_writes);
+    assert_original_writes(&intent, resident.state.lib(), &a_writes);
     let high_water = resident.state.lib().log.generation();
     let repeated = resident.freeze_private_execution(&a).unwrap();
     assert!(Arc::ptr_eq(&intent, &repeated));
@@ -2301,7 +2333,7 @@ fn paired_rich_fixed_suffix_rebases_nonempty_base_and_final_value_winners() {
             proof.family_closure(),
         )
     );
-    assert_original_writes(&intent, resident.state.lib(), &expected_writes);
+    assert_original_writes(&intent, resident.state.lib(), &a_writes);
     assert_eq!(intent.native_write_ids(), [value_id]);
     let cold = recovery::load_domain_graph(
         Arc::new(crate::session::RunRecoveryStore::open(recovery.store.path()).unwrap()),
@@ -2333,20 +2365,16 @@ fn paired_rich_fixed_suffix_rebases_nonempty_base_and_final_value_winners() {
         &public_source,
         &recipe,
         &unsupported,
-        "let refusalProbe = (402 :: Int)",
+        "let refusalProbe = (402 :: Int)\nlet withdrawnProbe = (403 :: Int)",
     );
     let probe_id = binding_id(&resident, unsupported.private_scope(), "refusalProbe");
     let before_public = resident.public_visibility_snapshot_in(public).unwrap();
     let before_prefix = completed_prefix.snapshot();
-    let original = public_source.original_source().clone();
-    source_action_with_original(&mut resident, original, |resident, report| {
-        resident.state.retract_many_in(
-            unsupported.private_scope(),
-            &["retractValue".into(), "baseValue".into()],
-            report,
-        )
-    })
-    .unwrap();
+    let withdrawn = binding_id(&resident, unsupported.private_scope(), "withdrawnProbe");
+    resident.retire_binding_owner(withdrawn);
+    assert!(resident
+        .current_binding_in(unsupported.private_scope(), "withdrawnProbe")
+        .is_none());
     let before_refused_freeze = tidepool_extract_cmd::extract_spawn_count();
     assert!(matches!(
         resident.freeze_private_execution(&unsupported),
@@ -2379,13 +2407,9 @@ fn paired_reused_projection_keeps_nominal_owner_and_atomic_arbitration() {
             effects.row().to_owned(),
             effects.include_paths().to_vec(),
         );
-        let mut lib = SessionLib::open(
-            SessionId(9831),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let mut lib = SessionLib::open(SessionId(9831), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let owner =
             RecoveryPublicOwner::new(&tidepool_repr::ActorPath::parse("root/reuse").unwrap(), 1)
                 .unwrap();
@@ -2621,13 +2645,9 @@ fn detached_projection_continuation(case: DetachedContinuation) {
     );
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(&root);
     let open = |id| {
-        SessionLib::open(
-            SessionId(id),
-            &root.join("compiler"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone())
+        SessionLib::open(SessionId(id), &root.join("compiler"))
+            .unwrap()
+            .with_validation_include(recipe.include.clone())
     };
     let mut lib = open(9833);
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
@@ -2876,7 +2896,7 @@ fn paired_authored_parent_inventory_survives_value_only_tip_and_instance_only_su
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(SessionId(985), root.path(), ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(985), root.path())
         .unwrap()
         .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -3023,13 +3043,9 @@ fn paired_ephemeral_completion_order_rebases_without_replaying_native_writes() {
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let lib = SessionLib::open(
-        SessionId(4480),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let lib = SessionLib::open(SessionId(4480), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident =
         ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(lib));
     let source = resident.mint_notebook_scope_with_lease(None).unwrap();
@@ -3106,13 +3122,9 @@ fn paired_ephemeral_ticket_keeps_attached_manifest_and_admission_mode() {
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(
-        SessionId(4481),
-        root.path().join("source"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let mut lib = SessionLib::open(SessionId(4481), root.path().join("source"))
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
@@ -3251,13 +3263,9 @@ fn paired_ephemeral_foreign_runtime_ticket_never_claims() {
         effects.include_paths().to_vec(),
     );
     let make = || {
-        let lib = SessionLib::open(
-            SessionId(4482),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let lib = SessionLib::open(SessionId(4482), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let mut resident =
             ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(lib));
         let source = resident.mint_notebook_scope_with_lease(None).unwrap();
@@ -3313,7 +3321,7 @@ fn paired_foreign_staged_ticket_never_claims_publication() {
         effects.include_paths().to_vec(),
     );
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
-    let mut lib = SessionLib::open(SessionId(986), root.path(), ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(986), root.path())
         .unwrap()
         .with_validation_include(recipe.include.clone());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
@@ -3345,10 +3353,9 @@ fn paired_foreign_staged_ticket_never_claims_publication() {
         panic!("actual unchanged World publishes bindings");
     };
     let ticket = base.stage().unwrap();
-    let mut second_lib =
-        SessionLib::open(SessionId(986), root.path(), ModuleEnv::standalone_default())
-            .unwrap()
-            .with_validation_include(recipe.include.clone());
+    let mut second_lib = SessionLib::open(SessionId(986), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     tidepool_testing::with_settlement(|settlement| {
         recovery.attach(
             &mut second_lib,
@@ -3411,7 +3418,7 @@ fn paired_materialized_value_retracts_only_admitted_value_namespace() {
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(SessionId(987), root.path(), ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(987), root.path())
         .unwrap()
         .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -3468,17 +3475,19 @@ fn paired_materialized_value_retracts_only_admitted_value_namespace() {
     );
     let value_id = binding_id(&resident, a.private_scope(), "%%");
     let before_public = resident.public_visibility_snapshot_in(public).unwrap();
-    source_action_with_original(
+    execute_cell(
         &mut resident,
-        source.original_source().clone(),
-        |resident, report| {
-            resident
-                .state
-                .retract_many_in(withdrawal.private_scope(), &["%%".into()], report)
-        },
-    )
-    .unwrap();
-    assert_unfrozen_operator_withdrawal(resident.state.lib(), withdrawal.private_scope());
+        &source,
+        &recipe,
+        &withdrawal,
+        "let (%%) = (602 :: Int)",
+    );
+    let withdrawn = binding_id(&resident, withdrawal.private_scope(), "%%");
+    assert_ne!(value_id, withdrawn);
+    resident.retire_binding_owner(withdrawn);
+    assert!(resident
+        .current_binding_in(withdrawal.private_scope(), "%%")
+        .is_none());
     assert!(matches!(
         resident.freeze_private_execution(&withdrawal),
         Err(SessionError::WorldCellPublicationBaseStale)
@@ -3530,7 +3539,7 @@ fn paired_binding_only_intent_removes_later_value_head_and_preserves_type_namesp
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(SessionId(984), root.path(), ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(984), root.path())
         .unwrap()
         .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -3702,13 +3711,9 @@ fn paired_rich_projection_reuses_exact_members_and_instance_graph() {
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(
-        SessionId(9835),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let mut lib = SessionLib::open(SessionId(9835), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
@@ -3836,7 +3841,7 @@ proptest::proptest! {
         let root = tempfile::tempdir().unwrap();
         let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
         let recipe = InputRecipe::capture(effects.preamble().to_owned(), effects.row().to_owned(), effects.include_paths().to_vec());
-        let mut lib = SessionLib::open(SessionId(9832), root.path(), ModuleEnv::standalone_default()).unwrap()
+        let mut lib = SessionLib::open(SessionId(9832), root.path()).unwrap()
             .with_validation_include(recipe.include.clone());
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement)).unwrap();
@@ -3935,13 +3940,9 @@ fn expressions_allocate_no_bindings_across_publication_and_recovery() {
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(
-        SessionId(4490),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let mut lib = SessionLib::open(SessionId(4490), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
@@ -4100,55 +4101,42 @@ fn expressions_allocate_no_bindings_across_publication_and_recovery() {
 }
 
 #[test]
-fn public_scoped_declarations_reuse_selected_originals_without_lexical_names() {
+fn checked_declarations_reuse_selected_originals_after_both_namespaces_are_shadowed() {
+    use super::world_cell_test_support::check_state_fixture_cell;
     use crate::session::recovery_test_fixture::RecoveryFixture;
-    use crate::session::{
-        assemble_expression_module, insert_preamble_imports, run_inspections, run_turn,
-        ExpressionLift, InspectionQuery, InspectionRequest, InspectionResult, SourceImports,
-        TemplateSelector, TurnRequest, TurnResult, TurnTemplate,
-    };
-    use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
     use tidepool_testing::effect_surface::TestEffectSurface;
     tidepool_testing::eval_harness::require_extract();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let durable = tempfile::tempdir().unwrap();
     let recovery = RecoveryFixture::create(durable.path());
-    let mut lib = SessionLib::open(
-        SessionId(4420),
-        &durable.path().join("compiler"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let mut lib = SessionLib::open(SessionId(4420), &durable.path().join("compiler"))
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     tidepool_testing::with_settlement(|report| recovery.attach_root(&mut lib, report)).unwrap();
     let mut resident =
         ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(lib));
     let public_lease = resident.mint_notebook_scope_with_lease(None).unwrap();
     let public = public_lease.scope();
+    let owner = super::exact_recovery_acceptance_tests::owner(1);
     resident
-        .state
-        .initialize_durable_public_scope(super::exact_recovery_acceptance_tests::owner(1), public)
+        .initialize_durable_public_scope(owner.clone(), public)
         .unwrap();
-    let private = resident.state.fork_scope(public).unwrap();
-    let source = resident
-        .adopt_initial_notebook_scope_with_source(private, Some(public_lease))
-        .unwrap();
-    let public_before = resident
-        .state
-        .public_visibility_snapshot_in(public)
-        .unwrap();
-    let original = source_action_with_original(
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    bootstrap_world_for(&mut resident, &recipe, &public_lease);
+    let execution = begin_execution(&mut resident, &public_lease, &owner);
+    let private = execution.private_scope();
+    let public_before = resident.public_visibility_snapshot_in(public).unwrap();
+    let original = execute_cell(
         &mut resident,
-        source.original_source().clone(),
-        |resident, settlement| {
-            resident.define_scoped_in(
-                private,
-                &[include_str!("fixtures/recovery-original.hs")],
-                settlement,
-            )
-        },
-    )
-    .expect("public declaration API certifies its first original");
+        &public_lease,
+        &recipe,
+        &execution,
+        include_str!("fixtures/recovery-original.hs"),
+    );
     let original_owner = resident
         .state
         .lib()
@@ -4165,18 +4153,13 @@ fn public_scoped_declarations_reuse_selected_originals_without_lexical_names() {
         .lexical_graph()
         .iter()
         .all(|node| node.owner.module != original_owner.module));
-    let dependent = source_action_with_original(
+    let dependent = execute_cell(
         &mut resident,
-        source.original_source().clone(),
-        |resident, settlement| {
-            resident.define_scoped_in(
-                private,
-                &[include_str!("fixtures/recovery-dependent.hs")],
-                settlement,
-            )
-        },
-    )
-    .expect("public declaration API reuses the selected original behind its lexical join");
+        &public_lease,
+        &recipe,
+        &execution,
+        include_str!("fixtures/recovery-dependent.hs"),
+    );
     let certificate = resident
         .state
         .lib()
@@ -4209,15 +4192,16 @@ fn public_scoped_declarations_reuse_selected_originals_without_lexical_names() {
         .public_visibility_snapshot_in(private)
         .unwrap();
     let high_water = resident.state.lib().generation();
-    let rejected = source_action_with_original(
-        &mut resident,
-        source.original_source().clone(),
-        |resident, settlement| {
-            resident.define_scoped_in(private, &["bad :: Int\nbad = True"], settlement)
-        },
-    )
-    .expect_err("ill-typed public declaration is refused during validation");
-    assert!(matches!(rejected, SessionError::ValidationFailed(_)));
+    let rejected = check_state_fixture_cell(
+        &mut resident.state,
+        &execution,
+        &recipe,
+        "bad :: Int\nbad = True",
+    );
+    assert!(
+        matches!(rejected, Err(crate::CompileError::Diagnostics(ref diagnostics))
+        if !diagnostics.is_empty())
+    );
     assert_eq!(resident.state.lib().scope_tip(private), dependent);
     assert!(resident.state.lib().generation() > high_water);
     assert_eq!(
@@ -4235,137 +4219,32 @@ fn public_scoped_declarations_reuse_selected_originals_without_lexical_names() {
         Some(public_before)
     );
 
-    source_action_with_original(
+    execute_cell(
         &mut resident,
-        source.original_source().clone(),
-        |resident, settlement| {
-            resident.state.retract_many_in(
-                private,
-                &["answer".into(), "HiddenResult".into()],
-                settlement,
-            )
-        },
-    )
-    .unwrap();
+        &public_lease,
+        &recipe,
+        &execution,
+        "data HiddenResult = Replacement\nlet answer = (99 :: Int)",
+    );
     let view = resident.state.compile_view_in(private).unwrap();
     let context = view.exact_declaration_context().unwrap();
     assert!(context
         .recovery_products()
         .iter()
         .any(|product| product.owner() == &original_owner));
-    let imports = view.turn_imports(&SourceImports::new());
-    let include = view.include_paths(effects.include_paths());
-    let include = include.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-    let injected = view.injected_module_names();
-    let queries = [
-        InspectionQuery::TypeOf("recoveredAnswer (41 :: Int)".into()),
-        InspectionQuery::TypeOf("answer (41 :: Int)".into()),
-        InspectionQuery::TypeOf("(undefined :: HiddenResult)".into()),
-    ];
-    let inspected = tidepool_testing::with_settlement(|settlement| {
-        run_inspections(
-            InspectionRequest {
-                exact_context: view.exact_compile_context(),
-                preamble: effects.preamble(),
-                imports: &imports,
-                include: &include,
-                session_root: view.session_root(),
-                inject_modules: &injected,
-                queries: &queries,
-                effects: Some(&crate::session::HaskellTypeSource::from(effects.row())),
-            },
-            settlement,
-        )
-    })
-    .unwrap();
-    assert!(matches!(&inspected[0], InspectionResult::Type { display, .. } if display == "Int"));
-    assert!(
-        matches!(&inspected[1], InspectionResult::Rejected { diagnostic }
-            if diagnostic.contains("Variable not in scope: answer")),
-        "{:?}",
-        inspected[1],
-    );
-    assert!(
-        matches!(&inspected[2], InspectionResult::Rejected { diagnostic }
-            if diagnostic.contains("Not in scope: type constructor or class")
-                && diagnostic.contains("HiddenResult")),
-        "{:?}",
-        inspected[2],
-    );
-    let templates = vec![TurnTemplate {
-        kind: TemplateSelector::Expr,
-        source: assemble_expression_module(
-            &insert_preamble_imports(effects.preamble(), &imports),
-            "__result",
-            effects.row(),
-            "{{TURN}}",
-            ExpressionLift::Pure,
-        ),
-    }];
-    let TurnResult::Expr { compiled, .. } = tidepool_testing::with_settlement(|settlement| {
-        run_turn(
-            TurnRequest {
-                exact_context: view.exact_compile_context(),
-                session_id: Some(view.session()),
-                turn_text: "recoveredAnswer (41 :: Int)",
-                templates: &templates,
-                include: &include,
-                session_root: view.session_root(),
-                inject_modules: &injected,
-                gen: view.next_value_generation().0,
-                verdict: None,
-                retained_imports: &[],
-            },
-            settlement,
-        )
-    })
-    .unwrap() else {
-        panic!("dependent declaration must compile as a native expression");
-    };
-
-    resident
-        .set_actor_execution(
-            SessionRunContext {
-                lexical_scope: private,
-                ..SessionRunContext::ROOT
-            },
-            EffectRunPolicy::HandleOrSuspend,
-            LivePayloadPolicy::HASKELL_EFFECT_VALUE,
-        )
-        .unwrap();
-    assert!(compiled.ordinary_original_compile_input().is_none());
-    let unadmitted = source_action_with_original(
-        &mut resident,
-        source.original_source().clone(),
-        |resident, settlement| {
-            resident.run_with_sites(
-                "public_scoped_original_dependency",
-                compiled.code(),
-                settlement,
-            )
-        },
-    );
-    assert!(matches!(
-        unadmitted,
-        Err(ResidentError::Prepared(
-            PreparedRuntimeError::CertifiedTargetOwners { .. }
-        ))
-    ));
-
-    let recipe = InputRecipe::capture(
-        effects.preamble().to_owned(),
-        effects.row().to_owned(),
-        effects.include_paths().to_vec(),
-    );
-    bootstrap_public_world_for(&mut resident, &recipe, &source, None);
-    let execution = begin_ephemeral_execution(&mut resident, &source);
-    execute_fixture_cell_for(
-        &mut resident,
-        &source,
-        &recipe,
-        &execution,
-        &include_str!("fixtures/guarded-integer-capture.hs")
-            .replace("__EXPRESSION__", "recoveredAnswer (41 :: Int)")
-            .replace("__EXPECTED__", "42"),
+    for cell in [
+        "bad :: Int\nbad = answer (41 :: Int)",
+        "bad :: HiddenResult\nbad = HiddenResult 41",
+    ] {
+        let result = check_state_fixture_cell(&mut resident.state, &execution, &recipe, cell);
+        assert!(
+            matches!(result, Err(crate::CompileError::Diagnostics(ref diagnostics))
+            if !diagnostics.is_empty()),
+            "old names stayed usable in {cell}"
+        );
+    }
+    execute_cell(
+        &mut resident, &public_lease, &recipe, &execution,
+        "if answer == 99 && recoveredAnswer (41 :: Int) == 42 then pure () else error \"wrong selected dependency\"",
     );
 }

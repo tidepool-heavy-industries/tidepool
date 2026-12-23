@@ -1,5 +1,5 @@
 use super::*;
-use tidepool_runtime::session::{ModuleEnv, SessionLib};
+use tidepool_runtime::session::SessionLib;
 
 pub(super) type Forest = ResidentForest<frunk::HNil, tidepool_mcp::CapturedOutput>;
 
@@ -27,12 +27,8 @@ impl TestForest {
     pub(super) async fn new() -> Self {
         let session_root = tempfile::tempdir().expect("session root");
         let session_id = tidepool_runtime::session::fresh_session_id();
-        let library = SessionLib::open(
-            session_id,
-            session_root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .expect("ephemeral declaration owner");
+        let library =
+            SessionLib::open(session_id, session_root.path()).expect("ephemeral declaration owner");
         let machine = ResidentSession::unbootstrapped(
             frunk::HNil,
             tidepool_mcp::CapturedOutput::new(),

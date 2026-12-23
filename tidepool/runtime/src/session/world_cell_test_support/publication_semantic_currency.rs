@@ -6,9 +6,9 @@ use crate::session::paired_publication::semantic_currency_tests::{
 };
 use crate::session::paired_publication::ExecutionPublication;
 use crate::session::{
-    recovery, CertifiedDeclarationPublication, CertifiedPublication, ModuleEnv,
-    PublicManifestCommit, PublicationAttempt, PublicationDecision, PublicationPhase,
-    RecoveryDomainId, RecoveryPublicOwner, RunRecoveryStore, SessionError, SessionId, SessionLib,
+    recovery, CertifiedDeclarationPublication, CertifiedPublication, PublicManifestCommit,
+    PublicationAttempt, PublicationDecision, PublicationPhase, RecoveryDomainId,
+    RecoveryPublicOwner, RunRecoveryStore, SessionError, SessionId, SessionLib,
 };
 use std::collections::BTreeSet;
 
@@ -42,7 +42,7 @@ fn captured_session(
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(SessionId(id), root, ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(id), root)
         .unwrap()
         .with_validation_include(recipe.include.clone());
     let recovery =
@@ -586,12 +586,7 @@ fn library_replacement_under_same_runtime_owner_refuses_held_publication_and_int
     let before_first_freeze = begin(&mut resident, &source, None);
     let certified = CertifiedPublication::Bindings(base.clone());
     let ticket = base.clone().stage().unwrap();
-    let library = SessionLib::open(
-        SessionId(9895),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap();
+    let library = SessionLib::open(SessionId(9895), root.path()).unwrap();
     *resident.state.lib_mut() = library;
     assert!(matches!(
         resident.freeze_private_execution(&before_first_freeze),

@@ -4789,7 +4789,7 @@ where
             let compiler_world = completed.compiler_world().clone();
             let commit = self
                 .access
-                .with_compiler_machine(preparing.context.clone(), move |session, _, _, _| {
+                .with_compiler_machine(preparing.context.clone(), move |session, _, _| {
                     session
                         .publish_source_bootstrap_world(completed)
                         .map_err(ResidentError::Session)
@@ -4820,7 +4820,7 @@ where
             let capture_reference = reference.clone();
             let (preparing, admitted) = self
                 .access
-                .with_compiler_machine(context.clone(), move |session, _, _, _| {
+                .with_compiler_machine(context.clone(), move |session, _, _| {
                     let admitted = match &preparing.commit {
                         PreparingGenerationCommit::Durable { prepared, .. } => session
                             .capture_notebook_generation_world(
@@ -4869,7 +4869,7 @@ where
                 let install = compiler_world.clone();
                 let original = preparing.scope.original_source().clone();
                 self.access
-                    .with_compiler_machine(context, move |session, _, _, _| {
+                    .with_compiler_machine(context, move |session, _, _| {
                         if !session
                             .install_compiler_world_if_current(&install, &reference, &original)
                         {
@@ -5860,19 +5860,15 @@ impl HostInputRetirement {
                 let machines = Arc::clone(&access.machines);
                 let source = access.source.clone();
                 let context = context.clone();
-                let binder = input.clone();
+                let binding = tidepool_repr::SessionVarId::from_extract(input.var_id);
                 HostInputCustody::Public {
                     write: Some(write),
                     background_retire: Some(Box::new(move || {
                         tokio::spawn(async move {
                             let access = ResidentMachineAccess::new(machines, source);
                             if let Err(error) = access
-                                .with_machine(context, move |session, ctx, _| {
-                                    let session_root = carrier_mount_session_root(
-                                        session,
-                                        ctx.placement.lexical_scope,
-                                    )?;
-                                    session.retire_host_binding_owner(&session_root, &binder);
+                                .with_machine(context, move |session, _, _| {
+                                    session.retire_binding_owner(binding);
                                     Ok(())
                                 })
                                 .await
@@ -6841,15 +6837,8 @@ impl ActorWorkbenchSource {
             .source_imports
             .exact_facades()?
             .into_iter()
-            .map(|facade| {
-                facade
-                    .projection()
-                    .map(|projection| projection.composition().clone())
-                    .ok_or(crate::ActorStartCaptureError::Facade(
-                        tidepool_runtime::session::ExactFacadeError::UncertifiedSelection,
-                    ))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|facade| facade.projection().composition().clone())
+            .collect();
         let scaffold = WorldObservationScaffold::new(
             profile,
             fragment.into(),
@@ -8372,7 +8361,7 @@ impl<H, O> ResidentActorRunner<H, O> {
                 &mut machine,
                 runtime_work,
                 &dependency,
-                |machine, settlement| {
+                |machine, _| {
                     if let Some((val_generation, declaration_high_water)) = seed {
                         machine.set_val_gen(val_generation);
                         if let Some(high_water) = declaration_high_water {
@@ -8387,7 +8376,6 @@ impl<H, O> ResidentActorRunner<H, O> {
                         .run_with_sites(
                             "child_session_bootstrap",
                             bootstrap_program.code(),
-                            settlement,
                         )
                         .map_err(|error| format!("child session bootstrap install: {error}"))?;
                     Ok::<_, String>(())
@@ -9201,7 +9189,6 @@ where
                 &mut ResidentSession<H, O>,
                 &crate::ActorSessionContext,
                 &ActorWorkbenchSource,
-                &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
             ) -> Result<ResultValue, ResidentActorWorkbenchError>
             + Send
             + 'static,
@@ -9253,7 +9240,6 @@ where
                 &mut ResidentSession<H, O>,
                 &crate::ActorSessionContext,
                 &ActorWorkbenchSource,
-                &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
             ) -> Result<ResultValue, ResidentActorWorkbenchError>
             + Send
             + 'static,
@@ -9268,7 +9254,7 @@ where
                 session,
                 owner.admit_continuation_for(purpose)?,
                 context.source_dependency(),
-                |session, settlement| operation(session, context, source, settlement),
+                |session, _| operation(session, context, source),
             )?
         })
         .await
@@ -9309,7 +9295,6 @@ where
                 &mut ResidentSession<H, O>,
                 &crate::ActorSessionContext,
                 &ActorWorkbenchSource,
-                &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
             ) -> Result<ResultValue, ResidentActorWorkbenchError>
             + Send
             + 'static,
@@ -9323,36 +9308,7 @@ where
                 session,
                 owner.admit_continuation()?,
                 context.source_dependency(),
-                |session, settlement| operation(session, context, source, settlement),
-            )?
-        })
-        .await
-    }
-
-    async fn with_compiler_machine_wait<ResultValue>(
-        &self,
-        context: crate::ActorSessionContext,
-        admission: impl Into<MachineCheckoutAdmission>,
-        operation: impl FnOnce(
-                &mut ResidentSession<H, O>,
-                &crate::ActorSessionContext,
-                &ActorWorkbenchSource,
-                &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
-            ) -> Result<ResultValue, ResidentActorWorkbenchError>
-            + Send
-            + 'static,
-    ) -> Result<ResultValue, ResidentActorWorkbenchError>
-    where
-        ResultValue: Send + 'static,
-    {
-        let owner = crate::capabilities::CompilerOwnerScope::current()?
-            .with_source_dependency(context.source_dependency());
-        self.with_machine_wait(context, admission, move |session, context, source| {
-            crate::termination::CompilerWorkTicket::run_source_transaction(
-                session,
-                owner.admit_continuation()?,
-                context.source_dependency(),
-                |session, settlement| operation(session, context, source, settlement),
+                |session, _| operation(session, context, source),
             )?
         })
         .await
@@ -10520,7 +10476,7 @@ where
         let (installation_scope, source_startup, public_original) =
             if let Some(prepared) = code.prepared().cloned() {
                 self.access
-                    .with_compiler_machine(context.clone(), move |session, _, _, _| {
+                    .with_compiler_machine(context.clone(), move |session, _, _| {
                         let entry = session.prepare_source_startup_entry(&prepared.entry)?;
                         let public_original = prepared
                             .resolved
@@ -10588,7 +10544,7 @@ where
                         installer.published_source_original_selections().to_vec()
                     }
                 };
-                move |session, context, _, settlement| {
+                move |session, context, _| {
                     let source_originals = if matches!(
                         purpose,
                         ToolInstallationPurpose::InitialTools
@@ -10608,7 +10564,7 @@ where
                     };
                     let (outcome, warnings) = match (prepared, source_startup, installer) {
                         (Some(prepared), Some(entry), None) => (
-                            session.run_source_startup_entry(entry, settlement),
+                            session.run_source_startup_entry(entry),
                             prepared.entry.warnings().warnings.clone(),
                         ),
                         (None, None, Some(installer)) => (
@@ -10618,7 +10574,6 @@ where
                                 0,
                                 context.placement.resource_scope,
                                 None,
-                                settlement,
                             ),
                             Vec::new(),
                         ),
@@ -10652,7 +10607,7 @@ where
         let resumption_registration = registration.clone();
         let publication = registration.scope(self
                 .access
-                .with_compiler_machine(compile_context, move |session, context, _, settlement| {
+                .with_compiler_machine(compile_context, move |session, context, _| {
                     let (hole, request) = tool_installation_request(
                         session, *outcome)?;
                     let publication = (|| {
@@ -10717,7 +10672,7 @@ where
                         }
                     };
                     let settled = session
-                        .resume_classified(hole, (), settlement)
+                        .resume_classified(hole, ())
                         .map_err(classify_resumption)?;
                     resumption_registration.replace_in_checkout(session, &settled);
                     let (settled, receiver) = match purpose {
@@ -10737,7 +10692,7 @@ where
                             };
                             let entry = session.capture_request_receiver_entry(&hole, site, context.placement.resource_scope)?;
                             let receiver = PreparedRequestReceiver { entry, scope: Arc::clone(&installation_scope) };
-                            let settled = session.resume_classified(hole, (), settlement).map_err(classify_resumption)?;
+                            let settled = session.resume_classified(hole, ()).map_err(classify_resumption)?;
                             resumption_registration.replace_in_checkout(session, &settled);
                             (settled, Some(receiver))
                         }
@@ -10843,14 +10798,13 @@ where
         arguments: serde_json::Value,
     ) -> Result<ResidentWorkbenchStep, ResidentActorWorkbenchError> {
         self.access
-            .with_compiler_machine(context, move |session, context, _, settlement| {
+            .with_compiler_machine(context, move |session, context, _| {
                 let outcome = session
                     .run_protocol_entry_borrowed(
                         &dispatch,
                         entry,
                         context.placement.resource_scope,
                         None,
-                        settlement,
                     )
                     .map_err(ResidentActorWorkbenchError::Resident)?;
                 let ResidentOutcome::Suspended { hole, request, .. } = outcome else {
@@ -10881,7 +10835,7 @@ where
                         ));
                     }
                 };
-                let outcome = session.resume(hole, answer, settlement);
+                let outcome = session.resume(hole, answer);
                 start_fragment_settlement(
                     session,
                     context,
@@ -10908,7 +10862,7 @@ where
         payload: serde_json::Value,
     ) -> Result<ResidentWorkbenchStep, ResidentActorWorkbenchError> {
         self.access
-            .with_compiler_machine(context, move |session, context, _, settlement| {
+            .with_compiler_machine(context, move |session, context, _| {
                 let outcome = session
                     .run_rooted_entry_borrowed(
                         "after_tool_slot",
@@ -10916,7 +10870,6 @@ where
                         crate::after_tool::AFTER_TOOL_ENTRY,
                         context.placement.resource_scope,
                         None,
-                        settlement,
                     )
                     .map_err(ResidentActorWorkbenchError::Resident)?;
                 let ResidentOutcome::Suspended { hole, request, .. } = outcome else {
@@ -10947,7 +10900,7 @@ where
                         ));
                     }
                 };
-                let outcome = session.resume(hole, answer, settlement);
+                let outcome = session.resume(hole, answer);
                 start_fragment_settlement(
                     session,
                     context,
@@ -11049,7 +11002,7 @@ where
                         }
                     })?;
                     let mounted = session
-                        .mount_activation_input(owner, interface, settlement)
+                        .mount_activation_input(owner, interface)
                         .map_err(ResidentActorWorkbenchError::Resident)?;
                     let binding = mounted.binding();
                     let committed =
@@ -11235,7 +11188,7 @@ where
             }
             Ok(renderer) => {
                 let original_source = admission.original_source();
-                self.access.with_original_source_compiler_machine(context.clone(), original_source, move |session, _, _, settlement| {
+                self.access.with_original_source_compiler_machine(context.clone(), original_source, move |session, _, _, _| {
             session.validate_activation_preview_admission(&admission)
                 .map_err(|error| committed(ResidentActorWorkbenchError::Resident(error)))?;
             let compiled = match tidepool_runtime::session::turn::bind_activation_renderer(admission.clone(), &renderer) {
@@ -11256,7 +11209,7 @@ where
                         return Err(committed(ResidentActorWorkbenchError::Resident(error.into())));
                     }
             };
-                let preview = match session.run_activation_preview(compiled, settlement) {
+                let preview = match session.run_activation_preview(compiled) {
                     Ok(
                         ResidentOutcome::Suspended { hole, .. }
                         | ResidentOutcome::Deferred { hole, .. },
@@ -11443,7 +11396,7 @@ where
     async fn prepare_host_images(
         carrier: HostCarrier,
     ) -> Result<PreparedHostCarrier, ResidentActorWorkbenchError> {
-        let request = carrier.image_request()?;
+        let request = carrier.image_request();
         let images = prepare_native_images(request)
             .await?
             .map_err(ResidentError::from)?;
@@ -11464,33 +11417,19 @@ where
             .as_ref()
             .map(|scope| scope.admission.clone());
         self.access
-            .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
-                let binder = carrier
-                    .binding()
-                    .map_err(ResidentActorWorkbenchError::Resident)?
-                    .clone();
+            .with_compiler_machine(context.clone(), move |session, _, _| {
+                let binder = carrier.binding().clone();
                 let host_payload = HostPayload::Json(&payload);
                 let mount = match private.as_ref() {
                     Some(execution) => HostInputMount::Private(PrivateHostInputCustody::new(
                         execution.clone(),
                         session
-                            .mount_private_host_input(
-                                visibility,
-                                execution,
-                                &carrier,
-                                host_payload,
-                                settlement,
-                            )
+                            .mount_private_host_input(visibility, execution, &carrier, host_payload)
                             .map_err(ResidentActorWorkbenchError::Resident)?,
                     )),
                     None => HostInputMount::Public(
                         session
-                            .mount_checked_host_input(
-                                visibility,
-                                &carrier,
-                                host_payload,
-                                settlement,
-                            )
+                            .mount_checked_host_input(visibility, &carrier, host_payload)
                             .map_err(ResidentActorWorkbenchError::Resident)?,
                     ),
                 };
@@ -11545,7 +11484,7 @@ where
             .map(|execution| execution.admission.clone());
         let (residency, plan) =
             self.access
-                .with_compiler_machine(context.clone(), move |session, context, _, _| {
+                .with_compiler_machine(context.clone(), move |session, context, _| {
                     let residency = session.acquire_session_residency();
                     let prototype = match request {
                         JsonCarrierRequest::Observed(prototype) => Some(prototype),
@@ -11825,7 +11764,7 @@ where
                 let runtime_execution = execution.admission.clone();
                 let (preparation, leased_input) = self
                     .access
-                    .with_compiler_machine(context.clone(), move |session, _, _, _| {
+                    .with_compiler_machine(context.clone(), move |session, _, _| {
                         let prepare =
                             |write: Option<&tidepool_runtime::session::PendingHostValueWrite>| {
                                 session.prepare_private_execution(runtime_execution, write)
@@ -11925,7 +11864,7 @@ where
         let authority_digest = authority.authority_digest();
         let (admission, leased_input) = self
             .access
-            .with_compiler_machine(context.clone(), move |session, _, _, _| {
+            .with_compiler_machine(context.clone(), move |session, _, _| {
                 let (admitted, leased_input) = match reservation {
                     CellReservation::Host { binding, expected } => (
                         session.admit_world_planned_host_carrier(
@@ -12071,17 +12010,23 @@ where
         let (mut bindings, expected) = self
             .access
             .with_machine(context.clone(), move |session, context, _| {
-                let bindings = session.workbench_bindings_in(context.placement.lexical_scope);
+                let mut bindings = session.workbench_bindings_in(context.placement.lexical_scope);
                 let expected = if bindings
                     .iter()
                     .any(|binding| binding.type_query().is_some())
                 {
-                    match snapshot_source.inspection_provenance(
+                    match snapshot_source.inspection_scope(
                         session,
                         context,
                         tidepool_runtime::session::NameScope::Current,
                     ) {
-                        Ok(provenance) => Some(provenance),
+                        Ok(snapshot) => {
+                            let provenance = snapshot.apply_binding_type_reports(&mut bindings);
+                            bindings
+                                .iter()
+                                .any(|binding| binding.type_query().is_some())
+                                .then_some(provenance)
+                        }
                         Err(ResidentActorWorkbenchError::CompileView(
                             ActorCompileViewError::UnobservedSourceIdentity,
                         )) => None,
@@ -12118,18 +12063,18 @@ where
         }
         self.access
             .with_machine(context, move |session, context, _| {
-                let current = source.inspection_provenance(
+                let snapshot = source.inspection_scope(
                     session,
                     context,
                     tidepool_runtime::session::NameScope::Current,
                 )?;
+                let current = snapshot.provenance();
                 if !expected.same_view(&current) {
                     return Err(ResidentActorWorkbenchError::InspectionScopeChanged {
                         before: expected,
                         after: current,
                     });
                 }
-                let mut retained = Vec::new();
                 for (index, expression, inspected) in observations {
                     let display = match compiler_query::finish_scoped_world_inspection(
                         session, context, &source, inspected,
@@ -12149,17 +12094,10 @@ where
                         F::Answer { outcome, .. } => status_binding_type(&expression, outcome)?,
                     };
                     if let Some(display) = display {
-                        let binding = &mut bindings[index];
-                        if let Some(generation) = binding.defining_generation() {
-                            retained.push((binding.name.clone(), generation, display.clone()));
-                        }
-                        binding.type_display = Some(display);
+                        bindings[index].type_display = Some(display);
                     }
                 }
-                // No declaration metadata is changed until the entire observed
-                // snapshot passed its final source/view checks.
-                session
-                    .retain_declaration_value_types_in(context.placement.lexical_scope, &retained);
+                snapshot.retain_binding_type_reports(&bindings);
                 Ok(render_binding_status(&bindings))
             })
             .await
@@ -12198,7 +12136,7 @@ where
             }
         };
         self.access
-            .with_compiler_machine(context, move |session, context, _, settlement| {
+            .with_compiler_machine(context, move |session, context, _| {
                 session.admit_source_mutation(context.placement.lexical_scope)?;
                 tracing::info!(target: "exomonad_actor::workbench_phase", phase = "checked_item_admit_started", "workbench phase");
                 session
@@ -12244,7 +12182,6 @@ where
                             context,
                             ready,
                             images,
-                            settlement,
                         )
                     })
                     .map_err(|error| {
@@ -12274,12 +12211,11 @@ where
                 Err(error) => {
                     return self
                         .access
-                        .with_continuation_machine(context, move |session, _, _, settlement| {
+                        .with_continuation_machine(context, move |session, _, _, _| {
                             session
                                 .resume_classified(
                                     hole,
                                     StructuredIntrospectionAnswer::QueryError(error),
-                                    settlement,
                                 )
                                 .map_err(classify_resumption)
                         })
@@ -12412,7 +12348,7 @@ where
         let resume_observation = observation.clone();
         let outcome = self
             .access
-            .with_compiler_machine(context, move |session, context, _, settlement| {
+            .with_compiler_machine(context, move |session, context, _| {
                 observe_inspection_work(resume_observation.as_ref(), || {
                     let answer = match inspected {
                         Ok(completed) => {
@@ -12454,7 +12390,7 @@ where
                         Err(error) => StructuredIntrospectionAnswer::CompilerUnavailable(error.to_string()),
                     };
                     session
-                        .resume_classified(hole, answer, settlement)
+                        .resume_classified(hole, answer)
                         .map_err(classify_resumption)
                 })
             })
@@ -12543,7 +12479,6 @@ fn begin_ready_bind_in_checkout<H, O>(
     context: &crate::ActorSessionContext,
     ready: ReadyBlock,
     images: Result<CheckedItemImages, tidepool_runtime::session::PreparedRuntimeError>,
-    settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<ResidentWorkbenchStep, ResidentActorWorkbenchError>
 where
     H: DispatchEffect<O> + Send,
@@ -12557,7 +12492,7 @@ where
     } = ready;
     let warnings = compiled.warnings.warnings.clone();
     let outcome = images.map_err(ResidentError::from).and_then(|images| {
-        session.run_checked_item_with_images(compiled.into_code(), &bound, images, settlement)
+        session.run_checked_item_with_images(compiled.into_code(), &bound, images)
     });
     tracing::info!(target: "exomonad_actor::workbench_phase", phase = "native_item_bootstrap_completed", "workbench phase");
     finish_bind_step(session, context, bound, warnings, placement, outcome)
@@ -13016,7 +12951,7 @@ where
         .source_imports
         .initial_facades()?
         .into_iter()
-        .filter_map(|facade| facade.projection().cloned())
+        .map(|facade| facade.projection().clone())
         .collect();
     if !facades.is_empty() {
         context
@@ -13952,7 +13887,7 @@ where
                     .with_compiler_machine_for(
                         context.clone(),
                         crate::termination::CompilerWorkAdmission::Publication,
-                        move |session, _, _, _| {
+                        move |session, _, _| {
                             match owner.durable() {
                                 Some(durable) => session
                                     .restage_execution_publication(durable.clone(), next_intent),
@@ -14170,9 +14105,9 @@ where
         let allowance = allowance.clamp(0, 8192);
         let mut context = context;
         context.effect_policy = tidepool_effect::EffectRunPolicy::SuspendAll;
-        self.access.with_compiler_machine(context, move |session, context, _, settlement| {
+        self.access.with_compiler_machine(context, move |session, context, _| {
             let scope = context.placement.resource_scope;
-            let mut outcome = session.run_rooted_entry_borrowed("display_expansion", &callback, 0, scope, None, settlement)?;
+            let mut outcome = session.run_rooted_entry_borrowed("display_expansion", &callback, 0, scope, None)?;
             let mut input_received = false;
             let mut published = None;
             loop {
@@ -14183,11 +14118,11 @@ where
                             match ResidentRequest::decode(&request, session.data_con_table())? {
                                 ResidentRequest::Console(crate::generated::console::ConsoleReq::DisplayNavigationInputWith) if !input_received => {
                                     input_received = true;
-                                    Ok(session.resume(hole.clone(), (identity, selection.clone(), key, allowance), settlement))
+                                    Ok(session.resume(hole.clone(), (identity, selection.clone(), key, allowance)))
                                 }
                                 ResidentRequest::Console(crate::generated::console::ConsoleReq::DisplayExpansionInputWith) if !input_received && selection.is_none() => {
                                     input_received = true;
-                                    Ok(session.resume(hole.clone(), (identity, key, allowance), settlement))
+                                    Ok(session.resume(hole.clone(), (identity, key, allowance)))
                                 }
                                 ResidentRequest::Console(crate::generated::console::ConsoleReq::DisplayWith((issued, text, expansions, unavailable), _) | crate::generated::console::ConsoleReq::DisplaySelectableWith((issued, text, expansions, unavailable), _)) if input_received && published.is_none() && issued == identity => {
                                     let output = tidepool_runtime::session::WorkbenchDisplayPage { identity, text, expansions, unavailable };
@@ -14195,7 +14130,7 @@ where
                                     crate::resident_actor::validate_display_metadata(&output)?;
                                     let callback = session.live_payload_handle_owned_by(hole.cont_id(), scope)?.ok_or_else(|| ResidentActorWorkbenchError::ActorProtocol("display update has no retained callback".into()))?;
                                     published = Some((output, callback));
-                                    Ok(session.resume(hole.clone(), identity, settlement))
+                                    Ok(session.resume(hole.clone(), identity))
                                 }
                                 _ => Err(ResidentActorWorkbenchError::ActorProtocol("display callback crossed an unauthorized boundary".into())),
                             }
@@ -15119,7 +15054,7 @@ where
         startup: crate::resident_actor::root_preparation::RootStartupCode,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_compiler_machine(context, move |session, _, _, settlement| {
+            .with_compiler_machine(context, move |session, _, _| {
                 let entry = match startup {
                     crate::resident_actor::root_preparation::RootStartupCode::Installed(entry) => {
                         entry
@@ -15129,7 +15064,7 @@ where
                     ) => session.prepare_startup_entry(&program)?,
                 };
                 session
-                    .run_startup_entry(entry, settlement)
+                    .run_startup_entry(entry)
                     .map_err(ResidentActorWorkbenchError::Resident)
             })
             .await
@@ -15142,9 +15077,9 @@ where
         realm: RealmId,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_compiler_machine(context, move |session, _context, _, settlement| {
+            .with_compiler_machine(context, move |session, _context, _| {
                 session
-                    .run_rooted_entry("actor_program", entry, 0, realm, None, settlement)
+                    .run_rooted_entry("actor_program", entry, 0, realm, None)
                     .map_err(ResidentActorWorkbenchError::Resident)
             })
             .await
@@ -15156,9 +15091,9 @@ where
         entry: RequestReceiverEntry,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_compiler_machine(context, move |session, _, _, settlement| {
+            .with_compiler_machine(context, move |session, _, _| {
                 session
-                    .run_request_receiver_entry(entry, settlement)
+                    .run_request_receiver_entry(entry)
                     .map_err(ResidentActorWorkbenchError::Resident)
             })
             .await
@@ -15173,10 +15108,10 @@ where
         work: Arc<crate::resident_actor::invocation_work::InvocationWork>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_compiler_machine(context, move |session, _, _, settlement| {
+            .with_compiler_machine(context, move |session, _, _| {
                 work.with_admission(|| {
                     session
-                        .run_scoped_child_entry(callback, token, realm, settlement)
+                        .run_scoped_child_entry(callback, token, realm)
                         .map_err(ResidentActorWorkbenchError::Resident)
                 })
                 .map_err(ResidentActorWorkbenchError::ActorProtocol)?
@@ -15285,9 +15220,9 @@ where
             .with_continuation_machine_wait(
                 context.clone(),
                 Some(admission_timeout),
-                move |session, _context, _, settlement| {
+                move |session, _context, _| {
                     session
-                        .run_rooted_entry("actor_shutdown", hook, argument, realm, None, settlement)
+                        .run_rooted_entry("actor_shutdown", hook, argument, realm, None)
                         .map_err(ResidentActorWorkbenchError::Resident)
                 },
             )
@@ -15333,9 +15268,9 @@ where
         readiness: ResidentActorReadiness,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(readiness.hole, (), settlement)
+                    .resume_classified(readiness.hole, ())
                     .map_err(classify_resumption)
             })
             .await
@@ -15370,7 +15305,7 @@ where
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         let handler = handler.into();
         self.access
-            .with_compiler_machine(context, move |session, _context, _, settlement| {
+            .with_compiler_machine(context, move |session, _context, _| {
                 session
                     .run_rooted_application(
                         "actor_application",
@@ -15378,7 +15313,6 @@ where
                         &request,
                         handler_realm,
                         None,
-                        settlement,
                     )
                     .map_err(ResidentActorWorkbenchError::Resident)
             })
@@ -15396,9 +15330,9 @@ where
         let realm = RealmId::fresh();
         let (hole, input) = self
             .access
-            .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+            .with_compiler_machine(context.clone(), move |session, _, _| {
                 let outcome = session
-                    .run_rooted_entry_borrowed("actor_source", &entry, 0, realm, None, settlement)
+                    .run_rooted_entry_borrowed("actor_source", &entry, 0, realm, None)
                     .map_err(ResidentActorWorkbenchError::Resident)?;
                 let ResidentOutcome::Suspended { hole, request, .. } = outcome else {
                     return Err(ResidentActorWorkbenchError::ActorProtocol(
@@ -15447,7 +15381,7 @@ where
             SourceEvent::Command(event) => self.resume_value(context.clone(), hole, event).await?,
             SourceEvent::Lifecycle(event) => {
                 self.access
-                    .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+                    .with_compiler_machine(context.clone(), move |session, _, _| {
                         let value = match event {
                             crate::ActorLifecycle::Live => LifecycleAnswer::Live,
                             crate::ActorLifecycle::Exited(terminal) => {
@@ -15455,7 +15389,7 @@ where
                             }
                         };
                         session
-                            .resume_classified(hole, value, settlement)
+                            .resume_classified(hole, value)
                             .map_err(classify_resumption)
                     })
                     .await?
@@ -15655,9 +15589,9 @@ where
         hole: ResidentHole,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_tool_presentation(hole, settlement)
+                    .resume_tool_presentation(hole)
                     .map_err(classify_resumption)
             })
             .await
@@ -15669,9 +15603,9 @@ where
         hole: ResidentHole,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, (), settlement)
+                    .resume_classified(hole, ())
                     .map_err(classify_resumption)
             })
             .await
@@ -15760,14 +15694,14 @@ where
         value: u64,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let value = i64::try_from(value).map_err(|_| {
                     ResidentActorWorkbenchError::ActorProtocol(
                         "runtime identity exceeds Haskell Int".into(),
                     )
                 })?;
                 session
-                    .resume_classified(hole, value, settlement)
+                    .resume_classified(hole, value)
                     .map_err(classify_resumption)
             })
             .await
@@ -15788,9 +15722,9 @@ where
             runtime,
         };
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -15803,9 +15737,9 @@ where
         roster: Vec<AgentRosterProjection>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, roster, settlement)
+                    .resume_classified(hole, roster)
                     .map_err(classify_resumption)
             })
             .await
@@ -15818,9 +15752,9 @@ where
         observation: Option<AgentRosterProjection>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, observation, settlement)
+                    .resume_classified(hole, observation)
                     .map_err(classify_resumption)
             })
             .await
@@ -15833,9 +15767,9 @@ where
         outcome: AgentForgetProjection,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, outcome, settlement)
+                    .resume_classified(hole, outcome)
                     .map_err(classify_resumption)
             })
             .await
@@ -15880,10 +15814,10 @@ where
         };
         let settled = self
             .access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let outcome = match result {
                     Ok(response) => session
-                        .resume_response_classified(hole, response, settlement)
+                        .resume_response_classified(hole, response)
                         .map_err(classify_resumption),
                     Err(error) => Err(ResidentActorWorkbenchError::Resident(ResidentError::Run(
                         tidepool_runtime::RuntimeError::Jit(error),
@@ -15985,9 +15919,9 @@ where
         outcome: T,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, outcome, settlement)
+                    .resume_classified(hole, outcome)
                     .map_err(classify_resumption)
             })
             .await
@@ -16000,9 +15934,9 @@ where
         outcome: AgentStopProjection,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, outcome, settlement)
+                    .resume_classified(hole, outcome)
                     .map_err(classify_resumption)
             })
             .await
@@ -16015,10 +15949,10 @@ where
         error: crate::ReplyError,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let answer = crate::request_effect::ReplyResult::<()>(Err(error));
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -16037,7 +15971,7 @@ where
         )>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let refusal = match (access_site, current) {
                     (Some(access_site), Some((request, request_types, scope, input_binding))) => {
                         if !session
@@ -16073,7 +16007,6 @@ where
                                     input_binding,
                                     constructor,
                                     vec![request],
-                                    settlement,
                                 )
                                 .map_err(classify_resumption)?
                             {
@@ -16088,7 +16021,7 @@ where
                     (_, None) => crate::request_effect::RequestScopeRefusal::NoCurrentRequest,
                 };
                 session
-                    .resume_classified(hole, refusal, settlement)
+                    .resume_classified(hole, refusal)
                     .map_err(classify_resumption)
             })
             .await
@@ -16110,7 +16043,7 @@ where
             Err(crate::ReplyError::ReplyResultUnavailable)
         };
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let observation = match (observation, observed) {
                     (Ok(crate::ResponseObservation::Ready), Ok(value)) => {
                         let constructor = tidepool_bridge::get_qualified(
@@ -16125,7 +16058,6 @@ where
                                 value.custody(),
                                 constructor,
                                 Vec::<i64>::new(),
-                                settlement,
                             )
                             .map_err(classify_resumption);
                     }
@@ -16134,7 +16066,7 @@ where
                 };
                 let answer = crate::request_effect::RequestAnswer::Response(observation);
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -16256,37 +16188,27 @@ where
             Err(error) => Err(error),
         };
         self.access
-            .with_continuation_machine(
-                context,
-                move |session, _, _, settlement| match observation {
-                    Ok(value) => {
-                        let constructor = tidepool_bridge::get_qualified(
-                            session.data_con_table(),
-                            "Data.Either.Right",
-                            1,
-                        )
-                        .ok_or_else(|| {
-                            BridgeError::UnknownDataConName("Data.Either.Right".into())
-                        })?;
-                        session
-                            .resume_framed_custody_sources_classified(
-                                hole,
-                                value.custody(),
-                                constructor,
-                                Vec::<i64>::new(),
-                                settlement,
-                            )
-                            .map_err(classify_resumption)
-                    }
-                    Err(error) => session
-                        .resume_classified(
+            .with_continuation_machine(context, move |session, _, _, _| match observation {
+                Ok(value) => {
+                    let constructor = tidepool_bridge::get_qualified(
+                        session.data_con_table(),
+                        "Data.Either.Right",
+                        1,
+                    )
+                    .ok_or_else(|| BridgeError::UnknownDataConName("Data.Either.Right".into()))?;
+                    session
+                        .resume_framed_custody_sources_classified(
                             hole,
-                            crate::request_effect::ReplyResult::<()>(Err(error)),
-                            settlement,
+                            value.custody(),
+                            constructor,
+                            Vec::<i64>::new(),
                         )
-                        .map_err(classify_resumption),
-                },
-            )
+                        .map_err(classify_resumption)
+                }
+                Err(error) => session
+                    .resume_classified(hole, crate::request_effect::ReplyResult::<()>(Err(error)))
+                    .map_err(classify_resumption),
+            })
             .await
     }
 
@@ -16297,13 +16219,9 @@ where
         outcome: Result<T, crate::ReplyError>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(
-                        hole,
-                        crate::request_effect::ReplyResult(outcome),
-                        settlement,
-                    )
+                    .resume_classified(hole, crate::request_effect::ReplyResult(outcome))
                     .map_err(classify_resumption)
             })
             .await
@@ -16316,12 +16234,11 @@ where
         outcome: Result<u64, crate::ReplyError>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
                     .resume_classified(
                         hole,
                         crate::request_effect::ReplyResult(outcome.map(|_| ())),
-                        settlement,
                     )
                     .map_err(classify_resumption)
             })
@@ -16335,9 +16252,9 @@ where
         result: Result<(), SpecReplacementError>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(continuation, result, settlement)
+                    .resume_classified(continuation, result)
                     .map_err(classify_resumption)
             })
             .await
@@ -16432,7 +16349,7 @@ where
             other => other,
         };
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let table = session.data_con_table();
                 let answer = match observation {
                     Ok((Some(snapshot), _)) => {
@@ -16458,7 +16375,6 @@ where
                                 &snapshot.value,
                                 constructor,
                                 prefix,
-                                settlement,
                             )
                             .map_err(classify_resumption);
                     }
@@ -16467,7 +16383,7 @@ where
                     Err(error) => ProgressAnswer::Rejected(error),
                 };
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -16480,10 +16396,10 @@ where
         outcome: Result<crate::CancelRequestOutcome, crate::ReplyError>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let answer = crate::request_effect::RequestAnswer::Cancel(outcome);
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -16496,10 +16412,10 @@ where
         outcome: Result<crate::AbandonResponseOutcome, crate::ReplyError>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let answer = crate::request_effect::RequestAnswer::Abandon(outcome);
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -16512,10 +16428,10 @@ where
         outcome: Result<crate::ForgetResponseOutcome, crate::ReplyError>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let answer = crate::request_effect::RequestAnswer::ForgetResponse(outcome);
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -16528,10 +16444,10 @@ where
         observation: Result<crate::ReplyObservation, crate::ReplyError>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let answer = crate::request_effect::RequestAnswer::Reply(observation);
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -16573,10 +16489,10 @@ where
         observation: Result<crate::WatchObservation, crate::ReplyError>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let answer = crate::request_effect::RequestAnswer::Watch(observation);
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -16589,9 +16505,9 @@ where
         observation: Result<crate::request::routes::RouteState, crate::ReplyError>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, RouteStateAnswer(observation), settlement)
+                    .resume_classified(hole, RouteStateAnswer(observation))
                     .map_err(classify_resumption)
             })
             .await
@@ -16613,7 +16529,7 @@ where
             )
             .await?;
         self.access
-            .with_compiler_machine(context, move |session, context, _, settlement| {
+            .with_compiler_machine(context, move |session, context, _| {
                 let argument = i64::try_from(watch.0).map_err(|_| {
                     ResidentActorWorkbenchError::ActorProtocol(
                         "route ID exceeds Haskell Int".into(),
@@ -16626,7 +16542,6 @@ where
                         argument,
                         context.placement.resource_scope,
                         None,
-                        settlement,
                     )
                     .map_err(ResidentActorWorkbenchError::Resident)
             })
@@ -16640,10 +16555,10 @@ where
         outcome: Result<crate::ForgetWatchOutcome, crate::ReplyError>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 let answer = crate::request_effect::RequestAnswer::ForgetWatch(outcome);
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -16657,9 +16572,9 @@ where
         arguments: serde_json::Value,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, (name, arguments), settlement)
+                    .resume_classified(hole, (name, arguments))
                     .map_err(classify_resumption)
             })
             .await
@@ -16672,9 +16587,9 @@ where
         value: RootCustody,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_handle_classified(hole, value, settlement)
+                    .resume_handle_classified(hole, value)
                     .map_err(classify_resumption)
             })
             .await
@@ -16695,11 +16610,11 @@ where
         } else {
             Err(crate::ReplyError::ReplyResultUnavailable)
         };
-        self.access.with_continuation_machine(context, move |session, _, _, settlement| {
+        self.access.with_continuation_machine(context, move |session, _, _, _| {
             if let Ok(value) = publication {
                 let constructor = tidepool_bridge::get_qualified(session.data_con_table(), "Tidepool.Internal.ActorExit.Completed", 1)
                     .ok_or_else(|| BridgeError::UnknownDataConName("Tidepool.Internal.ActorExit.Completed".into()))?;
-                session.resume_framed_custody_sources_classified(hole, value.custody(), constructor, Vec::<i64>::new(), settlement).map_err(classify_resumption)
+                session.resume_framed_custody_sources_classified(hole, value.custody(), constructor, Vec::<i64>::new()).map_err(classify_resumption)
             } else {
                 use crate::wait::ExitObservationFailure;
                 let failure = match terminal.kind {
@@ -16708,7 +16623,7 @@ where
                     crate::ActorExitKind::Interrupted => ExitObservationFailure::Unavailable(terminal.summary),
                     crate::ActorExitKind::Completed => ExitObservationFailure::Unavailable("successful actor exit value is unavailable or has an incompatible type".into()),
                 };
-                session.resume_classified(hole, failure, settlement).map_err(classify_resumption)
+                session.resume_classified(hole, failure).map_err(classify_resumption)
             }
         }).await
     }
@@ -16720,9 +16635,9 @@ where
         failure: Option<String>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, CallStatus(failure), settlement)
+                    .resume_classified(hole, CallStatus(failure))
                     .map_err(classify_resumption)
             })
             .await
@@ -16752,14 +16667,14 @@ where
         } else {
             Err(crate::ReplyError::ReplyResultUnavailable)
         };
-        self.access.with_continuation_machine(context, move |session, _, _, settlement| {
+        self.access.with_continuation_machine(context, move |session, _, _, _| {
             if let Ok(value) = publication {
                 let table = session.data_con_table();
                 let completed = tidepool_bridge::get_qualified(table, "Tidepool.Internal.ActorExit.Completed", 1)
                     .ok_or_else(|| BridgeError::UnknownDataConName("Tidepool.Internal.ActorExit.Completed".into()))?;
                 let just = tidepool_bridge::get_qualified(table, "GHC.Maybe.Just", 1)
                     .ok_or_else(|| BridgeError::UnknownDataConName("GHC.Maybe.Just".into()))?;
-                session.resume_nested_custody_classified(hole, value.custody(), vec![completed, just], settlement).map_err(classify_resumption)
+                session.resume_nested_custody_classified(hole, value.custody(), vec![completed, just]).map_err(classify_resumption)
             } else {
                 use crate::wait::ExitObservationFailure;
                 let failure = match terminal.kind {
@@ -16768,7 +16683,7 @@ where
                     crate::ActorExitKind::Interrupted => ExitObservationFailure::Unavailable(terminal.summary),
                     crate::ActorExitKind::Completed => ExitObservationFailure::Unavailable("successful actor exit value is unavailable or has an incompatible type".into()),
                 };
-                session.resume_classified(hole, Some(failure), settlement).map_err(classify_resumption)
+                session.resume_classified(hole, Some(failure)).map_err(classify_resumption)
             }
         }).await
     }
@@ -16933,7 +16848,7 @@ where
                     session,
                     owner.admit_continuation()?,
                     &dependency,
-                    |session, settlement| {
+                    |session, _| {
                         session
                             .set_actor_execution(
                                 tidepool_runtime::session::SessionRunContext {
@@ -16946,7 +16861,7 @@ where
                             )
                             .map_err(ResidentActorWorkbenchError::Resident)?;
                         let outcome = session
-                            .run_with_sites("forest-root", compiled.code(), settlement)
+                            .run_with_sites("forest-root", compiled.code())
                             .map_err(ResidentActorWorkbenchError::Resident)?;
                         Ok::<_, ResidentActorWorkbenchError>(outcome)
                     },
@@ -17156,9 +17071,9 @@ where
         >,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
-                    .resume_classified(hole, result, settlement)
+                    .resume_classified(hole, result)
                     .map_err(classify_resumption)
             })
             .await
@@ -17172,7 +17087,7 @@ where
         allocated_label: String,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
+            .with_continuation_machine(context, move |session, _, _, _| {
                 session
                     .resume_classified(
                         hole,
@@ -17181,7 +17096,6 @@ where
                             actor.incarnation.0 as i64,
                             allocated_label,
                         ),
-                        settlement,
                     )
                     .map_err(classify_resumption)
             })
@@ -17498,7 +17412,7 @@ where
             .map_err(|_| ActorCompileViewError::UnownedSourceLayer)?;
         let capture_source = source.clone();
         let admitted = self
-            .with_compiler_machine(context.clone(), move |session, context, _, _| {
+            .with_compiler_machine(context.clone(), move |session, context, _| {
                 let evidence = capture_source.generation_evidence().ok_or_else(|| {
                     ResidentActorWorkbenchError::ActorProtocol(
                         "source publication lacks retained source evidence".into(),
@@ -17558,7 +17472,7 @@ where
         let completed = self
             .prepare_source_bootstrap_world(context.clone(), bootstrap, source_originals)
             .await?;
-        self.with_compiler_machine(context, move |session, _, _, _| {
+        self.with_compiler_machine(context, move |session, _, _| {
             session
                 .publish_source_bootstrap_world(completed)
                 .map_err(ResidentError::Session)
@@ -17588,7 +17502,7 @@ where
             .map_err(|_| ActorCompileViewError::UnownedSourceLayer)?;
         let capture_source = source.clone();
         let admitted = self
-            .with_compiler_machine(context.clone(), move |session, context, _, _| {
+            .with_compiler_machine(context.clone(), move |session, context, _| {
                 let evidence = capture_source.generation_evidence().ok_or_else(|| {
                     ResidentActorWorkbenchError::ActorProtocol(
                         "compiler world lacks retained source evidence".into(),
@@ -17643,7 +17557,7 @@ where
                 .map_err(ResidentActorWorkbenchError::WorldInspection)
         })).await.map_err(ResidentActorWorkbenchError::Join)??;
         cancel_on_drop.0 = None;
-        self.with_compiler_machine(context, move |session, context, _, _| {
+        self.with_compiler_machine(context, move |session, context, _| {
             let source = public_module_query_source(&context.source_layer)
                 .map_err(|_| ActorCompileViewError::UnownedSourceLayer)?;
             let evidence = source.generation_evidence().ok_or_else(|| {
@@ -17787,25 +17701,6 @@ impl HostInputType {
             Self::Activation(prototype) => prototype,
         }
     }
-}
-
-/// Session root for retiring the exact mounted host binding under its checkout.
-fn carrier_mount_session_root<H, O>(
-    session: &ResidentSession<H, O>,
-    scope: tidepool_codegen::scope::ScopeId,
-) -> Result<PathBuf, ResidentActorWorkbenchError>
-where
-    H: DispatchEffect<O> + Send,
-    O: OutputSink + Sync,
-{
-    session
-        .compile_view_in(scope)
-        .map(|view| view.session_root().to_path_buf())
-        .ok_or_else(|| {
-            ResidentActorWorkbenchError::Resident(ResidentError::Session(
-                tidepool_runtime::session::SessionError::DeadScope(scope),
-            ))
-        })
 }
 
 fn fresh_host_binding_name<H, O>(
@@ -18715,7 +18610,7 @@ pub(crate) mod request_tests {
         tempfile::TempDir,
     ) {
         use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
-        use tidepool_runtime::session::{ModuleEnv, SessionLib};
+        use tidepool_runtime::session::SessionLib;
 
         tidepool_testing::eval_harness::require_extract();
         let effects = tidepool_mcp::ensure_effects_module(declarations).expect("actor effects");
@@ -18726,13 +18621,9 @@ pub(crate) mod request_tests {
         );
         let session_id = tidepool_repr::SessionId((u64::from(std::process::id()) << 16) | 4_244);
         let session_root = tempfile::tempdir().expect("session root");
-        let mut lib = SessionLib::open(
-            session_id,
-            session_root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .expect("declaration plane")
-        .with_validation_include(include.clone());
+        let mut lib = SessionLib::open(session_id, session_root.path())
+            .expect("declaration plane")
+            .with_validation_include(include.clone());
         configure(&mut lib);
         let mut session = ResidentSession::unbootstrapped(
             frunk::HNil,
@@ -19011,7 +18902,7 @@ pub(crate) mod request_tests {
                         assert!(observed_external_work(&fixture, &context) > baseline);
                         match &prepared {
                             ResidencyPrepared::Host(carrier, dependencies) => {
-                                assert_eq!(carrier.binding().unwrap().name, "gapCarrier");
+                                assert_eq!(carrier.binding().name, "gapCarrier");
                                 assert!(dependencies._input.is_none());
                             }
                             ResidencyPrepared::Private(check, prepared) => {
@@ -19881,7 +19772,7 @@ pub(crate) mod request_tests {
             carrier.checked_binding().is_err(),
             "fresh interface has no authored checked execution reservation"
         );
-        let binder = carrier.binding().unwrap();
+        let binder = carrier.binding();
         assert_eq!(binder.host_authority, Some(HostBindingAuthority::JsonValue));
         assert_ne!(
             tidepool_repr::SessionVarId::from_extract(binder.var_id),
@@ -23645,7 +23536,7 @@ pub(crate) mod request_tests {
             let issued_gate = gate.clone();
             let (issued, observed) = tokio::sync::oneshot::channel();
             let (private_scope, weak) = {
-                let pending = workbench.access.with_compiler_machine(context.clone(), move |session, context, _, _| {
+                let pending = workbench.access.with_compiler_machine(context.clone(), move |session, context, _| {
                     let birth = session.begin_private_execution(context.placement.lexical_scope)
                         .map_err(|error| ResidentActorWorkbenchError::Resident(ResidentError::Session(error)))?;
                     issued.send((birth.private_scope(), Arc::downgrade(&birth.retained_lexical_scope())))
@@ -24061,6 +23952,8 @@ pub(crate) mod request_tests {
                     source.inspection_provenance(session, context, tidepool_runtime::session::NameScope::Current)?;
                     session.capture_inspection_inputs(view.session_view())
                         .map_err(|error| ResidentActorWorkbenchError::Resident(ResidentError::Session(error)))?;
+                    session.retire_scope(calibration.placement.lexical_scope);
+                    assert!(session.compile_view_in(calibration.placement.lexical_scope).is_none());
                     Ok(())
                 })
             }).await.unwrap();
@@ -25048,135 +24941,102 @@ pub(crate) mod request_tests {
             context: crate::ActorSessionContext,
             carrier: HostCarrier,
         ) -> PreparedHostCarrier {
-            use tidepool_runtime::session::turn::HostBindingAuthority;
+            use tidepool_runtime::session::{
+                turn::HostBindingAuthority, PreparedRuntimeError, SessionError,
+                SessionTransitionReason,
+            };
+            let images = prepare_native_images(carrier.image_request())
+                .await
+                .unwrap()
+                .unwrap();
             let carrier = Self::prepare_host_images(carrier).await.unwrap();
             self.access
-                .with_machine(context, move |session, context, _| {
-                    if carrier.checked_binding().is_err() {
-                        let binder = carrier.binding().unwrap();
-                        let expected = match binder.host_authority.unwrap() {
-                            HostBindingAuthority::JsonValue => HostBindingType::JSON_VALUE,
-                            HostBindingAuthority::Text => HostBindingType::TEXT,
-                        };
-                        let residency = session.residency();
-                        assert!(carrier
-                            .code()
-                            .certification()
-                            .unwrap()
-                            .checked_execution()
-                            .is_none());
-                        assert!(carrier
-                            .code()
-                            .certification()
-                            .unwrap()
-                            .checked_prefix()
-                            .is_none());
-                        assert!(matches!(
-                            HostCarrier::from_compiled(binder, carrier.code(), expected),
-                            Err(ResidentError::UnsupportedCheckedTurn)
-                        ));
-                        let wrong_json = serde_json::Value::Null;
-                        let wrong = if expected == HostBindingType::JSON_VALUE {
-                            HostPayload::Text("wrong nominal payload")
-                        } else {
-                            HostPayload::Json(&wrong_json)
-                        };
-                        assert!(matches!(
-                            tidepool_testing::with_settlement(|settlement| session
-                                .mount_checked_host_input(
-                                    HostInputVisibility::Visible,
-                                    &carrier,
-                                    wrong,
-                                    settlement
-                                )),
-                            Err(ResidentError::UnsupportedCheckedTurn)
-                        ));
-                        assert!(tidepool_testing::with_settlement(|settlement| session
-                            .run_bind_with_sites(
-                                "host prototype must never execute",
-                                carrier.code(),
-                                binder,
-                                tidepool_repr::Generation(u64::MAX),
-                                settlement
-                            ))
-                        .is_err());
-                        assert_eq!(session.residency(), residency);
-                        assert!(session
-                            .current_binding_in(context.placement.lexical_scope, &binder.name)
-                            .is_none());
-                        return Ok(carrier);
-                    }
-                    let (reservation, binder) = carrier.checked_binding().unwrap();
-                    let before = reservation.prefix().snapshot();
-                    let expected = match binder.host_authority.unwrap() {
-                        HostBindingAuthority::JsonValue => HostBindingType::JSON_VALUE,
-                        HostBindingAuthority::Text => HostBindingType::TEXT,
-                    };
-                    let original = carrier.code();
-                    let missing = tidepool_runtime::session::CompiledTurn::from_prepared(
-                        Arc::new(original.prepared().clone()),
-                        original.table().clone(),
-                        Default::default(),
-                        original.sites().to_vec(),
-                    )
-                    .unwrap()
-                    .into_code();
-                    assert!(matches!(
-                        HostCarrier::from_checked(
-                            reservation.clone(),
-                            binder.clone(),
-                            missing,
-                            expected,
-                            session.checked_step(reservation.prefix(), reservation.item())?,
-                        ),
-                        Err(ResidentError::UnsupportedCheckedTurn)
-                    ));
-                    let mut changed = binder.clone();
-                    changed.name.push_str("Changed");
-                    assert!(matches!(
-                        HostCarrier::from_checked(
-                            reservation.clone(),
-                            changed,
-                            carrier.code(),
-                            expected,
-                            session.checked_step(reservation.prefix(), reservation.item())?,
-                        ),
-                        Err(ResidentError::UnsupportedCheckedTurn)
-                    ));
-                    let residency = session.residency();
+                .with_compiler_machine(context, move |session, context, _| {
+                    let binder = carrier.binding();
                     let wrong_json = serde_json::Value::Null;
-                    let wrong = match binder
-                        .host_authority
-                        .expect("a genuine checked host binder")
-                    {
-                        HostBindingAuthority::JsonValue => {
-                            HostPayload::Text("wrong nominal payload")
+                    let (expected, wrong) = match binder.host_authority.unwrap() {
+                        HostBindingAuthority::JsonValue => (
+                            HostBindingType::JSON_VALUE,
+                            HostPayload::Text("wrong nominal payload"),
+                        ),
+                        HostBindingAuthority::Text => {
+                            (HostBindingType::TEXT, HostPayload::Json(&wrong_json))
                         }
-                        HostBindingAuthority::Text => HostPayload::Json(&wrong_json),
+                    };
+                    let residency = session.residency();
+                    let checked = if let Ok((reservation, _)) = carrier.checked_binding() {
+                        let before = reservation.prefix().snapshot();
+                        let original = carrier.code();
+                        let missing = CompiledTurn::from_prepared(
+                            Arc::new(original.prepared().clone()),
+                            original.table().clone(),
+                            Default::default(),
+                            original.sites().to_vec(),
+                        )
+                        .unwrap()
+                        .into_code();
+                        let mut changed = binder.clone();
+                        changed.name.push_str("Changed");
+                        for (binder, code) in [(binder.clone(), missing), (changed, carrier.code())]
+                        {
+                            assert!(matches!(
+                                HostCarrier::from_checked(
+                                    reservation.clone(),
+                                    binder,
+                                    code,
+                                    expected,
+                                    session
+                                        .checked_step(reservation.prefix(), reservation.item())?,
+                                ),
+                                Err(ResidentError::UnsupportedCheckedTurn)
+                            ));
+                        }
+                        Some((reservation, before))
+                    } else {
+                        let code = carrier.code();
+                        let certification = code.certification().unwrap();
+                        assert!(certification.checked_execution().is_none());
+                        assert!(certification.checked_prefix().is_none());
+                        None
                     };
                     assert!(matches!(
-                        tidepool_testing::with_settlement(|settlement| session
-                            .mount_checked_host_input(
-                                HostInputVisibility::Visible,
-                                &carrier,
-                                wrong,
-                                settlement
-                            )),
+                        session.mount_checked_host_input(
+                            HostInputVisibility::Visible,
+                            &carrier,
+                            wrong,
+                        ),
                         Err(ResidentError::UnsupportedCheckedTurn)
                     ));
-                    assert!(tidepool_testing::with_settlement(|settlement| session
-                        .run_bind_with_sites(
-                            "host placeholder must never execute",
-                            carrier.code(),
-                            binder,
-                            reservation
-                                .value_generation()
-                                .map_err(ResidentError::Session)?,
-                            settlement
-                        ))
-                    .is_err());
-                    assert!(Arc::ptr_eq(&before, &reservation.prefix().snapshot()));
-                    assert_eq!(before.compiler_prefix().next_item(), 0);
+                    // Supply an actual source transaction so a missing transaction
+                    // cannot masquerade as refusal to run a host placeholder.
+                    let attempted = session.run_checked_item_with_images(
+                        carrier.code(),
+                        std::slice::from_ref(binder),
+                        images,
+                    );
+                    if let Some((reservation, before)) = checked {
+                        assert!(
+                            matches!(
+                                attempted,
+                                Err(ResidentError::Session(SessionError::TransitionRefused(
+                                    SessionTransitionReason::WrongPhase,
+                                )))
+                            ),
+                            "unexpected checked host result: {attempted:?}"
+                        );
+                        assert!(Arc::ptr_eq(&before, &reservation.prefix().snapshot()));
+                        assert_eq!(before.compiler_prefix().next_item(), 0);
+                    } else {
+                        assert!(
+                            matches!(
+                                attempted,
+                                Err(ResidentError::Prepared(
+                                    PreparedRuntimeError::CertifiedTargetOwners { .. }
+                                ))
+                            ),
+                            "unexpected prototype result: {attempted:?}"
+                        );
+                    }
                     assert_eq!(session.residency(), residency);
                     assert!(session
                         .current_binding_in(context.placement.lexical_scope, &binder.name)
@@ -25585,6 +25445,10 @@ pub(crate) mod request_tests {
                 })
                 .await
                 .unwrap();
+            let independent = [
+                sibling.placement.lexical_scope,
+                child.placement.lexical_scope,
+            ];
             let probe = Arc::new(split_probe::SplitProbe {
                 held_installs: 1,
                 ..Default::default()
@@ -25649,7 +25513,14 @@ pub(crate) mod request_tests {
             }
             workbench
                 .access
-                .with_machine(context, |session, context, _| {
+                .with_machine(context, move |session, context, _| {
+                    for scope in independent {
+                        session.retire_scope(scope);
+                        assert!(session.compile_view_in(scope).is_none());
+                    }
+                    assert!(session
+                        .compile_view_in(context.placement.lexical_scope)
+                        .is_some());
                     assert!(
                         session
                             .current_binding_in(context.placement.lexical_scope, "derived")
@@ -26367,7 +26238,7 @@ pub(crate) mod request_tests {
                 tidepool_runtime::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                |session, settlement| session.run_source_startup_entry(entry, settlement),
+                |session, _| session.run_source_startup_entry(entry),
             )
             .unwrap()
             .into_outcome()
@@ -26428,7 +26299,7 @@ pub(crate) mod request_tests {
                 tidepool_runtime::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                |session, settlement| session.resume(hole, (), settlement),
+                |session, _| session.resume(hole, ()),
             )
             .unwrap()
             .into_outcome()
@@ -26525,7 +26396,7 @@ pub(crate) mod request_tests {
                 tidepool_runtime::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                |session, settlement| session.resume(hole, (), settlement),
+                |session, _| session.resume(hole, ()),
             )
             .unwrap()
             .into_outcome()
@@ -27902,7 +27773,7 @@ pub(crate) mod request_tests {
                 let installed_reference = reference.clone();
                 let admitted = workbench
                     .access
-                    .with_compiler_machine(context.clone(), move |session, _, _, _| {
+                    .with_compiler_machine(context.clone(), move |session, _, _| {
                         session
                             .capture_inspection_world_in(
                                 original.scope(),
@@ -28378,7 +28249,6 @@ pub(crate) mod request_tests {
             let mut lib = tidepool_runtime::session::SessionLib::open(
                 tidepool_repr::SessionId(8_141),
                 session_root.path(),
-                tidepool_runtime::session::ModuleEnv::standalone_default(),
             )
             .unwrap()
             .with_validation_include(roots.clone());
@@ -29559,7 +29429,6 @@ pub(crate) mod request_tests {
                             let mut lib = tidepool_runtime::session::SessionLib::open(
                                 tidepool_repr::SessionId(8_143),
                                 session_root.path(),
-                                tidepool_runtime::session::ModuleEnv::standalone_default(),
                             )
                             .unwrap()
                             .with_validation_include(roots.clone());
@@ -30284,7 +30153,7 @@ pub(crate) mod request_tests {
                 std::fs::read_to_string(quotation_input.with_extension("executions")).unwrap(),
                 ordinary_executions
             );
-            workbench.access.with_compiler_machine(context, move |session, _, _, _| {
+            workbench.access.with_compiler_machine(context, move |session, _, _| {
             let entry = session.prepare_startup_entry(&ready)?;
             assert!(entry.compile_input_identity().is_none(), "changed untracked quotation output cannot authorize durable successor continuity");
             Ok(())
@@ -31094,14 +30963,9 @@ pub(crate) mod request_tests {
         session_id: tidepool_repr::SessionId,
         images: Arc<tidepool_runtime::session::ImageRegistry>,
     ) -> (BareSession, tempfile::TempDir) {
-        use tidepool_runtime::session::{ModuleEnv, SessionLib};
+        use tidepool_runtime::session::SessionLib;
         let session_root = tempfile::tempdir().expect("session root");
-        let lib = SessionLib::open(
-            session_id,
-            session_root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .expect("declaration plane");
+        let lib = SessionLib::open(session_id, session_root.path()).expect("declaration plane");
         (
             ResidentSession::unbootstrapped_with_images(
                 frunk::HNil,
@@ -31384,70 +31248,6 @@ pub(crate) mod request_tests {
         )
     }
 
-    fn lazy_binding_install() -> (CompiledTurn, BoundBinder, tidepool_repr::Generation) {
-        let generation = tidepool_repr::Generation(871);
-        let binder = BoundBinder {
-            name: "lazySourceBinding".into(),
-            var_id: 871,
-            module: tidepool_repr::SessionModule::val(generation).module_name(),
-            tier: tidepool_runtime::session::ValueTier::ForceData,
-            type_display: "()".into(),
-            root_head: None,
-            host_authority: None,
-        };
-        (
-            Arc::try_unwrap(child_bootstrap_fixture()).unwrap(),
-            binder,
-            generation,
-        )
-    }
-
-    fn compile_sleep_binding(
-        root: &std::path::Path,
-    ) -> (CompiledTurn, BoundBinder, tidepool_repr::Generation) {
-        let generation = tidepool_repr::Generation(872);
-        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[
-            tidepool_mcp::sleep_decl(),
-        ])
-        .unwrap();
-        let templates = resident_workbench_templates(
-            effects.preamble(),
-            effects.row(),
-            "Tidepool.Duration (minutes)",
-        );
-        let include = effects
-            .include_paths()
-            .iter()
-            .map(PathBuf::as_path)
-            .collect::<Vec<_>>();
-        let turn = tidepool_testing::with_settlement(|settlement| {
-            run_turn(
-                TurnRequest {
-                    exact_context: None,
-                    session_id: None,
-                    turn_text: "lazySourceBinding <- (sleep (minutes 0) >> pure ())",
-                    templates: &templates,
-                    include: &include,
-                    session_root: root,
-                    inject_modules: &[],
-                    gen: generation.0,
-                    verdict: None,
-                    retained_imports: &[],
-                },
-                settlement,
-            )
-        })
-        .unwrap();
-        let TurnResult::Bind {
-            bound, compiled, ..
-        } = turn
-        else {
-            panic!("fixture must be a binding");
-        };
-        let [binder] = bound.try_into().unwrap();
-        (compiled, binder, generation)
-    }
-
     #[test]
     fn pure_continuation_keeps_world_and_runtime_source_gates_lazy() {
         use super::generation_admission::{BootstrapWorld, GenerationDependency, SourceDependency};
@@ -31530,8 +31330,11 @@ pub(crate) mod request_tests {
         use super::generation_admission::{
             BootstrapWorld, GenerationAdmissionError, GenerationDependency, SourceDependency,
         };
-        let root = tempfile::tempdir().unwrap();
-        let (compiled, binder, generation) = compile_sleep_binding(root.path());
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[
+            tidepool_mcp::sleep_decl(),
+        ])
+        .unwrap();
+        let preamble = insert_preamble_imports(effects.preamble(), "Tidepool.Duration (minutes)");
         for kind in 0..3 {
             let (mut session, _session_root) =
                 bare_session_at(tidepool_repr::SessionId(870 + kind));
@@ -31574,25 +31377,23 @@ pub(crate) mod request_tests {
             dependency
                 .adopt_final_scope(&mut session, scope.scope())
                 .unwrap();
-            let suspended = with_bare_source(
+            let lease = dependency.source_lease().unwrap();
+            install_fixture_world(&mut session, &lease, effects.include_paths());
+            let (execution, binding) = prepare_fixture_binding(
                 &mut session,
-                &dependency.source_lease().unwrap(),
-                |session, settlement| {
-                    session.run_bind_with_sites(
-                        "lazy_source_binding",
-                        compiled.code(),
-                        &binder,
-                        generation,
-                        settlement,
-                    )
-                },
-            )
-            .unwrap();
+                &lease,
+                &preamble,
+                effects.row(),
+                "lazySourceBinding <- (sleep (minutes 0) >> pure ())",
+            );
+            let private = execution.private_scope();
+            let suspended =
+                with_bare_source(&mut session, &lease, |session| binding.run(session)).unwrap();
             let ResidentOutcome::Suspended { hole, .. } = suspended else {
                 panic!("fixture must suspend before binding publication");
             };
             assert!(!session
-                .binding_names_in(scope.scope())
+                .binding_names_in(private)
                 .iter()
                 .any(|name| name == "lazySourceBinding"));
             let services = crate::capabilities::WorkbenchServices::new();
@@ -31623,7 +31424,7 @@ pub(crate) mod request_tests {
             }
             {
                 crate::termination::CompilerWorkTicket::run_source_transaction(&mut session, owner.admit_continuation().unwrap(), &dependency, |session, settlement| {
-                    let outcome = session.resume(hole, (), settlement).unwrap();
+                    let outcome = session.resume(hole, ()).unwrap();
                     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
                     settlement(tidepool_runtime::CompilerTransactionClose::Unconfirmed(
                         tidepool_extract_cmd::CompilerTransactionCloseEvidence::new(
@@ -31634,9 +31435,12 @@ pub(crate) mod request_tests {
                 }).unwrap()
             };
             assert!(session
-                .binding_names_in(scope.scope())
+                .binding_names_in(private)
                 .iter()
                 .any(|name| name == "lazySourceBinding"));
+            assert!(session
+                .current_binding_in(scope.scope(), "lazySourceBinding")
+                .is_none());
             let busy = GenerationAdmissionError::BootstrapBusy {
                 claims: 0,
                 unconfirmed: 1,
@@ -31672,11 +31476,13 @@ pub(crate) mod request_tests {
     }
 
     #[test]
-    fn durable_sleep_binding_observes_real_retraction_request_and_clean_end() {
+    fn durable_sleep_binding_resumes_without_compiling_and_retracts_on_publication() {
         use super::generation_admission::{BootstrapWorld, GenerationDependency, SourceDependency};
         use crate::termination::{CompilerWorkClose, CompilerWorkTicket};
         use tidepool_runtime::session::{
-            DurablePublicOwnerPublication, ModuleEnv, RecoveryPublicOwner, SessionLib,
+            CertifiedDeclarationPublication, DurablePublicOwnerPublication, ExecutionPublication,
+            PublicManifestCommit, PublicationAttempt, PublicationDecision, RecoveryPublicOwner,
+            SessionLib,
         };
         use tidepool_runtime::CompilerTransactionClose as Close;
         use tracing_subscriber::prelude::*;
@@ -31722,18 +31528,16 @@ pub(crate) mod request_tests {
             std::env::var_os("TIDEPOOL_EXTRACT_DAEMON_SOCKET").is_some(),
             "the declared owned-resident compiler is required"
         );
-        let compiler_root = tempfile::tempdir().unwrap();
-        let (compiled, binder, binding_generation) = compile_sleep_binding(compiler_root.path());
         let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[
             tidepool_mcp::sleep_decl(),
         ])
         .unwrap();
-        let (source, source_owner) =
+        let (source, _source_owner) =
             world_query_test_source_files_with_support(&[], effects.include_paths());
         for kind in 0..3 {
             let root = tempfile::tempdir().unwrap();
             let id = tidepool_repr::SessionId(8870 + kind);
-            let mut lib = SessionLib::open(id, root.path(), ModuleEnv::standalone_default())
+            let mut lib = SessionLib::open(id, root.path())
                 .unwrap()
                 .with_validation_include(effects.include_paths().to_vec());
             let recovery =
@@ -31793,36 +31597,7 @@ pub(crate) mod request_tests {
             assert!(readiness.is_current() && readiness.is_ready());
             // Durable initialization publishes a new epoch. Only that epoch's
             // installed World can admit the private execution below.
-            let reference = &source_owner.evidence.reference;
-            let admitted = session
-                .capture_inspection_world_in(
-                    public_scope.scope(),
-                    reference,
-                    public_scope.original_source(),
-                )
-                .unwrap();
-            let settled = public_scope
-                .with_source_compiler_transaction(
-                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                    tidepool_runtime::CompilerTransactionCancellation::new(),
-                    None,
-                    |_| {},
-                    |owner, _| {
-                        tidepool_runtime::session::run_admitted_compiler_world(
-                            owner,
-                            admitted,
-                            || Ok(source.capture_compiler_sources().unwrap()),
-                        )
-                    },
-                )
-                .unwrap();
-            let completed =
-                tidepool_runtime::session::finish_admitted_compiler_world(settled).unwrap();
-            assert!(session.install_compiler_world_if_current(
-                &completed,
-                reference,
-                public_scope.original_source()
-            ));
+            install_captured_fixture_world(&mut session, &public_scope, &source);
             let retained = crate::RetainedActorExit::new();
             let services = crate::capabilities::WorkbenchServices::new();
             let owner =
@@ -31850,46 +31625,64 @@ pub(crate) mod request_tests {
                     tidepool_effect::LivePayloadPolicy::HASKELL_EFFECT_VALUE,
                 )
                 .unwrap();
-            CompilerWorkTicket::run_source_transaction(
+            let private = Arc::new(private);
+            let specification = Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+                source: "lazySourceBinding :: ()\nlazySourceBinding = ()\nlazySourceBinding <- (sleep (minutes 0) >> pure ())".into(),
+                environment: tidepool_extract_cmd::WorldCellEnvironment::Resident {
+                    preamble: tidepool_runtime::session::resident_world_cell_environment(
+                        effects.preamble(), "Tidepool.Duration (minutes)",
+                    ),
+                    effect_row: effects.row().to_owned(),
+                },
+            });
+            let (checked, program) = crate::start::tests::prepare_program(
+                &mut session,
+                &public_scope,
+                private.clone(),
+                specification,
+            )
+            .unwrap();
+            assert_eq!(checked.items.len(), 2);
+            let prefix = session.begin_cell_program(program).unwrap().unwrap();
+            let item = CompilerWorkTicket::run_source_transaction(
                 &mut session,
                 owner.admit_continuation().unwrap(),
                 &dependency,
-                |session, settlement| {
-                    session.define_scoped_in(
-                        target.scope(),
-                        &["lazySourceBinding :: ()\nlazySourceBinding = ()"],
-                        settlement,
-                    )
+                |session, _| {
+                    let declaration = session
+                        .admit_checked_item(prefix.clone(), checked.checked_item(0).unwrap())
+                        .unwrap();
+                    session.adopt_checked_declaration(declaration).unwrap();
+                    session
+                        .admit_checked_item(prefix.clone(), checked.checked_item(1).unwrap())
+                        .unwrap()
                 },
             )
-            .unwrap()
             .unwrap();
-            assert!(matches!(
-                retained.compiler_close_observations().last(),
-                Some(CompilerWorkClose::Settled(Close::Clean))
-            ));
-            assert!(session
-                .current_decl_heads_in(target.scope())
-                .iter()
-                .any(|(name, _)| name == "lazySourceBinding"));
+            let TurnResult::Bind {
+                bound, compiled, ..
+            } = tidepool_runtime::session::turn::consume_cell_program_item(item.clone()).unwrap()
+            else {
+                panic!("expected the checked sleep binding")
+            };
+            let CheckedStep::Executable(request) =
+                session.checked_step(&prefix, item.item()).unwrap()
+            else {
+                panic!("the checked sleep binding must execute")
+            };
+            let images = request.prepare().unwrap();
             let suspended = CompilerWorkTicket::run_source_transaction(
                 &mut session,
                 owner.admit_continuation().unwrap(),
                 &dependency,
-                |session, settlement| {
-                    session.run_bind_with_sites(
-                        "durable_sleep_binding",
-                        compiled.code(),
-                        &binder,
-                        binding_generation,
-                        settlement,
-                    )
+                |session, _| {
+                    session.run_checked_item_with_images(compiled.into_code(), &bound, images)
                 },
             )
             .unwrap()
             .unwrap();
             let ResidentOutcome::Suspended { hole, .. } = suspended else {
-                panic!("binding must suspend before its declaration is retracted");
+                panic!("binding must suspend before the checked successor is installed");
             };
             assert!(session
                 .current_decl_heads_in(target.scope())
@@ -31928,40 +31721,98 @@ pub(crate) mod request_tests {
                 world.begin_publication(&generation).unwrap().refused();
             }
             let close_count = retained.compiler_close_observations().len();
+            assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 1);
             tracing::subscriber::with_default(
                 tracing_subscriber::registry().with(requests.clone()),
                 || {
                     CompilerWorkTicket::run_source_transaction(
-                    &mut session, owner.admit_continuation().unwrap(), &dependency,
-                    |session, settlement| {
-                        let outcome = session.resume(hole, (), settlement).unwrap();
-                        assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
-                        // This observation is before the actual outer END. Setup
-                        // spans were never observed by this scoped subscriber.
-                        let observed = requests.0.lock();
-                        assert!(!observed.is_empty(), "kind {kind}: durable retraction must issue real GHC work during resume");
-                        for request in observed.iter() {
-                            assert!(!request.get("compile_request").unwrap().is_empty());
-                            assert!(!request.get("request_mode").unwrap().is_empty());
-                        }
-                        eprintln!("durable Sleep kind {kind} resumed requests: {observed:?}");
-                    },
-                ).unwrap()
+                        &mut session,
+                        owner.admit_continuation().unwrap(),
+                        &dependency,
+                        |session, _| {
+                            let outcome = session.resume(hole, ()).unwrap();
+                            assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+                        },
+                    )
+                    .unwrap()
                 },
             );
+            assert!(
+                requests.0.lock().is_empty(),
+                "checked resume must not recompile"
+            );
+            assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 2);
             let closes = retained.compiler_close_observations();
             assert_eq!(closes.len(), close_count + 1);
             assert_eq!(
                 closes.last(),
-                Some(&CompilerWorkClose::Settled(Close::Clean)),
-                "kind {kind}: only the actual request-bearing outer END qualifies this positive"
+                Some(&CompilerWorkClose::Settled(Close::NotStarted))
             );
+            let binding = session
+                .current_binding_in(target.scope(), "lazySourceBinding")
+                .unwrap()
+                .0;
             assert!(session
-                .binding_names_in(target.scope())
-                .iter()
-                .any(|name| name == "lazySourceBinding"));
+                .current_binding_in(public_scope.scope(), "lazySourceBinding")
+                .is_none());
+
+            // Only the public join needs a new interface. The private projection
+            // still exports the declaration which the completed value shadows.
+            let frozen = session.freeze_private_execution(&private).unwrap();
+            let certified = tracing::subscriber::with_default(
+                tracing_subscriber::registry().with(requests.clone()),
+                || {
+                    CompilerWorkTicket::run_source_transaction(
+                        &mut session,
+                        owner.admit_continuation().unwrap(),
+                        &dependency,
+                        |session, settlement| {
+                            let ExecutionPublication::Declarations(base) = session
+                                .restage_execution_publication(durable_owner, frozen)
+                                .unwrap()
+                            else {
+                                panic!("publication must account for the shadowed declaration")
+                            };
+                            let certified = base.certify(settlement).unwrap();
+                            let observed = requests.0.lock();
+                            assert!(
+                                !observed.is_empty(),
+                                "kind {kind}: the published join requires a new interface"
+                            );
+                            for request in observed.iter() {
+                                assert!(!request.get("compile_request").unwrap().is_empty());
+                                assert!(!request.get("request_mode").unwrap().is_empty());
+                            }
+                            certified
+                        },
+                    )
+                    .unwrap()
+                },
+            );
+            let closes = retained.compiler_close_observations();
+            assert_eq!(closes.len(), close_count + 2);
+            assert_eq!(
+                closes.last(),
+                Some(&CompilerWorkClose::Settled(Close::Clean))
+            );
+            let CertifiedDeclarationPublication::Accepted(accepted) = certified else {
+                panic!("the checked declaration and its value replacement must compose")
+            };
+            assert!(matches!(
+                session
+                    .attempt_public_manifest(accepted.stage().unwrap(), &PublicationDecision::new())
+                    .unwrap(),
+                PublicationAttempt::Settled(PublicManifestCommit::Durable)
+            ));
+            assert_eq!(
+                session
+                    .current_binding_in(public_scope.scope(), "lazySourceBinding")
+                    .unwrap()
+                    .0,
+                binding
+            );
             assert!(!session
-                .current_decl_heads_in(target.scope())
+                .current_decl_heads_in(public_scope.scope())
                 .iter()
                 .any(|(name, _)| name == "lazySourceBinding"));
             let fence = generation.fence().unwrap();
@@ -32000,10 +31851,23 @@ pub(crate) mod request_tests {
         dependency
             .adopt_final_scope(&mut session, scope.scope())
             .unwrap();
-        let (compiled, binder, generation) = lazy_binding_install();
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+        let lease = dependency.source_lease().unwrap();
+        install_fixture_world(&mut session, &lease, effects.include_paths());
+        let (execution, binding) = prepare_fixture_binding(
+            &mut session,
+            &lease,
+            effects.preamble(),
+            effects.row(),
+            "lazySourceBinding <- pure ()",
+        );
+        let private = execution.private_scope();
         let before = (
             session.residency(),
-            session.scope_binding_count(scope.scope()),
+            session.scope_binding_count(private),
+            session
+                .public_visibility_snapshot_in(scope.scope())
+                .unwrap(),
         );
         let services = crate::capabilities::WorkbenchServices::new();
         let owner = services.with_compiler_owner(CompilerCloseOwner::ActorLifecycle(
@@ -32019,22 +31883,24 @@ pub(crate) mod request_tests {
                 &mut session,
                 owner.admit_continuation().unwrap(),
                 &dependency,
-                |session, settlement| {
-                    session.run_bind_with_sites(
-                        "lazy_fixture_binding",
-                        compiled.into_code(),
-                        &binder,
-                        generation,
-                        settlement,
-                    )
-                },
+                |session, _| binding.run(session),
             )
         };
-        assert!(result.unwrap().is_err());
+        assert!(matches!(
+            result.unwrap(),
+            Err(ResidentError::Session(
+                tidepool_runtime::session::SessionError::SourceAdmission(
+                    tidepool_runtime::session::SourceAdmissionError::BootstrapUnavailable,
+                )
+            ))
+        ));
         assert_eq!(
             (
                 session.residency(),
-                session.scope_binding_count(scope.scope())
+                session.scope_binding_count(private),
+                session
+                    .public_visibility_snapshot_in(scope.scope())
+                    .unwrap(),
             ),
             before
         );
@@ -32065,8 +31931,8 @@ pub(crate) mod request_tests {
         root: PathBuf,
         output: ChildOutput,
     ) -> Box<ResidentSession<frunk::HNil, ChildOutput>> {
-        use tidepool_runtime::session::{ModuleEnv, SessionLib};
-        let library = SessionLib::open(id, &root, ModuleEnv::standalone_default()).unwrap();
+        use tidepool_runtime::session::SessionLib;
+        let library = SessionLib::open(id, &root).unwrap();
         Box::new(ResidentSession::unbootstrapped(
             frunk::HNil,
             output,
@@ -32439,6 +32305,61 @@ pub(crate) mod request_tests {
     type BareSession = ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>;
     type BareLease = Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>;
 
+    pub(crate) fn install_fixture_world<H, O>(
+        session: &mut ResidentSession<H, O>,
+        source: &BareLease,
+        include: &[PathBuf],
+    ) where
+        H: DispatchEffect<O> + Send,
+        O: OutputSink + Sync,
+    {
+        let (captured, _owner) = world_query_test_source_files_with_support(&[], include);
+        install_captured_fixture_world(session, source, &captured);
+    }
+
+    fn install_captured_fixture_world<H, O>(
+        session: &mut ResidentSession<H, O>,
+        source: &BareLease,
+        captured: &crate::CheckpointSourceLayer,
+    ) where
+        H: DispatchEffect<O> + Send,
+        O: OutputSink + Sync,
+    {
+        use tidepool_runtime::session::{run_admitted_compiler_world, WorldInspectionError};
+        let reference = captured.generation_evidence().unwrap().reference.clone();
+        let admitted = session
+            .capture_inspection_world_in(source.scope(), &reference, source.original_source())
+            .unwrap();
+        let settled = source
+            .with_source_compiler_transaction(
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                tidepool_runtime::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |owner, _| {
+                    run_admitted_compiler_world(owner, admitted, || {
+                        captured
+                            .capture_compiler_sources()
+                            .map_err(|error| match error {
+                                crate::SourceInspectionError::Unavailable(detail) => {
+                                    WorldInspectionError::SourceUnavailable(detail)
+                                }
+                                crate::SourceInspectionError::Unreadable(detail) => {
+                                    WorldInspectionError::SourceUnreadable(detail)
+                                }
+                            })
+                    })
+                },
+            )
+            .unwrap();
+        let completed = tidepool_runtime::session::finish_admitted_compiler_world(settled).unwrap();
+        assert!(session.install_compiler_world_if_current(
+            &completed,
+            &reference,
+            source.original_source(),
+        ));
+    }
+
     struct BareSource {
         id: tidepool_repr::SessionId,
         root: tempfile::TempDir,
@@ -32488,14 +32409,15 @@ pub(crate) mod request_tests {
         (session, BareSource { id, root, lease })
     }
 
-    fn with_bare_source<T>(
-        session: &mut BareSession,
+    fn with_bare_source<H, O, T>(
+        session: &mut ResidentSession<H, O>,
         lease: &BareLease,
-        action: impl FnOnce(
-            &mut BareSession,
-            &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
-        ) -> T,
-    ) -> T {
+        action: impl FnOnce(&mut ResidentSession<H, O>) -> T,
+    ) -> T
+    where
+        H: DispatchEffect<O> + Send,
+        O: OutputSink + Sync,
+    {
         let settled = session
             .with_source_compiler_transaction(
                 lease.original_source().clone(),
@@ -32503,7 +32425,7 @@ pub(crate) mod request_tests {
                 tidepool_runtime::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                action,
+                |session, _| action(session),
             )
             .unwrap();
         assert!(
@@ -32518,69 +32440,184 @@ pub(crate) mod request_tests {
         settled.into_outcome().action
     }
 
-    /// Compile a closed binding without a session overlay, then install it
-    /// under the recipient's source transaction to mint real transferable custody.
+    struct FixtureBinding {
+        compiled: CompiledTurn,
+        bound: Vec<BoundBinder>,
+        images: CheckedItemImages,
+    }
+
+    impl FixtureBinding {
+        fn run<H, O>(
+            self,
+            session: &mut ResidentSession<H, O>,
+        ) -> Result<ResidentOutcome, ResidentError>
+        where
+            H: DispatchEffect<O> + Send,
+            O: OutputSink + Sync,
+        {
+            session.run_checked_item_with_images(
+                self.compiled.into_code(),
+                &self.bound,
+                self.images,
+            )
+        }
+    }
+
+    /// Leave the checked turn ready to start in its private scope. Parked and
+    /// refused turns need to exercise the caller's actual source transaction.
+    fn prepare_fixture_binding<H, O>(
+        session: &mut ResidentSession<H, O>,
+        source: &BareLease,
+        preamble: &str,
+        row: &str,
+        text: &str,
+    ) -> (
+        Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
+        FixtureBinding,
+    )
+    where
+        H: DispatchEffect<O> + Send,
+        O: OutputSink + Sync,
+    {
+        let execution = Arc::new(with_bare_source(session, source, |session| {
+            session
+                .begin_ephemeral_private_execution(source.scope())
+                .unwrap()
+        }));
+        session
+            .set_run_context(tidepool_runtime::session::SessionRunContext {
+                lexical_scope: execution.private_scope(),
+                ..session.run_context()
+            })
+            .unwrap();
+        let preamble = cell_module_preamble(
+            &hide_preamble_exports(
+                preamble,
+                &[tidepool_runtime::session::ExportItem::Value {
+                    name: "print".into(),
+                }],
+            ),
+            "CellCheck",
+        )
+        .unwrap();
+        let recipe = Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+            source: text.to_owned(),
+            environment: tidepool_extract_cmd::WorldCellEnvironment::Resident {
+                preamble: tidepool_runtime::session::resident_world_cell_environment(&preamble, ""),
+                effect_row: row.to_owned(),
+            },
+        });
+        let (checked, program) =
+            crate::start::tests::prepare_program(session, source, execution.clone(), recipe)
+                .unwrap_or_else(|error| panic!("{text:?} failed to compile: {error:?}"));
+        assert_eq!(checked.items.len(), 1);
+        let item = with_bare_source(session, source, |session| {
+            let prefix = session.begin_cell_program(program).unwrap().unwrap();
+            session
+                .admit_checked_item(prefix, checked.checked_item(0).unwrap())
+                .unwrap()
+        });
+        let CheckedStep::Executable(images) =
+            session.checked_step(item.prefix(), item.item()).unwrap()
+        else {
+            panic!("{text:?} is not executable");
+        };
+        let TurnResult::Bind {
+            compiled, bound, ..
+        } = tidepool_runtime::session::turn::consume_cell_program_item(item).unwrap()
+        else {
+            panic!("{text:?} is not a binding");
+        };
+        (
+            execution,
+            FixtureBinding {
+                compiled,
+                bound,
+                images: images.prepare().unwrap(),
+            },
+        )
+    }
+
+    /// Publish a checked binding and leave its public scope selected for custody.
+    pub(crate) fn publish_fixture_binding<H, O>(
+        session: &mut ResidentSession<H, O>,
+        source: &BareLease,
+        preamble: &str,
+        row: &str,
+        text: &str,
+    ) -> Vec<String>
+    where
+        H: DispatchEffect<O> + Send,
+        O: OutputSink + Sync,
+    {
+        let (execution, binding) = prepare_fixture_binding(session, source, preamble, row, text);
+        let names: Vec<_> = binding
+            .bound
+            .iter()
+            .map(|binder| binder.name.clone())
+            .collect();
+        let outcome = with_bare_source(session, source, |session| binding.run(session))
+            .unwrap_or_else(|error| panic!("{text:?} failed to run: {error}"));
+        assert!(
+            matches!(
+                (names.len(), &outcome),
+                (1, ResidentOutcome::Completed { .. })
+                    | (2.., ResidentOutcome::CompletedWithoutResult { .. })
+            ),
+            "{text:?}: {outcome:?}"
+        );
+        with_bare_source(session, source, |session| {
+            let intent = session.freeze_private_execution(&execution).unwrap();
+            let tidepool_runtime::session::ExecutionPublication::Bindings(publication) = session
+                .restage_ephemeral_execution_publication(intent)
+                .unwrap()
+            else {
+                panic!("fixture must publish bindings only");
+            };
+            let ticket = publication.stage().unwrap();
+            let committed = session
+                .attempt_public_manifest(
+                    ticket,
+                    &tidepool_runtime::session::PublicationDecision::new(),
+                )
+                .map(settled_manifest_attempt)
+                .unwrap();
+            assert!(matches!(
+                committed,
+                tidepool_runtime::session::PublicManifestCommit::Ephemeral
+            ));
+        });
+        session
+            .set_run_context(tidepool_runtime::session::SessionRunContext {
+                lexical_scope: source.scope(),
+                ..session.run_context()
+            })
+            .unwrap();
+        let private = execution.private_scope();
+        drop(execution);
+        session.retire_scope(private);
+        assert!(session.compile_view_in(private).is_none());
+        for name in &names {
+            assert!(session.current_binding_in(source.scope(), name).is_some());
+        }
+        names
+    }
+
     fn bind_bare_value(
         session: &mut BareSession,
         source: &BareSource,
         surface: &tidepool_testing::effect_surface::TestEffectSurface,
-        generation: u64,
         name: &str,
         expr: &str,
     ) -> RootCustody {
-        let templates = resident_workbench_templates(surface.preamble(), surface.row(), "");
-        let include: Vec<_> = surface
-            .include_paths()
-            .iter()
-            .map(PathBuf::as_path)
-            .collect();
-        let text = format!("{name} <- pure ({expr})");
-        let result = tidepool_testing::with_settlement(|settlement| {
-            run_turn(
-                TurnRequest {
-                    exact_context: None,
-                    session_id: None,
-                    turn_text: &text,
-                    templates: &templates,
-                    include: &include,
-                    session_root: source.root.path(),
-                    inject_modules: &[],
-                    gen: generation,
-                    verdict: None,
-                    retained_imports: &[],
-                },
-                settlement,
-            )
-        })
-        .unwrap_or_else(|failure| {
-            panic!(
-                "{text:?} failed to compile: {}",
-                tidepool_runtime::classify_compile(&failure.error).message
-            )
-        });
-        let TurnResult::Bind {
-            bound, compiled, ..
-        } = result
-        else {
-            panic!("{text:?} did not classify as a bind");
-        };
-        let [binder] = bound.as_slice() else {
-            panic!("{text:?} bound {} names", bound.len());
-        };
-        let outcome = with_bare_source(session, &source.lease, |session, settlement| {
-            session.run_bind_with_sites(
-                "transfer_custody_test",
-                compiled.code(),
-                binder,
-                tidepool_repr::Generation(generation),
-                settlement,
-            )
-        })
-        .unwrap_or_else(|error| panic!("{text:?} failed to run: {error}"));
-        assert!(
-            matches!(outcome, ResidentOutcome::Completed { .. }),
-            "{text:?}: {outcome:?}"
+        let names = publish_fixture_binding(
+            session,
+            &source.lease,
+            surface.preamble(),
+            surface.row(),
+            &format!("{name} <- pure ({expr})"),
         );
+        assert_eq!(names, [name]);
         session
             .retain_binding_custody(name)
             .expect("retain live binding")
@@ -32629,26 +32666,17 @@ pub(crate) mod request_tests {
         let (mut session_a, source_a) = source_session(session_a_id, registry.clone());
         let (mut session_b, source_b) = source_session(session_b_id, registry.clone());
 
-        let _warm_a = bind_bare_value(&mut session_a, &source_a, &surface, 1, "warmA", "0 :: Int");
-        let _warm_b = bind_bare_value(&mut session_b, &source_b, &surface, 1, "warmB", "0 :: Int");
-
-        let same_session_value = bind_bare_value(
-            &mut session_a,
-            &source_a,
-            &surface,
-            2,
-            "sameSession",
-            "111 :: Int",
-        );
-        let same_session_before = session_a
-            .render_retained_preview(&same_session_value, 64)
-            .expect("session A can render its own custody");
+        let (captured, _owner) =
+            world_query_test_source_files_with_support(&[], surface.include_paths());
+        install_captured_fixture_world(&mut session_a, &source_a.lease, &captured);
+        install_captured_fixture_world(&mut session_b, &source_b.lease, &captured);
+        let _warm_a = bind_bare_value(&mut session_a, &source_a, &surface, "warm", "0 :: Int");
+        let _warm_b = bind_bare_value(&mut session_b, &source_b, &surface, "warm", "0 :: Int");
 
         let crossing_value = bind_bare_value(
             &mut session_a,
             &source_a,
             &surface,
-            3,
             "crossing",
             "222 :: Int",
         );
@@ -32662,7 +32690,6 @@ pub(crate) mod request_tests {
             &mut session_b,
             &source_b,
             &surface,
-            3,
             "crossing",
             "222 :: Int",
         );
@@ -32670,6 +32697,17 @@ pub(crate) mod request_tests {
             registry.hits() > hits,
             "session A and B's identical `crossing` bind should share one compiled image"
         );
+
+        let same_session_value = bind_bare_value(
+            &mut session_a,
+            &source_a,
+            &surface,
+            "sameSession",
+            "111 :: Int",
+        );
+        let same_session_before = session_a
+            .render_retained_preview(&same_session_value, 64)
+            .expect("session A can render its own custody");
 
         let machines = Arc::new(ActorMachineRegistry::<
             frunk::HNil,
@@ -32777,11 +32815,11 @@ pub(crate) mod request_tests {
         let parent_id = tidepool_repr::SessionId(0xD0_D0);
         let child_id = tidepool_repr::SessionId(0xD1_D1);
         let (mut parent, parent_source) = source_session(parent_id, Arc::default());
+        install_fixture_world(&mut parent, &parent_source.lease, surface.include_paths());
         let retained = bind_bare_value(
             &mut parent,
             &parent_source,
             &surface,
-            1,
             "parentValue",
             "333 :: Int",
         );
@@ -33004,8 +33042,8 @@ pub(crate) mod request_tests {
             EffectRunPolicy::SuspendAll,
             LivePayloadPolicy::HASKELL_EFFECT_VALUE,
         );
-        let mut outcome = with_bare_source(&mut session, &source.lease, |session, settlement| {
-            session.run_with_sites("nested-named", compiled.code(), settlement)
+        let mut outcome = with_bare_source(&mut session, &source.lease, |session| {
+            session.run_with_sites("nested-named", compiled.code())
         })
         .unwrap();
         let machines = Arc::new(ActorMachineRegistry::new());
@@ -33263,30 +33301,29 @@ pub(crate) mod request_tests {
         let (correct_observer, _) = compile("observed <- ProgressRuntime.observeNote 1", false);
         let (wrong_source, _) = compile("installed <- ProgressRuntime.installIntSource 1", true);
         let (correct_source, _) = compile("installed <- ProgressRuntime.installNoteSource 1", true);
-        let (verifier, verifier_binders) =
-            compile("sourceVerifier <- pure ProgressRuntime.verifySource", false);
-        let [verifier_binder] = verifier_binders.as_slice() else {
-            panic!("source verifier must have one compiler-issued binder")
-        };
         let owner = crate::ActorRef::first(crate::ActorId(0xCA01));
         let context = observer_source.actor_context(&mut observer, owner, "progress-observer");
         let publisher_context =
             publisher_source.actor_context(&mut publisher, owner, "correct-progress-observer");
-        let verified = with_bare_source(
-            &mut observer,
-            &observer_source.lease,
-            |session, settlement| {
-                session.run_bind_with_sites(
-                    "source-verifier",
-                    verifier.code(),
-                    verifier_binder,
-                    tidepool_repr::Generation(1),
-                    settlement,
-                )
-            },
-        )
-        .unwrap();
-        assert!(matches!(verified, ResidentOutcome::Completed { .. }));
+        let include = include
+            .into_iter()
+            .map(std::path::Path::to_path_buf)
+            .collect::<Vec<_>>();
+        install_fixture_world(&mut observer, &observer_source.lease, &include);
+        let preamble = insert_preamble_imports(
+            &preamble,
+            "qualified Tidepool.Agent.Reply.Internal as TidepoolReplies",
+        );
+        assert_eq!(
+            publish_fixture_binding(
+                &mut observer,
+                &observer_source.lease,
+                &preamble,
+                "'[TidepoolReplies.Replies]",
+                "sourceVerifier <- pure ProgressRuntime.verifySource",
+            ),
+            ["sourceVerifier"],
+        );
         let scope = observer_source.lease.scope();
         let verifier_id = observer
             .current_binding_in(scope, "sourceVerifier")
@@ -33383,13 +33420,9 @@ pub(crate) mod request_tests {
             |registry: &RequestRegistry, request, label: &str, compiled: &CompiledTurn| {
                 let custody = publisher.outstanding_custody();
                 let hole = suspend(
-                    with_bare_source(
-                        &mut publisher,
-                        &publisher_source.lease,
-                        |session, settlement| {
-                            session.run_with_sites(label, compiled.code(), settlement)
-                        },
-                    )
+                    with_bare_source(&mut publisher, &publisher_source.lease, |session| {
+                        session.run_with_sites(label, compiled.code())
+                    })
                     .unwrap(),
                 );
                 let token = publisher
@@ -33490,13 +33523,9 @@ pub(crate) mod request_tests {
         // witness differs. The common resume path must refuse BEFORE importing.
         let custody = observer.outstanding_custody();
         let observer_hole = suspend(
-            with_bare_source(
-                &mut observer,
-                &observer_source.lease,
-                |session, settlement| {
-                    session.run_with_sites("wrong-observer", wrong_observer.code(), settlement)
-                },
-            )
+            with_bare_source(&mut observer, &observer_source.lease, |session| {
+                session.run_with_sites("wrong-observer", wrong_observer.code())
+            })
             .unwrap(),
         );
         let observer_handles = observer.value_handle_count();
@@ -33541,8 +33570,8 @@ pub(crate) mod request_tests {
             let outcome = runner
                 .access
                 .with_host_machine(label, observer_id, None, move |session, _| {
-                    with_bare_source(session, &lease, |session, settlement| {
-                        session.run_with_sites(label, compiled.code(), settlement)
+                    with_bare_source(session, &lease, |session| {
+                        session.run_with_sites(label, compiled.code())
                     })
                     .map_err(Into::into)
                 })
@@ -33592,14 +33621,13 @@ pub(crate) mod request_tests {
             runner
                 .access
                 .with_machine(context.clone(), move |session, _, _| {
-                    with_bare_source(session, &lease, |session, settlement| {
+                    with_bare_source(session, &lease, |session| {
                         session.run_rooted_application(
                             "verify-progress-source",
                             &verifier,
                             &message.into_custody(),
                             RealmId::ROOT,
                             None,
-                            settlement,
                         )
                     })
                     .map_err(Into::into)
@@ -33643,12 +33671,8 @@ pub(crate) mod request_tests {
                 publisher_id,
                 None,
                 move |session, _| {
-                    with_bare_source(session, &lease, |session, settlement| {
-                        session.run_with_sites(
-                            "correct-observer",
-                            correct_observer.code(),
-                            settlement,
-                        )
+                    with_bare_source(session, &lease, |session| {
+                        session.run_with_sites("correct-observer", correct_observer.code())
                     })
                     .map_err(Into::into)
                 },
@@ -33699,8 +33723,8 @@ pub(crate) mod request_tests {
                 None,
                 move |session, _| {
                     let ResidentOutcome::Suspended { hole, .. } =
-                        with_bare_source(session, &lease, |session, settlement| {
-                            session.run_with_sites("later-note", note.code(), settlement)
+                        with_bare_source(session, &lease, |session| {
+                            session.run_with_sites("later-note", note.code())
                         })?
                     else {
                         panic!("later publication must suspend")
@@ -33771,12 +33795,8 @@ pub(crate) mod request_tests {
                     observer_id,
                     None,
                     move |session, _| {
-                        with_bare_source(session, &lease, |session, settlement| {
-                            session.run_with_sites(
-                                "captured-note",
-                                retained_observer.code(),
-                                settlement,
-                            )
+                        with_bare_source(session, &lease, |session| {
+                            session.run_with_sites("captured-note", retained_observer.code())
                         })
                         .map_err(Into::into)
                     },
@@ -33847,12 +33867,16 @@ pub(crate) mod request_tests {
         let (mut owner_session, owner_source) = source_session(owner_id, registry.clone());
         let (mut observer_one, one_source) = source_session(observer_one_id, registry.clone());
         let (mut observer_two, two_source) = source_session(observer_two_id, registry);
+        let (captured, _owner) =
+            world_query_test_source_files_with_support(&[], surface.include_paths());
+        install_captured_fixture_world(&mut owner_session, &owner_source.lease, &captured);
+        install_captured_fixture_world(&mut observer_one, &one_source.lease, &captured);
+        install_captured_fixture_world(&mut observer_two, &two_source.lease, &captured);
 
         let _warm_owner = bind_bare_value(
             &mut owner_session,
             &owner_source,
             &surface,
-            1,
             "warmOwner",
             "0 :: Int",
         );
@@ -33860,7 +33884,6 @@ pub(crate) mod request_tests {
             &mut observer_one,
             &one_source,
             &surface,
-            1,
             "warmOne",
             "0 :: Int",
         );
@@ -33868,7 +33891,6 @@ pub(crate) mod request_tests {
             &mut observer_two,
             &two_source,
             &surface,
-            1,
             "warmTwo",
             "0 :: Int",
         );
@@ -33877,7 +33899,6 @@ pub(crate) mod request_tests {
             &mut owner_session,
             &owner_source,
             &surface,
-            2,
             "progress",
             "333 :: Int",
         );
@@ -33890,7 +33911,6 @@ pub(crate) mod request_tests {
             &mut observer_one,
             &one_source,
             &surface,
-            2,
             "progress",
             "333 :: Int",
         );
@@ -35337,7 +35357,7 @@ pub(crate) mod request_tests {
             .await
             .expect("host JSON has its original checked interface");
         assert_eq!(
-            carrier.binding().unwrap().host_authority,
+            carrier.binding().host_authority,
             Some(tidepool_runtime::session::turn::HostBindingAuthority::JsonValue)
         );
         let carrier = workbench
@@ -35513,7 +35533,7 @@ pub(crate) mod request_tests {
             .prepare_json_input(context.clone(), JsonCarrierRequest::Discover(None))
             .await
             .expect("second JSON mount authenticates retained Value and Scientific owners");
-        let binder = carrier.binding().unwrap();
+        let binder = carrier.binding();
         assert_eq!(
             binder.host_authority,
             Some(tidepool_runtime::session::turn::HostBindingAuthority::JsonValue)
@@ -35901,9 +35921,9 @@ pub(crate) mod request_tests {
         let body_realm = RealmId::fresh();
         let body = runner
             .access
-            .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+            .with_compiler_machine(context.clone(), move |session, _, _| {
                 session
-                    .run_scoped_child_entry(callback, 0, body_realm, settlement)
+                    .run_scoped_child_entry(callback, 0, body_realm)
                     .map_err(ResidentActorWorkbenchError::Resident)
             })
             .await
@@ -36041,7 +36061,7 @@ pub(crate) mod request_tests {
                                 .map(str::to_owned)
                                 .collect::<Vec<_>>();
                             let error = session
-                                .run_scoped_child_entry(callback, 73, RealmId::fresh(), &mut |_| {})
+                                .run_scoped_child_entry(callback, 73, RealmId::fresh())
                                 .expect_err("terminal private cleanup must refuse the retained callback");
                             assert!(
                                 matches!(
@@ -36072,9 +36092,9 @@ pub(crate) mod request_tests {
                 let body_realm = RealmId::fresh();
                 let child = runner
                     .access
-                    .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+                    .with_compiler_machine(context.clone(), move |session, _, _| {
                         session
-                            .run_scoped_child_entry(callback, 73, body_realm, settlement)
+                            .run_scoped_child_entry(callback, 73, body_realm)
                             .map_err(ResidentActorWorkbenchError::Resident)
                     })
                     .await
@@ -36317,7 +36337,7 @@ pub(crate) mod request_tests {
         ActivationSessionFixture,
         Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>,
     ) {
-        use tidepool_runtime::session::{ModuleEnv, SessionLib};
+        use tidepool_runtime::session::SessionLib;
         let _source_closure_trace =
             (std::env::var("TIDEPOOL_KEEP_TEST_LOGS").as_deref() == Ok("1")).then(|| {
                 tracing::subscriber::set_default(
@@ -36381,13 +36401,9 @@ pub(crate) mod request_tests {
         context.haskell_effects_alias = "'[Replies]".into();
         context.effect_policy = tidepool_effect::EffectRunPolicy::SuspendAll;
         let root = tempfile::tempdir().unwrap();
-        let mut lib = SessionLib::open(
-            context.placement.session,
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(include.clone());
+        let mut lib = SessionLib::open(context.placement.session, root.path())
+            .unwrap()
+            .with_validation_include(include.clone());
         configure(&mut lib);
         let mut session = ResidentSession::unbootstrapped(
             frunk::HNil,
@@ -36779,14 +36795,15 @@ pub(crate) mod request_tests {
             receiver_interface.owner(),
             tidepool_repr::SessionModule::val(reservation.value_generation().unwrap())
         );
-        let outcome = fixture_execution(&mut session, &fixture_source, |session, settlement| {
-            session.run_projected_bind_with_sites(
-                "activationReceiverFixture",
-                receiver.code(),
-                &bound,
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
+        let CheckedStep::Executable(images) = session
+            .checked_step(reservation.prefix(), reservation.item())
+            .unwrap()
+        else {
+            panic!("checked receiver must be executable");
+        };
+        let images = images.prepare().unwrap();
+        let outcome = fixture_execution(&mut session, &fixture_source, |session, _| {
+            session.run_checked_item_with_images(receiver.code(), &bound, images)
         })
         .unwrap();
         assert!(matches!(
@@ -36848,16 +36865,16 @@ pub(crate) mod request_tests {
             other => panic!("native activation fixture must suspend: {other:?}"),
         };
         let mut reservation = suspend(
-            fixture_execution(&mut session, &fixture_source, |session, settlement| {
-                session.run_with_sites("originalActivationRequests", producer.code(), settlement)
+            fixture_execution(&mut session, &fixture_source, |session, _| {
+                session.run_with_sites("originalActivationRequests", producer.code())
             })
             .unwrap(),
         );
         let mut inputs = Vec::new();
         for request in 1_i64..=requests {
             let submission = suspend(
-                fixture_execution(&mut session, &fixture_source, |session, settlement| {
-                    session.resume(reservation, Ok::<i64, ()>(request), settlement)
+                fixture_execution(&mut session, &fixture_source, |session, _| {
+                    session.resume(reservation, Ok::<i64, ()>(request))
                 })
                 .unwrap(),
             );
@@ -36878,14 +36895,13 @@ pub(crate) mod request_tests {
                 .unwrap()
                 .expect("the exact visible receiver retains its runtime custody");
             let activation = suspend(
-                fixture_execution(&mut session, &fixture_source, |session, settlement| {
+                fixture_execution(&mut session, &fixture_source, |session, _| {
                     session.run_rooted_application(
                         "originalActivationInput",
                         &receiver,
                         &payload,
                         context.placement.resource_scope,
                         None,
-                        settlement,
                     )
                 })
                 .unwrap(),
@@ -36906,8 +36922,8 @@ pub(crate) mod request_tests {
                 .expect("original authenticated input site");
             inputs.push((activation, input));
             assert!(session.parked_holes().contains(&submission.cont_id()));
-            let next = fixture_execution(&mut session, &fixture_source, |session, settlement| {
-                session.resume(submission, Ok::<(), ()>(()), settlement)
+            let next = fixture_execution(&mut session, &fixture_source, |session, _| {
+                session.resume(submission, Ok::<(), ()>(()))
             })
             .unwrap();
             if request < requests {
@@ -40733,9 +40749,9 @@ pub(crate) mod request_tests {
                 let other_id = continuation.cont_id().to_owned();
                 let successor = runner
                     .access
-                    .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+                    .with_compiler_machine(context.clone(), move |session, _, _| {
                         session
-                            .run_scoped_child_entry(callback, 0, RealmId::fresh(), settlement)
+                            .run_scoped_child_entry(callback, 0, RealmId::fresh())
                             .map_err(ResidentActorWorkbenchError::Resident)
                     })
                     .await
@@ -41061,35 +41077,28 @@ pub(crate) mod request_tests {
                     async move {
                         checkout_workbench
                             .access
-                            .with_compiler_machine(
-                                task_context,
-                                move |session, context, _, settlement| {
-                                    session
-                                        .admit_source_mutation(context.placement.lexical_scope)?;
-                                    let PreparedCellStep { prefix, item } = item.ready;
-                                    let reservation = session
-                                        .admit_checked_item(prefix, item)
-                                        .map_err(|error| {
-                                            ResidentActorWorkbenchError::Resident(error.into())
-                                        })?;
-                                    let ready = consume_admitted_cell_item(reservation, &block)?;
-                                    let CompiledBlock::Ready(ready) = ready else {
-                                        panic!("prepared whole-cell item must be executable");
-                                    };
-                                    let step = begin_ready_bind_in_checkout(
-                                        session, context, *ready, images, settlement,
-                                    )?;
-                                    let ResidentWorkbenchStep::Running { outcome, .. } = &step
-                                    else {
-                                        panic!("expected late suspension")
-                                    };
-                                    parked_tx
-                                        .send(outcome.continuation_id().to_owned())
-                                        .expect("test waits for late hole");
-                                    release_rx.recv().expect("test releases checkout");
-                                    Ok(step)
-                                },
-                            )
+                            .with_compiler_machine(task_context, move |session, context, _| {
+                                session.admit_source_mutation(context.placement.lexical_scope)?;
+                                let PreparedCellStep { prefix, item } = item.ready;
+                                let reservation =
+                                    session.admit_checked_item(prefix, item).map_err(|error| {
+                                        ResidentActorWorkbenchError::Resident(error.into())
+                                    })?;
+                                let ready = consume_admitted_cell_item(reservation, &block)?;
+                                let CompiledBlock::Ready(ready) = ready else {
+                                    panic!("prepared whole-cell item must be executable");
+                                };
+                                let step =
+                                    begin_ready_bind_in_checkout(session, context, *ready, images)?;
+                                let ResidentWorkbenchStep::Running { outcome, .. } = &step else {
+                                    panic!("expected late suspension")
+                                };
+                                parked_tx
+                                    .send(outcome.continuation_id().to_owned())
+                                    .expect("test waits for late hole");
+                                release_rx.recv().expect("test releases checkout");
+                                Ok(step)
+                            })
                             .await
                     },
                 )

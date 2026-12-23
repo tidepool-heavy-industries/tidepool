@@ -5,189 +5,75 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tidepool_repr::Generation;
+use tidepool_runtime::session::resident::PrivateHostBindingLease;
 use tidepool_runtime::session::{
-    resident_workbench_templates, run_turn, BoundBinder, CompiledTurn, ModuleEnv, ResidentOutcome,
-    ResidentSession, RuntimeLexicalScopeLease, SessionLib, TurnRequest, TurnResult, TurnTemplate,
+    resident_workbench_templates, run_turn, BoundBinder, CompiledTurn, HostBindingType,
+    HostCarrier, HostInputVisibility, HostPayload, PreparedHostCarrier, ResidentError,
+    ResidentOutcome, ResidentSession, RuntimeLexicalScopeLease, SessionError, SessionLib,
+    TurnRequest, TurnResult,
 };
 use tidepool_testing::effect_surface::TestEffectSurface;
 use tidepool_testing::eval_harness;
 
-/// The minimal parts of `prepared_turn.rs`'s own `Notebook` this file needs:
-/// one resident session, its compile plumbing, and expression/bind turns.
+use super::compiler_test_support::{
+    run_checked_turn, source_action, CheckedExecution, FixtureSession,
+};
+
+/// One machine can install ordinary immutable expressions repeatedly and
+/// consume single-use World reservations for its notebook bindings.
 struct Notebook {
-    session: ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
+    session: FixtureSession,
     source: Arc<RuntimeLexicalScopeLease>,
     preamble: String,
     effect_stack: String,
     include: Vec<PathBuf>,
     root: tempfile::TempDir,
-    injected: Vec<String>,
     generation: u64,
 }
 
-fn source_action<T>(
-    session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-    source: &RuntimeLexicalScopeLease,
-    action: impl FnOnce(
-        &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-        &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
-    ) -> T,
-) -> T {
-    let settled = session
-        .with_source_compiler_transaction(
-            source.original_source().clone(),
-            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            tidepool_runtime::CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            action,
-        )
-        .expect("admit the fixture's live source owner");
-    assert!(
-        matches!(
-            settled.close(),
-            tidepool_runtime::CompilerTransactionClose::Clean
-                | tidepool_runtime::CompilerTransactionClose::NotStarted
-        ),
-        "source transaction did not retire cleanly: {:?}",
-        settled.close()
-    );
-    settled.into_outcome().action
-}
-
-struct CheckedExecution {
-    execution: Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
-    source: Arc<RuntimeLexicalScopeLease>,
-    preamble: String,
-    row: String,
-}
+const JSON_ANCHOR: &str = r#"object ["anchor" .= toJSON [Aeson.String ""]]"#;
 
 impl CheckedExecution {
-    fn start(
-        session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-        includes: &[PathBuf],
-        preamble: &str,
-        row: &str,
-    ) -> Self {
-        use tidepool_runtime::session::SessionRunContext;
-        let source = session.mint_notebook_scope_with_lease(None).unwrap();
-        let public = source.scope();
-        session
-            .set_run_context(SessionRunContext {
-                lexical_scope: public,
-                ..SessionRunContext::ROOT
-            })
-            .unwrap();
-        super::compiler_test_support::install_world(session, &source, includes, preamble, row);
-        let execution = Arc::new(
-            source_action(session, &source, |session, _| {
-                session.begin_ephemeral_private_execution(public)
-            })
-            .unwrap(),
-        );
-        session
-            .set_run_context(SessionRunContext {
-                lexical_scope: execution.private_scope(),
-                ..SessionRunContext::ROOT
-            })
-            .unwrap();
-        Self {
-            execution,
-            source,
-            preamble: preamble.to_owned(),
-            row: row.to_owned(),
-        }
-    }
-
-    fn specification(
-        &self,
-        text: &str,
-        extra_imports: &str,
-    ) -> Arc<tidepool_extract_cmd::WorldCellRecipe> {
-        use tidepool_runtime::session::{resident_cell_check_template, SourceImports};
-        let imports = SourceImports::from_specs(extra_imports.lines()).template_text();
-        Arc::new(tidepool_extract_cmd::WorldCellRecipe {
-            source: text.to_owned(),
-            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
-                resident_cell_check_template(&self.preamble, &self.row, &imports),
-            ),
-        })
-    }
-
-    fn compile(
-        &self,
-        session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-        text: &str,
-        extra_imports: &str,
-    ) -> (
-        Vec<BoundBinder>,
-        CompiledTurn,
-        Arc<tidepool_runtime::session::RuntimeCheckedItemAdmission>,
-    ) {
-        let admission = super::compiler_test_support::plan_checked_cell(
+    fn bind(&self, session: &mut FixtureSession, text: &str) -> BoundBinder {
+        let (bound, compiled, reservation) = self.compile(session, text, "");
+        let [binder]: [BoundBinder; 1] = bound.try_into().expect("one checked binding");
+        let outcome = run_checked_turn(
             session,
             &self.source,
-            self.execution.clone(),
-            self.specification(text, extra_imports),
+            &reservation,
+            &compiled,
+            std::slice::from_ref(&binder),
+        )
+        .unwrap_or_else(|error| panic!("{text:?} failed to run: {error}"));
+        assert!(
+            matches!(outcome, ResidentOutcome::Completed { .. }),
+            "{text:?} did not complete: {outcome:?}"
         );
-        self.consume(session, admission, text)
+        assert_eq!(
+            reservation
+                .prefix()
+                .snapshot()
+                .compiler_prefix()
+                .next_item(),
+            1
+        );
+        binder
     }
 
-    fn consume(
-        &self,
-        session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-        admission: tidepool_runtime::session::CellAdmissionWork,
-        label: &str,
-    ) -> (
-        Vec<BoundBinder>,
-        CompiledTurn,
-        Arc<tidepool_runtime::session::RuntimeCheckedItemAdmission>,
-    ) {
-        use tidepool_runtime::session::turn::{
-            consume_cell_program_item, finish_cell_program_admitted, prepare_cell_program_admitted,
-        };
-        let settled = self
-            .source
-            .with_source_compiler_transaction(
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                tidepool_runtime::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |owner, report| prepare_cell_program_admitted(owner, admission, report),
-            )
-            .unwrap();
-        let (checked, program) = finish_cell_program_admitted(settled)
-            .unwrap_or_else(|error| panic!("checked fixture {label:?}: {error:?}"));
-        assert_eq!(checked.items.len(), 1, "one checked fixture item");
-        let reservation = source_action(session, &self.source, |session, _| {
-            let prefix = session.begin_cell_program(program).unwrap().unwrap();
-            session.admit_checked_item(prefix, checked.checked_item(0).unwrap())
-        })
-        .unwrap();
-        let TurnResult::Bind {
-            bound, compiled, ..
-        } = consume_cell_program_item(reservation.clone()).unwrap()
-        else {
-            panic!("checked fixture produces its issued native item");
-        };
-        (bound, compiled, reservation)
+    fn json_carrier(&self, session: &mut FixtureSession, name: &str) -> PreparedHostCarrier {
+        self.host_carrier(session, name, HostBindingType::JSON_VALUE, JSON_ANCHOR, "")
     }
 
     fn host_carrier(
         &self,
-        session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
+        session: &mut FixtureSession,
         name: &str,
-        expected: tidepool_runtime::session::HostBindingType,
+        expected: HostBindingType,
         anchor: &str,
         imports: &str,
-    ) -> tidepool_runtime::session::PreparedHostCarrier {
-        use tidepool_runtime::session::{
-            turn::{
-                finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted,
-                WorldCellPreparation,
-            },
-            HostCarrier,
+    ) -> PreparedHostCarrier {
+        use tidepool_runtime::session::turn::{
+            finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted, WorldCellPreparation,
         };
         let digest = [19; 32];
         let prototype = session.host_binding_prototype(expected, digest);
@@ -227,7 +113,7 @@ impl CheckedExecution {
                 before_interfaces + 1
             );
             let carrier = HostCarrier::from_interface(admission, interface).unwrap();
-            let images = carrier.image_request().unwrap().prepare().unwrap();
+            let images = carrier.image_request().prepare().unwrap();
             return carrier.with_images(images).unwrap();
         }
         let specification = self.specification(&format!("{name} <- pure ({anchor})"), imports);
@@ -256,10 +142,6 @@ impl CheckedExecution {
         .unwrap();
         let (bound, compiled, reservation) = self.consume(session, admission, name);
         let [binder]: [BoundBinder; 1] = bound.try_into().expect("host carrier owns one binder");
-        assert!(
-            HostCarrier::from_compiled(&binder, compiled.code(), expected).is_err(),
-            "checked authority cannot become a reusable generic embedding carrier"
-        );
         let step = session
             .checked_step(reservation.prefix(), reservation.item())
             .unwrap();
@@ -267,30 +149,37 @@ impl CheckedExecution {
             HostCarrier::from_checked(reservation, binder, compiled.into_code(), expected, step)
                 .unwrap();
         session.retain_host_binding_prototype(&carrier).unwrap();
-        let images = carrier.image_request().unwrap().prepare().unwrap();
+        let images = carrier.image_request().prepare().unwrap();
         carrier.with_images(images).unwrap()
+    }
+
+    fn try_mount(
+        &self,
+        session: &mut FixtureSession,
+        carrier: &PreparedHostCarrier,
+        payload: HostPayload<'_>,
+    ) -> Result<PrivateHostBindingLease, ResidentError> {
+        source_action(session, &self.source, |session, _| {
+            session.mount_private_host_input(
+                HostInputVisibility::Visible,
+                &self.execution,
+                carrier,
+                payload,
+            )
+        })
     }
 
     fn mount(
         &self,
-        session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-        carrier: &tidepool_runtime::session::PreparedHostCarrier,
-        payload: tidepool_runtime::session::HostPayload<'_>,
+        session: &mut FixtureSession,
+        carrier: &PreparedHostCarrier,
+        payload: HostPayload<'_>,
     ) -> BoundBinder {
-        let binder = carrier.binding().unwrap().clone();
+        let binder = carrier.binding().clone();
         let registry =
             tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations();
         let before = tidepool_extract_cmd::extract_spawn_count();
-        let mut lease = source_action(session, &self.source, |session, report| {
-            session.mount_private_host_input(
-                tidepool_runtime::session::HostInputVisibility::Visible,
-                &self.execution,
-                carrier,
-                payload,
-                report,
-            )
-        })
-        .unwrap();
+        let mut lease = self.try_mount(session, carrier, payload).unwrap();
         lease.accept().unwrap();
         assert_eq!(
             registry,
@@ -304,9 +193,40 @@ impl CheckedExecution {
         binder
     }
 
+    fn rejected_mount(
+        &self,
+        session: &mut FixtureSession,
+        carrier: &PreparedHostCarrier,
+        payload: HostPayload<'_>,
+    ) -> ResidentError {
+        let scope = self.execution.private_scope();
+        let world = |session: &mut FixtureSession| {
+            source_action(session, &self.source, |session, _| {
+                session.prepare_private_host_carrier(self.execution.clone(), [19; 32], None)
+            })
+            .unwrap()
+        };
+        let before = world(session);
+        let visible = session.public_visibility_snapshot_in(scope).unwrap();
+        let residency = session.residency();
+        let Err(error) = self.try_mount(session, carrier, payload) else {
+            panic!("an invalid carrier mount must fail");
+        };
+        assert_eq!(session.residency(), residency);
+        assert_eq!(
+            session.public_visibility_snapshot_in(scope).unwrap(),
+            visible
+        );
+        assert_eq!(
+            world(session).world().logical_id(),
+            before.world().logical_id()
+        );
+        error
+    }
+
     fn run_discarded_expression(
         &self,
-        session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
+        session: &mut FixtureSession,
         text: &str,
         imports: &str,
     ) -> ResidentOutcome {
@@ -315,10 +235,8 @@ impl CheckedExecution {
             bound.is_empty(),
             "expression must not capture a value binder"
         );
-        let outcome = source_action(session, &self.source, |session, report| {
-            session.run_with_sites("checked_expression_discard", compiled.code(), report)
-        })
-        .unwrap();
+        let outcome =
+            run_checked_turn(session, &self.source, &reservation, &compiled, &bound).unwrap();
         assert_eq!(
             reservation
                 .prefix()
@@ -336,48 +254,6 @@ impl Notebook {
         Self::with_effects(&[])
     }
 
-    /// [`Self::with_effects`], but the declaration plane's include directory
-    /// IS `root` (rather than a nested `decl-lib` subdirectory) -- the
-    /// production wiring (`SessionLib::open(id, session_root, ..)` in
-    /// `exomonad-actor`'s workbench). A declaration turn's own GHC downsweep
-    /// then resolves `root`-rooted `Val.G<g>` host-carrier stubs the same
-    /// way a later cell's does, so a decl can capture a stub-mounted name.
-    fn with_shared_root(decls: &[tidepool_mcp::EffectDecl]) -> Self {
-        eval_harness::require_extract();
-        let effects = TestEffectSurface::minimal(decls).expect("materialize effect surface");
-        let preamble = effects.preamble().to_owned();
-        let effect_stack = effects.row().to_owned();
-        let mut include = effects.include_paths().to_vec();
-        let root = tempfile::tempdir().expect("session root");
-        let lib = SessionLib::open(
-            tidepool_repr::SessionId(1),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .expect("open decl plane")
-        .with_validation_include(vec![eval_harness::prelude_path()]);
-        include.push(lib.include_dir().to_path_buf());
-        let mut session = ResidentSession::unbootstrapped(
-            frunk::HNil,
-            tidepool_mcp::CapturedOutput::new(),
-            tidepool_runtime::DEFAULT_NURSERY_SIZE,
-            Some(lib),
-        );
-        let source = session
-            .mint_isolated_scope_with_lease()
-            .expect("issue the notebook's source owner");
-        Self {
-            session,
-            source,
-            preamble,
-            effect_stack,
-            include,
-            root,
-            injected: Vec::new(),
-            generation: 0,
-        }
-    }
-
     fn with_effects(decls: &[tidepool_mcp::EffectDecl]) -> Self {
         Self::with_images(decls, Arc::default())
     }
@@ -392,13 +268,9 @@ impl Notebook {
         let effect_stack = effects.row().to_owned();
         let mut include = effects.include_paths().to_vec();
         let root = tempfile::tempdir().expect("session root");
-        let lib = SessionLib::open(
-            tidepool_repr::SessionId(1),
-            root.path().join("decl-lib"),
-            ModuleEnv::standalone_default(),
-        )
-        .expect("open decl plane")
-        .with_validation_include(vec![eval_harness::prelude_path()]);
+        let lib = SessionLib::open(tidepool_repr::SessionId(1), root.path().join("decl-lib"))
+            .expect("open decl plane")
+            .with_validation_include(vec![eval_harness::prelude_path()]);
         include.push(lib.include_dir().to_path_buf());
         let mut session = ResidentSession::unbootstrapped_with_images(
             frunk::HNil,
@@ -417,25 +289,25 @@ impl Notebook {
             effect_stack,
             include,
             root,
-            injected: Vec::new(),
             generation: 0,
         }
     }
 
-    fn templates(&self) -> Vec<TurnTemplate> {
-        resident_workbench_templates(
+    fn checked(&mut self) -> CheckedExecution {
+        CheckedExecution::start(
+            &mut self.session,
+            &self.include,
             &self.preamble,
             &self.effect_stack,
-            &self.injected.join("\n"),
         )
     }
 
-    fn compile(&mut self, text: &str) -> TurnResult {
+    fn prepare_expression(&mut self, text: &str) -> CompiledTurn {
         self.generation += 1;
         let retained = self.session.prepared_retained();
-        let templates = self.templates();
+        let templates = resident_workbench_templates(&self.preamble, &self.effect_stack, "");
         let include: Vec<&Path> = self.include.iter().map(PathBuf::as_path).collect();
-        tidepool_testing::with_settlement(|settlement| {
+        let turn = tidepool_testing::with_settlement(|settlement| {
             run_turn(
                 TurnRequest {
                     exact_context: None,
@@ -444,7 +316,7 @@ impl Notebook {
                     templates: &templates,
                     include: &include,
                     session_root: self.root.path(),
-                    inject_modules: &self.injected,
+                    inject_modules: &[],
                     gen: self.generation,
                     verdict: None,
                     retained_imports: &retained,
@@ -461,67 +333,19 @@ impl Notebook {
                     .as_deref()
                     .unwrap_or("<no attempted source>")
             )
-        })
-    }
-
-    fn prepare_expression(&mut self, text: &str) -> CompiledTurn {
-        let TurnResult::Expr { compiled, .. } = self.compile(text) else {
+        });
+        let TurnResult::Expr { compiled, .. } = turn else {
             panic!("{text:?} did not classify as an expression");
         };
         compiled
-    }
-
-    /// Compile against the session's current source view while giving the
-    /// extractor every still-live value interface needed to link retained
-    /// closures. Shadowed generations stay injected but are not imported
-    /// unqualified, so a rebound name remains unambiguous to new source.
-    fn compile_in_current_value_view(&mut self, text: &str) -> TurnResult {
-        self.generation += 1;
-        let imports = self
-            .session
-            .current_val_modules()
-            .into_iter()
-            .map(|module| format!("{module}\n"))
-            .collect::<String>();
-        let templates = resident_workbench_templates(&self.preamble, &self.effect_stack, &imports);
-        let include: Vec<&Path> = self.include.iter().map(PathBuf::as_path).collect();
-        let injected = self.session.inject_val_modules();
-        let retained = self.session.prepared_retained();
-        tidepool_testing::with_settlement(|settlement| {
-            run_turn(
-                TurnRequest {
-                    exact_context: None,
-                    session_id: None,
-                    turn_text: text,
-                    templates: &templates,
-                    include: &include,
-                    session_root: self.root.path(),
-                    inject_modules: &injected,
-                    gen: self.generation,
-                    verdict: None,
-                    retained_imports: &retained,
-                },
-                settlement,
-            )
-        })
-        .unwrap_or_else(|failure| {
-            panic!(
-                "{text:?} failed to compile: {}\n{}",
-                tidepool_runtime::classify_compile(&failure.error).message,
-                failure
-                    .attempted_source
-                    .as_deref()
-                    .unwrap_or("<no attempted source>")
-            )
-        })
     }
 
     /// Install the immutable artifact afresh on every turn. Compilation is
     /// shared; mutable heap state and program retirement are still exercised.
     fn expression(&mut self, compiled: &CompiledTurn) {
         let outcome = self
-            .source_action(|session, settlement| {
-                session.run_with_sites("residency_expression", compiled.code(), settlement)
+            .source_action(|session, _| {
+                session.run_with_sites("residency_expression", compiled.code())
             })
             .expect("prepared expression runs");
         assert!(
@@ -533,41 +357,11 @@ impl Notebook {
     fn source_action<T>(
         &mut self,
         action: impl FnOnce(
-            &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
+            &mut FixtureSession,
             &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
         ) -> T,
     ) -> T {
         source_action(&mut self.session, &self.source, action)
-    }
-
-    fn bind(&mut self, text: &str) -> BoundBinder {
-        let TurnResult::Bind {
-            bound, compiled, ..
-        } = self.compile(text)
-        else {
-            panic!("{text:?} did not classify as a bind");
-        };
-        let [binder] = bound.as_slice() else {
-            panic!("{text:?} bound {} names", bound.len());
-        };
-        let generation = Generation(self.generation);
-        let outcome = self
-            .source_action(|session, settlement| {
-                session.run_bind_with_sites(
-                    "residency_bind",
-                    compiled.code(),
-                    binder,
-                    generation,
-                    settlement,
-                )
-            })
-            .unwrap_or_else(|error| panic!("{text:?} failed to run: {error}"));
-        assert!(
-            matches!(outcome, ResidentOutcome::Completed { .. }),
-            "{text:?} did not complete: {outcome:?}"
-        );
-        self.injected.push(binder.module.clone());
-        binder.clone()
     }
 }
 
@@ -575,7 +369,7 @@ impl Notebook {
 fn structural_resume_classifies_rejection_and_consumed_failure() {
     use tidepool_bridge::{BridgeError, HaskellVisitor, ToHaskell};
     use tidepool_repr::DataConTable;
-    use tidepool_runtime::session::{PreparedRuntimeError, ResidentError, ResidentResumeError};
+    use tidepool_runtime::session::{PreparedRuntimeError, ResidentResumeError};
 
     struct MalformedAnswer;
     impl tidepool_bridge::sealed::ToHaskellSealed for MalformedAnswer {}
@@ -597,20 +391,16 @@ fn structural_resume_classifies_rejection_and_consumed_failure() {
     let mut notebook = Notebook::with_effects(&[tidepool_mcp::console_decl()]);
     let success = notebook.prepare_expression("say \"pause\" >> pure (42 :: Int)");
     let ResidentOutcome::Suspended { hole, .. } = notebook
-        .source_action(|session, settlement| {
-            session.run_with_sites("response_rejection", success.code(), settlement)
-        })
+        .source_action(|session, _| session.run_with_sites("response_rejection", success.code()))
         .unwrap()
     else {
         panic!("Console request must suspend");
     };
     let roots = notebook.session.persistent_roots_count();
-    let error = tidepool_testing::with_settlement(|settlement| {
-        notebook
-            .session
-            .resume_classified(hole.clone(), MalformedAnswer, settlement)
-    })
-    .unwrap_err();
+    let error = notebook
+        .session
+        .resume_classified(hole.clone(), MalformedAnswer)
+        .unwrap_err();
     assert!(
         matches!(error, ResidentResumeError::Rejected(ResidentError::Prepared(
         PreparedRuntimeError::AnswerRejected { source: BridgeError::UnknownDataConName(ref name), .. }
@@ -620,12 +410,7 @@ fn structural_resume_classifies_rejection_and_consumed_failure() {
     assert_eq!(notebook.session.parked_holes(), vec![hole.cont_id()]);
     assert_eq!(notebook.session.persistent_roots_count(), roots);
     assert!(matches!(
-        tidepool_testing::with_settlement(|settlement| notebook.session.resume_classified(
-            hole,
-            (),
-            settlement
-        ))
-        .unwrap(),
+        notebook.session.resume_classified(hole, ()).unwrap(),
         ResidentOutcome::Completed { .. }
     ));
     assert!(notebook.session.parked_holes().is_empty());
@@ -633,37 +418,27 @@ fn structural_resume_classifies_rejection_and_consumed_failure() {
     let failure = notebook
         .prepare_expression("say \"pause\" >> (error \"after response\" :: Eff '[Console] Int)");
     let ResidentOutcome::Suspended { hole, .. } = notebook
-        .source_action(|session, settlement| {
-            session.run_with_sites("consumed_response", failure.code(), settlement)
-        })
+        .source_action(|session, _| session.run_with_sites("consumed_response", failure.code()))
         .unwrap()
     else {
         panic!("Console request must suspend before its failure");
     };
-    let error = tidepool_testing::with_settlement(|settlement| {
-        notebook.session.resume_classified(hole, (), settlement)
-    })
-    .unwrap_err();
+    let error = notebook.session.resume_classified(hole, ()).unwrap_err();
     assert!(
         matches!(error, ResidentResumeError::Consumed(_)),
         "{error:?}"
     );
     assert!(notebook.session.parked_holes().is_empty());
     let ResidentOutcome::Suspended { hole, .. } = notebook
-        .source_action(|session, settlement| {
-            session.run_with_sites("after_consumed_failure", success.code(), settlement)
+        .source_action(|session, _| {
+            session.run_with_sites("after_consumed_failure", success.code())
         })
         .unwrap()
     else {
         panic!("the session must remain usable after a consumed failure");
     };
     assert!(matches!(
-        tidepool_testing::with_settlement(|settlement| notebook.session.resume_classified(
-            hole,
-            (),
-            settlement
-        ))
-        .unwrap(),
+        notebook.session.resume_classified(hole, ()).unwrap(),
         ResidentOutcome::Completed { .. }
     ));
 }
@@ -673,65 +448,65 @@ fn custody_resume_classifies_rejected_frame_and_consumed_failure() {
     use tidepool_runtime::session::ResidentResumeError;
 
     let mut notebook = Notebook::with_effects(&[tidepool_mcp::console_decl()]);
-    notebook.bind("held <- pure ()");
     let success = notebook.prepare_expression("say \"pause\" >> pure (42 :: Int)");
+    let failure = notebook
+        .prepare_expression("say \"pause\" >> (error \"after handle\" :: Eff '[Console] Int)");
+    let checked = notebook.checked();
+    let held_binding = checked.bind(&mut notebook.session, "held <- pure ()");
+    let retain_held = |session: &mut FixtureSession| {
+        session
+            .retain_binding_custody_in(
+                checked.execution.private_scope(),
+                &held_binding.name,
+                tidepool_repr::SessionVarId::from_extract(held_binding.var_id),
+            )
+            .expect("retain independent binding custody")
+            .unwrap()
+    };
+    notebook
+        .session
+        .set_run_context(tidepool_runtime::session::SessionRunContext::ROOT)
+        .unwrap();
     let ResidentOutcome::Suspended { hole, .. } = notebook
-        .source_action(|session, settlement| {
-            session.run_with_sites("framed_rejection", success.code(), settlement)
-        })
+        .source_action(|session, _| session.run_with_sites("framed_rejection", success.code()))
         .unwrap()
     else {
         panic!("Console request must suspend");
     };
-    let held = notebook
+    let held = retain_held(&mut notebook.session);
+    let error = notebook
         .session
-        .retain_binding_custody("held")
-        .expect("retain independent binding custody")
-        .unwrap();
-    let error = tidepool_testing::with_settlement(|settlement| {
-        notebook.session.resume_framed_custody_classified(
+        .resume_framed_custody_classified(
             hole.clone(),
             &held,
             tidepool_repr::DataConId(u64::MAX),
             Vec::new(),
-            settlement,
         )
-    })
-    .unwrap_err();
+        .unwrap_err();
     assert!(
         matches!(error, ResidentResumeError::Rejected(_)),
         "{error:?}"
     );
     assert_eq!(notebook.session.parked_holes(), vec![hole.cont_id()]);
     assert!(matches!(
-        tidepool_testing::with_settlement(|settlement| notebook
+        notebook
             .session
-            .resume_handle_classified(hole, held, settlement))
-        .unwrap(),
+            .resume_handle_classified(hole, held)
+            .unwrap(),
         ResidentOutcome::Completed { .. }
     ));
 
-    let failure = notebook
-        .prepare_expression("say \"pause\" >> (error \"after handle\" :: Eff '[Console] Int)");
     let ResidentOutcome::Suspended { hole, .. } = notebook
-        .source_action(|session, settlement| {
-            session.run_with_sites("consumed_handle", failure.code(), settlement)
-        })
+        .source_action(|session, _| session.run_with_sites("consumed_handle", failure.code()))
         .unwrap()
     else {
         panic!("Console request must suspend before its failure");
     };
-    let held = notebook
+    let held = retain_held(&mut notebook.session);
+    let error = notebook
         .session
-        .retain_binding_custody("held")
-        .expect("retain independent binding custody")
-        .unwrap();
-    let error = tidepool_testing::with_settlement(|settlement| {
-        notebook
-            .session
-            .resume_handle_classified(hole, held, settlement)
-    })
-    .unwrap_err();
+        .resume_handle_classified(hole, held)
+        .unwrap_err();
     assert!(
         matches!(error, ResidentResumeError::Consumed(_)),
         "{error:?}"
@@ -743,7 +518,6 @@ fn custody_resume_classifies_rejected_frame_and_consumed_failure() {
 /// its exact source installation.
 #[test]
 fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
-    use std::sync::Arc;
     use tidepool_runtime::session::ImageRegistry;
     use tidepool_toolchain::timing::{HostWorkCounter as C, HostWorkObservation};
 
@@ -752,51 +526,15 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
     let mut right = Notebook::with_images(&[], Arc::clone(&registry));
 
     let warm = left.prepare_expression("pure (0 :: Int)");
-    for machine in [&mut left, &mut right] {
+    let warm_machine = |machine: &mut Notebook| {
         let work = HostWorkObservation::new();
         work.scope(|| machine.expression(&warm));
         assert_eq!(work.snapshot().get(C::NativeApplySupportPrepared), 1);
-    }
-
-    // Install the same immutable compiler output under each machine's source owner.
-    let TurnResult::Bind {
-        bound, compiled, ..
-    } = left.compile("held <- pure (999999 :: Int)")
-    else {
-        panic!("held must compile as a binding");
     };
-    let [binder] = bound.as_slice() else {
-        panic!("held must have one original binder");
-    };
-    assert!(compiled.prepared().globals().iter().all(|global| {
-        tidepool_repr::SessionModule::from_module_name(&global.identity.module)
-            .is_none_or(|module| module.kind != tidepool_repr::SessionModuleKind::Lib)
-    }));
-    let generation = Generation(left.generation);
-    let install = |notebook: &mut Notebook| {
-        let outcome = notebook
-            .source_action(|session, settlement| {
-                session.run_bind_with_sites(
-                    "shared_held",
-                    compiled.code(),
-                    binder,
-                    generation,
-                    settlement,
-                )
-            })
-            .expect("install the original immutable binding in an independent machine");
-        assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
-        notebook.generation = generation.0;
-        notebook.injected.push(binder.module.clone());
-    };
-    let work = HostWorkObservation::new();
-    work.scope(|| install(&mut left));
+    warm_machine(&mut left);
     let hits_before_sibling = registry.hits();
     let misses_before_sibling = registry.misses();
-    work.scope(|| install(&mut right));
-    let counts = work.snapshot();
-    assert_eq!(counts.get(C::NativeApplySupportPrepared), 0);
-    assert_eq!(counts.get(C::NativeApplySupportPinned), 2);
+    warm_machine(&mut right);
     assert!(
         registry.hits() > hits_before_sibling,
         "the sibling installation must reuse the original compiled image"
@@ -804,16 +542,49 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
     assert_eq!(
         registry.misses(),
         misses_before_sibling,
-        "the second installation must reuse both the support images and the binding"
+        "shared ordinary code and its support images compile once"
     );
-    let root = tidepool_codegen::scope::ScopeId::ROOT;
-    let left_binding = left.session.current_binding_in(root, "held").unwrap();
-    let right_binding = right.session.current_binding_in(root, "held").unwrap();
+
+    // Share immutable code, but each machine must issue its own binding
+    // reservation. Replaying the first machine's prefix would be invalid.
+    let install = |notebook: &mut Notebook| {
+        let checked = notebook.checked();
+        let (bound, compiled, reservation) =
+            checked.compile(&mut notebook.session, "held <- pure (999999 :: Int)", "");
+        assert_eq!(bound.len(), 1);
+        assert!(compiled.prepared().globals().iter().all(|global| {
+            tidepool_repr::SessionModule::from_module_name(&global.identity.module)
+                .is_none_or(|module| module.kind != tidepool_repr::SessionModuleKind::Lib)
+        }));
+        let outcome = run_checked_turn(
+            &mut notebook.session,
+            &checked.source,
+            &reservation,
+            &compiled,
+            &bound,
+        )
+        .unwrap();
+        assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+        checked
+    };
+    let work = HostWorkObservation::new();
+    let left_checked = work.scope(|| install(&mut left));
+    let right_checked = work.scope(|| install(&mut right));
+    let counts = work.snapshot();
+    assert_eq!(counts.get(C::NativeApplySupportPrepared), 0);
+    assert_eq!(counts.get(C::NativeApplySupportPinned), 2);
+    let left_scope = left_checked.execution.private_scope();
+    let right_scope = right_checked.execution.private_scope();
+    let left_binding = left.session.current_binding_in(left_scope, "held").unwrap();
+    let right_binding = right
+        .session
+        .current_binding_in(right_scope, "held")
+        .unwrap();
     assert_eq!(left_binding.0, right_binding.0, "same original binder ID");
     assert_eq!(left_binding.1, right_binding.1, "same original module");
     let custody = left
         .session
-        .retain_binding_custody("held")
+        .retain_binding_custody_in(left_scope, "held", left_binding.0)
         .expect("retain independent binding custody")
         .expect("the bound name resolves to a live custody token");
     let before = left
@@ -837,17 +608,17 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
         "export releases the original rooted handle"
     );
 
-    // Checked later-cell use is covered independently by
-    // checked_binding_survives_export_and_executes_in_later_cell: a checked
-    // execution prefix belongs to one machine and cannot be shared here.
-    assert!(left
-        .session
-        .current_binding_in(tidepool_codegen::scope::ScopeId::ROOT, "held")
-        .is_some());
+    assert_eq!(
+        left.session.current_binding_in(left_scope, "held").as_ref(),
+        Some(&left_binding)
+    );
 
     let right_handles_before = right.session.value_handle_count();
     let right_programs_before = right.session.residency().unwrap().programs;
-    let right_visibility_before = right.session.public_visibility_snapshot_in(root).unwrap();
+    let right_visibility_before = right
+        .session
+        .public_visibility_snapshot_in(right_scope)
+        .unwrap();
     let imported = right
         .session
         .import_parcel(parcel, tidepool_runtime::session::RealmId::ROOT)
@@ -862,14 +633,21 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
         "import retains the left installation, even with the same code installed on the right"
     );
     assert_eq!(
-        right.session.current_binding_in(root, "held").as_ref(),
+        right
+            .session
+            .current_binding_in(right_scope, "held")
+            .as_ref(),
         Some(&right_binding)
     );
     assert_eq!(
-        right.session.public_visibility_snapshot_in(root).unwrap(),
+        right
+            .session
+            .public_visibility_snapshot_in(right_scope)
+            .unwrap(),
         right_visibility_before,
         "native instance custody does not publish source bindings"
     );
+    drop(left_checked);
     drop(left);
 
     let after = right
@@ -884,16 +662,17 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
     drop(imported);
     assert_eq!(right.session.value_handle_count(), right_handles_before);
     assert_eq!(
-        right.session.current_binding_in(root, "held").as_ref(),
+        right
+            .session
+            .current_binding_in(right_scope, "held")
+            .as_ref(),
         Some(&right_binding)
     );
 }
 
 #[test]
 fn root_installation_checks_the_original_source_gate_before_mutation() {
-    use tidepool_runtime::session::{
-        ResidentError, SessionError, SourceAdmissionError, SourceAdmissionPhase,
-    };
+    use tidepool_runtime::session::{SourceAdmissionError, SourceAdmissionPhase};
 
     let mut notebook = Notebook::new();
     let expression = notebook.prepare_expression("1 + (2 :: Int)");
@@ -907,8 +686,8 @@ fn root_installation_checks_the_original_source_gate_before_mutation() {
         .expect("close only the original source gate");
 
     let error = notebook
-        .source_action(|session, settlement| {
-            session.run_with_sites("closed_original_source", expression.code(), settlement)
+        .source_action(|session, _| {
+            session.run_with_sites("closed_original_source", expression.code())
         })
         .expect_err("an open ROOT receiver cannot replace the original source authority");
     assert!(
@@ -967,26 +746,8 @@ fn prepared_session_residency_stays_bounded_across_many_turns() {
 
     // Reading a prior binding requires the checked turn's exact import
     // owners. Every readback must both find and evaluate the retained value.
-    let checked = CheckedExecution::start(
-        &mut notebook.session,
-        &notebook.include,
-        &notebook.preamble,
-        &notebook.effect_stack,
-    );
-    let (bound, compiled, reservation) =
-        checked.compile(&mut notebook.session, "x <- pure (1 :: Int)", "");
-    let [binder]: [BoundBinder; 1] = bound.try_into().unwrap();
-    let outcome = source_action(&mut notebook.session, &checked.source, |session, report| {
-        session.run_bind_with_sites(
-            &binder.name,
-            compiled.code(),
-            &binder,
-            reservation.value_generation().unwrap(),
-            report,
-        )
-    })
-    .unwrap();
-    assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+    let checked = notebook.checked();
+    checked.bind(&mut notebook.session, "x <- pure (1 :: Int)");
     repeated_turns(&mut notebook, 12, |notebook| {
         let outcome = checked.run_discarded_expression(
             &mut notebook.session,
@@ -1002,15 +763,13 @@ fn reusable_failed_turns_retire_unreachable_installations() {
     use tidepool_codegen::{
         host_fns::RuntimeError, machine::MachineDisposition, prepared_program::ExecutionError,
     };
-    use tidepool_runtime::session::{PreparedRuntimeError, ResidentError};
+    use tidepool_runtime::session::PreparedRuntimeError;
 
     let mut notebook = Notebook::new();
     let failure = notebook.prepare_expression("error \"boom\" :: Int");
     repeated_turns(&mut notebook, 12, |notebook| {
         let error = notebook
-            .source_action(|session, report| {
-                session.run_with_sites("reusable_failure", failure.code(), report)
-            })
+            .source_action(|session, _| session.run_with_sites("reusable_failure", failure.code()))
             .unwrap_err();
         let ResidentError::Prepared(PreparedRuntimeError::Run(ExecutionError::Runtime(failure))) =
             error
@@ -1038,8 +797,12 @@ fn prepared_session_large_promotion_triggers_an_early_major_collection() {
     let mut notebook = Notebook::new();
     let expression = notebook.prepare_expression("1 + (2 :: Int)");
     notebook.expression(&expression);
+    let checked = notebook.checked();
     let before = notebook.session.heap_stats().unwrap();
-    notebook.bind("xs <- (let ys = [1..200000 :: Int] in seq (length ys) (pure ys))");
+    checked.bind(
+        &mut notebook.session,
+        "xs <- (let ys = [1..200000 :: Int] in seq (length ys) (pure ys))",
+    );
     let after = notebook.session.heap_stats().unwrap();
     assert!(after.gc_count > before.gc_count);
     assert!(after.live_bytes >= before.live_bytes + 1024 * 1024);
@@ -1048,7 +811,8 @@ fn prepared_session_large_promotion_triggers_an_early_major_collection() {
 #[test]
 fn rust_session_var_id_matches_extract_minted_bound_binder_var_id() {
     let mut notebook = Notebook::new();
-    let binder = notebook.bind("parityVal <- pure (1 :: Int)");
+    let checked = notebook.checked();
+    let binder = checked.bind(&mut notebook.session, "parityVal <- pure (1 :: Int)");
     let expected = tidepool_codegen::prepared_program::session_var_id(&binder.module, &binder.name);
     assert_eq!(
         expected, binder.var_id,
@@ -1062,18 +826,15 @@ fn rust_session_var_id_matches_extract_minted_bound_binder_var_id() {
 fn resident_turn_carries_worker_certified_import_owners() {
     let mut notebook = Notebook::new();
 
-    let checked = CheckedExecution::start(
-        &mut notebook.session,
-        &notebook.include,
-        &notebook.preamble,
-        &notebook.effect_stack,
-    );
+    let checked = notebook.checked();
     for text in [
         "source <- pure (1 :: Int)",
         "certified <- pure (source + 1)",
     ] {
         let (bound, compiled, reservation) = checked.compile(&mut notebook.session, text, "");
-        let [binder]: [BoundBinder; 1] = bound.try_into().expect("checked bind owns one binder");
+        let [binder] = bound.as_slice() else {
+            panic!("checked bind owns one binder");
+        };
         let certification = compiled.certification().expect("checked turn is certified");
         assert_eq!(
             certification
@@ -1089,15 +850,13 @@ fn resident_turn_carries_worker_certified_import_owners() {
                 "second checked turn retains the first value"
             );
         }
-        let outcome = source_action(&mut notebook.session, &checked.source, |session, report| {
-            session.run_bind_with_sites(
-                &binder.name,
-                compiled.code(),
-                &binder,
-                reservation.value_generation().unwrap(),
-                report,
-            )
-        })
+        let outcome = run_checked_turn(
+            &mut notebook.session,
+            &checked.source,
+            &reservation,
+            &compiled,
+            &bound,
+        )
         .expect("checked certified turn runs");
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
         assert_eq!(
@@ -1113,14 +872,8 @@ fn resident_turn_carries_worker_certified_import_owners() {
 
 #[test]
 fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
-    use tidepool_runtime::session::{HostBindingType, HostPayload};
     let mut notebook = Notebook::new();
-    let checked = CheckedExecution::start(
-        &mut notebook.session,
-        &notebook.include,
-        &notebook.preamble,
-        &notebook.effect_stack,
-    );
+    let checked = notebook.checked();
     let imports = "qualified Data.Text as TidepoolHostText\n\
         qualified Data.Text.Internal as TidepoolHostTextInternal\n\
         qualified GHC.Exts as TidepoolHostExts\n";
@@ -1132,40 +885,6 @@ fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
         json_anchor,
         imports,
     );
-    let before_refusal = source_action(&mut notebook.session, &checked.source, |session, _| {
-        session.prepare_private_host_carrier(checked.execution.clone(), [19; 32], None)
-    })
-    .unwrap();
-    let visibility_before_refusal = notebook
-        .session
-        .public_visibility_snapshot_in(checked.execution.private_scope())
-        .unwrap();
-    let refused = source_action(&mut notebook.session, &checked.source, |session, report| {
-        session.mount_private_host_input(
-            tidepool_runtime::session::HostInputVisibility::Visible,
-            &checked.execution,
-            &carrier_a,
-            HostPayload::Text("wrong nominal payload"),
-            report,
-        )
-    });
-    assert!(refused.is_err(), "wrong payload refuses its private mount");
-    let after_refusal = source_action(&mut notebook.session, &checked.source, |session, _| {
-        session.prepare_private_host_carrier(checked.execution.clone(), [19; 32], None)
-    })
-    .unwrap();
-    assert_eq!(
-        before_refusal.world().logical_id(),
-        after_refusal.world().logical_id()
-    );
-    assert_eq!(
-        notebook
-            .session
-            .public_visibility_snapshot_in(checked.execution.private_scope())
-            .unwrap(),
-        visibility_before_refusal,
-    );
-    // The refusal retained the original reservation for its matching payload.
     let binder_a = checked.mount(
         &mut notebook.session,
         &carrier_a,
@@ -1219,171 +938,77 @@ fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
 }
 
 #[test]
-fn retired_carrier_binding_captured_by_declaration_fails_to_compile_not_hang() {
-    use std::sync::mpsc;
-    use std::time::Duration;
-    use tidepool_codegen::scope::ScopeId;
-    use tidepool_runtime::session::{HostBindingType, HostCarrier, HostPayload};
+fn retired_carrier_execution_rejects_deferred_declaration_use() {
+    use tidepool_runtime::session::SourceAdmissionError;
 
-    let mut notebook = Notebook::with_shared_root(&[]);
-
-    let TurnResult::Bind {
-        bound, compiled, ..
-    } = notebook.compile_in_current_value_view(
-        "carrierAnchor <- pure (object [\"anchor\" .= toJSON [Aeson.String \"\"]])",
-    )
-    else {
-        panic!("anchor must compile as a bind");
-    };
-    let [anchor_binder] = bound.as_slice() else {
-        panic!("anchor must produce exactly one binder");
-    };
-    let carrier =
-        HostCarrier::from_compiled(anchor_binder, compiled.code(), HostBindingType::JSON_VALUE)
-            .expect("compiler issued a complete reusable host representation");
-
-    notebook.generation += 1;
-    let gen = Generation(notebook.generation);
-    let binder = source_action(
-        &mut notebook.session,
-        &notebook.source,
-        |session, settlement| {
-            session.mount_carrier_in(
-                notebook.root.path(),
-                ScopeId::ROOT,
-                "capturedCarrier",
-                gen,
-                &carrier,
-                HostPayload::Json(&serde_json::json!({"tag": "captured"})),
-                settlement,
-            )
-        },
-    )
-    .expect("mount carrier binding");
-    notebook.injected.push(binder.module.clone());
-
-    let stub_path = notebook
-        .root
-        .path()
-        .join(tidepool_repr::SessionModule::val(gen).relative_hs_path());
-    assert!(stub_path.exists(), "mount must write its stub source");
-
-    // A different binder still targets the same source file and module.
-    let installed = std::fs::read(&stub_path).unwrap();
-    let before = notebook
-        .session
-        .public_visibility_snapshot_in(ScopeId::ROOT)
-        .unwrap();
-    let duplicate = source_action(
-        &mut notebook.session,
-        &notebook.source,
-        |session, settlement| {
-            session.mount_carrier_in(
-                notebook.root.path(),
-                ScopeId::ROOT,
-                "differentCarrier",
-                gen,
-                &carrier,
-                HostPayload::Json(&serde_json::json!({"tag": "replacement"})),
-                settlement,
-            )
-        },
+    let mut notebook = Notebook::new();
+    let checked = notebook.checked();
+    let session = &mut notebook.session;
+    let carrier = checked.json_carrier(session, "capturedCarrier");
+    checked.mount(
+        session,
+        &carrier,
+        HostPayload::Json(&serde_json::json!({"tag": "captured"})),
     );
-    assert!(matches!(duplicate,
-        Err(tidepool_runtime::session::ResidentError::Session(
-            tidepool_runtime::session::SessionError::HostModuleCollision { module }
-        )) if module == tidepool_repr::SessionModule::val(gen)
-    ));
-    assert_eq!(std::fs::read(&stub_path).unwrap(), installed);
-    assert_eq!(
-        notebook
-            .session
-            .public_visibility_snapshot_in(ScopeId::ROOT)
-            .unwrap(),
-        before
+    let duplicate = checked.rejected_mount(
+        session,
+        &carrier,
+        HostPayload::Json(&serde_json::json!({"tag": "replacement"})),
     );
-
-    // A declaration captures the carrier binding by name -- `define_scoped`
-    // auto-imports every currently-visible value's exact `Val.G<g>` module,
-    // so the committed `Lib.G<g>` source now names this stub generation.
-    source_action(
-        &mut notebook.session,
-        &notebook.source,
-        |session, settlement| session.define_scoped(&["capturedUse = capturedCarrier"], settlement),
-    )
-    .expect("declaration captures the carrier binding");
-
-    // Retire the carrier binding: it must both stop being excluded from
-    // `--inject-val` bookkeeping under its own generation AND delete its
-    // stub source, matching a real binding's eviction instead of leaving a
-    // phantom stub the declaration module can still find.
-    notebook
-        .session
-        .retire_host_binding_owner(notebook.root.path(), &binder);
     assert!(
-        !stub_path.exists(),
-        "retiring a captured carrier binding must delete its stub source"
+        matches!(
+            duplicate,
+            ResidentError::Session(SessionError::WorldCellPublicationBaseStale)
+        ),
+        "{duplicate:?}"
     );
 
-    // A later turn using the declaration must fail loudly with a compile
-    // error -- never hang evaluating the retired stub's self-referential
-    // body. `compile_in_current_value_view` panics on its own compile
-    // failure, so the expected outcome is the compile thread panicking, not
-    // returning a successful classification.
-    let (tx, rx) = mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let result = notebook.compile_in_current_value_view("capturedUse");
-        tx.send(result).ok();
-    });
-    match rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(result) => panic!(
-            "a turn referencing a retired carrier binding through a declaration must fail to \
-             compile, not succeed: {result:?}"
+    checked.adopt_declaration(session, "capturedUse = capturedCarrier", "");
+    let read = r#"if capturedUse == object ["tag" .= Aeson.String "captured"]
+                   then pure () else error "declaration lost its captured carrier""#;
+    assert!(matches!(
+        checked.run_discarded_expression(session, read, ""),
+        ResidentOutcome::Completed { .. }
+    ));
+
+    // A compiled read keeps its original reservation. Losing the private
+    // target before installation must leave that reservation unadvanced.
+    let (bound, compiled, reservation) = checked.compile(session, read, "");
+    assert!(bound.is_empty());
+    let before = reservation.prefix().snapshot();
+    let private = checked.execution.private_scope();
+    let retired = session.retire_scope(private);
+    assert_eq!(retired.scopes_retired, 1);
+    assert_eq!(retired.bindings_retired, 1);
+    assert!(session
+        .current_binding_in(private, "capturedCarrier")
+        .is_none());
+    let residency = session.residency();
+    let error = run_checked_turn(session, &checked.source, &reservation, &compiled, &bound)
+        .expect_err("a retired target cannot execute even a previously checked read");
+    assert!(
+        matches!(
+            error,
+            ResidentError::Session(SessionError::SourceAdmission(
+                SourceAdmissionError::MissingTargetLease { scope }
+            )) if scope == private
         ),
-        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
-            "compiling a turn that references a retired carrier binding through a declaration \
-             hung instead of failing with a compile error"
-        ),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            // The compile thread panicked before sending a result --
-            // `compile_in_current_value_view`'s own `unwrap_or_else(panic!)`
-            // on a real compile failure, exactly the expected outcome.
-            handle.join().expect_err(
-                "the compile thread must have panicked from a compile failure, not from \
-                 something else",
-            );
-        }
-    }
+        "{error:?}"
+    );
+    assert!(Arc::ptr_eq(&before, &reservation.prefix().snapshot()));
+    assert_eq!(session.residency(), residency);
 }
 
-/// A wrong payload cannot mutate a reusable carrier's session or write a stub.
 #[test]
-fn failed_carrier_mount_leaves_no_stub_source() {
-    use tidepool_codegen::scope::ScopeId;
-    use tidepool_runtime::session::{HostBindingType, HostCarrier, HostPayload, ResidentError};
-
-    let mut notebook = Notebook::with_shared_root(&[]);
-
-    let TurnResult::Bind {
-        bound, compiled, ..
-    } = notebook.compile_in_current_value_view(
-        "carrierAnchor <- pure (object [\"anchor\" .= toJSON [Aeson.String \"\"]])",
-    )
-    else {
-        panic!("anchor must compile as a bind");
-    };
-    let [anchor_binder] = bound.as_slice() else {
-        panic!("anchor must produce exactly one binder");
-    };
-    let mut missing_root = anchor_binder.clone();
+fn failed_carrier_mount_leaves_world_and_visible_bindings_unchanged() {
+    let mut notebook = Notebook::new();
+    let checked = notebook.checked();
+    let session = &mut notebook.session;
+    let carrier = checked.json_carrier(session, "unmountable");
+    let (reservation, binder) = carrier.checked_binding().unwrap();
+    let mut missing_root = binder.clone();
     missing_root.root_head = None;
-    assert!(HostCarrier::from_compiled(
-        &missing_root,
-        compiled.code(),
-        HostBindingType::JSON_VALUE
-    )
-    .is_err());
-    let mut wrong_root = anchor_binder.clone();
+    let mut wrong_root = binder.clone();
     wrong_root
         .root_head
         .as_mut()
@@ -1391,282 +1016,156 @@ fn failed_carrier_mount_leaves_no_stub_source() {
         .symbol
         .unit
         .push_str("-foreign");
+    for invalid in [missing_root, wrong_root] {
+        let step = session
+            .checked_step(reservation.prefix(), reservation.item())
+            .unwrap();
+        let Err(error) = HostCarrier::from_checked(
+            reservation.clone(),
+            invalid,
+            carrier.code(),
+            HostBindingType::JSON_VALUE,
+            step,
+        ) else {
+            panic!("edited checked binder must be refused");
+        };
+        assert!(
+            matches!(
+                error,
+                ResidentError::Session(SessionError::Compile(
+                    tidepool_toolchain::CompileError::ExtractFailed(_)
+                ))
+            ),
+            "{error:?}"
+        );
+    }
+    let code = carrier.code();
+    assert!(code.certification().is_some());
+    assert!(matches!(
+        CompiledTurn::from_prepared(
+            Arc::new(code.prepared().clone()),
+            tidepool_repr::DataConTable::new(),
+            Default::default(),
+            code.sites().to_vec(),
+        ),
+        Err(tidepool_toolchain::CompileError::ReadError(
+            tidepool_repr::serial::ReadError::ConstructorMetadata(_)
+        ))
+    ));
+
+    let before = reservation.prefix().snapshot();
+    let error = checked.rejected_mount(
+        session,
+        &carrier,
+        HostPayload::Text("wrong nominal payload"),
+    );
     assert!(
-        HostCarrier::from_compiled(&wrong_root, compiled.code(), HostBindingType::JSON_VALUE)
-            .is_err()
+        matches!(error, ResidentError::UnsupportedCheckedTurn),
+        "{error:?}"
     );
-    assert!(CompiledTurn::from_prepared(
-        std::sync::Arc::clone(compiled.prepared()),
-        tidepool_repr::DataConTable::new(),
-        compiled.warnings.clone(),
-        compiled.sites().to_vec(),
-    )
-    .is_err());
-    assert!(compiled.certification().is_some());
-    let carrier =
-        HostCarrier::from_compiled(anchor_binder, compiled.code(), HostBindingType::JSON_VALUE)
-            .expect("compiler issued a complete reusable host representation");
-
-    notebook.generation += 1;
-    let gen = Generation(notebook.generation);
-    let residency = notebook.session.residency();
-    let before = notebook
-        .session
-        .public_visibility_snapshot_in(ScopeId::ROOT)
-        .unwrap();
-    let error = tidepool_testing::with_settlement(|settlement| {
-        notebook.session.mount_carrier_in(
-            notebook.root.path(),
-            ScopeId::ROOT,
-            "unmountable",
-            gen,
-            &carrier,
-            HostPayload::Text("wrong nominal payload"),
-            settlement,
-        )
-    })
-    .expect_err("a wrong payload kind must refuse before mutation");
-    assert!(matches!(error, ResidentError::UnsupportedCheckedTurn));
-
-    assert_eq!(notebook.session.residency(), residency);
-    assert_eq!(
-        notebook
-            .session
-            .public_visibility_snapshot_in(ScopeId::ROOT)
-            .unwrap(),
-        before
-    );
-    assert!(notebook
-        .session
-        .current_binding_in(ScopeId::ROOT, "unmountable")
+    assert!(Arc::ptr_eq(&before, &reservation.prefix().snapshot()));
+    assert!(session
+        .current_binding_in(checked.execution.private_scope(), "unmountable")
         .is_none());
 
-    let stub_path = notebook
-        .root
-        .path()
-        .join(tidepool_repr::SessionModule::val(gen).relative_hs_path());
-    assert!(
-        !stub_path.exists(),
-        "a failed carrier mount must not leave its stub source on disk (mount error: {error})"
+    // The original reservation is still good for its actual payload.
+    let accepted = checked.mount(
+        session,
+        &carrier,
+        HostPayload::Json(&serde_json::json!({"tag": "accepted"})),
+    );
+    let visible = session
+        .current_binding_in(checked.execution.private_scope(), &accepted.name)
+        .unwrap();
+    assert_eq!(
+        visible.0,
+        tidepool_repr::SessionVarId::from_extract(accepted.var_id)
     );
 }
 
-/// MEDIUM regression: a fresh `PersistentSession` reopening a session root
-/// resets `val_gen`/`stub_generations`, so a leftover stub `.hs` from a
-/// prior incarnation could coexist with a REAL, `.hi`-backed bind that
-/// reissues its generation number. `SessionLib::open` must sweep every
-/// stale stub source under the root's `Tidepool/Session/Val` so none can be
-/// found by the new incarnation.
 #[test]
-fn reopening_session_root_removes_stale_stub_sources() {
+fn reopening_session_root_rejects_prior_carrier_reservation() {
     let root = tempfile::tempdir().expect("session root");
-    let stub_dir = root.path().join("Tidepool/Session/Val");
-    std::fs::create_dir_all(&stub_dir).expect("stub directory");
-    let stale_stub = stub_dir.join("G3.hs");
-    std::fs::write(
-        &stale_stub,
-        "module Tidepool.Session.Val.G3 (leftover) where\n\
-         leftover :: ()\n\
-         leftover = ()\n",
-    )
-    .expect("write stale stub");
-    assert!(stale_stub.exists());
-
-    SessionLib::open(
-        tidepool_repr::SessionId(1),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .expect("reopen session root");
-
-    assert!(
-        !stale_stub.exists(),
-        "opening a session must sweep stale stub sources left by a prior incarnation"
+    let id = tidepool_repr::SessionId(1);
+    let prior = {
+        let mut old = CheckedIncarnation::open(id, root.path());
+        old.checked.json_carrier(&mut old.session, "carried")
+    };
+    let mut current = CheckedIncarnation::open(id, root.path());
+    let fresh = current
+        .checked
+        .json_carrier(&mut current.session, "carried");
+    let (_, old_binder) = prior.checked_binding().unwrap();
+    let (admission, new_binder) = fresh.checked_binding().unwrap();
+    let interface = root.path().join(
+        tidepool_repr::SessionModule::val(admission.value_generation().unwrap()).relative_hi_path(),
     );
+    assert_eq!(old_binder.var_id, new_binder.var_id);
+    assert_eq!(old_binder.module, new_binder.module);
+
+    // Same path, session ID, name and generation. Only the new machine's
+    // own reservation can advance its World.
+    let error = current.checked.rejected_mount(
+        &mut current.session,
+        &prior,
+        HostPayload::Json(&serde_json::json!({"who": "old"})),
+    );
+    assert!(
+        matches!(
+            error,
+            ResidentError::Session(SessionError::StaleStagedDeclaration)
+        ),
+        "{error:?}"
+    );
+    assert!(
+        !interface.try_exists().unwrap(),
+        "the refused reservation must not leave a staged value interface"
+    );
+    current.checked.mount(
+        &mut current.session,
+        &fresh,
+        HostPayload::Json(&serde_json::json!({"who": "new"})),
+    );
+    assert!(std::fs::metadata(&interface).unwrap().len() > 0);
+    let outcome = current.run_discarded_expression(
+        r#"if carried == object ["who" .= Aeson.String "new"]
+           then pure () else error "stale payload""#,
+    );
+    assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
 }
 
-/// One incarnation's compile plumbing, sharing `root` with a sibling
-/// incarnation (unlike `Notebook`, which always opens its own fresh
-/// `tempdir`). Mirrors `Notebook::with_shared_root` field for field so the
-/// two behave identically except for `id`/`root`.
-struct Incarnation {
-    session: ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-    source: Arc<RuntimeLexicalScopeLease>,
-    preamble: String,
-    effect_stack: String,
-    include: Vec<PathBuf>,
-    root: PathBuf,
-    injected: Vec<String>,
-    generation: u64,
-    id: tidepool_repr::SessionId,
-    /// When false, every compile forwards `session_id: None` regardless of
-    /// `id` -- the "before this feature" behavior, for the A/B measurement
-    /// in `stub_growth_admission_compile_time`. `true` everywhere else.
-    send_incarnation: bool,
-}
-
-impl Incarnation {
-    fn open(id: tidepool_repr::SessionId, root: &Path) -> Self {
-        let effects = TestEffectSurface::minimal(&[]).expect("materialize effect surface");
-        let preamble = effects.preamble().to_owned();
-        let effect_stack = effects.row().to_owned();
-        let mut include = effects.include_paths().to_vec();
-        let lib = SessionLib::open(id, root, ModuleEnv::standalone_default())
-            .expect("open decl plane")
-            .with_validation_include(vec![eval_harness::prelude_path()]);
-        include.push(lib.include_dir().to_path_buf());
-        include.push(root.to_path_buf());
-        let mut session = ResidentSession::unbootstrapped(
-            frunk::HNil,
-            tidepool_mcp::CapturedOutput::new(),
-            tidepool_runtime::DEFAULT_NURSERY_SIZE,
-            Some(lib),
-        );
-        let source = session
-            .mint_isolated_scope_with_lease()
-            .expect("issue the incarnation's source owner");
-        Self {
-            session,
-            source,
-            preamble,
-            effect_stack,
-            include,
-            root: root.to_path_buf(),
-            injected: Vec::new(),
-            generation: 0,
-            id,
-            send_incarnation: true,
-        }
-    }
-
-    fn compile_in_current_value_view(&mut self, text: &str) -> TurnResult {
-        self.generation += 1;
-        let imports = self
-            .session
-            .current_val_modules()
-            .into_iter()
-            .map(|module| format!("{module}\n"))
-            .collect::<String>();
-        let templates = resident_workbench_templates(&self.preamble, &self.effect_stack, &imports);
-        let include: Vec<&Path> = self.include.iter().map(PathBuf::as_path).collect();
-        let injected = self.session.inject_val_modules();
-        let retained = self.session.prepared_retained();
-        tidepool_testing::with_settlement(|settlement| {
-            run_turn(
-                TurnRequest {
-                    exact_context: None,
-                    session_id: self.send_incarnation.then_some(self.id),
-                    turn_text: text,
-                    templates: &templates,
-                    include: &include,
-                    session_root: &self.root,
-                    inject_modules: &injected,
-                    gen: self.generation,
-                    verdict: None,
-                    retained_imports: &retained,
-                },
-                settlement,
-            )
-        })
-        .unwrap_or_else(|failure| {
-            panic!(
-                "{text:?} failed to compile: {}\n{}",
-                tidepool_runtime::classify_compile(&failure.error).message,
-                failure
-                    .attempted_source
-                    .as_deref()
-                    .unwrap_or("<no attempted source>")
-            )
-        })
-    }
-
-    fn mount_json(
-        &mut self,
-        carrier: &tidepool_runtime::session::HostCarrier,
-        name: &str,
-        value: &serde_json::Value,
-    ) -> tidepool_runtime::session::BoundBinder {
-        use tidepool_codegen::scope::ScopeId;
-        use tidepool_runtime::session::HostPayload;
-        self.generation += 1;
-        let gen = tidepool_repr::Generation(self.generation);
-        let binder = source_action(&mut self.session, &self.source, |session, settlement| {
-            session.mount_carrier_in(
-                &self.root,
-                ScopeId::ROOT,
-                name,
-                gen,
-                carrier,
-                HostPayload::Json(value),
-                settlement,
-            )
-        })
-        .expect("mount json carrier payload");
-        self.injected.push(binder.module.clone());
-        binder
-    }
-
-    fn json_anchor(&mut self) -> tidepool_runtime::session::HostCarrier {
-        use tidepool_runtime::session::{HostBindingType, HostCarrier};
-        let TurnResult::Bind {
-            bound, compiled, ..
-        } = self.compile_in_current_value_view(
-            "carrierAnchor <- pure (object [\"anchor\" .= toJSON [Aeson.String \"\"]])",
-        )
-        else {
-            panic!("json anchor must compile as a bind");
-        };
-        let [anchor_binder] = bound.as_slice() else {
-            panic!("json anchor must produce exactly one binder");
-        };
-        HostCarrier::from_compiled(anchor_binder, compiled.code(), HostBindingType::JSON_VALUE)
-            .expect("compiler issued a complete reusable host representation")
-    }
-}
-
-/// Scratch measurement, not part of the default suite: admission-compile
-/// wall time at stub count 10 vs. 200, with vs. without a session
-/// incarnation identity (i.e. `sanitizeMemo`'s old unconditional
-/// `Tidepool.Session.*` eviction vs. the new incarnation-scoped one), all
-/// against ONE already-warm daemon process (set `$TIDEPOOL_EXTRACT_DAEMON_SOCKET`
-/// to a private daemon; the shared battery daemon must never be used for
-/// this). Run with `cargo test --release -- --ignored --nocapture
-/// stub_growth_admission_compile_time`, set `MEASURE_INCARNATION=1` for the
-/// "after" run and unset it for the "before" run (two separate invocations,
-/// so each starts from a fresh, empty `GutsMemo`).
+/// Measure admission of a read at 10 and 200 accumulated checked bindings.
+/// Execute each read before the next mount so the compiler sees a warm World.
 #[test]
 #[ignore]
-fn stub_growth_admission_compile_time() {
-    eval_harness::require_extract();
-    let use_incarnation = std::env::var("MEASURE_INCARNATION").is_ok();
+fn checked_carrier_growth_admission_compile_time() {
     let root = tempfile::tempdir().expect("session root");
-    let mut incarnation = Incarnation::open(tidepool_repr::SessionId(1), root.path());
-    incarnation.send_incarnation = use_incarnation;
-    let carrier = incarnation.json_anchor();
-
-    const CHECKPOINTS: &[usize] = &[10, 200];
-    let mut next_checkpoint = 0;
-    // One admission compile PER mount, matching the real workload: a bash
-    // call mounts a stub, then the next cell's admission compile sees it.
-    // Compiling only at sparse checkpoints (against a cold, never-before-
-    // compiled batch of modules) would make every checkpoint a first-time
-    // miss regardless of incarnation and hide exactly the effect being
-    // measured -- the point is that stubs 1..N-1 are HITS by the time
-    // stub N's admission compile runs, in the "after" condition.
+    let mut incarnation = CheckedIncarnation::open(tidepool_repr::SessionId(1), root.path());
     for i in 1..=200usize {
         let name = format!("carried{i}");
-        incarnation.mount_json(&carrier, &name, &serde_json::json!({"tag": i}));
-        let t0 = std::time::Instant::now();
-        let _ = incarnation.compile_in_current_value_view("()");
-        let elapsed = t0.elapsed();
-        if next_checkpoint < CHECKPOINTS.len() && i == CHECKPOINTS[next_checkpoint] {
+        incarnation.mount_json(&name, &serde_json::json!({"tag": i}));
+        let read = format!("seq {name} (pure ())");
+        let start = std::time::Instant::now();
+        let (bound, compiled, reservation) =
+            incarnation
+                .checked
+                .compile(&mut incarnation.session, &read, "");
+        let elapsed = start.elapsed();
+        assert!(bound.is_empty());
+        let outcome = run_checked_turn(
+            &mut incarnation.session,
+            &incarnation.checked.source,
+            &reservation,
+            &compiled,
+            &bound,
+        )
+        .unwrap();
+        assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+        if matches!(i, 10 | 200) {
             eprintln!(
-                "stub_growth_admission_compile_time incarnation={} stubs={} wall_ms={}",
-                use_incarnation,
-                i,
+                "checked_carrier_growth_admission_compile_time bindings={i} wall_ms={}",
                 elapsed.as_millis()
             );
-            next_checkpoint += 1;
         }
     }
 }
@@ -1674,46 +1173,44 @@ fn stub_growth_admission_compile_time() {
 /// Independent session issuers may reuse a module generation at the same disk
 /// root. Their accepted values and compiler Worlds must remain disjoint.
 struct CheckedIncarnation {
-    inner: Incarnation,
+    session: FixtureSession,
     checked: CheckedExecution,
 }
 
 impl CheckedIncarnation {
     fn open(id: tidepool_repr::SessionId, root: &Path) -> Self {
-        let mut inner = Incarnation::open(id, root);
-        let checked = CheckedExecution::start(
-            &mut inner.session,
-            &inner.include,
-            &inner.preamble,
-            &inner.effect_stack,
+        eval_harness::require_extract();
+        let effects = TestEffectSurface::minimal(&[]).expect("materialize effect surface");
+        let mut include = effects.include_paths().to_vec();
+        let lib = SessionLib::open(id, root)
+            .expect("open decl plane")
+            .with_validation_include(vec![eval_harness::prelude_path()]);
+        include.push(lib.include_dir().to_path_buf());
+        let mut session = ResidentSession::unbootstrapped(
+            frunk::HNil,
+            tidepool_mcp::CapturedOutput::new(),
+            tidepool_runtime::DEFAULT_NURSERY_SIZE,
+            Some(lib),
         );
-        Self { inner, checked }
+        let checked =
+            CheckedExecution::start(&mut session, &include, effects.preamble(), effects.row());
+        Self { session, checked }
     }
 
     fn mount_json(&mut self, name: &str, value: &serde_json::Value) -> BoundBinder {
-        let carrier = self.checked.host_carrier(
-            &mut self.inner.session,
-            name,
-            tidepool_runtime::session::HostBindingType::JSON_VALUE,
-            "object [\"anchor\" .= toJSON [Aeson.String \"\"]]",
-            "",
-        );
-        self.checked.mount(
-            &mut self.inner.session,
-            &carrier,
-            tidepool_runtime::session::HostPayload::Json(value),
-        )
+        let carrier = self.checked.json_carrier(&mut self.session, name);
+        self.checked
+            .mount(&mut self.session, &carrier, HostPayload::Json(value))
     }
 
     fn run_discarded_expression(&mut self, source: &str) -> ResidentOutcome {
         self.checked
-            .run_discarded_expression(&mut self.inner.session, source, "")
+            .run_discarded_expression(&mut self.session, source, "")
     }
 }
 
 #[test]
 fn different_incarnations_sharing_one_root_do_not_cross_read_same_named_generations() {
-    eval_harness::require_extract();
     let root = tempfile::tempdir().expect("shared session root");
     let mut first = CheckedIncarnation::open(tidepool_repr::SessionId(910_001), root.path());
     let first_binder = first.mount_json("carried", &serde_json::json!({"who": "first"}));
@@ -1741,7 +1238,6 @@ fn different_incarnations_sharing_one_root_do_not_cross_read_same_named_generati
 /// Two separately checked readbacks must retain every ordered accepted value.
 #[test]
 fn fifty_accumulated_session_bindings_read_back_correctly_across_repeat_compiles() {
-    eval_harness::require_extract();
     let root = tempfile::tempdir().expect("session root");
     let mut incarnation = CheckedIncarnation::open(tidepool_repr::SessionId(920_001), root.path());
 
@@ -1772,7 +1268,7 @@ fn fifty_accumulated_session_bindings_read_back_correctly_across_repeat_compiles
 
 #[test]
 fn closing_one_realm_notifies_exact_retirement_and_preserves_sibling() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use tidepool_codegen::suspension::RealmId;
     use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
     use tidepool_runtime::session::{ResidentContinuationEvent, SourceAdmissionError};
@@ -1812,12 +1308,7 @@ fn closing_one_realm_notifies_exact_retirement_and_preserves_sibling() {
             .into_iter()
             .enumerate()
         {
-            let checked = CheckedExecution::start(
-                &mut notebook.session,
-                &notebook.include,
-                &notebook.preamble,
-                &notebook.effect_stack,
-            );
+            let checked = notebook.checked();
             let context = notebook.session.run_context();
             notebook
                 .session
@@ -1839,11 +1330,14 @@ fn closing_one_realm_notifies_exact_retirement_and_preserves_sibling() {
                 bound.is_empty(),
                 "expression must not capture a value binder"
             );
-            let outcome =
-                source_action(&mut notebook.session, &checked.source, |session, report| {
-                    session.run_with_sites("checked_suspended_expression", compiled.code(), report)
-                })
-                .unwrap();
+            let outcome = run_checked_turn(
+                &mut notebook.session,
+                &checked.source,
+                &reservation,
+                &compiled,
+                &bound,
+            )
+            .unwrap();
             let ResidentOutcome::Suspended { hole, .. } = outcome else {
                 panic!("actual checked Console frame must park");
             };
@@ -1996,11 +1490,10 @@ fn closing_one_realm_notifies_exact_retirement_and_preserves_sibling() {
                     recorded,
                     "already-empty close has no host effects"
                 );
-                let outcome =
-                    source_action(session, &checked_owners[1].source, |session, report| {
-                        session.resume_classified(holes[1].clone(), (), report)
-                    })
-                    .unwrap();
+                let outcome = source_action(session, &checked_owners[1].source, |session, _| {
+                    session.resume_classified(holes[1].clone(), ())
+                })
+                .unwrap();
                 assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
                 assert_eq!(
                     *restored_events.lock().unwrap(),

@@ -10,13 +10,9 @@ fn prepare(
     specification: Arc<tidepool_extract_cmd::WorldCellRecipe>,
 ) -> Result<(CellCheck, SettledCellProgram), CompileError> {
     let root = tempfile::tempdir().unwrap();
-    let lib = SessionLib::open(
-        SessionId(1031),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let lib = SessionLib::open(SessionId(1031), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
     let public = state.fork_scope(ScopeId::ROOT).unwrap();
     let source = state.adopt_initial_notebook_scope(public).unwrap();

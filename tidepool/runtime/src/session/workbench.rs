@@ -498,7 +498,7 @@ impl WorkbenchBinding {
         }
     }
 
-    /// A declaration whose defining generation already retained GHC's type.
+    /// A declaration whose type was observed in this exact inspection view.
     #[must_use]
     pub fn typed_declaration(name: String, type_display: String) -> Self {
         Self {

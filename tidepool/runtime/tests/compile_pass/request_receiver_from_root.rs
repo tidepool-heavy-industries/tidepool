@@ -6,14 +6,11 @@ fn run(
     hole: &ResidentHole,
     site: i64,
     realm: RealmId,
-    settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) {
     let entry = session
         .capture_request_receiver_entry(hole, site, realm)
         .unwrap();
-    session
-        .run_request_receiver_entry(entry, settlement)
-        .unwrap();
+    session.run_request_receiver_entry(entry).unwrap();
 }
 
 fn main() {}

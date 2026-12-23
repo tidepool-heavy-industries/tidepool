@@ -515,12 +515,6 @@ impl SessionLib {
                 .workbench_imports(generation)
                 .map_err(|error| invalid(error.to_string()))?;
             let turn = render::DeclTurn {
-                normalized: DeclarationSource {
-                    prologue: Default::default(),
-                    body: String::new(),
-                },
-                external_imports: SourceImports::new(),
-                sources: Vec::new(),
                 workbench_imports: SourceImports::from_specs(imports),
                 items: evidence
                     .exports()
@@ -528,8 +522,6 @@ impl SessionLib {
                     .map(ExportItem::try_from)
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|error| invalid(error.to_string()))?,
-                value_types: BTreeMap::new(),
-                retracts: Vec::new(),
                 parent: None,
             };
             if !log.restore_recovered(
@@ -700,7 +692,7 @@ mod origin_tests {
         let fixture = RecoveryFixture::create(run.path());
         let id = fresh_session_id();
         let session_root = run.path().join("session");
-        let open = || SessionLib::open(id, &session_root, ModuleEnv::standalone_default()).unwrap();
+        let open = || SessionLib::open(id, &session_root).unwrap();
 
         let mut created = open();
         tidepool_testing::with_settlement(|settlement| {
@@ -753,13 +745,9 @@ mod lazy_tests {
     };
 
     fn library(root: &Path, effects: &TestEffectSurface) -> SessionLib {
-        SessionLib::open(
-            fresh_session_id(),
-            root.join("haskell-session"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(effects.include_paths().to_vec())
+        SessionLib::open(fresh_session_id(), root.join("haskell-session"))
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec())
     }
 
     fn owner() -> RecoveryPublicOwner {
@@ -831,9 +819,7 @@ mod lazy_tests {
         let result = source_action_with_original(
             &mut resident,
             source.original_source().clone(),
-            |resident, settlement| {
-                resident.run_with_sites("immutable_context_probe", compiled.code(), settlement)
-            },
+            |resident, _| resident.run_with_sites("immutable_context_probe", compiled.code()),
         );
         assert!(matches!(
             result,

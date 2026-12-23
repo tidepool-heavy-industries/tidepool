@@ -94,45 +94,9 @@ fn eval_import_lines(user_library: bool, hides: PreludeHides) -> Vec<&'static st
     v
 }
 
-/// The [`ModuleEnv`] for session Lane-A declaration modules under the full
-/// effect stack — the eval pragmas + import surface (via [`EVAL_PRAGMAS`] /
-/// [`eval_import_lines`]) so `session_def` helpers share the eval vocabulary
-/// (e.g. a `Member Exec effs => Text -> Eff effs Text` helper using `run`,
-/// `L.sortBy`, `Set.`, …). The
-/// lens-free [`ModuleEnv::standalone_default`] remains for the plain-toolchain
-/// standalone REPL/tests; this requires the `with-packages` GHC (it imports
-/// `Tidepool.Prelude`, which pulls `Control.Lens`).
-///
-/// `effects`: the session's actual effect stack. Each effect's own
-/// [`EffectDecl::extra_imports`] (Exec → `Tidepool.Shell`/`Tidepool.Cargo`,
-/// Git → `Tidepool.Git`, …) is folded in, in list order — the SAME fold
-/// [`pragmas_and_imports`] runs, so the declaration and statement/evaluation modules structurally
-/// cannot diverge on this surface (previously two hand-mirrored `type_name ==
-/// "..."` gates that had to be kept in sync by hand; friction #23 is the bug
-/// that produced when they drifted). Passing the wrong (e.g.
-/// empty/minimal) effect set here used to be masked by callers reaching for
-/// the lens-free `ModuleEnv::standalone_default` instead — but that surface
-/// also drops Prelude/Aeson, so a persistent declaration environment pure bind (`v = object [...]`,
-/// promoted to a decl for GHCi-parity generalization — see
-/// `tidepool-runtime` `try_pure_bind_as_decl`) failed to resolve `object`/
-/// `toJSON` under a minimal stack even though production always has them.
-/// This fn is now safe to call for ANY stack: it always carries
-/// Prelude/Aeson/qualified-namespaces (via `eval_import_lines`), and adds
-/// each effect's companion imports only when that effect is actually present.
-///
-/// `user_library`: whether a project/global `Library` facade is on the
-/// include path (mirrors the `stmt`-path flag in `has_user_library`, passed
-/// by the caller since this module has no filesystem access to check
-/// `base_include` itself). When `true`, decl items get `import Library` —
-/// previously ALWAYS omitted here regardless of the flag (a decl referencing
-/// a Library-re-exported type like `EditOutcome` needed its own explicit
-/// import even though `:vocab` listed it as available). The caller
-/// (`render_module`) is responsible for adding a `hiding (...)` clause
-/// against a session's own decl heads, the same guard the `stmt` path already
-/// applies via `hide_module_names` — importing `Library` unqualified here
-/// without it would reintroduce the ambiguous-occurrence class BUG-7 fixed
-/// for statements (a decl defining e.g. `data Hit`, which `Library`
-/// re-exports, would collide).
+/// Assemble declaration pragmas and imports for a given effect vocabulary.
+/// The ordered imports mirror the evaluation preamble. Resident notebooks use
+/// [`build_notebook_preamble_with_companions_hiding`] directly.
 #[must_use]
 pub fn session_decl_module_env(effects: &[EffectDecl], user_library: bool) -> ModuleEnv {
     session_decl_module_env_with_companions(effects, user_library, CompanionImports::Include)
@@ -170,21 +134,6 @@ pub fn session_decl_module_env_with_companions(
         pragmas: decl_pragmas(),
         imports,
     }
-}
-
-/// Build the declaration environment for a curated facade that replaces a
-/// subset of the generated effect helpers with its own model-facing names.
-#[must_use]
-pub fn session_decl_module_env_hiding(
-    effects: &[EffectDecl],
-    user_library: bool,
-    companion_imports: CompanionImports,
-    hidden_effect_names: &[&str],
-) -> ModuleEnv {
-    let mut environment =
-        session_decl_module_env_with_companions(effects, user_library, companion_imports);
-    environment.hide_unqualified_import_names("Tidepool.Effects", hidden_effect_names);
-    environment
 }
 
 /// The [`ModuleEnv`] for persistent authored declarations.
@@ -252,8 +201,7 @@ fn pragmas_and_imports(
     // effect is present, else e.g. Shell/Cargo fail to load (they depend on
     // Exec's `runArgv`, absent from a generated Tidepool.Effects built from a
     // smaller stack). One fold over `EffectDecl::extra_imports`, in list
-    // order, shared with `session_decl_module_env` — see that fn's doc
-    // comment for why this used to be two hand-mirrored gates (friction #23).
+    // order, shared with `session_decl_module_env`.
     if companion_imports == CompanionImports::Include {
         let has_source_effect = effects.iter().any(|effect| effect.type_name == "Source");
         for decl in effects {
@@ -1113,8 +1061,7 @@ mod vocab_tests {
         build_notebook_preamble, build_notebook_preamble_with_companions_hiding,
         build_preamble_non_interactive_mode, build_preamble_with_companions,
         build_preamble_with_companions_hiding, parse_library_exports,
-        session_decl_module_env_hiding, session_decl_module_env_with_companions, CompanionImports,
-        PaginateMode,
+        session_decl_module_env_with_companions, CompanionImports, PaginateMode,
     };
 
     #[test]
@@ -1171,12 +1118,9 @@ mod vocab_tests {
             Some("paginateResult :: Int -> Value -> Eff effs Value\npaginateResult = paginateTrunc\n\n")
         );
 
-        let declarations =
-            session_decl_module_env_hiding(&[worktree], false, CompanionImports::Omit, &hidden);
-        assert!(declarations
-            .imports
-            .iter()
-            .any(|import| { import == "import Tidepool.Effects hiding (tryMerge, worktreeHead)" }));
+        assert!(!notebook
+            .lines()
+            .any(|line| line == "import Tidepool.Effects"));
     }
 
     #[test]

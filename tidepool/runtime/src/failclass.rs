@@ -64,9 +64,6 @@ pub fn classify_session(err: &SessionError) -> FailureEnvelope {
             e.to_string(),
         ))),
         SessionError::Compile(e) => classify_compile(e),
-        SessionError::ValidationFailed(s) => {
-            FailureEnvelope::new(FailureClass::UserHaskell, Phase::Compile, s.to_string())
-        }
         // A located-but-skewed toolchain is the same failure as a wire-format
         // mismatch — the two sides were built apart — so it classifies as
         // VersionSkew and inherits the "redeploy/reconnect" advice. Every other
@@ -89,7 +86,6 @@ pub fn classify_session(err: &SessionError) -> FailureEnvelope {
         | SessionError::HostBindingNameCollision { .. }
         | SessionError::MissingDeclarationLibrary
         | SessionError::MissingRetainedValueInterface(_)
-        | SessionError::UnsupportedCompilerWorldBinding { .. }
         | SessionError::MissingPublishedCompilerWorld(_)
         | SessionError::UncertifiedCompilerWorldDeclaration(_)
         | SessionError::WorldCellRequiresServicePreparation
@@ -105,7 +101,6 @@ pub fn classify_session(err: &SessionError) -> FailureEnvelope {
         | SessionError::InvalidHostCarrierAdmission { .. }
         | SessionError::UnsupportedPrivateValueReplacement
         | SessionError::InvalidPublicBindingPromotion(_)
-        | SessionError::HostModuleCollision { .. }
         | SessionError::InvalidBindingIdentity(_)
         | SessionError::StaleStagedDeclaration
         | SessionError::TransitionRefused(_)

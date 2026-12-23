@@ -1,7 +1,9 @@
 //! Authenticated literal Bash compilation through the actual held-world owner.
 use std::sync::Arc;
 
-use super::compiler_test_support::OwnedEnvironment;
+use super::compiler_test_support::{
+    run_checked_turn, source_action, CheckedExecution, OwnedEnvironment,
+};
 use tidepool_repr::SessionId;
 use tidepool_runtime::session::turn::{
     consume_cell_program_item, finish_cell_program_admitted, finish_world_cell_plan_admitted,
@@ -9,32 +11,10 @@ use tidepool_runtime::session::turn::{
     WorldCellPreparation,
 };
 use tidepool_runtime::session::{
-    resident_cell_check_template, ModuleEnv, ResidentOutcome, ResidentSession,
-    RuntimeLexicalScopeLease, SessionLib, SessionRunContext, SourceImports,
+    resident_cell_check_template, ResidentOutcome, ResidentSession, SessionLib, SourceImports,
 };
 use tidepool_testing::effect_surface::TestEffectSurface;
 use tidepool_toolchain::checked_cell::CheckedItemKind;
-
-type Session = ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>;
-
-fn action<T>(
-    session: &mut Session,
-    source: &Arc<RuntimeLexicalScopeLease>,
-    run: impl FnOnce(&mut Session, &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose)) -> T,
-) -> T {
-    let settled = session
-        .with_source_compiler_transaction(
-            source.original_source().clone(),
-            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            tidepool_runtime::CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            run,
-        )
-        .unwrap();
-    assert!(settled.close().resources_retired());
-    settled.into_outcome().action
-}
 
 fn bash_controls(shadow_provider: bool) {
     tidepool_testing::eval_harness::require_extract();
@@ -61,48 +41,20 @@ fn bash_controls(shadow_provider: bool) {
         .unwrap();
     }
     let effects = TestEffectSurface::minimal(&[]).unwrap();
-    let lib = SessionLib::open(
-        SessionId(1089),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1089), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut session = ResidentSession::unbootstrapped(
         frunk::HNil,
         tidepool_mcp::CapturedOutput::new(),
         1024 * 1024,
         Some(lib),
     );
-    let source = session.mint_notebook_scope_with_lease(None).unwrap();
-    let public = source.scope();
-    session
-        .set_run_context(SessionRunContext {
-            lexical_scope: public,
-            ..SessionRunContext::ROOT
-        })
-        .unwrap();
     let mut includes = effects.include_paths().to_vec();
     includes.insert(0, root.path().to_path_buf());
-    super::compiler_test_support::install_world(
-        &mut session,
-        &source,
-        &includes,
-        effects.preamble(),
-        effects.row(),
-    );
-    let execution = Arc::new(
-        action(&mut session, &source, |session, _| {
-            session.begin_ephemeral_private_execution(public)
-        })
-        .unwrap(),
-    );
-    session
-        .set_run_context(SessionRunContext {
-            lexical_scope: execution.private_scope(),
-            ..SessionRunContext::ROOT
-        })
-        .unwrap();
+    let notebook =
+        CheckedExecution::start(&mut session, &includes, effects.preamble(), effects.row());
+    let source = &notebook.source;
     let imports = SourceImports::from_specs([
         "qualified CheckedQuoterFacade as Q",
         "CheckedQuoterFacade (bash)",
@@ -118,8 +70,8 @@ fn bash_controls(shadow_provider: bool) {
                 source: text.into(),
                 environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
             });
-            let preparation = action(&mut session, &source, |session, _| {
-                session.prepare_private_execution(execution.clone(), None)
+            let preparation = source_action(&mut session, source, |session, _| {
+                session.prepare_private_execution(notebook.execution.clone(), None)
             })
             .map_err(|error| format!("{label} snapshot: {error:?}"))?;
             assert!(!preparation.has_input());
@@ -136,8 +88,8 @@ fn bash_controls(shadow_provider: bool) {
                 .unwrap();
             let plan = finish_world_cell_plan_admitted(settled)
                 .map_err(|error| format!("{label} plan: {error:?}"))?;
-            let admission = action(&mut session, &source, |session, _| {
-                session.admit_world_planned_cell_with_input(execution.clone(), plan, None)
+            let admission = source_action(&mut session, source, |session, _| {
+                session.admit_world_planned_cell_with_input(notebook.execution.clone(), plan, None)
             })
             .map_err(|error| format!("{label} admission: {error:?}"))?;
             let settled = source
@@ -165,40 +117,39 @@ fn bash_controls(shadow_provider: bool) {
                 .collect::<Vec<_>>();
             assert!(!kinds.is_empty());
             if execute {
-                action(&mut session, &source, |session, report| {
-                    let prefix = session.begin_cell_program(program).unwrap().unwrap();
-                    for index in 0..checked.items.len() {
-                        let item = checked.checked_item(index).unwrap();
-                        let kind = item.kind();
-                        let reservation = session.admit_checked_item(prefix.clone(), item).unwrap();
-                        if kind == CheckedItemKind::Declaration {
-                            session.adopt_checked_declaration(reservation).unwrap();
-                            continue;
-                        }
-                        let TurnResult::Bind {
-                            bound, compiled, ..
-                        } = consume_cell_program_item(reservation.clone()).unwrap()
-                        else {
-                            panic!("{label}: expected native binding");
-                        };
-                        let [binder] = bound.as_slice() else {
-                            panic!("{label}: singleton capture");
-                        };
-                        let outcome = session
-                            .run_bind_with_sites(
-                                &binder.name,
-                                compiled.code(),
-                                binder,
-                                reservation.value_generation().unwrap(),
-                                report,
-                            )
-                            .unwrap();
-                        assert!(
-                            matches!(outcome, ResidentOutcome::Completed { .. }),
-                            "{label}: {outcome:?}"
-                        );
-                    }
+                let prefix = source_action(&mut session, source, |session, _| {
+                    session.begin_cell_program(program).unwrap().unwrap()
                 });
+                for index in 0..checked.items.len() {
+                    let item = checked.checked_item(index).unwrap();
+                    let kind = item.kind();
+                    let reservation = source_action(&mut session, source, |session, _| {
+                        session.admit_checked_item(prefix.clone(), item)
+                    })
+                    .unwrap();
+                    if kind == CheckedItemKind::Declaration {
+                        source_action(&mut session, source, |session, _| {
+                            session.adopt_checked_declaration(reservation)
+                        })
+                        .unwrap();
+                        continue;
+                    }
+                    let TurnResult::Bind {
+                        bound, compiled, ..
+                    } = consume_cell_program_item(reservation.clone()).unwrap()
+                    else {
+                        panic!("{label}: expected native binding");
+                    };
+                    assert_eq!(bound.len(), 1, "{label}: singleton capture");
+                    let outcome =
+                        run_checked_turn(&mut session, source, &reservation, &compiled, &bound)
+                            .unwrap();
+                    assert!(
+                        matches!(outcome, ResidentOutcome::Completed { .. }),
+                        "{label}: {outcome:?}"
+                    );
+                    assert_eq!(prefix.snapshot().compiler_prefix().next_item(), index + 1);
+                }
             }
             Ok(kinds)
         };

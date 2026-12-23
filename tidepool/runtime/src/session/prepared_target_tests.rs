@@ -17,38 +17,35 @@ fn prepared_target_source() -> (
 ) {
     let root = tempfile::tempdir().unwrap();
     let recovery = session::recovery_test_fixture::RecoveryFixture::create(root.path());
-    let mut lib = session::SessionLib::open(
-        tidepool_repr::SessionId(9927),
-        root.path(),
-        session::ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(vec![tidepool_testing::eval_harness::prelude_path()]);
+    let mut lib = session::SessionLib::open(tidepool_repr::SessionId(9927), root.path())
+        .unwrap()
+        .with_validation_include(vec![tidepool_testing::eval_harness::prelude_path()]);
     tidepool_testing::with_settlement(|report| recovery.attach_root(&mut lib, report)).unwrap();
     let mut state = session::PersistentSession::new(Some(lib), DEFAULT_NURSERY_SIZE);
     let scope = state
         .fork_scope(tidepool_codegen::scope::ScopeId::ROOT)
         .unwrap();
     let source = state.adopt_initial_notebook_scope(scope).unwrap();
-    let seeded = state
-        .with_source_compiler_transaction(
-            source.original_source().clone(),
-            artifacts::CompileWorkload::Foreground,
-            CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |state, report| {
-                state.define_scoped_in(
-                    scope,
-                    &["preparedContextSeed :: Int", "preparedContextSeed = 0"],
-                    report,
-                )
-            },
-        )
+    use session::world_cell_test_support::{
+        begin_state_fixture_execution, declare_state_fixture_cell, InputRecipe,
+    };
+    let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
+    declare_state_fixture_cell(
+        &mut state,
+        &execution,
+        &recipe,
+        "preparedContextSeed :: Int\npreparedContextSeed = 0",
+    );
+    let context = state
+        .lib()
+        .current_exact_context_in(execution.private_scope())
         .unwrap();
-    assert!(matches!(seeded.close(), CompilerTransactionClose::Clean));
-    seeded.into_outcome().action.unwrap();
-    let context = state.lib().current_exact_context_in(scope).unwrap();
     assert_ne!(context.toolchain_identity_sha256(), [0; 32]);
     (root, state, source, context)
 }

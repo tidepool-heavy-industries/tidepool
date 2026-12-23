@@ -5319,7 +5319,7 @@ mod tests {
 
     impl CheckedHomeFixture {
         fn new() -> Self {
-            use crate::session::{ModuleEnv, PersistentSession, ResidentSession, SessionLib};
+            use crate::session::{PersistentSession, ResidentSession, SessionLib};
             use tidepool_codegen::scope::ScopeId;
             tidepool_testing::eval_harness::require_extract();
             let root = tempfile::tempdir().unwrap();
@@ -5335,13 +5335,9 @@ mod tests {
             .unwrap();
             let effects =
                 tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
-            let lib = SessionLib::open(
-                tidepool_repr::SessionId(1005),
-                root.path(),
-                ModuleEnv::standalone_default(),
-            )
-            .unwrap()
-            .with_validation_include(effects.include_paths().to_vec());
+            let lib = SessionLib::open(tidepool_repr::SessionId(1005), root.path())
+                .unwrap()
+                .with_validation_include(effects.include_paths().to_vec());
             let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
             let public = state.fork_scope(ScopeId::ROOT).unwrap();
             let source = state.adopt_initial_notebook_scope(public).unwrap();
@@ -5481,7 +5477,7 @@ mod tests {
                     crate::CompilerTransactionCancellation::new(),
                     None,
                     |_| {},
-                    |resident, settlement| {
+                    |resident, _| {
                         let prefix = resident
                             .begin_cell_program(cell.program)
                             .unwrap()
@@ -5530,27 +5526,12 @@ mod tests {
                                     value_interface.is_none(),
                                     "expression has no value interface"
                                 );
-                                resident.run_discarding_result(compiled.code(), settlement)
+                                resident.run_discarding_result(compiled.code())
                             } else {
                                 artifacts.push(
                                     value_interface.expect("checked binding value interface"),
                                 );
-                                match bound.as_slice() {
-                                    [binder] => resident.run_bind_with_sites(
-                                        &binder.name,
-                                        compiled.code(),
-                                        binder,
-                                        reservation.value_generation().unwrap(),
-                                        settlement,
-                                    ),
-                                    binders => resident.run_projected_bind_with_sites(
-                                        "checkedHome",
-                                        compiled.code(),
-                                        binders,
-                                        reservation.value_generation().unwrap(),
-                                        settlement,
-                                    ),
-                                }
+                                resident.run_checked_fixture(compiled.code(), &bound)
                             }
                             .unwrap();
                             assert!(
@@ -6178,7 +6159,7 @@ mod tests {
             begin_state_fixture_execution, fixture_cell_recipe,
             plan_state_fixture_specification_for, InputRecipe,
         };
-        use crate::session::{ModuleEnv, PersistentSession, SessionLib, SourceImports};
+        use crate::session::{PersistentSession, SessionLib, SourceImports};
         use tidepool_testing::effect_surface::TestEffectSurface;
         tidepool_testing::eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
@@ -6214,7 +6195,6 @@ mod tests {
             let lib = SessionLib::open(
                 tidepool_repr::SessionId(1050 + index as u64),
                 session.path(),
-                ModuleEnv::standalone_default(),
             )
             .unwrap()
             .with_validation_include(recipe.include.clone());
@@ -6293,7 +6273,7 @@ mod tests {
             begin_state_fixture_execution, fixture_cell_recipe,
             plan_state_fixture_specification_for, InputRecipe,
         };
-        use crate::session::{ModuleEnv, PersistentSession, SessionLib, SourceImports};
+        use crate::session::{PersistentSession, SessionLib, SourceImports};
         use tidepool_testing::effect_surface::TestEffectSurface;
         tidepool_testing::eval_harness::require_extract();
         let effects = TestEffectSurface::minimal(&[
@@ -6309,13 +6289,9 @@ mod tests {
             effects.include_paths().to_vec(),
         );
         let session = tempfile::tempdir().unwrap();
-        let lib = SessionLib::open(
-            tidepool_repr::SessionId(1070 + index),
-            session.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let lib = SessionLib::open(tidepool_repr::SessionId(1070 + index), session.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
         let source = state.mint_notebook_scope_with_lease(None).unwrap();
         let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
@@ -6389,7 +6365,7 @@ mod tests {
             begin_state_fixture_execution, fixture_cell_recipe,
             plan_state_fixture_specification_for, InputRecipe,
         };
-        use crate::session::{ModuleEnv, PersistentSession, SessionLib, SourceImports};
+        use crate::session::{PersistentSession, SessionLib, SourceImports};
         use tidepool_testing::effect_surface::TestEffectSurface;
         tidepool_testing::eval_harness::require_extract();
         let effects = TestEffectSurface::minimal(&[tidepool_mcp::console_decl()]).unwrap();
@@ -6411,7 +6387,6 @@ mod tests {
             let lib = SessionLib::open(
                 tidepool_repr::SessionId(1060 + index as u64),
                 session.path(),
-                ModuleEnv::standalone_default(),
             )
             .unwrap()
             .with_validation_include(recipe.include.clone());
@@ -6471,20 +6446,16 @@ mod tests {
             begin_state_fixture_execution, fixture_cell_recipe,
             plan_state_fixture_specification_for, InputRecipe,
         };
-        use crate::session::{ModuleEnv, PersistentSession, SessionLib, SourceImports};
+        use crate::session::{PersistentSession, SessionLib, SourceImports};
         use tidepool_repr::SessionId;
         use tidepool_testing::effect_surface::TestEffectSurface;
         tidepool_testing::eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
         let dependency = root.path().join("RootChoice.hs");
         let effects = TestEffectSurface::minimal(&[]).unwrap();
-        let lib = SessionLib::open(
-            SessionId(1010),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(effects.include_paths().to_vec());
+        let lib = SessionLib::open(SessionId(1010), root.path())
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
         let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
         let source = state.mint_notebook_scope_with_lease(None).unwrap();
         let mut prior_capture = None;
@@ -6788,14 +6759,8 @@ mod tests {
         let installed = crate::session::world_cell_test_support::source_action_with_original(
             &mut fixture.resident,
             original_source,
-            |resident, settlement| {
-                resident.run_bind_with_sites(
-                    &binder.name,
-                    compiled.code(),
-                    binder,
-                    reserved.value_generation().unwrap(),
-                    settlement,
-                )
+            |resident, _| {
+                resident.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
             },
         )
         .unwrap();
@@ -7175,13 +7140,9 @@ prepare_cell_program_admitted(owner, admission, report)
         tidepool_testing::eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
         let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
-        let lib = crate::session::SessionLib::open(
-            tidepool_repr::SessionId(1008),
-            root.path(),
-            crate::session::ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(effects.include_paths().to_vec());
+        let lib = crate::session::SessionLib::open(tidepool_repr::SessionId(1008), root.path())
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
         let mut resident = crate::session::ResidentSession::from_persistent_for_test(
             frunk::HNil,
             CheckedHomeOutput,
@@ -7296,20 +7257,18 @@ prepare_cell_program_admitted(owner, admission, report)
             step,
         )
         .unwrap();
-        let images = carrier.image_request().unwrap().prepare().unwrap();
+        let images = carrier.image_request().prepare().unwrap();
         let carrier = carrier.with_images(images).unwrap();
         let before = prefix.snapshot();
         let requests = tidepool_extract_cmd::extract_spawn_count();
         cancellation.cancel();
-        let failure = tidepool_testing::with_settlement(|settlement| {
-            resident.mount_checked_host_input(
+        let failure = resident
+            .mount_checked_host_input(
                 crate::session::HostInputVisibility::Visible,
                 &carrier,
                 HostPayload::Text("never mounted"),
-                settlement,
             )
-        })
-        .unwrap_err();
+            .unwrap_err();
         assert!(matches!(failure,
             crate::session::ResidentError::Session(crate::session::SessionError::Compile(CompileError::Io(error)))
             if error.kind() == std::io::ErrorKind::Interrupted
@@ -7557,9 +7516,7 @@ prepare_cell_program_admitted(owner, admission, report)
 
     #[test]
     fn empty_checked_context_reuses_immutable_support_and_invalidates_changed_source() {
-        use crate::session::{
-            ModuleEnv, PersistentSession, ResidentSession, SessionLib, SourceImports,
-        };
+        use crate::session::{PersistentSession, ResidentSession, SessionLib, SourceImports};
         use scaling_tests::{
             AuthorityChecks, CellDeclarationExpectation, QuietOutput, ScalePublication,
         };
@@ -7609,13 +7566,9 @@ prepare_cell_program_admitted(owner, admission, report)
                     .unwrap();
             };
             let root = tempfile::tempdir().unwrap();
-            let lib = SessionLib::open(
-                tidepool_repr::SessionId(997),
-                root.path(),
-                ModuleEnv::standalone_default(),
-            )
-            .unwrap()
-            .with_validation_include(effects.include_paths().to_vec());
+            let lib = SessionLib::open(tidepool_repr::SessionId(997), root.path())
+                .unwrap()
+                .with_validation_include(effects.include_paths().to_vec());
             let images = Arc::new(tidepool_codegen::prepared_program::ImageRegistry::new());
             let mut session =
                 PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
@@ -7747,7 +7700,7 @@ prepare_cell_program_admitted(owner, admission, report)
     #[test]
     fn checked_declaration_requires_private_custody_and_releases_after_adoption() {
         use crate::session::{
-            resident_cell_check_template, ModuleEnv, PersistentSession, SessionLib, SourceImports,
+            resident_cell_check_template, PersistentSession, SessionLib, SourceImports,
         };
         use tidepool_codegen::scope::ScopeId;
         use tidepool_repr::{Generation, SessionId};
@@ -7756,13 +7709,9 @@ prepare_cell_program_admitted(owner, admission, report)
         let effects = TestEffectSurface::minimal(&[]).unwrap();
         {
             let root = tempfile::tempdir().unwrap();
-            let lib = SessionLib::open(
-                SessionId(1016),
-                root.path(),
-                ModuleEnv::standalone_default(),
-            )
-            .unwrap()
-            .with_validation_include(effects.include_paths().to_vec());
+            let lib = SessionLib::open(SessionId(1016), root.path())
+                .unwrap()
+                .with_validation_include(effects.include_paths().to_vec());
             let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
             let lease = session.retain_lexical_scope(ScopeId::ROOT).unwrap();
             let public = lease.scope();
@@ -7874,15 +7823,13 @@ prepare_cell_program_admitted(owner, admission, report)
 
     #[test]
     fn admitted_cell_certifies_original_local_declaration_before_its_bind_and_expression() {
-        use crate::session::{ModuleEnv, PersistentSession, SessionLib};
+        use crate::session::{PersistentSession, SessionLib};
         use tidepool_repr::{SessionId, SessionModule};
         use tidepool_testing::effect_surface::TestEffectSurface;
         tidepool_testing::eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
         let effects = TestEffectSurface::minimal(&[]).unwrap();
-        let mut env = ModuleEnv::standalone_default();
-        env.pragmas.push_str("\n{-# LANGUAGE TypeFamilies #-}");
-        let mut lib = SessionLib::open(SessionId(995), root.path(), env)
+        let mut lib = SessionLib::open(SessionId(995), root.path())
             .unwrap()
             .with_validation_include(effects.include_paths().to_vec());
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -7914,8 +7861,8 @@ prepare_cell_program_admitted(owner, admission, report)
         let inherited_surface = resident
             .exact_exports_in(public, &["PriorNominal"])
             .unwrap();
-        let inherited_module = inherited_surface.source_module().unwrap();
-        let inherited_exports = inherited_surface.declarations().unwrap().to_vec();
+        let inherited_module = inherited_surface.source_module();
+        let inherited_exports = inherited_surface.declarations().to_vec();
         let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
             effects.preamble().to_owned(),
             effects.row().to_owned(),
@@ -8090,10 +8037,7 @@ prepare_cell_program_admitted(owner, admission, report)
         let selected = resident
             .exact_exports_in(execution.private_scope(), &["PriorNominal", "LocalBox"])
             .unwrap();
-        assert!(selected
-            .declarations()
-            .unwrap()
-            .contains(&inherited_exports[0]));
+        assert!(selected.declarations().contains(&inherited_exports[0]));
         let view = resident.compile_view_in(execution.private_scope()).unwrap();
         let facade = crate::session::world_cell_test_support::source_action_with_original(
             &mut resident,
@@ -8101,8 +8045,7 @@ prepare_cell_program_admitted(owner, admission, report)
             |resident, settlement| resident.materialize_facade(&selected, &view, settlement),
         )
         .unwrap();
-        assert!(facade.source_artifact().is_none());
-        let projection = facade.projection().unwrap();
+        let projection = facade.projection();
         assert!(projection
             .receipt()
             .exports()
@@ -8258,24 +8201,14 @@ prepare_cell_program_admitted(owner, admission, report)
                 crate::session::world_cell_test_support::source_action_with_original(
                     &mut resident,
                     original_source.clone(),
-                    |resident, settlement| {
-                        resident.run_bind_with_sites(
-                            &bound[0].name,
-                            compiled.code(),
-                            &bound[0],
-                            reservation.value_generation().unwrap(),
-                            settlement,
-                        )
-                    },
+                    |resident, _| resident.run_checked_fixture(compiled.code(), &bound),
                 )
                 .unwrap();
             } else {
                 crate::session::world_cell_test_support::source_action_with_original(
                     &mut resident,
                     original_source.clone(),
-                    |resident, settlement| {
-                        resident.run_discarding_result(compiled.code(), settlement)
-                    },
+                    |resident, _| resident.run_discarding_result(compiled.code()),
                 )
                 .unwrap();
             }

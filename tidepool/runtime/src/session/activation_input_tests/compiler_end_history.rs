@@ -98,13 +98,9 @@ fn physical_cell_response_without_end_ack_refuses_publication() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1798),
-        root.path().join("session"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1798), root.path().join("session"))
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,

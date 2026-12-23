@@ -886,8 +886,7 @@ pub(crate) mod tests {
         use tidepool_codegen::suspension::RealmId;
         use tidepool_runtime::session::turn::{run_turn, TurnRequest, TurnResult};
         use tidepool_runtime::session::{
-            insert_preamble_imports, resident_workbench_templates, ModuleEnv, ResidentSession,
-            SessionLib,
+            insert_preamble_imports, resident_workbench_templates, ResidentSession, SessionLib,
         };
         tidepool_testing::eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
@@ -932,7 +931,7 @@ pub(crate) mod tests {
             _ => panic!("route fixture must compile a binding"),
         };
         let session_id = tidepool_repr::SessionId(0xCA07);
-        let library = SessionLib::open(session_id, root.path(), ModuleEnv::standalone_default())
+        let library = SessionLib::open(session_id, root.path())
             .unwrap()
             .with_validation_include(include.clone());
         let mut session = ResidentSession::unbootstrapped(
@@ -972,9 +971,7 @@ pub(crate) mod tests {
                 &mut session,
                 owner.admit_continuation().unwrap(),
                 context.source_dependency(),
-                |session, settlement| {
-                    session.run_with_sites("route-capture", compiled.code(), settlement)
-                },
+                |session, _| session.run_with_sites("route-capture", compiled.code()),
             )
             .unwrap()
             .unwrap();

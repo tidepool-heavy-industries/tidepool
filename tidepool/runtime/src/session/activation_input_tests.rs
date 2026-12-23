@@ -44,7 +44,7 @@ fn retired_observer_panic_preserves_resuspended_frame_for_explicit_abort() {
     assert!(resident.continuation_observer.is_none());
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         resident.with_continuation_observer(observer, |resident| {
-            resident.resume_classified(hole.clone(), Ok::<i64, ()>(17), &mut |_| {})
+            resident.resume_classified(hole.clone(), Ok::<i64, ()>(17))
         })
     }));
     let Err(panic) = caught else {
@@ -112,7 +112,7 @@ fn retired_observer_panic_preserves_resuspended_frame_for_explicit_abort() {
         Arc::new(move |event| normal_observed.lock().push(event)),
         |resident| {
             resident
-                .resume_classified(unrelated.clone(), Ok::<i64, ()>(18), &mut |_| {})
+                .resume_classified(unrelated.clone(), Ok::<i64, ()>(18))
                 .unwrap()
         },
     );
@@ -305,7 +305,7 @@ use crate::session::prepared::tests::{assert_isolated_apply_support, assert_no_t
 use crate::session::{
     insert_preamble_imports, resident_workbench_templates,
     turn::{self, run_turn, CompiledTurn, TurnRequest, TurnResult},
-    ModuleEnv, PublicManifestCommit, SessionCompileView, SessionId,
+    PublicManifestCommit, SessionCompileView, SessionId, SourceImports,
 };
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -506,7 +506,7 @@ impl InputFixture {
         imports: &[&str],
     ) -> Self {
         let (root, recipe) = Self::source_recipe_with_imports(opaque, imports);
-        let library = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
+        let library = SessionLib::open(session, root.path())
             .unwrap()
             .with_validation_include(recipe.include.clone());
         let view = PersistentSession::new(Some(library), crate::DEFAULT_NURSERY_SIZE)
@@ -590,13 +590,9 @@ impl InputFixture {
     }
 
     fn fresh(&self) -> TestSession {
-        let library = SessionLib::open(
-            self.session,
-            self.root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(self.recipe.include.clone());
+        let library = SessionLib::open(self.session, self.root.path())
+            .unwrap()
+            .with_validation_include(self.recipe.include.clone());
         Self::fresh_with_selected_receiver(
             library,
             &self.recipe,
@@ -632,7 +628,7 @@ impl InputFixture {
     }
 
     fn fresh_in(session: SessionId, root: &tempfile::TempDir, recipe: &InputRecipe) -> TestSession {
-        let library = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
+        let library = SessionLib::open(session, root.path())
             .unwrap()
             .with_validation_include(recipe.include.clone());
         Self::fresh_with_library(library, recipe)
@@ -798,14 +794,8 @@ impl InputFixture {
             interface.owner(),
             tidepool_repr::SessionModule::val(reservation.value_generation().unwrap())
         );
-        let outcome = source_action(&mut resident, |resident, settlement| {
-            resident.run_projected_bind_with_sites(
-                "nativeActivationReceiver",
-                receiver.code(),
-                &bound,
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
+        let outcome = source_action(&mut resident, |resident, _| {
+            resident.run_checked_fixture(receiver.code(), &bound)
         })
         .expect("install the checked native protocol receiver and Unit reply");
         assert!(
@@ -843,8 +833,8 @@ impl InputFixture {
         let site = parked_site(resident, &hole);
         let handles = resident.value_handle_count();
         assert!(matches!(
-            source_action(resident, |resident, settlement| {
-                resident.resume(hole.clone(), (), settlement)
+            source_action(resident, |resident, _| {
+                resident.resume(hole.clone(), ())
             }),
             Err(ResidentError::Prepared(PreparedRuntimeError::AnswerDelivery {
                 site: rejected,
@@ -867,10 +857,8 @@ impl InputFixture {
         let reply = resident.rehome_custody(reply, reply_realm).unwrap();
         let reply_raw = reply.handle.unwrap();
         let publication = suspended(
-            source_action(resident, |resident, settlement| {
-                resident.resume_handle(hole, reply, settlement)
-            })
-            .expect("deliver native reply custody into the original request"),
+            source_action(resident, |resident, _| resident.resume_handle(hole, reply))
+                .expect("deliver native reply custody into the original request"),
         );
         assert!(
             resident
@@ -884,10 +872,8 @@ impl InputFixture {
         let captured = resident
             .capture_result_publication(&publication, site, RealmId::ROOT)
             .expect("the protected helper publishes the original typed native result");
-        let outcome = source_action(resident, |resident, settlement| {
-            resident.resume(publication, (), settlement)
-        })
-        .expect("settle owned result publication");
+        let outcome = source_action(resident, |resident, _| resident.resume(publication, ()))
+            .expect("settle owned result publication");
         drop(captured.custody);
         resident.settle_dropped_custody();
         assert_eq!(resident.close_realm(reply_realm), (0, 1));
@@ -905,12 +891,8 @@ impl InputFixture {
 
     fn start(&self, resident: &mut TestSession) -> ResidentHole {
         suspended(
-            source_action(resident, |resident, settlement| {
-                resident.run_with_sites(
-                    "originalActivationRequests",
-                    self.producer.code(),
-                    settlement,
-                )
+            source_action(resident, |resident, _| {
+                resident.run_with_sites("originalActivationRequests", self.producer.code())
             })
             .expect("execute authentic compiled request sites"),
         )
@@ -933,14 +915,13 @@ impl InputFixture {
             .unwrap()
             .expect("real compiled native receiver");
         let activation = suspended(
-            source_action(resident, |resident, settlement| {
+            source_action(resident, |resident, _| {
                 resident.run_rooted_application(
                     "realRequestSession",
                     &receiver,
                     &payload,
                     RealmId::ROOT,
                     None,
-                    settlement,
                 )
             })
             .expect("execute original RunRequest through the typed receiver"),
@@ -1106,14 +1087,13 @@ fn notebook_private_close_blocks_host_acceptance_before_draining_pending_mount()
         })
         .unwrap();
     let carrier = checked_text_host_carrier(&mut resident, &recipe, &execution, "closingInput");
-    let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
-    let mut lease = source_action(&mut resident, |resident, settlement| {
+    let binding = SessionVarId::from_extract(carrier.binding().var_id);
+    let mut lease = source_action(&mut resident, |resident, _| {
         resident.mount_private_host_input(
             crate::session::HostInputVisibility::Visible,
             &execution,
             &carrier,
             HostPayload::Text("pending close"),
-            settlement,
         )
     })
     .unwrap();
@@ -1154,14 +1134,10 @@ fn notebook_terminal_owner_finds_successor_after_observer_panic_and_epoch_fence(
     let admission = terminal.admission().clone();
     let marker: ContinuationResourceOwner = admission.clone();
     let host_owner: ContinuationResourceOwner = Arc::new(());
-    let outcome = source_action(&mut resident, |resident, settlement| {
+    let outcome = source_action(&mut resident, |resident, _| {
         resident.with_continuation_resource_owner(host_owner.clone(), |resident| {
             resident.with_continuation_resource_owner(marker.clone(), |resident| {
-                resident.run_with_sites(
-                    "originalActivationRequests",
-                    fixture.producer.code(),
-                    settlement,
-                )
+                resident.run_with_sites("originalActivationRequests", fixture.producer.code())
             })
         })
     })
@@ -1183,7 +1159,7 @@ fn notebook_terminal_owner_finds_successor_after_observer_panic_and_epoch_fence(
         resident.with_continuation_resource_owner(host_owner.clone(), |resident| {
             resident.with_continuation_resource_owner(marker.clone(), |resident| {
                 resident.with_continuation_observer(observer, |resident| {
-                    resident.resume_classified(hole, Ok::<i64, ()>(17), &mut |_| {})
+                    resident.resume_classified(hole, Ok::<i64, ()>(17))
                 })
             })
         })
@@ -1243,13 +1219,9 @@ fn notebook_private_birth_retires_exact_scope_on_each_native_settlement_failure(
     for completed_before_failure in [0, 1] {
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
-        let mut library = SessionLib::open(
-            SessionId(1915),
-            &root.path().join("compiler"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let mut library = SessionLib::open(SessionId(1915), &root.path().join("compiler"))
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         tidepool_testing::with_settlement(|settlement| {
             recovery.attach_root(&mut library, settlement)
         })
@@ -1467,13 +1439,9 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
         "'[Core.AgentTools]".into(),
         recipe.include.clone(),
     );
-    let library = SessionLib::open(
-        SessionId(1789),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1789), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -1496,20 +1464,14 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
             ..resident.public_context()
         })
         .unwrap();
-    let (binders, compiled, reservation) = compile_checked_binding(
+    let (binders, compiled, _) = compile_checked_binding(
         &mut resident, &recipe,
         "let receiverInstaller :: Int -> Eff '[Core.AgentTools] ()\n    receiverInstaller _ = Agents.installRequestReceiver\n    receiverInstallerUnit :: ()\n    receiverInstallerUnit = ()",
         execution.clone(),
     );
     assert_eq!(binders.len(), 2);
-    let outcome = source_action(&mut resident, |resident, settlement| {
-        resident.run_projected_bind_with_sites(
-            "receiverInstaller",
-            compiled.code(),
-            &binders,
-            reservation.value_generation().unwrap(),
-            settlement,
-        )
+    let outcome = source_action(&mut resident, |resident, _| {
+        resident.run_checked_fixture(compiled.code(), &binders)
     })
     .unwrap();
     assert!(matches!(
@@ -1534,14 +1496,13 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
     observed.provenance =
         Arc::new(ProgramProvenance::from_sites(&installer.provenance.sites()).unwrap());
     let observation_hole = suspended(
-        source_action(&mut resident, |resident, settlement| {
+        source_action(&mut resident, |resident, _| {
             resident.run_rooted_entry_borrowed(
                 "observedReceiverInstaller",
                 &observed,
                 0,
                 realm,
                 None,
-                settlement,
             )
         })
         .unwrap(),
@@ -1568,14 +1529,13 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
 
     let register = |resident: &mut TestSession| {
         suspended(
-            source_action(resident, |resident, settlement| {
+            source_action(resident, |resident, _| {
                 resident.run_rooted_entry_borrowed(
                     "issuedReceiverInstaller",
                     &installer,
                     0,
                     realm,
                     None,
-                    settlement,
                 )
             })
             .unwrap(),
@@ -1628,8 +1588,8 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
         .unwrap();
     let mut foreign = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
     assert!(matches!(
-        source_action(&mut foreign, |foreign, settlement| {
-            foreign.run_request_receiver_entry(entry, settlement)
+        source_action(&mut foreign, |foreign, _| {
+            foreign.run_request_receiver_entry(entry)
         }),
         Err(ResidentError::ForeignCustody)
     ));
@@ -1645,14 +1605,14 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
     let entry = resident
         .capture_request_receiver_entry(&registration, site_wire, realm)
         .unwrap();
-    let settled = source_action(&mut resident, |resident, settlement| {
-        resident.resume(registration.clone(), (), settlement)
+    let settled = source_action(&mut resident, |resident, _| {
+        resident.resume(registration.clone(), ())
     })
     .unwrap();
     assert!(matches!(settled, ResidentOutcome::Completed { .. }));
     let receiver = suspended(
-        source_action(&mut resident, |resident, settlement| {
-            resident.run_request_receiver_entry(entry, settlement)
+        source_action(&mut resident, |resident, _| {
+            resident.run_request_receiver_entry(entry)
         })
         .unwrap(),
     );
@@ -1680,16 +1640,16 @@ fn settle_request_reservation(
     request: i64,
 ) -> ResidentHole {
     suspended(
-        source_action(resident, |resident, settlement| {
-            resident.resume(hole, Ok::<i64, ()>(request), settlement)
+        source_action(resident, |resident, _| {
+            resident.resume(hole, Ok::<i64, ()>(request))
         })
         .expect("settle ReserveRequestWith with Right request ID"),
     )
 }
 
 fn settle_request_submission(resident: &mut TestSession, hole: ResidentHole) -> ResidentOutcome {
-    source_action(resident, |resident, settlement| {
-        resident.resume(hole, Ok::<(), ()>(()), settlement)
+    source_action(resident, |resident, _| {
+        resident.resume(hole, Ok::<(), ()>(()))
     })
     .expect("settle SubmitRequestWith with Right Unit")
 }
@@ -1791,14 +1751,11 @@ fn mount_original(
     let custody = resident.outstanding_custody();
     let codegen = resident.codegen_totals();
     let submissions = tidepool_extract_cmd::extract_spawn_count();
-    let mounted = source_action_with_original(
-        resident,
-        owner.input.original_source(),
-        |resident, settlement| {
-            resident.mount_activation_input(owner, interface.clone(), settlement)
-        },
-    )
-    .expect("mount the original value under its thin type interface");
+    let mounted =
+        source_action_with_original(resident, owner.input.original_source(), |resident, _| {
+            resident.mount_activation_input(owner, interface.clone())
+        })
+        .expect("mount the original value under its thin type interface");
     assert_eq!(
         tidepool_extract_cmd::extract_spawn_count(),
         submissions,
@@ -1955,13 +1912,9 @@ fn completed_checked_metadata_does_not_retain_compiler_work_custody() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1911),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1911), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -2028,8 +1981,8 @@ fn completed_checked_metadata_does_not_retain_compiler_work_custody() {
     let (bound, compiled, reservation) = checked.compile_binding(&mut resident, 0);
     assert!(bound.is_empty(), "the metadata control captures no value");
     assert!(matches!(
-        source_action(&mut resident, |resident, report| {
-            resident.run_discarding_result(compiled.code(), report)
+        source_action(&mut resident, |resident, _| {
+            resident.run_discarding_result(compiled.code())
         })
         .unwrap(),
         ResidentOutcome::CompletedWithoutResult { .. }
@@ -2065,13 +2018,9 @@ fn convenience_compiler_refusal_retains_work_through_close_and_sink_unwind() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1912),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1912), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -2193,23 +2142,15 @@ fn run_checked_binding(
             ..resident.public_context()
         })
         .unwrap();
-    let (bound, compiled, reservation) =
+    let (bound, compiled, _) =
         compile_checked_binding(resident, recipe, source, execution);
     let [binder] = bound.as_slice() else {
         panic!("one actual checked binding");
     };
-    let ResidentOutcome::Completed { result, .. } =
-        source_action(resident, |resident, settlement| {
-            resident.run_bind_with_sites(
-                &binder.name,
-                compiled.code(),
-                binder,
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
-        })
-        .unwrap()
-    else {
+    let ResidentOutcome::Completed { result, .. } = source_action(resident, |resident, _| {
+        resident.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
+    })
+    .unwrap() else {
         panic!("checked capture history completes");
     };
     if let Some(expected) = expected {
@@ -2240,7 +2181,7 @@ fn publish_fixture_declaration(
         Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
     )> = Vec::new();
     for index in 1..checked.checked.items.len() {
-        let (bound, compiled, reservation) = checked.compile_binding(resident, index);
+        let (bound, compiled, _) = checked.compile_binding(resident, index);
         assert_eq!(bound.len(), 1);
         let selected = compiled
             .certification
@@ -2276,14 +2217,8 @@ fn publish_fixture_declaration(
             .unwrap()
             .value_interface_certificate()
             .unwrap();
-        let outcome = source_action(resident, |resident, settlement| {
-            resident.run_bind_with_sites(
-                &bound[0].name,
-                compiled.code(),
-                &bound[0],
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
+        let outcome = source_action(resident, |resident, _| {
+            resident.run_checked_fixture(compiled.code(), &bound)
         })
         .unwrap();
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -2331,21 +2266,13 @@ fn original_value_probe(
         .unwrap();
     // The actual checked bind evaluates the original input and its display.
     let source = format!("originalInputProbe <- pure (({source}), T.pack (P.show ({source})))");
-    let (bound, compiled, reservation) =
+    let (bound, compiled, _) =
         compile_checked_binding(resident, recipe, &source, execution);
     assert_eq!(bound.len(), 1);
-    let ResidentOutcome::Completed { result, .. } =
-        source_action(resident, |resident, settlement| {
-            resident.run_bind_with_sites(
-                "originalInputProbe",
-                compiled.code(),
-                &bound[0],
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
-        })
-        .expect("call mounted original input through its checked value interface")
-    else {
+    let ResidentOutcome::Completed { result, .. } = source_action(resident, |resident, _| {
+        resident.run_checked_fixture(compiled.code(), &bound)
+    })
+    .expect("call mounted original input through its checked value interface") else {
         panic!("pure original-input probe must complete");
     };
     resident.set_run_context(previous_context).unwrap();
@@ -2418,14 +2345,8 @@ fn refuse_changed_checked_sites(resident: &mut TestSession, fixture: &InputFixtu
     );
     changed.sites = Cow::Owned(sites);
     assert!(changed.original_source().is_err());
-    let error = source_action(resident, |resident, settlement| {
-        resident.run_bind_with_sites(
-            "changedCheckedSiteMap",
-            changed,
-            &bound[0],
-            reservation.value_generation().unwrap(),
-            settlement,
-        )
+    let error = source_action(resident, |resident, _| {
+        resident.run_checked_fixture(changed, &bound)
     })
     .err()
     .expect("sealed ordinary site map must reject tampering");
@@ -2450,7 +2371,7 @@ fn resident_parcel_executes_evaluated_receive_value_after_producer_retirement() 
     use tidepool_repr::execution_schema::SiteDelivery;
 
     fn fresh(session: SessionId, root: &tempfile::TempDir, recipe: &InputRecipe) -> TestSession {
-        let library = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
+        let library = SessionLib::open(session, root.path())
             .unwrap()
             .with_validation_include(recipe.include.clone());
         let mut resident = TestSession::unbootstrapped(
@@ -2467,7 +2388,39 @@ fn resident_parcel_executes_evaluated_receive_value_after_producer_retirement() 
                 LivePayloadPolicy::HASKELL_EFFECT_VALUE,
             )
             .unwrap();
+        resident.bootstrap_world(recipe);
         resident
+    }
+
+    fn bind_request_items(
+        session: &mut TestSession,
+        recipe: &InputRecipe,
+        program: &str,
+        expected: usize,
+    ) -> CompiledTurn {
+        let execution = begin_fixture_execution(session);
+        session
+            .set_run_context(SessionRunContext {
+                lexical_scope: execution.private_scope(),
+                ..session.public_context()
+            })
+            .unwrap();
+        let (bound, compiled, _admission) =
+            compile_checked_binding(session, recipe, program, execution.clone());
+        assert_eq!(bound.len(), expected);
+        let outcome = source_action(session, |resident, _| {
+            resident.run_checked_fixture(compiled.code(), &bound)
+        })
+        .unwrap();
+        assert!(matches!(
+            (expected, outcome),
+            (1, ResidentOutcome::Completed { .. })
+                | (2, ResidentOutcome::CompletedWithoutResult { .. })
+        ));
+        publish_checked_fixture(session, &execution, expected);
+        session.set_run_context(session.public_context()).unwrap();
+        session.retire_scope(execution.private_scope());
+        compiled
     }
 
     tidepool_testing::eval_harness::require_extract();
@@ -2482,33 +2435,12 @@ fn resident_parcel_executes_evaluated_receive_value_after_producer_retirement() 
     );
     let source_root = tempfile::tempdir().unwrap();
     let mut source = fresh(SessionId(1791), &source_root, &recipe);
-    let source_view = source.compile_view_in(source.public_scope()).unwrap();
-    let TurnResult::Bind {
-        bound, compiled, ..
-    } = compile_turn(
-        &source_view,
+    let compiled = bind_request_items(
+        &mut source,
         &recipe,
         include_str!("fixtures/resident-receive-value.hs"),
-        &[],
-    )
-    else {
-        panic!("the genuine Eff value must compile as a binding");
-    };
-    let [binder] = bound.as_slice() else {
-        panic!("the producer must bind one Eff value");
-    };
-    assert!(matches!(
-        source_action(&mut source, |source, settlement| source
-            .run_bind_with_sites(
-                "evaluatedReceiveValue",
-                compiled.code(),
-                binder,
-                source_view.next_value_generation(),
-                settlement
-            ))
-        .unwrap(),
-        ResidentOutcome::Completed { .. }
-    ));
+        1,
+    );
     let custody = source
         .retain_visible_binding_custody("heldRequest")
         .unwrap()
@@ -2528,36 +2460,16 @@ fn resident_parcel_executes_evaluated_receive_value_after_producer_retirement() 
     // has never executed or installed the producer's request definition.
     let receiver_root = tempfile::tempdir().unwrap();
     let mut receiver = fresh(SessionId(1792), &receiver_root, &recipe);
-    let receiver_view = receiver.compile_view_in(receiver.public_scope()).unwrap();
-    let TurnResult::Bind {
-        bound,
-        compiled: runner,
-        ..
-    } = compile_turn(
-        &receiver_view,
+    let runner = bind_request_items(
+        &mut receiver,
         &recipe,
         include_str!("fixtures/resident-receive-value-runner.hs"),
-        &[],
-    )
-    else {
-        panic!("the receiver must compile its real runner and answer bindings");
-    };
+        2,
+    );
     assert!(
         runner.asks.iter().all(|row| row.site != site),
         "the independent receiver did not issue the producer's receive site"
     );
-    assert!(matches!(
-        source_action(&mut receiver, |receiver, settlement| receiver
-            .run_projected_bind_with_sites(
-                "receiveValueRunner",
-                runner.code(),
-                &bound,
-                receiver_view.next_value_generation(),
-                settlement
-            ))
-        .unwrap(),
-        ResidentOutcome::CompletedWithoutResult { .. }
-    ));
 
     let submissions = tidepool_extract_cmd::extract_spawn_count();
     let source_handles = source.value_handle_count();
@@ -2602,14 +2514,13 @@ fn resident_parcel_executes_evaluated_receive_value_after_producer_retirement() 
         .unwrap()
         .unwrap();
     let hole = suspended(
-        source_action(&mut receiver, |receiver, settlement| {
+        source_action(&mut receiver, |receiver, _| {
             receiver.run_rooted_application(
                 "importedReceiveValue",
                 &runner,
                 &imported,
                 RealmId::ROOT,
                 None,
-                settlement,
             )
         })
         .expect("the production custody importer admits the original typed request"),
@@ -2620,12 +2531,8 @@ fn resident_parcel_executes_evaluated_receive_value_after_producer_retirement() 
     assert_eq!(receiver.parked_count(), 1);
     assert_eq!(receiver.stowed_roots_count(), 1);
     assert!(matches!(
-        source_action(&mut receiver, |receiver, settlement| receiver
-            .resume_classified(
-                hole.clone(),
-                serde_json::json!("custody reply"),
-                settlement
-            )),
+        source_action(&mut receiver, |receiver, _| receiver
+            .resume_classified(hole.clone(), serde_json::json!("custody reply"))),
         Err(ResidentResumeError::Rejected(ResidentError::Prepared(
             PreparedRuntimeError::AnswerDelivery {
                 delivery: SiteDelivery::LiveReentry,
@@ -2638,12 +2545,10 @@ fn resident_parcel_executes_evaluated_receive_value_after_producer_retirement() 
         .retain_visible_binding_custody("custodyAnswer")
         .unwrap()
         .unwrap();
-    let ResidentOutcome::Completed { result, .. } =
-        source_action(&mut receiver, |receiver, settlement| {
-            receiver.resume_handle(hole, answer, settlement)
-        })
-        .unwrap()
-    else {
+    let ResidentOutcome::Completed { result, .. } = source_action(&mut receiver, |receiver, _| {
+        receiver.resume_handle(hole, answer)
+    })
+    .unwrap() else {
         panic!("the genuine typed live answer must complete the receive value");
     };
     assert_eq!(result.to_json(), serde_json::json!("custody reply"));
@@ -2717,14 +2622,13 @@ fn resident_parcel_preserves_original_authenticated_request_across_sessions() {
         .unwrap()
         .unwrap();
     let activation = suspended(
-        source_action(&mut destination, |destination, settlement| {
+        source_action(&mut destination, |destination, _| {
             destination.run_rooted_application(
                 "importedOriginalRequest",
                 &receiver,
                 &imported,
                 RealmId::ROOT,
                 None,
-                settlement,
             )
         })
         .unwrap(),
@@ -2965,14 +2869,8 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
         checked.compile_binding(&mut source, 0);
     assert_eq!(receiver_bound.len(), 3);
     assert!(matches!(
-        source_action(&mut source, |source, settlement| {
-            source.run_projected_bind_with_sites(
-                "sharedSiteReceiver",
-                receiver_code.code(),
-                &receiver_bound,
-                receiver_reservation.value_generation().unwrap(),
-                settlement,
-            )
+        source_action(&mut source, |source, _| {
+            source.run_checked_fixture(receiver_code.code(), &receiver_bound)
         })
         .unwrap(),
         ResidentOutcome::CompletedWithoutResult { .. }
@@ -2988,14 +2886,8 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
         panic!("one genuine request-producing callable")
     };
     assert!(matches!(
-        source_action(&mut source, |source, settlement| {
-            source.run_bind_with_sites(
-                "sharedSiteProducer",
-                producer.code(),
-                producer_binder,
-                producer_reservation.value_generation().unwrap(),
-                settlement,
-            )
+        source_action(&mut source, |source, _| {
+            source.run_checked_fixture(producer.code(), std::slice::from_ref(producer_binder))
         })
         .unwrap(),
         ResidentOutcome::Completed { .. }
@@ -3005,15 +2897,8 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
         .unwrap()
         .unwrap();
     let reservation = suspended(
-        source_action(&mut source, |source, settlement| {
-            source.run_rooted_entry(
-                "sharedSiteRequest",
-                action,
-                1,
-                RealmId::ROOT,
-                None,
-                settlement,
-            )
+        source_action(&mut source, |source, _| {
+            source.run_rooted_entry("sharedSiteRequest", action, 1, RealmId::ROOT, None)
         })
         .unwrap(),
     );
@@ -3170,14 +3055,13 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
     let imported = destination.import_parcel(parcel, RealmId::ROOT).unwrap();
     assert!(Arc::ptr_eq(&imported.provenance, &original));
     let activation = suspended(
-        source_action(&mut destination, |destination, settlement| {
+        source_action(&mut destination, |destination, _| {
             destination.run_rooted_application(
                 "sharedOriginalRequest",
                 &receiver,
                 &imported,
                 RealmId::ROOT,
                 None,
-                settlement,
             )
         })
         .unwrap(),
@@ -3317,7 +3201,7 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
     let mut outputs = Vec::new();
     let mut values = Vec::new();
     for index in 0..4 {
-        let (bound, compiled, reservation) = checked.compile_binding(&mut source, index);
+        let (bound, compiled, _) = checked.compile_binding(&mut source, index);
         assert!(
             compiled
                 .certification
@@ -3330,14 +3214,8 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
             panic!("each selected-site fixture item binds one value");
         };
         assert!(matches!(
-            source_action(&mut source, |source, settlement| source
-                .run_bind_with_sites(
-                    "selectedSiteFixture",
-                    compiled.code(),
-                    binder,
-                    reservation.value_generation().unwrap(),
-                    settlement
-                ))
+            source_action(&mut source, |source, _| source
+                .run_checked_fixture(compiled.code(), std::slice::from_ref(binder)))
             .unwrap(),
             ResidentOutcome::Completed { .. }
         ));
@@ -3548,7 +3426,7 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
     .enumerate()
     {
         let alias = check_fixture_cell(&mut source, &recipe, source_text, execution.clone(), 0);
-        let (bound, compiled, reservation) = alias.compile_binding(&mut source, 0);
+        let (bound, compiled, _) = alias.compile_binding(&mut source, 0);
         let [binder] = bound.as_slice() else {
             panic!("retained import control binds one alias");
         };
@@ -3580,14 +3458,8 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
             let original_visibility =
                 source.public_visibility_snapshot_in(execution.private_scope());
             let sibling_visibility = source.public_visibility_snapshot_in(sibling.private_scope());
-            let refused = source_action(&mut source, |source, settlement| {
-                source.run_bind_with_sites(
-                    "siblingAliasRefusal",
-                    compiled.code(),
-                    binder,
-                    reservation.value_generation().unwrap(),
-                    settlement,
-                )
+            let refused = source_action(&mut source, |source, _| {
+                source.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
             });
             let observation = match &refused {
                 Ok(_) => "execution admitted".to_owned(),
@@ -3615,14 +3487,8 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
             let retired_visibility =
                 source.public_visibility_snapshot_in(execution.private_scope());
             let roots = source.persistent_roots_count();
-            let refused = source_action(&mut source, |source, settlement| {
-                source.run_bind_with_sites(
-                    "retiredAliasRefusal",
-                    compiled.code(),
-                    binder,
-                    reservation.value_generation().unwrap(),
-                    settlement,
-                )
+            let refused = source_action(&mut source, |source, _| {
+                source.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
             });
             let observation = match &refused {
                 Ok(_) => "execution admitted".to_owned(),
@@ -3669,14 +3535,8 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
             );
         }
         assert!(matches!(
-            source_action(&mut source, |source, settlement| source
-                .run_bind_with_sites(
-                    "retainedSiteAlias",
-                    compiled.code(),
-                    binder,
-                    reservation.value_generation().unwrap(),
-                    settlement,
-                ))
+            source_action(&mut source, |source, _| source
+                .run_checked_fixture(compiled.code(), std::slice::from_ref(binder)))
             .unwrap(),
             ResidentOutcome::Completed { .. }
         ));
@@ -3803,8 +3663,8 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
     let receiver_parcel = source.export_custody(values.remove(0)).unwrap();
     let action = values.remove(0);
     let reservation = suspended(
-        source_action(&mut source, |source, settlement| {
-            source.run_rooted_entry("selectedAction", action, 1, RealmId::ROOT, None, settlement)
+        source_action(&mut source, |source, _| {
+            source.run_rooted_entry("selectedAction", action, 1, RealmId::ROOT, None)
         })
         .unwrap(),
     );
@@ -3815,11 +3675,8 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
         .collect::<Vec<_>>();
     let handles_before_answer = source.value_handle_count();
     assert!(matches!(
-        source_action(&mut source, |source, settlement| source.resume(
-            reservation.clone(),
-            1_i64,
-            settlement
-        )),
+        source_action(&mut source, |source, _| source
+            .resume(reservation.clone(), 1_i64)),
         Err(ResidentError::Prepared(
             PreparedRuntimeError::AnswerConstructor { .. }
         ))
@@ -3858,14 +3715,13 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
         "parcel export/import keeps original native site rows"
     );
     let activation = suspended(
-        source_action(&mut destination, |destination, settlement| {
+        source_action(&mut destination, |destination, _| {
             destination.run_rooted_application(
                 "selectedOriginalRequest",
                 &receiver,
                 &payload,
                 RealmId::ROOT,
                 None,
-                settlement,
             )
         })
         .unwrap(),
@@ -4075,8 +3931,8 @@ fn activation_mount_refuses_a_released_live_handle_before_reservation_consumptio
     assert_eq!(resident.close_realm(realm), (0, 1));
     let handles = resident.value_handle_count();
     let roots = resident.persistent_roots_count();
-    let error = source_action(&mut resident, |resident, settlement| {
-        resident.mount_activation_input(owner, interface.clone(), settlement)
+    let error = source_action(&mut resident, |resident, _| {
+        resident.mount_activation_input(owner, interface.clone())
     })
     .err()
     .expect("released input handle must refuse");
@@ -4190,14 +4046,13 @@ fn activation_function_input_preserves_value_across_repeated_checked_mounts() {
         .unwrap()
         .expect("real compiled request receiver");
     let hole = suspended(
-        source_action(&mut unsealed, |unsealed, settlement| {
+        source_action(&mut unsealed, |unsealed, _| {
             unsealed.run_rooted_application(
                 "observedRequestWithoutInputAuthority",
                 &receiver,
                 &payload,
                 RealmId::ROOT,
                 None,
-                settlement,
             )
         })
         .expect("native custody survives carrying public site observations"),
@@ -4839,7 +4694,7 @@ fn ordinary_home_display_fixture(session: SessionId) -> InputFixture {
     let (root, recipe) = home_display_recipe(include_str!(
         "fixtures/activation-input-display-original.hs"
     ));
-    let library = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
+    let library = SessionLib::open(session, root.path())
         .unwrap()
         .with_validation_include(recipe.include.clone());
     let view = PersistentSession::new(Some(library), crate::DEFAULT_NURSERY_SIZE)
@@ -5378,12 +5233,8 @@ fn activation_preview_executes_original_ordinary_home_custom_display_after_reade
     // The authored-turn production entry reaches the same purpose refusal
     // without a caller-side pre-check, and that refusal leaves the admission
     // fresh for its own preview install.
-    let production = source_action(&mut resident, |resident, settlement| {
-        resident.run_with_sites(
-            "genericPreviewRefusal",
-            compiled.renderer.compiled.code(),
-            settlement,
-        )
+    let production = source_action(&mut resident, |resident, _| {
+        resident.run_with_sites("genericPreviewRefusal", compiled.renderer.compiled.code())
     });
     assert!(
         matches!(
@@ -5510,13 +5361,9 @@ fn display_children(
             .unwrap();
         let parcel = parent.export_custody(payload).unwrap();
         let root = tempfile::tempdir().unwrap();
-        let library = SessionLib::open(
-            SessionId(fixture.session.0 + request as u64),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(fixture.recipe.include.clone());
+        let library = SessionLib::open(SessionId(fixture.session.0 + request as u64), root.path())
+            .unwrap()
+            .with_validation_include(fixture.recipe.include.clone());
         // A live native slot requires its exact image. Share the parent's
         // registry before any receiver code is installed in the child.
         let mut child = TestSession::in_notebook(RuntimeTestSession::unbootstrapped_with_images(
@@ -5540,14 +5387,13 @@ fn display_children(
             .unwrap()
             .unwrap();
         let hole = suspended(
-            source_action(&mut child, |child, settlement| {
+            source_action(&mut child, |child, _| {
                 child.run_rooted_application(
                     "sharedDisplayChild",
                     &receiver,
                     &imported,
                     RealmId::ROOT,
                     None,
-                    settlement,
                 )
             })
             .unwrap(),
@@ -5612,8 +5458,8 @@ fn display_owner_shares_specialization_across_two_child_machines_after_parent_fa
     assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before + 1);
     let renderer = Arc::downgrade(&first.renderer);
     let cached = first.renderer.clone();
-    let failed = source_action(&mut parent, |parent, settlement| {
-        parent.resume(last_submission, Ok::<(), ()>(()), settlement)
+    let failed = source_action(&mut parent, |parent, _| {
+        parent.resume(last_submission, Ok::<(), ()>(()))
     });
     assert!(
         failed.is_err(),
@@ -6038,20 +5884,14 @@ fn display_owner_preserves_checked_segment_capture_demand_across_value_prefix() 
     }
     let mut rendered = Vec::new();
     for index in 0..3 {
-        let (bound, producer, reservation) = checked.compile_binding(&mut source, index);
+        let (bound, producer, _) = checked.compile_binding(&mut source, index);
         if index == 1 {
             let [binder] = bound.as_slice() else {
                 panic!("middle item binds one unrelated value")
             };
             assert!(matches!(
-                source_action(&mut source, |source, settlement| source
-                    .run_bind_with_sites(
-                        "displayPrefix",
-                        producer.code(),
-                        binder,
-                        reservation.value_generation().unwrap(),
-                        settlement,
-                    ))
+                source_action(&mut source, |source, _| source
+                    .run_checked_fixture(producer.code(), std::slice::from_ref(binder)))
                 .unwrap(),
                 ResidentOutcome::Completed { .. }
             ));
@@ -6460,7 +6300,7 @@ fn activation_preview_selected_original_dictionary_without_native_body_is_unavai
         include,
     ));
     let session = SessionId(1743);
-    let library = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
+    let library = SessionLib::open(session, root.path())
         .unwrap()
         .with_validation_include(recipe.include.clone());
     let view = PersistentSession::new(Some(library), crate::DEFAULT_NURSERY_SIZE)
@@ -6724,7 +6564,7 @@ fn activation_task_input_preserves_parent_action_row_across_child_facade() {
             ..resident.public_context()
         })
         .unwrap();
-    let (bound, compiled, reservation) = compile_checked_binding(
+    let (bound, compiled, _) = compile_checked_binding(
         &mut resident,
         &fixture.recipe,
         source,
@@ -6733,18 +6573,10 @@ fn activation_task_input_preserves_parent_action_row_across_child_facade() {
     let [binder] = bound.as_slice() else {
         panic!("parent action has one checked result");
     };
-    let ResidentOutcome::Completed { result, .. } =
-        source_action(&mut resident, |resident, settlement| {
-            resident.run_bind_with_sites(
-                "originalActionResult",
-                compiled.code(),
-                binder,
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
-        })
-        .expect("execute the original captured closure under its original permitted effect row")
-    else {
+    let ResidentOutcome::Completed { result, .. } = source_action(&mut resident, |resident, _| {
+        resident.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
+    })
+    .expect("execute the original captured closure under its original permitted effect row") else {
         panic!("pure parent action must complete");
     };
     assert_eq!(result.to_json(), serde_json::json!(43));
@@ -6780,13 +6612,9 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     let durable_root = tempfile::tempdir().unwrap();
     let recovery =
         crate::session::recovery_test_fixture::RecoveryFixture::create(durable_root.path());
-    let mut library = SessionLib::open(
-        session,
-        durable_root.path().join("compiler"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let mut library = SessionLib::open(session, durable_root.path().join("compiler"))
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     // Attach before receiver setup can reserve a Join identity.
     assert_eq!(library.generation(), Generation(0));
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut library, settlement))
@@ -7005,8 +6833,8 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         captured,
         Some(preparation.snapshot().facts()),
     );
-    let mounted = source_action(&mut resident, |resident, settlement| {
-        resident.mount_activation_input(input, interface, settlement)
+    let mounted = source_action(&mut resident, |resident, _| {
+        resident.mount_activation_input(input, interface)
     })
     .unwrap();
     drop(preparation);
@@ -7146,18 +6974,10 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         "privateSourceResult <- pure (sessionInput (1 :: Int))",
         read.clone(),
     );
-    let ResidentOutcome::Completed { result, .. } =
-        source_action(&mut resident, |resident, settlement| {
-            resident.run_bind_with_sites(
-                "privateSourceResult",
-                code.code(),
-                &bound[0],
-                item.value_generation().unwrap(),
-                settlement,
-            )
-        })
-        .unwrap()
-    else {
+    let ResidentOutcome::Completed { result, .. } = source_action(&mut resident, |resident, _| {
+        resident.run_checked_fixture(code.code(), &bound)
+    })
+    .unwrap() else {
         panic!("published original closure must complete after collection");
     };
     assert_eq!(result.to_json(), serde_json::json!(42));
@@ -7382,8 +7202,8 @@ fn activation_input_interface_staging_io_failure_precedes_root_consumption() {
                 );
             }
             ExistingFile::Directory | ExistingFile::Conflict => {
-                let error = source_action(&mut resident, |resident, settlement| {
-                    resident.mount_activation_input(owner, interface.clone(), settlement)
+                let error = source_action(&mut resident, |resident, _| {
+                    resident.mount_activation_input(owner, interface.clone())
                 })
                 .err()
                 .expect("real filesystem failure must refuse before consuming input");
@@ -7456,8 +7276,8 @@ fn activation_input_mount_observes_invocation_and_resource_cancellation_before_t
                 .with_invocation_cancel(
                     Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     |resident| {
-                        source_action_with_original(resident, original, |resident, settlement| {
-                            resident.mount_activation_input(owner, interface.clone(), settlement)
+                        source_action_with_original(resident, original, |resident, _| {
+                            resident.mount_activation_input(owner, interface.clone())
                         })
                     },
                 )
@@ -7469,8 +7289,8 @@ fn activation_input_mount_observes_invocation_and_resource_cancellation_before_t
                 .unwrap()
                 .cancel_handle(RealmId::ROOT)
                 .cancel();
-            source_action(&mut resident, |resident, settlement| {
-                resident.mount_activation_input(owner, interface.clone(), settlement)
+            source_action(&mut resident, |resident, _| {
+                resident.mount_activation_input(owner, interface.clone())
             })
             .err()
         }
@@ -7544,8 +7364,8 @@ fn activation_input_mount_fences_owner_epoch_visibility_and_consumed_reservation
                 let roots = destination.persistent_roots_count();
                 let handles = resident.value_handle_count();
                 assert!(matches!(
-                    source_action(&mut destination, |destination, settlement| destination
-                        .mount_activation_input(owner, interface, settlement)),
+                    source_action(&mut destination, |destination, _| destination
+                        .mount_activation_input(owner, interface)),
                     Err(ResidentError::ForeignCustody)
                 ));
                 assert_eq!(resident.value_handle_count(), handles - 1);
@@ -7570,7 +7390,7 @@ fn activation_input_mount_fences_owner_epoch_visibility_and_consumed_reservation
             .unwrap();
         let handles = resident.value_handle_count();
         let roots = resident.persistent_roots_count();
-        let error = source_action(&mut resident, |resident, settlement| {
+        let error = source_action(&mut resident, |resident, _| {
             if matches!(fence, Fence::OwnerEpoch) {
                 let next = resident
                     .state
@@ -7580,7 +7400,7 @@ fn activation_input_mount_fences_owner_epoch_visibility_and_consumed_reservation
                     .state
                     .invalidate_execution_admissions_after_owner_transfer(next);
             }
-            resident.mount_activation_input(owner, interface, settlement)
+            resident.mount_activation_input(owner, interface)
         })
         .err()
         .expect("stale or consumed admission must not transfer the original root");
@@ -7789,7 +7609,7 @@ fn checked_text_host_carrier(
         step,
     )
     .unwrap();
-    let images = carrier.image_request().unwrap().prepare().unwrap();
+    let images = carrier.image_request().prepare().unwrap();
     carrier.with_images(images).unwrap()
 }
 
@@ -7804,13 +7624,9 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     );
     let fresh_owner = || {
         let root = tempfile::tempdir().unwrap();
-        let library = SessionLib::open(
-            SessionId(1745),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let library = SessionLib::open(SessionId(1745), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let mut resident = TestSession::unbootstrapped(
             frunk::HNil,
             EmptyOutput,
@@ -7875,7 +7691,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     );
     assert_eq!(resident.state.val_gen(), generation);
     let before_ready = world(&resident);
-    let mut accepted = source_action(&mut resident, |resident, settlement| {
+    let mut accepted = source_action(&mut resident, |resident, _| {
         carrier
             .checked_binding()
             .unwrap()
@@ -7886,7 +7702,6 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
             &execution,
             &carrier,
             HostPayload::Text("visible"),
-            settlement,
         )
     })
     .unwrap();
@@ -7901,7 +7716,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
         "Ready preparation reconciles the accepted host"
     );
 
-    let (bound, compiled, reservation) = compile_checked_binding(
+    let (bound, compiled, _) = compile_checked_binding(
         &mut resident,
         &recipe,
         "pendingPrivate <- pure (41 :: Int)",
@@ -7959,7 +7774,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     .unwrap();
     let certificate = interface.value_interface_certificate();
     let hidden = HostCarrier::from_interface(admission, interface).unwrap();
-    let images = hidden.image_request().unwrap().prepare().unwrap();
+    let images = hidden.image_request().prepare().unwrap();
     // The prototype and original share their linked target. A closed install
     // must never borrow the original checked plan or vice versa.
     assert!(Arc::ptr_eq(
@@ -7982,13 +7797,12 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
         .with_invocation_cancel(
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             |resident| {
-                source_action_with_original(resident, original, |resident, settlement| {
+                source_action_with_original(resident, original, |resident, _| {
                     resident.mount_private_host_input(
                         crate::session::HostInputVisibility::Hidden,
                         &execution,
                         &hidden,
                         HostPayload::Text("hidden"),
-                        settlement,
                     )
                 })
             },
@@ -8011,13 +7825,12 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
         .retained_checked_value_artifact(certificate.owner())
         .is_none());
 
-    let mut mounted = source_action(&mut resident, |resident, settlement| {
+    let mut mounted = source_action(&mut resident, |resident, _| {
         resident.mount_private_host_input(
             crate::session::HostInputVisibility::Hidden,
             &execution,
             &hidden,
             HostPayload::Text("hidden"),
-            settlement,
         )
     })
     .expect("the same interface reservation remains usable after cancellation");
@@ -8045,14 +7858,8 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
         .unwrap();
     assert_eq!(execution.pending_host_count(), 0);
     assert!(Arc::ptr_eq(&active_world, &world(&resident)));
-    let outcome = source_action(&mut resident, |resident, settlement| {
-        resident.run_bind_with_sites(
-            "pendingPrivate",
-            compiled.code(),
-            &bound[0],
-            reservation.value_generation().unwrap(),
-            settlement,
-        )
+    let outcome = source_action(&mut resident, |resident, _| {
+        resident.run_checked_fixture(compiled.code(), &bound)
     })
     .expect("the original Active prefix survives hidden mount refusal, reuse and retirement");
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -8079,13 +7886,9 @@ fn abandoned_private_mount_after_epoch_change_settles_only_after_scope_retiremen
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1744),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1744), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -8109,14 +7912,13 @@ fn abandoned_private_mount_after_epoch_change_settles_only_after_scope_retiremen
             .host_binding_prototype(HostBindingType::TEXT, [19; 32])
             .unwrap()
     ));
-    let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
-    let lease = source_action(&mut resident, |resident, settlement| {
+    let binding = SessionVarId::from_extract(carrier.binding().var_id);
+    let lease = source_action(&mut resident, |resident, _| {
         resident.mount_private_host_input(
             crate::session::HostInputVisibility::Visible,
             &execution,
             &carrier,
             HostPayload::Text("retained cleanup"),
-            settlement,
         )
     })
     .unwrap();
@@ -8176,13 +7978,9 @@ fn crossed_world_declarations_refuse_foreign_checked_prefixes_then_both_publish(
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1801),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1801), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -8313,13 +8111,9 @@ fn checked_declaration_cancellation_after_reservation_preserves_prefix() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1799),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1799), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -8414,13 +8208,9 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1720),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1720), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -8470,7 +8260,7 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
             > 0,
         "private inspection borrows the actual published World"
     );
-    let (bound, compiled, reservation) = compile_checked_binding(
+    let (bound, compiled, _) = compile_checked_binding(
         &mut resident,
         &recipe,
         "pendingPrivate <- pure (41 :: Int)",
@@ -8513,14 +8303,8 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
         resident.public_visibility_snapshot_in(execution.private_scope()),
         Some(private_before)
     );
-    let outcome = source_action(&mut resident, |resident, settlement| {
-        resident.run_bind_with_sites(
-            "pendingPrivate",
-            compiled.code(),
-            &bound[0],
-            reservation.value_generation().unwrap(),
-            settlement,
-        )
+    let outcome = source_action(&mut resident, |resident, _| {
+        resident.run_checked_fixture(compiled.code(), &bound)
     })
     .expect("the same admitted item remains usable after refused freeze");
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -8538,13 +8322,9 @@ fn frozen_private_execution_refuses_a_later_checked_start() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1719),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1719), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -8618,13 +8398,9 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1721),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1721), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -8660,14 +8436,8 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         interface.owner(),
         tidepool_repr::SessionModule::val(reservation.value_generation().unwrap())
     );
-    let outcome = source_action(&mut resident, |resident, settlement| {
-        resident.run_bind_with_sites(
-            "held",
-            compiled.code(),
-            binder,
-            reservation.value_generation().unwrap(),
-            settlement,
-        )
+    let outcome = source_action(&mut resident, |resident, _| {
+        resident.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
     })
     .unwrap();
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -8892,7 +8662,7 @@ fn run_preview(
     source_action_with_original(
         resident,
         preview.admission().original_source(),
-        |resident, settlement| resident.run_activation_preview(preview, settlement),
+        |resident, _| resident.run_activation_preview(preview),
     )
 }
 
@@ -8967,13 +8737,9 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
         "ResponseResult",
     ));
     let mut source = InputFixture::fresh_with_selected_receiver(
-        SessionLib::open(
-            fixture.session,
-            fixture.root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(fixture.recipe.include.clone()),
+        SessionLib::open(fixture.session, fixture.root.path())
+            .unwrap()
+            .with_validation_include(fixture.recipe.include.clone()),
         &fixture.recipe,
         include_str!("fixtures/owned-result-receiver.hs"),
         5,
@@ -9034,8 +8800,8 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
     assert!(source.parked_holes().contains(&submission.cont_id()));
     assert!(source.parked_holes().contains(&activation.cont_id()));
     let publication = suspended(
-        source_action(&mut source, |source, settlement| {
-            source.resume_handle(activation, reply, settlement)
+        source_action(&mut source, |source, _| {
+            source.resume_handle(activation, reply)
         })
         .unwrap(),
     );
@@ -9132,10 +8898,7 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
     assert!(captured.belongs_to_residency(&source_lease));
     let parcel = source.export_result_shared(&captured).unwrap();
     assert!(matches!(
-        source_action(&mut source, |source, settlement| {
-            source.resume(publication, (), settlement)
-        })
-        .unwrap(),
+        source_action(&mut source, |source, _| { source.resume(publication, ()) }).unwrap(),
         ResidentOutcome::Completed { .. }
     ));
     assert!(matches!(
@@ -9171,13 +8934,9 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
     drop(source);
     let destination_root = tempfile::tempdir().unwrap();
     let mut destination = InputFixture::fresh_with_selected_receiver(
-        SessionLib::open(
-            SessionId(1751),
-            destination_root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(fixture.recipe.include.clone()),
+        SessionLib::open(SessionId(1751), destination_root.path())
+            .unwrap()
+            .with_validation_include(fixture.recipe.include.clone()),
         &fixture.recipe,
         include_str!("fixtures/owned-result-receiver.hs"),
         5,
@@ -9225,14 +8984,13 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
         assert_eq!(engine.hosting_program(handle), Some(destination_support));
     }
     let ResidentOutcome::Completed { result, .. } =
-        source_action(&mut destination, |destination, settlement| {
+        source_action(&mut destination, |destination, _| {
             destination.run_rooted_application(
                 "forceRetiredCallableResult",
                 &probe,
                 imported.custody(),
                 RealmId::ROOT,
                 None,
-                settlement,
             )
         })
         .unwrap()
@@ -9241,14 +8999,13 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
     };
     assert_eq!(result.to_json(), serde_json::json!(42));
     let ResidentOutcome::Completed { result, .. } =
-        source_action(&mut destination, |destination, settlement| {
+        source_action(&mut destination, |destination, _| {
             destination.run_rooted_entry_borrowed(
                 "applyEntryAfterRetirement",
                 &entry,
                 41,
                 RealmId::ROOT,
                 None,
-                settlement,
             )
         })
         .unwrap()
@@ -9425,13 +9182,9 @@ pub(in crate::session) fn run_checked_native_source_selection() {
         effects.row().to_owned(),
         include,
     );
-    let library = SessionLib::open(
-        SessionId(1753),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1753), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -9457,7 +9210,7 @@ pub(in crate::session) fn run_checked_native_source_selection() {
     let mut previous_target: Option<CompiledTurn> = None;
     let mut crossed_targets = 0;
     for index in 0..2 {
-        let (bound, compiled, reservation) = cell.compile_binding(&mut resident, index);
+        let (bound, compiled, _) = cell.compile_binding(&mut resident, index);
         let [binder] = bound.as_slice() else {
             panic!("each source-control target binds one number");
         };
@@ -9480,14 +9233,8 @@ pub(in crate::session) fn run_checked_native_source_selection() {
                         if body.owner().module == "CheckedHomeValue")),
             "the real target must select the non-inlined HOME body"
         );
-        let outcome = source_action(&mut resident, |resident, settlement| {
-            resident.run_bind_with_sites(
-                &binder.name,
-                compiled.code(),
-                binder,
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
+        let outcome = source_action(&mut resident, |resident, _| {
+            resident.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
         })
         .unwrap();
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -9528,13 +9275,9 @@ fn prior_source_home_contracts_execute_first_demands_and_published_originals() {
         effects.row().to_owned(),
         include,
     );
-    let library = SessionLib::open(
-        SessionId(1754),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1754), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -9569,7 +9312,7 @@ fn prior_source_home_contracts_execute_first_demands_and_published_originals() {
             });
             continue;
         }
-        let (bound, compiled, reservation) = cell.compile_binding(&mut resident, index);
+        let (bound, compiled, _) = cell.compile_binding(&mut resident, index);
         let [binder] = bound.as_slice() else {
             panic!("one checked result per prior Source demand")
         };
@@ -9626,14 +9369,8 @@ fn prior_source_home_contracts_execute_first_demands_and_published_originals() {
             }
             source_uses += 1;
         }
-        let outcome = source_action(&mut resident, |resident, settlement| {
-            resident.run_bind_with_sites(
-                &binder.name,
-                compiled.code(),
-                binder,
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
+        let outcome = source_action(&mut resident, |resident, _| {
+            resident.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
         })
         .unwrap();
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -9663,18 +9400,12 @@ fn prior_source_home_contracts_execute_first_demands_and_published_originals() {
         "publishedPlain <- pure (PriorSourceBodies.plainNumber (41 :: Int))\npublishedText <- pure (PriorSourceBodies.textNumber \"forty-one\")",
         reopened.clone(), 0);
     for index in 0..cell.checked.items.len() {
-        let (bound, compiled, reservation) = cell.compile_binding(&mut resident, index);
+        let (bound, compiled, _) = cell.compile_binding(&mut resident, index);
         let [binder] = bound.as_slice() else {
             panic!("one reopened result per target")
         };
-        let outcome = source_action(&mut resident, |resident, settlement| {
-            resident.run_bind_with_sites(
-                &binder.name,
-                compiled.code(),
-                binder,
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
+        let outcome = source_action(&mut resident, |resident, _| {
+            resident.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
         })
         .unwrap();
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -9704,13 +9435,9 @@ fn frozen_world_retry_keeps_completed_effect_and_original_binding() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1804),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1804), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -9734,7 +9461,7 @@ fn frozen_world_retry_keeps_completed_effect_and_original_binding() {
             ..public_context
         })
         .unwrap();
-    let (bound, compiled, item) = compile_checked_binding(
+    let (bound, compiled, _) = compile_checked_binding(
         &mut resident,
         &recipe,
         "selectedResult <- do { putStrLn \"once\"; pure (41 :: Int) }",
@@ -9748,15 +9475,9 @@ fn frozen_world_retry_keeps_completed_effect_and_original_binding() {
         }
     });
     let hole = suspended(
-        source_action(&mut resident, |resident, settlement| {
+        source_action(&mut resident, |resident, _| {
             resident.with_continuation_observer(observer.clone(), |resident| {
-                resident.run_bind_with_sites(
-                    &bound[0].name,
-                    compiled.code(),
-                    &bound[0],
-                    item.value_generation().unwrap(),
-                    settlement,
-                )
+                resident.run_checked_fixture(compiled.code(), &bound)
             })
         })
         .unwrap(),
@@ -9768,10 +9489,7 @@ fn frozen_world_retry_keeps_completed_effect_and_original_binding() {
         Err(SessionError::WorldCellPublicationIncomplete)
     ));
     assert!(a.frozen_intent().is_none());
-    let completed = source_action(&mut resident, |resident, settlement| {
-        resident.resume(hole, (), settlement)
-    })
-    .unwrap();
+    let completed = source_action(&mut resident, |resident, _| resident.resume(hole, ())).unwrap();
     assert!(matches!(completed, ResidentOutcome::Completed { .. }));
     let intent = resident.freeze_private_execution(&a).unwrap();
     let [original_id] = intent.native_write_ids() else {
@@ -9800,20 +9518,14 @@ fn frozen_world_retry_keeps_completed_effect_and_original_binding() {
             ..public_context
         })
         .unwrap();
-    let (bound_b, compiled_b, item_b) = compile_checked_binding(
+    let (bound_b, compiled_b, _) = compile_checked_binding(
         &mut resident,
         &recipe,
         "selectedResult <- pure (91 :: Int)",
         b.clone(),
     );
-    let outcome = source_action(&mut resident, |resident, settlement| {
-        resident.run_bind_with_sites(
-            &bound_b[0].name,
-            compiled_b.code(),
-            &bound_b[0],
-            item_b.value_generation().unwrap(),
-            settlement,
-        )
+    let outcome = source_action(&mut resident, |resident, _| {
+        resident.run_checked_fixture(compiled_b.code(), &bound_b)
     })
     .unwrap();
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -9909,13 +9621,9 @@ fn frozen_world_unchanged_and_declaration_controls_preserve_source_refusals() {
     .enumerate()
     {
         let root = tempfile::tempdir().unwrap();
-        let library = SessionLib::open(
-            SessionId(1810 + ordinal as u64),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let library = SessionLib::open(SessionId(1810 + ordinal as u64), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let mut resident = TestSession::unbootstrapped(
             frunk::HNil,
             EmptyOutput,
@@ -10145,8 +9853,8 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
         first,
         Some(preparation.snapshot().facts()),
     );
-    let mounted = source_action(&mut resident, |resident, settlement| {
-        resident.mount_activation_input(input, interface, settlement)
+    let mounted = source_action(&mut resident, |resident, _| {
+        resident.mount_activation_input(input, interface)
     })
     .unwrap();
     let first_binding = mounted.binding();
@@ -10240,13 +9948,9 @@ mod admission_pair_tests {
             effects.include_paths().to_vec(),
         );
         let root = tempfile::tempdir().unwrap();
-        let library = SessionLib::open(
-            SessionId(1758),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let library = SessionLib::open(SessionId(1758), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let mut resident = TestSession::unbootstrapped(
             frunk::HNil,
             EmptyOutput,
@@ -10478,8 +10182,8 @@ mod admission_pair_tests {
             panic!("the producer has an executable body")
         };
         let images = images.prepare().unwrap();
-        let outcome = source_action(&mut resident, |resident, settlement| {
-            resident.run_checked_item_with_images(compiled.code(), &bound, images, settlement)
+        let outcome = source_action(&mut resident, |resident, _| {
+            resident.run_checked_item_with_images(compiled.code(), &bound, images)
         })
         .unwrap();
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -10504,14 +10208,13 @@ mod admission_pair_tests {
         crate::session::resident::PrivateHostBindingLease,
     ) {
         let carrier = checked_text_host_carrier(resident, recipe, execution, name);
-        let id = tidepool_repr::SessionVarId::from_extract(carrier.binding().unwrap().var_id);
-        let lease = source_action(resident, |resident, settlement| {
+        let id = tidepool_repr::SessionVarId::from_extract(carrier.binding().var_id);
+        let lease = source_action(resident, |resident, _| {
             resident.mount_private_host_input(
                 crate::session::HostInputVisibility::Hidden,
                 execution,
                 &carrier,
                 HostPayload::Text(name),
-                settlement,
             )
         })
         .unwrap();
@@ -10525,11 +10228,11 @@ mod admission_pair_tests {
         let (earlier, mut first) =
             mount_hidden_input(&mut resident, &recipe, &execution, "firstInput");
         let carrier = checked_text_host_carrier(&mut resident, &recipe, &execution, "secondInput");
-        let second = tidepool_repr::SessionVarId::from_extract(carrier.binding().unwrap().var_id);
+        let second = tidepool_repr::SessionVarId::from_extract(carrier.binding().var_id);
         let original = execution.original_source().unwrap();
         let before = resident.public_visibility_snapshot_in(scope).unwrap();
         let handles = resident.value_handle_count();
-        let (fence, result) = source_action(&mut resident, |resident, settlement| {
+        let (fence, result) = source_action(&mut resident, |resident, _| {
             // A generation can close while the compiler transaction is admitted.
             resident.admit_source_mutation(scope).unwrap();
             let fence = original.source_admission().fence().unwrap();
@@ -10539,7 +10242,6 @@ mod admission_pair_tests {
                 &execution,
                 &carrier,
                 HostPayload::Text("two"),
-                settlement,
             );
             (fence, result)
         });
@@ -10952,16 +10654,15 @@ mod admission_pair_tests {
             step,
         )
         .unwrap();
-        let images = carrier.image_request().unwrap().prepare().unwrap();
+        let images = carrier.image_request().prepare().unwrap();
         let carrier = carrier.with_images(images).unwrap();
         unrelated_observation(&mut resident, private, 7);
-        let mounted = source_action(&mut resident, |resident, report| {
+        let mounted = source_action(&mut resident, |resident, _| {
             resident.mount_private_host_input(
                 crate::session::HostInputVisibility::Visible,
                 &execution,
                 &carrier,
                 HostPayload::Text("exact-pair"),
-                report,
             )
         })
         .unwrap();
@@ -11012,13 +10713,12 @@ mod admission_pair_tests {
             .unwrap()
             .world
             .clone();
-        let mut mounted = source_action(&mut resident, |resident, report| {
+        let mut mounted = source_action(&mut resident, |resident, _| {
             resident.mount_private_host_input(
                 crate::session::HostInputVisibility::Visible,
                 &execution,
                 &carrier,
                 HostPayload::Text("refresh"),
-                report,
             )
         })
         .unwrap();
@@ -11067,13 +10767,9 @@ fn transferred_notebook_owner_follows_request_successor_and_refuses_replacement(
         })
         .unwrap();
         let marker: ContinuationResourceOwner = terminal.admission().clone();
-        let outcome = source_action(&mut resident, |resident, settlement| {
+        let outcome = source_action(&mut resident, |resident, _| {
             resident.with_continuation_resource_owner(marker, |resident| {
-                resident.run_with_sites(
-                    "originalActivationRequests",
-                    fixture.producer.code(),
-                    settlement,
-                )
+                resident.run_with_sites("originalActivationRequests", fixture.producer.code())
             })
         })
         .unwrap();
@@ -11111,7 +10807,7 @@ fn transferred_notebook_owner_follows_request_successor_and_refuses_replacement(
             .contains(&replacement_hole.cont_id()));
         let second = suspended(
             resident
-                .resume_classified(first, Ok::<i64, ()>(17), &mut |_| {})
+                .resume_classified(first, Ok::<i64, ()>(17))
                 .unwrap(),
         );
         assert_ne!(second.cont_id(), target.name);
@@ -11133,17 +10829,17 @@ fn transferred_notebook_owner_follows_request_successor_and_refuses_replacement(
             // SubmitRequest (unit acknowledgement) through its exact schema.
             let third = suspended(
                 resident
-                    .resume_classified(second, Ok::<(), ()>(()), &mut |_| {})
+                    .resume_classified(second, Ok::<(), ()>(()))
                     .unwrap(),
             );
             let fourth = suspended(
                 resident
-                    .resume_classified(third, Ok::<i64, ()>(18), &mut |_| {})
+                    .resume_classified(third, Ok::<i64, ()>(18))
                     .unwrap(),
             );
             assert!(matches!(
                 resident
-                    .resume_classified(fourth, Ok::<(), ()>(()), &mut |_| {})
+                    .resume_classified(fourth, Ok::<(), ()>(()))
                     .unwrap(),
                 ResidentOutcome::Completed { .. }
             ));
@@ -11205,18 +10901,12 @@ fn historical_response_poll_retains_authenticated_result_type() {
             .unwrap();
         let checked = check_fixture_cell(&mut resident, &recipe, source, execution.clone(), 0);
         assert_eq!(checked.checked.items.len(), 1);
-        let (bound, compiled, reservation) = checked.compile_binding(&mut resident, 0);
+        let (bound, compiled, _) = checked.compile_binding(&mut resident, 0);
         let [binder] = bound.as_slice() else {
             panic!("one observation binding")
         };
-        let outcome = source_action(&mut resident, |resident, settlement| {
-            resident.run_bind_with_sites(
-                label,
-                compiled.code(),
-                binder,
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
+        let outcome = source_action(&mut resident, |resident, _| {
+            resident.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
         })
         .unwrap();
         let hole = suspended(outcome);

@@ -5135,18 +5135,6 @@ impl PreparedEngine {
             .map(|facts| facts.native_sources.require_unique(site))
             .collect()
     }
-
-    /// The unit every home module of `program` was compiled in -- what a
-    /// later program's import identity for one of this turn's session
-    /// binders names.
-    #[must_use]
-    pub fn entry_unit(&self, program: ProgramId) -> Option<String> {
-        let facts = self.programs.get(&program)?;
-        facts
-            .tops
-            .get(&facts.entry?)
-            .map(|(identity, _)| identity.unit.clone())
-    }
 }
 
 /// Assert receiver-owned evidence without treating a group as a closed program.
@@ -6162,8 +6150,8 @@ pub(super) mod tests {
     #[test]
     fn source_publication_preserves_original_instances_after_durable_commit() {
         use super::super::{
-            ModuleEnv, PersistentSession, PublicManifestCommit, PublicationDecision,
-            PublicationPhase, RecoveryPublicOwner, SessionLib,
+            PersistentSession, PublicManifestCommit, PublicationDecision, PublicationPhase,
+            RecoveryPublicOwner, SessionLib,
         };
         use crate::session::world_cell_test_support::{DurableBindingWorld, InputRecipe};
         use tidepool_codegen::binding_table::BindingPromotionError;
@@ -6186,13 +6174,9 @@ pub(super) mod tests {
             effects.row().to_owned(),
             include,
         );
-        let mut lib = SessionLib::open(
-            tidepool_repr::SessionId(773),
-            root.path().join("include"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let mut lib = SessionLib::open(tidepool_repr::SessionId(773), root.path().join("include"))
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
@@ -10692,7 +10676,6 @@ pub(super) mod tests {
         let mut lib = super::super::SessionLib::open(
             tidepool_repr::SessionId(81),
             dir.path().join("session"),
-            super::super::ModuleEnv::standalone_default(),
         )
         .unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());

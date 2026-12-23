@@ -3610,20 +3610,10 @@ fn compile_root(
         DriverCompilePurpose::Bootstrap,
         settlement,
     )?;
-    let declarations = exomonad_effect_declarations();
     let session_root = run_root.join("haskell-session");
     let session = tidepool_runtime::session::fresh_session_id();
-    let mut module_env = tidepool_mcp::session_decl_module_env_hiding(
-        &declarations,
-        false,
-        tidepool_mcp::CompanionImports::Omit,
-        EXOMONAD_REPLACED_EFFECT_NAMES,
-    );
-    if let Some(inputs) = &config.workspace_inputs {
-        module_env.imports.extend(inputs.imports());
-    }
-    let mut library = SessionLib::open(session, &session_root, module_env)?
-        .with_validation_include(include.clone());
+    let mut library =
+        SessionLib::open(session, &session_root)?.with_validation_include(include.clone());
     let recovery_store = root_declaration_recovery::attach(
         &mut library,
         run_root,
@@ -3678,7 +3668,6 @@ fn compile_root(
     // hlist type still needs a slot here, but an eligible launch's resolved
     // effect row never dispatches to it (see
     // `bridge/handlers/src/handlers/event.rs`).
-    let child_workspace_inputs = config.workspace_inputs.clone();
     let child_include = include.clone();
     let child_journal = journal.clone();
     let child_worktree_handler = worktree_handler.clone();
@@ -3695,22 +3684,12 @@ fn compile_root(
     > = Arc::new(move |child_session_id, source_layer, settlement| {
         // The source owner retains native images between fresh child installs;
         // the registry itself continues to hold only weak references.
-        let child_declarations = exomonad_effect_declarations();
-        let mut module_env = tidepool_mcp::session_decl_module_env_hiding(
-            &child_declarations,
-            false,
-            tidepool_mcp::CompanionImports::Omit,
-            EXOMONAD_REPLACED_EFFECT_NAMES,
-        );
-        if let Some(inputs) = &child_workspace_inputs {
-            module_env.imports.extend(inputs.imports());
-        }
         let session_root = child_run_root
             .join("haskell-session-children")
             .join(child_session_id.0.to_string());
         let mut validation_include = source_layer.to_vec();
         validation_include.extend(child_include.iter().cloned());
-        let mut library = SessionLib::open(child_session_id, &session_root, module_env)
+        let mut library = SessionLib::open(child_session_id, &session_root)
             .map_err(|error| format!("child session declaration plane: {error}"))?
             .with_validation_include(validation_include);
         root_declaration_recovery::attach_child(

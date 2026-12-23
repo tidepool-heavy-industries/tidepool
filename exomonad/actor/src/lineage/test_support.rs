@@ -1,4 +1,4 @@
-use tidepool_runtime::session::{ModuleEnv, ResidentSession, SessionLib};
+use tidepool_runtime::session::{ResidentSession, SessionLib};
 
 /// A real unbootstrapped runtime owner for compiler-free registry controls.
 /// Tests issue captures through ResidentSession and drain through the same
@@ -12,7 +12,7 @@ pub(crate) struct RuntimeCheckpointFixture {
 impl RuntimeCheckpointFixture {
     pub(crate) fn new(id: tidepool_repr::SessionId) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let library = SessionLib::open(id, root.path(), ModuleEnv::standalone_default()).unwrap();
+        let library = SessionLib::open(id, root.path()).unwrap();
         Self {
             id,
             session: ResidentSession::unbootstrapped(

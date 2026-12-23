@@ -24,7 +24,7 @@ use tidepool_bridge_effects::{
 use tidepool_handlers::handlers::worktree::{
     handle_to_wire, ActorWorktreeAuthority, ActorWorktreeHandler, WorktreeHandler,
 };
-use tidepool_runtime::session::{insert_preamble_imports, ModuleEnv, SessionLib};
+use tidepool_runtime::session::{insert_preamble_imports, SessionLib};
 use tidepool_testing::eval_harness;
 
 #[derive(Clone)]
@@ -330,7 +330,7 @@ impl ScopeFixture {
             ActorWorktreeAuthority::new(workspace.runtime.as_str(), workspace.bindings.clone()),
         );
         let session = tidepool_repr::SessionId(u64::from(std::process::id()) * 10_000 + case);
-        let lib = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
+        let lib = SessionLib::open(session, root.path())
             .expect("declaration plane")
             .with_validation_include(include.clone());
         let machine = ResidentSession::unbootstrapped(

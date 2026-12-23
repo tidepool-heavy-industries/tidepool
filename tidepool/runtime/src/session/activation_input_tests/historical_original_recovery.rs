@@ -58,13 +58,9 @@ fn run_history() {
     std::fs::write(&source, original_source).unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let mut lib = SessionLib::open(
-        SessionId(1018),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let mut lib = SessionLib::open(SessionId(1018), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
     let mut persistent =
@@ -511,13 +507,9 @@ fn run_history() {
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::reopen(
         crate::session::recovery_test_fixture::run_owner(root.path()),
     );
-    let mut lib = SessionLib::open(
-        SessionId(1019),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let mut lib = SessionLib::open(SessionId(1019), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
     let images = Arc::new(ImageRegistry::new());
@@ -713,19 +705,13 @@ fn execute_historical_cell(
             });
         } else {
             assert_eq!(item.kind(), CheckedItemKind::Bind);
-            let (bound, compiled, reservation) = checked.compile_binding(resident, index);
+            let (bound, compiled, _) = checked.compile_binding(resident, index);
             let [binder] = bound.as_slice() else {
                 panic!("historical readers each capture one named value");
             };
             assert_eq!(item.binders(), [binder.name.as_str()]);
-            let outcome = source_action(resident, |resident, settlement| {
-                resident.run_bind_with_sites(
-                    &binder.name,
-                    compiled.code(),
-                    binder,
-                    reservation.value_generation().unwrap(),
-                    settlement,
-                )
+            let outcome = source_action(resident, |resident, _| {
+                resident.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
             })
             .unwrap();
             let ResidentOutcome::Completed { result, .. } = outcome else {

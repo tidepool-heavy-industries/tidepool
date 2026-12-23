@@ -1,7 +1,7 @@
 mod generation_support;
 
 use super::*;
-use tidepool_runtime::session::{ModuleEnv, SessionLib};
+use tidepool_runtime::session::SessionLib;
 
 struct NativeFixture {
     forest: Arc<ResidentForest<frunk::HNil, tidepool_mcp::CapturedOutput>>,
@@ -33,8 +33,7 @@ impl NativeFixture {
     async fn start_configured(journal_data: bool, generations: bool) -> Self {
         let root = Arc::new(tempfile::tempdir().unwrap());
         let session = tidepool_runtime::session::fresh_session_id();
-        let mut library =
-            SessionLib::open(session, root.path(), ModuleEnv::standalone_default()).unwrap();
+        let mut library = SessionLib::open(session, root.path()).unwrap();
         let run = crate::recovery::recovery_test_fixture::RecoveryFixture::create(root.path());
         tidepool_testing::with_settlement(|settlement| run.attach_root(&mut library, settlement));
         let machine = ResidentSession::unbootstrapped(

@@ -755,7 +755,7 @@ mod tests {
         bootstrap_world_for, execute_fixture_cell_for, plan_fixture_cell_for,
         source_action_with_original, InputRecipe,
     };
-    use crate::session::{ModuleEnv, OutputSink, ResidentSession, SessionId, SessionLib};
+    use crate::session::{OutputSink, ResidentSession, SessionId, SessionLib};
     use tidepool_toolchain::linked_native::AcquiredNativeImport;
 
     #[derive(Clone)]
@@ -783,13 +783,9 @@ mod tests {
             effects.row().to_owned(),
             effects.include_paths().to_vec(),
         );
-        let library = SessionLib::open(
-            SessionId(1017),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let library = SessionLib::open(SessionId(1017), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let mut resident =
             ResidentSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024 * 1024, Some(library));
         let source = resident.mint_notebook_scope_with_lease(None).unwrap();
@@ -1080,14 +1076,8 @@ mod tests {
                     }
                 }
             }
-            source_action_with_original(&mut resident, original.clone(), |resident, report| {
-                resident.run_bind_with_sites(
-                    &bound[0].name,
-                    compiled.code(),
-                    &bound[0],
-                    reservation.value_generation().unwrap(),
-                    report,
-                )
+            source_action_with_original(&mut resident, original.clone(), |resident, _| {
+                resident.run_checked_fixture(compiled.code(), &bound)
             })
             .unwrap();
             let name = &bound[0].name;
@@ -1143,13 +1133,9 @@ mod tests {
             effects.row().to_owned(),
             effects.include_paths().to_vec(),
         );
-        let library = SessionLib::open(
-            SessionId(1016),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
+        let library = SessionLib::open(SessionId(1016), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         let mut resident =
             ResidentSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024 * 1024, Some(library));
         let source = resident.mint_notebook_scope_with_lease(None).unwrap();

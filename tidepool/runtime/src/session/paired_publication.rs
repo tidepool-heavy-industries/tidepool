@@ -18,8 +18,8 @@ use tidepool_toolchain::declaration_join::{
 use super::persistent::PersistentSession;
 use super::render::{AdmittedDeclarationSurface, DeclTurn, JoinedDeclaration};
 use super::{
-    recovery, DeclarationSource, PublicManifestBase, PublicVisibilitySnapshot, RecoveryPublicOwner,
-    SessionError, SessionLib, StagedPublicManifest,
+    recovery, PublicManifestBase, PublicVisibilitySnapshot, RecoveryPublicOwner, SessionError,
+    SessionLib, StagedPublicManifest,
 };
 
 #[derive(Clone, Debug)]
@@ -40,7 +40,6 @@ struct AuthoredWrite {
     turn: DeclTurn,
     evidence: Arc<CertifiedAuthoredDeclaration>,
     native_source: Arc<super::resident::AuthoredNativeSource>,
-    retractions: Vec<ExportIdentity>,
 }
 
 /// Immutable final execution writes. A public retry changes only its merge
@@ -427,37 +426,6 @@ fn paired_version(base: &PublicManifestBase) -> String {
     blake3::hash(&bytes).to_hex().to_string()
 }
 
-pub(super) fn exact_retractions(
-    lib: &SessionLib,
-    parent: Generation,
-    names: &[super::DeclarationRetraction],
-) -> Result<Vec<ExportIdentity>, SessionError> {
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let parent = issued_tip(lib, parent)?
-        .ok_or_else(|| invalid_at(&lib.root, "retraction has no exact declaration baseline"))?;
-    let mut exact = Vec::new();
-    for name in names {
-        let selected = parent
-            .exports
-            .iter()
-            .filter(|export| name.selects(export.head.namespace, &export.head.occurrence))
-            .map(|export| export.head.clone())
-            .collect::<Vec<_>>();
-        if selected.is_empty() {
-            return Err(invalid_at(
-                &lib.root,
-                "retraction lacks its selected exact head",
-            ));
-        }
-        exact.extend(selected);
-    }
-    exact.sort();
-    exact.dedup();
-    Ok(exact)
-}
-
 pub(super) fn declaration_value_members(
     lib: &SessionLib,
     generation: Generation,
@@ -826,8 +794,6 @@ impl PersistentSession {
                 .turn(generation)
                 .ok_or(SessionError::StaleStagedDeclaration)?
                 .clone();
-            let retractions =
-                exact_retractions(lib, turn.parent.unwrap_or(Generation(0)), &turn.retracts)?;
             let native_source = lib
                 .tips
                 .get(&private_scope)
@@ -839,7 +805,6 @@ impl PersistentSession {
                 turn,
                 evidence,
                 native_source,
-                retractions,
             });
         }
         for id in &write_ids {
@@ -885,7 +850,7 @@ impl PersistentSession {
         }) {
             return Err(invalid_at(
                 &lib.root,
-                "a final value write overlaps a retained declaration without certified private Value ownership or an exact retraction",
+                "a final value write overlaps a retained declaration without certified private Value ownership",
             ));
         }
         let binding_names = write_ids
@@ -1151,14 +1116,10 @@ impl DeclarationPublicationBase {
         let mut instances = basis.instances().clone();
         let mut families = basis.families().to_vec();
         for write in self.public.intent.writes() {
-            exports.retain(|export| !write.retractions.contains(&export.head));
-            for introduced in write.evidence.introduced_exports() {
-                exports.retain(|export| {
-                    export.head.namespace != introduced.head.namespace
-                        || export.head.occurrence != introduced.head.occurrence
-                });
-                exports.push(introduced.clone());
-            }
+            super::render::extend_authored_exports(
+                &mut exports,
+                write.evidence.introduced_exports(),
+            );
             // Instances remain additive independently of lexical head removal.
             instances = merge_instances(&self.public.path, instances, write.evidence.instances())?;
             families.extend_from_slice(write.evidence.family_closure());
@@ -1318,7 +1279,7 @@ impl DeclarationPublicationBase {
                 generation: write.generation.0,
                 module: anchor(&module_owner(&write.evidence))?,
                 exports: write.evidence.introduced_exports().to_vec(),
-                retractions: write.retractions.clone(),
+                retractions: Vec::new(),
             });
         }
         let input = tidepool_toolchain::declaration_join::DeclarationJoinSpec {
@@ -1519,18 +1480,12 @@ impl AcceptedDeclarationPublication {
         let base = &self.base;
         let receipt = self.evidence.composition().join();
         let previous = base.basis.declaration().map(|tip| &tip.turn);
-        let template = previous
-            .or_else(|| base.public.intent.writes().first().map(|write| &write.turn))
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        // The accepted join already selects the exact export heads. Only the
-        // value annotations and authored imports still need to be composed.
+        if previous.is_none() && base.public.intent.writes().is_empty() {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        // The accepted join already selects the exact export heads. Authored
+        // imports accumulate in source order independently of head selection.
         let mut turn = DeclTurn {
-            normalized: DeclarationSource {
-                prologue: Default::default(),
-                body: String::new(),
-            },
-            external_imports: template.external_imports.clone(),
-            sources: Vec::new(),
             workbench_imports: previous
                 .map(|turn| turn.workbench_imports.clone())
                 .unwrap_or_default(),
@@ -1539,23 +1494,9 @@ impl AcceptedDeclarationPublication {
                 .iter()
                 .map(super::ExportItem::try_from)
                 .collect::<Result<Vec<_>, _>>()?,
-            value_types: previous
-                .map(|turn| turn.value_types.clone())
-                .unwrap_or_default(),
-            retracts: Vec::new(),
             parent: None,
         };
         for write in base.public.intent.writes() {
-            if !write.turn.retracts.is_empty() {
-                turn.value_types.retain(|name, _| {
-                    !write
-                        .turn
-                        .retracts
-                        .iter()
-                        .any(|retraction| retraction.selects(ExportNamespace::Value, name))
-                });
-            }
-            turn.value_types.extend(write.turn.value_types.clone());
             turn.workbench_imports.extend(&write.turn.workbench_imports);
         }
         let private_owners = base
@@ -1587,16 +1528,6 @@ impl AcceptedDeclarationPublication {
             .collect::<Vec<_>>();
         declared_names.sort();
         declared_names.dedup();
-        let values = turn
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                super::ExportItem::Value { name } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
-        turn.value_types
-            .retain(|name, _| values.contains(name.as_str()));
         let source_domain_owners = base
             .public
             .intent
@@ -1756,12 +1687,11 @@ pub(in crate::session) mod tests {
     pub(in crate::session) fn assert_original_writes(
         intent: &FrozenWorldExecution,
         lib: &SessionLib,
-        expected: &[(Generation, usize)],
+        expected: &[Generation],
     ) {
         assert_eq!(intent.writes().len(), expected.len());
-        for (write, (generation, retractions)) in intent.writes().iter().zip(expected) {
+        for (write, generation) in intent.writes().iter().zip(expected) {
             assert_eq!(write.generation, *generation);
-            assert_eq!(write.retractions.len(), *retractions);
             assert!(Arc::ptr_eq(
                 &lib.log.certified_authored_arc_at(*generation).unwrap(),
                 &write.evidence,
@@ -1803,28 +1733,6 @@ pub(in crate::session) mod tests {
         let cumulative = tip(lib, generation).unwrap().unwrap();
         assert_eq!(cumulative.instances.classes.len(), classes);
         assert_eq!(cumulative.instances.families.len(), families);
-    }
-
-    pub(in crate::session) fn assert_unfrozen_operator_withdrawal(
-        lib: &SessionLib,
-        scope: ScopeId,
-    ) {
-        let generation = lib.scope_tip(scope);
-        let declaration = tip(lib, generation).unwrap().unwrap();
-        assert!(!declaration
-            .exports
-            .iter()
-            .any(|export| export.head.occurrence == "%%"));
-        let turn = lib.log.turn(generation).unwrap();
-        let retractions =
-            exact_retractions(lib, turn.parent.unwrap_or(Generation(0)), &turn.retracts).unwrap();
-        assert_eq!(retractions.len(), 2);
-        assert!(retractions
-            .iter()
-            .any(|identity| identity.namespace == ExportNamespace::Type));
-        assert!(retractions
-            .iter()
-            .any(|identity| identity.namespace == ExportNamespace::Value));
     }
 
     pub(in crate::session) fn force_new_join(

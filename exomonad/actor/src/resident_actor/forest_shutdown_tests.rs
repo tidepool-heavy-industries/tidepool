@@ -3,7 +3,7 @@ use futures_util::future::BoxFuture;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tidepool_runtime::session::{ModuleEnv, SessionLib};
+use tidepool_runtime::session::SessionLib;
 
 use super::test_forest::{Forest, TestForest as Fixture};
 
@@ -916,12 +916,10 @@ async fn native_mailbox_compiler_lifecycle_on_tokio_workers() {
 }
 
 async fn native_mailbox_compiler_lifecycle_history() {
-    use std::path::PathBuf;
-    use tidepool_codegen::scope::ScopeId;
-    use tidepool_runtime::session::{
-        insert_preamble_imports, resident_workbench_templates, turn::run_turn, PersistentSession,
-        TurnRequest, TurnResult,
+    use crate::resident_workbench::request_tests::{
+        install_fixture_world, publish_fixture_binding,
     };
+    use tidepool_runtime::session::insert_preamble_imports;
 
     tidepool_testing::eval_harness::require_extract();
     let surface = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[
@@ -930,73 +928,17 @@ async fn native_mailbox_compiler_lifecycle_history() {
         tidepool_mcp::console_decl(),
     ])
     .unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let session_id = tidepool_runtime::session::fresh_session_id();
-    let lib = SessionLib::open(session_id, root.path(), ModuleEnv::standalone_default())
-        .unwrap()
-        .with_validation_include(surface.include_paths().to_vec());
-    let persistent = PersistentSession::new(Some(lib), tidepool_runtime::DEFAULT_NURSERY_SIZE);
-    let view = persistent.compile_view_in(ScopeId::ROOT).unwrap();
+    let include = surface.include_paths().to_vec();
+    let row = "'[Core.ActorKernel, Core.ActorLocal Maybe, Core.Console]";
     let preamble = insert_preamble_imports(
         surface.preamble(),
         "qualified Tidepool.Actor as Actor\nqualified Tidepool.Effects.Core as Core\nqualified Data.Text as Text",
     );
-    let templates = resident_workbench_templates(
-        &preamble,
-        "'[Core.ActorKernel, Core.ActorLocal Maybe, Core.Console]",
-        "",
-    );
-    let include = view.include_paths(surface.include_paths());
-    let paths = include.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-    let compile = |source: &str, gen| {
-        tidepool_testing::with_settlement(|settlement| {
-            run_turn(
-                TurnRequest {
-                    exact_context: None,
-                    session_id: None,
-                    turn_text: source,
-                    templates: &templates,
-                    include: &paths,
-                    session_root: view.session_root(),
-                    inject_modules: &[],
-                    gen,
-                    verdict: None,
-                    retained_imports: &[],
-                },
-                settlement,
-            )
-        })
-        .unwrap()
-    };
-    let TurnResult::Bind {
-        compiled: values,
-        bound,
-        ..
-    } = compile(
-        "(mailboxCast, mailboxQuery) <- pure (Just (), Just (42 :: Int))",
-        1,
-    )
-    else {
-        panic!("native mailbox payload bindings")
-    };
-    let TurnResult::Bind {
-        compiled: receiver,
-        bound: receiver_bound,
-        ..
-    } = compile(
-        r#"mailboxReceiver <- pure ((\(_ :: Int) -> do
+    let receiver = r#"mailboxReceiver <- pure ((\(_ :: Int) -> do
   send (Core.ActorInstallShutdownWith 0 (\reason -> (send (Core.Print (Text.pack (show (reason :: Int)))) :: Eff '[Core.Console] ())))
   send Core.ActorReadyWith
   Actor.serve @() @Maybe () (\() request -> case request of Just value -> pure (value, ()); Nothing -> error "unused mailbox request")
-  ) :: Int -> Eff '[Core.ActorKernel, Core.ActorLocal Maybe, Core.Console] ())"#,
-        2,
-    )
-    else {
-        panic!("native receiver loop and shutdown hook")
-    };
-    let [receiver_binder] = receiver_bound.as_slice() else {
-        panic!("one retained native receiver entry")
-    };
+  ) :: Int -> Eff '[Core.ActorKernel, Core.ActorLocal Maybe, Core.Console] ())"#;
     for (kind, reason_code) in [
         (ActorExitKind::Completed, "0"),
         (ActorExitKind::Failed, "1"),
@@ -1004,13 +946,9 @@ async fn native_mailbox_compiler_lifecycle_history() {
     ] {
         let machine_root = tempfile::tempdir().unwrap();
         let session_id = tidepool_runtime::session::fresh_session_id();
-        let lib = SessionLib::open(
-            session_id,
-            machine_root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(include.clone());
+        let lib = SessionLib::open(session_id, machine_root.path())
+            .unwrap()
+            .with_validation_include(include.clone());
         let hook_calls = Arc::new(Mutex::new(Vec::new()));
         let target = Arc::new(Mutex::new(None));
         let mut session = ResidentSession::unbootstrapped(
@@ -1022,16 +960,17 @@ async fn native_mailbox_compiler_lifecycle_history() {
             tidepool_runtime::DEFAULT_NURSERY_SIZE,
             Some(lib),
         );
-        tidepool_testing::with_settlement(|settlement| {
-            session.run_projected_bind_with_sites(
-                "native-mailbox-values",
-                values.code(),
-                &bound,
-                tidepool_repr::Generation(1),
-                settlement,
-            )
-        })
-        .unwrap();
+        let source = session.mint_notebook_scope_with_lease(None).unwrap();
+        install_fixture_world(&mut session, &source, &include);
+        let mut names = publish_fixture_binding(
+            &mut session,
+            &source,
+            &preamble,
+            row,
+            "(mailboxCast, mailboxQuery) <- pure (Just (), Just (42 :: Int))",
+        );
+        names.sort();
+        assert_eq!(names, ["mailboxCast", "mailboxQuery"]);
         let casts = (0..3)
             .map(|_| {
                 session
@@ -1049,16 +988,10 @@ async fn native_mailbox_compiler_lifecycle_history() {
             resource_scope: RealmId::fresh(),
             lexical_scope: session.mint_isolated_scope(),
         };
-        tidepool_testing::with_settlement(|settlement| {
-            session.run_bind_with_sites(
-                "native-mailbox-receiver",
-                receiver.code(),
-                receiver_binder,
-                tidepool_repr::Generation(2),
-                settlement,
-            )
-        })
-        .unwrap();
+        assert_eq!(
+            publish_fixture_binding(&mut session, &source, &preamble, row, receiver),
+            ["mailboxReceiver"],
+        );
         let entry = session
             .retain_binding_custody("mailboxReceiver")
             .unwrap()

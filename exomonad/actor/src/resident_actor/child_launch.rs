@@ -928,7 +928,7 @@ mod tests {
     use std::time::Duration;
     use tidepool_codegen::scope::ScopeId;
     use tidepool_repr::{DataConTable, SessionId};
-    use tidepool_runtime::session::{ModuleEnv, RuntimeLexicalScopeLease, SessionLib, SlotKind};
+    use tidepool_runtime::session::{RuntimeLexicalScopeLease, SessionLib, SlotKind};
 
     type Machines = ActorMachineRegistry<frunk::HNil, tidepool_mcp::CapturedOutput>;
     type Runner = ResidentActorRunner<frunk::HNil, tidepool_mcp::CapturedOutput>;
@@ -1115,7 +1115,7 @@ mod tests {
         id: SessionId,
         root: &std::path::Path,
     ) -> ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput> {
-        let lib = SessionLib::open(id, root, ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(id, root).unwrap();
         ResidentSession::unbootstrapped(
             frunk::HNil,
             tidepool_mcp::CapturedOutput::new(),

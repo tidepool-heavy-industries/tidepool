@@ -41,7 +41,7 @@ impl EffectHandler<TestOutput> for ConsoleHandler {
 
 #[test]
 fn capture_refusal_retains_actual_output_without_publishing_values() {
-    use crate::session::{ModuleEnv, SessionLib};
+    use crate::session::SessionLib;
     tidepool_testing::eval_harness::require_extract();
     let effects = TestEffectSurface::minimal(&[tidepool_mcp::console_decl()]).unwrap();
     let recipe = InputRecipe::capture(
@@ -55,7 +55,6 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
         let library = SessionLib::open(
             tidepool_repr::SessionId(1940 + u64::from(refused)),
             root.path(),
-            ModuleEnv::standalone_default(),
         )
         .unwrap()
         .with_validation_include(recipe.include.clone());
@@ -131,14 +130,8 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
             })
             .unwrap();
         let outcome =
-            source_action_with_original(&mut resident, original.clone(), |resident, report| {
-                resident.run_bind_with_sites(
-                    &bound[0].name,
-                    compiled.code(),
-                    &bound[0],
-                    admission.value_generation().unwrap(),
-                    report,
-                )
+            source_action_with_original(&mut resident, original.clone(), |resident, _| {
+                resident.run_checked_fixture(compiled.code(), &bound)
             });
         assert!(
             output.snapshot().is_empty(),

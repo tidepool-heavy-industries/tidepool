@@ -169,7 +169,7 @@ where
             })
             .await?;
         self.access
-            .with_continuation_machine(context, move |session, context, _, settlement| {
+            .with_continuation_machine(context, move |session, context, _, _| {
                 let outcome = match snapshot {
                     ScopeBindingsSnapshot::Stale { expected, current } => {
                         ScopeBindingsOutcome::ScopeChanged {
@@ -196,7 +196,7 @@ where
                     }
                 };
                 session
-                    .resume_classified(hole, outcome, settlement)
+                    .resume_classified(hole, outcome)
                     .map_err(classify_resumption)
             })
             .await

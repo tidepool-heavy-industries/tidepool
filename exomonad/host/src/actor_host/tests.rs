@@ -2794,12 +2794,8 @@ async fn composition_root_child_session_factory_runs_a_cell() {
                         tidepool_runtime::CompilerTransactionCancellation::new(),
                         None,
                         |close| runtime_close = Some(close),
-                        |machine, settlement| {
-                            machine.run_with_sites(
-                                "exomonad_root_driver",
-                                campaign.program.code(),
-                                settlement,
-                            )
+                        |machine, _| {
+                            machine.run_with_sites("exomonad_root_driver", campaign.program.code())
                         },
                     )
                     .expect("the child driver enters its actual runtime source owner");

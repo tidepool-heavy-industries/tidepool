@@ -17,6 +17,29 @@ use crate::session::{
     RuntimeOriginalSource, SourceImports, WorldInspectionError,
 };
 
+impl<H, O> ResidentSession<H, O>
+where
+    H: crate::DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
+    /// Step through the same checked request and prepared image handoff as the actor.
+    pub(in crate::session) fn run_checked_fixture(
+        &mut self,
+        code: TurnCode<'_>,
+        binders: &[BoundBinder],
+    ) -> Result<ResidentOutcome, ResidentError> {
+        let Some(TurnPurpose::Execution { execution, prefix }) =
+            code.certification().map(|proof| proof.purpose())
+        else {
+            return Err(ResidentError::UnsupportedCheckedTurn);
+        };
+        let CheckedStep::Executable(request) = self.checked_step(prefix, execution.item())? else {
+            return Err(ResidentError::UnsupportedCheckedTurn);
+        };
+        self.run_checked_item_with_images(code, binders, request.prepare()?)
+    }
+}
+
 /// Independent of installer occupancy and permit issuance. A typed capture
 /// can have proof-only dependencies that are absent from executable slots.
 pub(in crate::session) fn expected_execution_code(
@@ -399,6 +422,73 @@ pub(in crate::session) fn plan_state_fixture_specification_for(
         .map_err(Into::into)
 }
 
+/// Check an authored cell without completing any of its items. A failed
+/// declaration may be rejected by the World plan or by program preparation.
+pub(in crate::session) fn check_state_fixture_cell(
+    state: &mut PersistentSession,
+    execution: &Arc<PrivateExecutionAdmission>,
+    recipe: &InputRecipe,
+    source: &str,
+) -> Result<turn::SettledCellProgram, crate::CompileError> {
+    let specification = fixture_cell_recipe(recipe, source, &SourceImports::new());
+    let admission =
+        match plan_state_fixture_specification_for(state, execution.clone(), specification) {
+            Ok(admission) => admission,
+            Err(WorldInspectionError::Runtime(crate::RuntimeError::Compile(error)))
+            | Err(WorldInspectionError::Runtime(crate::RuntimeError::Session(
+                SessionError::Compile(error),
+            ))) => return Err(error),
+            Err(other) => panic!("unexpected World plan refusal: {other:?}"),
+        };
+    tidepool_testing::with_settlement(|settlement| {
+        turn::compile_cell_program_admitted(admission, settlement)
+    })
+    .map(|(_, program)| program)
+    .map_err(|failure| {
+        assert!(
+            failure
+                .compiler_close
+                .as_ref()
+                .is_some_and(|close| close.resources_retired()),
+            "{failure:?}"
+        );
+        match failure.cause {
+            turn::CellCheckCause::Compiler(error) => error,
+            other => panic!("unexpected checked-cell failure: {other:?}"),
+        }
+    })
+}
+
+pub(in crate::session) fn declare_state_fixture_cell(
+    state: &mut PersistentSession,
+    execution: &Arc<PrivateExecutionAdmission>,
+    recipe: &InputRecipe,
+    source: &str,
+) -> Generation {
+    let program = check_state_fixture_cell(state, execution, recipe, source).unwrap();
+    let items = program
+        .items()
+        .iter()
+        .map(|item| item.checked_item().clone())
+        .collect::<Vec<_>>();
+    let prefix = state
+        .begin_cell_program(program)
+        .unwrap()
+        .expect("nonempty declaration cell");
+    let original = execution.original_source().unwrap();
+    for item in items {
+        assert_eq!(
+            item.requirement(),
+            tidepool_toolchain::checked_cell::CheckedItemRequirement::Declaration
+        );
+        state_source_action(state, original.clone(), |state| {
+            let reservation = state.admit_checked_item(prefix.clone(), item).unwrap();
+            state.adopt_checked_declaration(reservation).unwrap()
+        });
+    }
+    state.lib().scope_tip(execution.private_scope())
+}
+
 pub(in crate::session) fn world_recipe(
     specification: &tidepool_toolchain::checked_cell::CellRecipe,
 ) -> Arc<tidepool_extract_cmd::WorldCellRecipe> {
@@ -658,7 +748,8 @@ pub(in crate::session) fn assert_world_expression<H, O>(
     scaffold: &Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>,
     expression: &str,
     expected: &str,
-) where
+) -> String
+where
     H: crate::DispatchEffect<O> + Send,
     O: OutputSink + Sync,
 {
@@ -671,11 +762,17 @@ pub(in crate::session) fn assert_world_expression<H, O>(
         scaffold,
         WorldObservationQuestion::Expression(expression.to_owned()),
     );
-    assert!(
-        matches!(&answer, ScopedReply::Expression { expression: observed, display, .. }
-            if observed == expression && display.rsplit('.').next() == Some(expected)),
-        "{expression}: {answer:?}",
-    );
+    let ScopedReply::Expression {
+        expression: observed,
+        display,
+        ..
+    } = answer
+    else {
+        panic!("unexpected response to {expression}: {answer:?}")
+    };
+    assert_eq!(observed, expression);
+    assert_eq!(display.rsplit('.').next(), Some(expected));
+    display
 }
 
 pub(in crate::session) fn observe_declaration_facade_for<H, O>(
@@ -873,24 +970,15 @@ where
             else {
                 panic!("checked value must compile a binding");
             };
-            let outcome =
-                source_action_with_original(resident, original.clone(), |resident, report| {
-                    if bound.is_empty() {
-                        assert!(item.binders().is_empty());
-                        resident.run_discarding_result(compiled.code(), report)
-                    } else {
-                        assert_eq!(item.kind(), CheckedItemKind::Bind);
-                        assert_eq!(bound.len(), 1);
-                        resident.run_bind_with_sites(
-                            &bound[0].name,
-                            compiled.code(),
-                            &bound[0],
-                            reservation.value_generation().unwrap(),
-                            report,
-                        )
-                    }
-                })
-                .unwrap();
+            let outcome = source_action_with_original(resident, original.clone(), |resident, _| {
+                if bound.is_empty() {
+                    assert!(item.binders().is_empty());
+                } else {
+                    assert_eq!(item.kind(), CheckedItemKind::Bind);
+                }
+                resident.run_checked_fixture(compiled.code(), &bound)
+            })
+            .unwrap();
             if bound.is_empty() {
                 assert!(
                     matches!(outcome, ResidentOutcome::CompletedWithoutResult { .. }),

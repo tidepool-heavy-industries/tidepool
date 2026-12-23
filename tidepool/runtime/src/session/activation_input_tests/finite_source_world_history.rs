@@ -187,13 +187,9 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
         effects.row().into(),
         includes,
     );
-    let library = SessionLib::open(
-        SessionId(1797),
-        root.path().join("session"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1797), root.path().join("session"))
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -631,8 +627,8 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
     let before_refusal = resident.residency();
     let before_compile =
         tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations();
-    let refused = source_action(&mut resident, |resident, settlement| {
-        resident.run_with_sites("capturedAFenced", prepared.compiled().code(), settlement)
+    let refused = source_action(&mut resident, |resident, _| {
+        resident.run_with_sites("capturedAFenced", prepared.compiled().code())
     });
     assert!(
         matches!(refused,
@@ -760,14 +756,8 @@ fn public_package_binding(
     let [binder] = bound.as_slice() else {
         panic!("one actual package-using public binder")
     };
-    let completed = source_action(resident, |resident, settlement| {
-        resident.run_bind_with_sites(
-            name,
-            compiled.code(),
-            binder,
-            reservation.value_generation().unwrap(),
-            settlement,
-        )
+    let completed = source_action(resident, |resident, _| {
+        resident.run_checked_fixture(compiled.code(), std::slice::from_ref(binder))
     })
     .unwrap();
     let ResidentOutcome::Completed { result, .. } = completed else {
@@ -869,8 +859,8 @@ fn public_package_expression_cell(
                 let (_, executable) =
                     crate::session::world_cell_test_support::expected_execution_code(target);
                 demanded.extend(executable);
-                let completed = source_action(resident, |resident, settlement| {
-                    resident.run_discarding_result(compiled.code(), settlement)
+                let completed = source_action(resident, |resident, _| {
+                    resident.run_discarding_result(compiled.code())
                 })
                 .unwrap();
                 assert!(matches!(
@@ -944,7 +934,7 @@ fn run_package_source(
     let completed = source_action_with_original(
         &mut resident.resident,
         source.original_source().clone(),
-        |resident, settlement| resident.run_source_startup_entry(capsule, settlement),
+        |resident, _| resident.run_source_startup_entry(capsule),
     )
     .unwrap();
     let ResidentOutcome::Completed { result, .. } = completed else {

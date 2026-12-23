@@ -1,23 +1,16 @@
 //! Source slots retain independently issued callback worlds and exact queued input.
 
 use super::*;
-use std::path::PathBuf;
-use tidepool_codegen::scope::ScopeId;
-use tidepool_repr::{Generation, SessionId};
-use tidepool_runtime::session::turn::{run_turn, BoundBinder, TurnRequest, TurnResult};
-use tidepool_runtime::session::{
-    resident_workbench_templates, CompiledTurn, ModuleEnv, SessionLib,
-};
+use crate::resident_workbench::request_tests::{install_fixture_world, publish_fixture_binding};
+use tidepool_repr::SessionId;
+use tidepool_runtime::session::SessionLib;
 use tidepool_testing::effect_surface::TestEffectSurface;
 
 pub(super) type Behavior = ResidentKernelBehavior<frunk::HNil, tidepool_mcp::CapturedOutput>;
 type Session = ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>;
 
 pub(super) struct Fixture {
-    _root: tempfile::TempDir,
     surface: TestEffectSurface,
-    compiled: Arc<CompiledTurn>,
-    bound: Vec<BoundBinder>,
     roots: Arc<Mutex<Vec<tempfile::TempDir>>>,
 }
 
@@ -37,41 +30,8 @@ impl Fixture {
             },
         )
         .unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let templates = resident_workbench_templates(surface.preamble(), surface.row(), "");
-        let include = surface
-            .include_paths()
-            .iter()
-            .map(PathBuf::as_path)
-            .collect::<Vec<_>>();
-        let TurnResult::Bind {
-            compiled, bound, ..
-        } = tidepool_testing::with_settlement(|settlement| {
-            run_turn(
-                TurnRequest {
-                    exact_context: None,
-                    session_id: None,
-                    turn_text: include_str!("source_slots_inputs.hs"),
-                    templates: &templates,
-                    include: &include,
-                    session_root: root.path(),
-                    inject_modules: &[],
-                    gen: 1,
-                    verdict: None,
-                    retained_imports: &[],
-                },
-                settlement,
-            )
-        })
-        .unwrap()
-        else {
-            panic!("native source-slot inputs bind");
-        };
         Self {
-            _root: root,
             surface,
-            compiled: Arc::new(compiled),
-            bound,
             roots: Default::default(),
         }
     }
@@ -84,7 +44,7 @@ impl Fixture {
         crate::resident_workbench::generation_admission::SourceDependency,
     ) {
         let root = tempfile::tempdir().unwrap();
-        let library = SessionLib::open(id, root.path(), ModuleEnv::standalone_default())
+        let library = SessionLib::open(id, root.path())
             .unwrap()
             .with_validation_include(self.surface.include_paths().to_vec());
         let mut session = Session::unbootstrapped(
@@ -106,31 +66,17 @@ impl Fixture {
         .source_dependency()
         .clone();
         dependency.adopt_final_scope(&mut session, scope).unwrap();
-        let owner = crate::capabilities::CompilerOwnerScope::current()
-            .unwrap()
-            .with_source_dependency(&dependency);
-        // Shared compiled fixture bindings keep their original ROOT domain;
-        // the actual transaction retains this machine's canonical source.
-        let bound = crate::termination::CompilerWorkTicket::run_source_transaction(
+        let source = dependency.source_lease().unwrap();
+        install_fixture_world(&mut session, &source, self.surface.include_paths());
+        let mut names = publish_fixture_binding(
             &mut session,
-            owner.admit_continuation().unwrap(),
-            &dependency,
-            |session, settlement| {
-                session.run_projected_bind_with_sites(
-                    "source-slot-inputs",
-                    self.compiled.code(),
-                    &self.bound,
-                    Generation(1),
-                    settlement,
-                )
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert!(matches!(
-            bound,
-            ResidentOutcome::CompletedWithoutResult { .. }
-        ));
+            &source,
+            self.surface.preamble(),
+            self.surface.row(),
+            include_str!("source_slots_inputs.hs"),
+        );
+        names.sort();
+        assert_eq!(names, ["initialState", "lifecycleMapper", "statefulEntry"]);
         self.roots.lock().push(root);
         (session, dependency)
     }
@@ -175,8 +121,9 @@ impl Fixture {
         );
         let actor = owner.actor.identity();
         let context = behavior.context(actor);
-        let entry = retain(&behavior.environment.runner, id, "statefulEntry").await;
-        let initial = Arc::new(retain(&behavior.environment.runner, id, "initialState").await);
+        let entry = retain(&behavior.environment.runner, &context, "statefulEntry").await;
+        let initial =
+            Arc::new(retain(&behavior.environment.runner, &context, "initialState").await);
         let outcome = behavior
             .environment
             .compiler_lifecycle_scope(&owner.kernel)
@@ -207,16 +154,22 @@ impl Fixture {
 
 async fn retain(
     runner: &ResidentActorRunner<frunk::HNil, tidepool_mcp::CapturedOutput>,
-    id: SessionId,
+    context: &crate::ActorSessionContext,
     name: &str,
 ) -> RootCustody {
-    let mut checkout = runner.machines_for_test().checkout_run(id).unwrap();
-    let mut context = checkout.machine().run_context();
-    context.lexical_scope = ScopeId::ROOT;
-    checkout.machine().set_run_context(context).unwrap();
+    let mut checkout = runner
+        .machines_for_test()
+        .checkout_run(context.placement.session)
+        .unwrap();
+    let scope = context.placement.lexical_scope;
+    let id = checkout
+        .machine()
+        .current_binding_in(scope, name)
+        .unwrap()
+        .0;
     let value = checkout
         .machine()
-        .retain_binding_custody(name)
+        .retain_binding_custody_in(scope, name, id)
         .unwrap()
         .unwrap();
     checkout.restore_suspended(Vec::new());
@@ -232,8 +185,7 @@ async fn source_registration_slots_preserve_independent_callbacks_and_deferred_i
         SourceRegistrationState, SourceSlots,
     };
 
-    // Both executable mappings come from this one actual compiled fixture;
-    // each installation retains its independently issued source scope.
+    // Each machine publishes the same callback in its independently issued World.
     let fixture = Fixture::compile();
     let (behavior, owner) = fixture.behavior().await;
     let recipient_fixture = DirectoryFixture::start().await;
@@ -264,16 +216,10 @@ async fn source_registration_slots_preserve_independent_callbacks_and_deferred_i
         .insert_idle(session_b, Box::new(machine_b));
     let source_a = context_a.source_dependency().source_lease().unwrap();
     let source_b = context_b.source_dependency().source_lease().unwrap();
-    let entry_a = Arc::new(
-        retain(
-            &behavior.environment.runner,
-            context_a.placement.session,
-            "lifecycleMapper",
-        )
-        .await,
-    );
+    let entry_a =
+        Arc::new(retain(&behavior.environment.runner, &context_a, "lifecycleMapper").await);
     let entry_b =
-        Arc::new(retain(&behavior.environment.runner, session_b, "lifecycleMapper").await);
+        Arc::new(retain(&behavior.environment.runner, &context_b, "lifecycleMapper").await);
     let weak_a = Arc::downgrade(&entry_a);
     let weak_b = Arc::downgrade(&entry_b);
     let target = crate::request::sources::SourceTarget::Lifecycle(actor);

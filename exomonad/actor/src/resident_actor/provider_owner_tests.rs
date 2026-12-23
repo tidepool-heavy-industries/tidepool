@@ -1,5 +1,5 @@
 use super::*;
-use tidepool_runtime::session::{ModuleEnv, SessionLib};
+use tidepool_runtime::session::SessionLib;
 
 use super::test_forest::{Forest, TestForest};
 
@@ -359,13 +359,9 @@ async fn commit_error_fences_provider_and_sibling_owners_with_source() {
     let root = tempfile::tempdir().unwrap();
     let session = tidepool_runtime::session::fresh_session_id();
     let recovery = crate::recovery::recovery_test_fixture::RecoveryFixture::create(root.path());
-    let mut library = SessionLib::open(
-        session,
-        root.path().join("compiler"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(surface.include_paths().to_vec());
+    let mut library = SessionLib::open(session, root.path().join("compiler"))
+        .unwrap()
+        .with_validation_include(surface.include_paths().to_vec());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut library, settlement));
     let machine = ResidentSession::unbootstrapped(
         frunk::HNil,
@@ -439,9 +435,7 @@ async fn commit_error_fences_provider_and_sibling_owners_with_source() {
     let machines = forest.environment.runner.machines_for_test().clone();
     let mut receipt = machines.checkout_run(session).unwrap().detach();
     let resident = receipt.machine();
-    let sibling_scope = resident
-        .fork_scope(context.placement.lexical_scope)
-        .unwrap();
+    let sibling_scope = resident.mint_isolated_scope();
     let sibling_owner =
         RecoveryPublicOwner::new(&crate::ActorPath::parse("root/sibling").unwrap(), 1).unwrap();
     resident
@@ -560,7 +554,6 @@ async fn commit_error_fences_provider_and_sibling_owners_with_source() {
     let mut library = SessionLib::open(
         tidepool_runtime::session::fresh_session_id(),
         root.path().join("compiler"),
-        ModuleEnv::standalone_default(),
     )
     .unwrap();
     tidepool_testing::with_settlement(|settlement| reopened.attach_root(&mut library, settlement));

@@ -503,20 +503,15 @@ where
         return Ok(Vec::new());
     }
     let mut inherited = context.source_imports.exact_facades()?;
-    inherited.sort_by_key(MaterializedFacade::module_name);
+    inherited.sort_by(|left, right| left.module_name().cmp(right.module_name()));
     let scope = session.run_context().lexical_scope;
     let view = session
         .compile_view_in(scope)
         .ok_or(ActorStartCaptureError::NoCompileView)?;
     let projections = inherited
         .iter()
-        .map(|facade| {
-            facade
-                .projection()
-                .cloned()
-                .ok_or(tidepool_runtime::session::ExactFacadeError::UncertifiedSelection)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|facade| facade.projection().clone())
+        .collect();
     let inputs = tidepool_runtime::session::RuntimeCompileInputs::new(None, projections)
         .map_err(tidepool_runtime::session::SessionError::Compile)?;
     let mut local = Vec::new();
@@ -532,7 +527,7 @@ where
         match session.exact_exports_in_namespace(scope, ExportNamespace::Type, &[&name]) {
             Ok(surface) => {
                 let actual = surface
-                    .declarations()?
+                    .declarations()
                     .first()
                     .ok_or(tidepool_runtime::session::ExactExportError::UncertifiedExports)?;
                 validate_original_head(&expected, &actual.head)?;
@@ -544,17 +539,16 @@ where
                     .iter()
                     .enumerate()
                     .flat_map(|(index, facade)| {
-                        facade.projection().into_iter().flat_map(move |projection| {
-                            projection
-                                .receipt()
-                                .exports()
-                                .iter()
-                                .filter(|export| {
-                                    export.head.namespace == ExportNamespace::Type
-                                        && export.head.occurrence == *selected_name
-                                })
-                                .map(move |export| (index, export))
-                        })
+                        facade
+                            .projection()
+                            .receipt()
+                            .exports()
+                            .iter()
+                            .filter(move |export| {
+                                export.head.namespace == ExportNamespace::Type
+                                    && export.head.occurrence == *selected_name
+                            })
+                            .map(move |export| (index, export))
                     })
                     .collect::<Vec<_>>();
                 let identities: BTreeSet<_> = candidates
@@ -703,8 +697,10 @@ fn validate_head_incarnations(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::Arc;
     use tidepool_codegen::suspension::RealmId;
+    use tidepool_runtime::session::turn;
 
     #[test]
     fn family_launch_installers_match_the_runtime_live_payload_policy() {
@@ -893,6 +889,208 @@ mod tests {
         }
     }
 
+    type FixtureSession =
+        tidepool_runtime::session::ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>;
+    pub(crate) fn prepare_program<H, O>(
+        session: &mut super::ResidentSession<H, O>,
+        source: &Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
+        execution: Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
+        specification: Arc<tidepool_extract_cmd::WorldCellRecipe>,
+    ) -> Result<
+        (
+            turn::CellCheck,
+            tidepool_runtime::session::SettledCellProgram,
+        ),
+        tidepool_toolchain::CompileError,
+    >
+    where
+        H: super::DispatchEffect<O> + Send,
+        O: super::OutputSink + Sync,
+    {
+        let public = execution.public_scope();
+        let settled = session
+            .with_source_compiler_transaction(
+                source.original_source().clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                tidepool_runtime::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |session, _| session.prepare_private_execution(execution.clone(), None),
+            )
+            .unwrap();
+        assert!(settled.close().resources_retired());
+        let preparation = settled.into_outcome().action.unwrap();
+        assert!(!preparation.has_input());
+
+        let settled = source
+            .with_source_compiler_transaction(
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                tidepool_runtime::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |owner, _| {
+                    turn::prepare_world_cell_plan_admitted(
+                        owner,
+                        turn::WorldCellPreparation::Private(preparation),
+                        specification,
+                    )
+                },
+            )
+            .unwrap();
+        let plan = match turn::finish_world_cell_plan_admitted(settled) {
+            Ok(plan) => plan,
+            Err(tidepool_runtime::session::WorldInspectionError::Runtime(
+                tidepool_runtime::RuntimeError::Compile(error),
+            )) => return Err(error),
+            Err(other) => {
+                panic!("mixed facade fixture must reach compiler planning: {other:?}")
+            }
+        };
+        let settled = session
+            .with_source_compiler_transaction(
+                source.original_source().clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                tidepool_runtime::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |session, _| session.admit_world_planned_cell_with_input(execution, plan, None),
+            )
+            .unwrap();
+        assert!(settled.close().resources_retired());
+        let admission = settled.into_outcome().action.unwrap();
+        // Admission reserves the machine identity on first use. Preparing
+        // either a rejected or a valid program cannot publish anything.
+        let before = session.public_visibility_snapshot_in(public).unwrap();
+        let settled = source
+            .with_source_compiler_transaction(
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                tidepool_runtime::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |owner, report| turn::prepare_cell_program_admitted(owner, admission, report),
+            )
+            .unwrap();
+        let result = turn::finish_cell_program_admitted(settled).map_err(|failure| {
+            assert!(failure
+                .compiler_close
+                .as_ref()
+                .is_some_and(|close| close.resources_retired()));
+            match failure.cause {
+                tidepool_runtime::session::CellCheckCause::Compiler(error) => error,
+                cause => panic!("fixture cell failed outside compilation: {cause:?}"),
+            }
+        });
+        assert_eq!(
+            session.public_visibility_snapshot_in(public).unwrap(),
+            before
+        );
+        result
+    }
+
+    /// Install the same public projection that a completed notebook cell would
+    /// expose to actor capture. Keep the original declaration identity distinct
+    /// from the generation allocated to its public join.
+    pub(crate) fn publish_declaration(
+        session: &mut FixtureSession,
+        source: &Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
+        effects: &tidepool_testing::effect_surface::TestEffectSurface,
+        text: &str,
+    ) -> tidepool_repr::Generation {
+        use tidepool_runtime::session::{
+            CertifiedDeclarationPublication, ExecutionPublication, PublicManifestCommit,
+            PublicationAttempt, PublicationDecision, SessionRunContext,
+        };
+        crate::resident_workbench::request_tests::install_fixture_world(
+            session,
+            source,
+            effects.include_paths(),
+        );
+        let settled = session
+            .with_source_compiler_transaction(
+                source.original_source().clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                tidepool_runtime::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |session, _| session.begin_ephemeral_private_execution(source.scope()),
+            )
+            .unwrap();
+        assert!(settled.close().resources_retired());
+        let execution = Arc::new(settled.into_outcome().action.unwrap());
+        let specification = Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+            source: text.to_owned(),
+            environment: tidepool_extract_cmd::WorldCellEnvironment::Resident {
+                preamble: tidepool_runtime::session::resident_world_cell_environment(
+                    effects.preamble(),
+                    "",
+                ),
+                effect_row: effects.row().to_owned(),
+            },
+        });
+        let (checked, program) =
+            prepare_program(session, source, execution.clone(), specification).unwrap();
+        let previous = session.run_context();
+        session
+            .set_run_context(SessionRunContext {
+                lexical_scope: execution.private_scope(),
+                ..previous
+            })
+            .unwrap();
+        let settled = session
+            .with_source_compiler_transaction(
+                source.original_source().clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                tidepool_runtime::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |session, _| {
+                    let prefix = session.begin_cell_program(program).unwrap().unwrap();
+                    assert_eq!(checked.items.len(), 1);
+                    let item = session
+                        .admit_checked_item(prefix, checked.checked_item(0).unwrap())
+                        .unwrap();
+                    session.adopt_checked_declaration(item).unwrap().generation
+                },
+            )
+            .unwrap();
+        assert!(settled.close().resources_retired());
+        let generation = settled.into_outcome().action;
+        session.set_run_context(previous).unwrap();
+        let frozen = session.freeze_private_execution(&execution).unwrap();
+        let settled = session
+            .with_source_compiler_transaction(
+                source.original_source().clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                tidepool_runtime::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |session, report| {
+                    let ExecutionPublication::Declarations(base) = session
+                        .restage_ephemeral_execution_publication(frozen)
+                        .unwrap()
+                    else {
+                        panic!("the declaration must be published")
+                    };
+                    base.certify(report)
+                },
+            )
+            .unwrap();
+        assert!(settled.close().resources_retired());
+        let CertifiedDeclarationPublication::Accepted(accepted) =
+            settled.into_outcome().action.unwrap()
+        else {
+            panic!("the declaration join must be certified")
+        };
+        assert!(matches!(
+            session
+                .attempt_public_manifest(accepted.stage().unwrap(), &PublicationDecision::new())
+                .unwrap(),
+            PublicationAttempt::Settled(PublicManifestCommit::Ephemeral)
+        ));
+        session.retire_scope(execution.private_scope());
+        generation
+    }
+
     fn capture_facade_unknown_end_control(
         session: &mut tidepool_runtime::session::ResidentSession<
             frunk::HNil,
@@ -959,16 +1157,12 @@ mod tests {
     #[test]
     fn inherited_and_local_capture_preserves_originals_refuses_shadow_and_released_owner() {
         use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
-        use tidepool_runtime::session::{ModuleEnv, SessionLib, SessionRunContext};
+        use tidepool_runtime::session::{SessionLib, SessionRunContext};
         let root = tempfile::tempdir().unwrap();
         let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
-        let mut lib = SessionLib::open(
-            tidepool_repr::SessionId(17),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(effects.include_paths().to_vec());
+        let mut lib = SessionLib::open(tidepool_repr::SessionId(17), root.path())
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
         let recovery = crate::recovery::recovery_test_fixture::RecoveryFixture::create(root.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement));
         let mut session = tidepool_runtime::session::ResidentSession::unbootstrapped(
@@ -987,33 +1181,17 @@ mod tests {
                 ..SessionRunContext::ROOT
             })
             .unwrap();
-        let defined = session
-            .with_source_compiler_transaction(
-                parent_source.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                tidepool_runtime::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, settlement| {
-                    session.define_scoped_in(
-                        parent_scope,
-                        &[
-                            "data Inherited = Inherited Int",
-                            "data Withheld = Withheld Int",
-                        ],
-                        settlement,
-                    )
-                },
-            )
-            .unwrap();
-        assert!(defined.close().resources_retired());
-        defined.into_outcome().action.unwrap();
+        publish_declaration(
+            &mut session,
+            &parent_source,
+            &effects,
+            "data Inherited = Inherited Int\ndata Withheld = Withheld Int",
+        );
         let surface = session
             .exact_exports_in(parent_scope, &["Inherited", "Withheld"])
             .unwrap();
         let original = surface
             .declarations()
-            .unwrap()
             .iter()
             .find(|export| export.head.occurrence == "Inherited")
             .unwrap()
@@ -1065,13 +1243,9 @@ mod tests {
         drop(session);
         drop(parent_source);
         let child_id = tidepool_repr::SessionId(18);
-        let mut child_lib = SessionLib::open(
-            child_id,
-            root.path().join("child"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(effects.include_paths().to_vec());
+        let mut child_lib = SessionLib::open(child_id, root.path().join("child"))
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
         tidepool_testing::with_settlement(|settlement| {
             recovery.attach(
                 &mut child_lib,
@@ -1145,7 +1319,6 @@ mod tests {
         let all_inherited = nominal_provenance(
             facade
                 .projection()
-                .unwrap()
                 .receipt()
                 .exports()
                 .iter()
@@ -1188,37 +1361,38 @@ mod tests {
         assert!(materialized.close().resources_retired());
         let selected = materialized.into_outcome().action.unwrap();
         assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].projection().receipt().exports().len(), 1);
         assert_eq!(
-            selected[0].projection().unwrap().receipt().exports().len(),
-            1
-        );
-        assert_eq!(
-            selected[0].projection().unwrap().receipt().exports()[0].head,
+            selected[0].projection().receipt().exports()[0].head,
             original
         );
-        let defined = session
+        let initialized = session
             .with_source_compiler_transaction(
                 child_source.original_source().clone(),
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
                 tidepool_runtime::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                |session, settlement| {
+                |session, _| {
                     session.adopt_initial_notebook_facades(
                         scope,
                         context.source_imports.declaration_projections().unwrap(),
-                    )?;
-                    session.define_scoped_in(scope, &["data Local = Local Int"], settlement)
+                    )
                 },
             )
             .unwrap();
-        assert!(defined.close().resources_retired());
-        let local_generation = defined.into_outcome().action.unwrap();
+        assert!(initialized.close().resources_retired());
+        initialized.into_outcome().action.unwrap();
+        let local_generation = publish_declaration(
+            &mut session,
+            &child_source,
+            &effects,
+            "data Local = Local Int",
+        );
         let local = session
             .exact_exports_in(scope, &["Local"])
             .unwrap()
-            .declarations()
-            .unwrap()[0]
+            .declarations()[0]
             .head
             .clone();
         assert!(local_generation > ceiling);
@@ -1255,7 +1429,6 @@ mod tests {
             .flat_map(|facade| {
                 facade
                     .projection()
-                    .unwrap()
                     .receipt()
                     .exports()
                     .iter()
@@ -1265,13 +1438,9 @@ mod tests {
         assert_eq!(actual, [original, local].into_iter().collect());
         let independent = crate::ActorSourceImports::from_exact_facades(&selected);
         let grandchild_id = tidepool_repr::SessionId(19);
-        let mut grandchild_lib = SessionLib::open(
-            grandchild_id,
-            root.path().join("grandchild"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(effects.include_paths().to_vec());
+        let mut grandchild_lib = SessionLib::open(grandchild_id, root.path().join("grandchild"))
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
         tidepool_testing::with_settlement(|settlement| {
             recovery.attach(
                 &mut grandchild_lib,
@@ -1300,8 +1469,6 @@ mod tests {
             descendant.compile_view(session.compile_view_in(scope).unwrap()),
             Err(crate::ActorCompileViewError::WrongSession { .. })
         ));
-        use std::sync::Arc;
-        use tidepool_runtime::session::turn;
         let source_owner = grandchild.mint_notebook_scope_with_lease(None).unwrap();
         let public_scope = source_owner.scope();
         descendant.placement.lexical_scope = public_scope;
@@ -1471,99 +1638,6 @@ mod tests {
         );
         assert!(initialized_view.is_current_for(&grandchild.compile_view_in(public_scope).unwrap()));
 
-        type FixtureSession =
-            tidepool_runtime::session::ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>;
-        fn prepare_mixed_program(
-            session: &mut FixtureSession,
-            source: &Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
-            execution: Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
-            specification: Arc<tidepool_extract_cmd::WorldCellRecipe>,
-        ) -> Result<
-            (
-                turn::CellCheck,
-                tidepool_runtime::session::SettledCellProgram,
-            ),
-            tidepool_toolchain::CompileError,
-        > {
-            let public = execution.public_scope();
-            let settled = session
-                .with_source_compiler_transaction(
-                    source.original_source().clone(),
-                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                    tidepool_runtime::CompilerTransactionCancellation::new(),
-                    None,
-                    |_| {},
-                    |session, _| session.prepare_private_execution(execution.clone(), None),
-                )
-                .unwrap();
-            assert!(settled.close().resources_retired());
-            let preparation = settled.into_outcome().action.unwrap();
-            assert!(!preparation.has_input());
-
-            let settled = source
-                .with_source_compiler_transaction(
-                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                    tidepool_runtime::CompilerTransactionCancellation::new(),
-                    None,
-                    |_| {},
-                    |owner, _| {
-                        turn::prepare_world_cell_plan_admitted(
-                            owner,
-                            turn::WorldCellPreparation::Private(preparation),
-                            specification,
-                        )
-                    },
-                )
-                .unwrap();
-            let plan = match turn::finish_world_cell_plan_admitted(settled) {
-                Ok(plan) => plan,
-                Err(tidepool_runtime::session::WorldInspectionError::Runtime(
-                    tidepool_runtime::RuntimeError::Compile(error),
-                )) => return Err(error),
-                Err(other) => {
-                    panic!("mixed facade fixture must reach compiler planning: {other:?}")
-                }
-            };
-            let settled = session
-                .with_source_compiler_transaction(
-                    source.original_source().clone(),
-                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                    tidepool_runtime::CompilerTransactionCancellation::new(),
-                    None,
-                    |_| {},
-                    |session, _| session.admit_world_planned_cell_with_input(execution, plan, None),
-                )
-                .unwrap();
-            assert!(settled.close().resources_retired());
-            let admission = settled.into_outcome().action.unwrap();
-            // Admission reserves the machine identity on first use. Preparing
-            // either a rejected or a valid program cannot publish anything.
-            let before = session.public_visibility_snapshot_in(public).unwrap();
-            let settled = source
-                .with_source_compiler_transaction(
-                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                    tidepool_runtime::CompilerTransactionCancellation::new(),
-                    None,
-                    |_| {},
-                    |owner, report| turn::prepare_cell_program_admitted(owner, admission, report),
-                )
-                .unwrap();
-            let result = turn::finish_cell_program_admitted(settled).map_err(|failure| {
-                assert!(failure
-                    .compiler_close
-                    .as_ref()
-                    .is_some_and(|close| close.resources_retired()));
-                match failure.cause {
-                    tidepool_runtime::session::CellCheckCause::Compiler(error) => error,
-                    cause => panic!("fixture cell failed outside compilation: {cause:?}"),
-                }
-            });
-            assert_eq!(
-                session.public_visibility_snapshot_in(public).unwrap(),
-                before
-            );
-            result
-        }
         let begin = |session: &mut FixtureSession| {
             let settled = session
                 .with_source_compiler_transaction(
@@ -1601,7 +1675,7 @@ mod tests {
             })
         };
         let withheld = begin(&mut grandchild);
-        let refusal = prepare_mixed_program(
+        let refusal = prepare_program(
             &mut grandchild,
             &source_owner,
             withheld.clone(),
@@ -1639,7 +1713,7 @@ mod tests {
             })
             .unwrap();
         descendant.placement.lexical_scope = private_scope;
-        let (checked, program) = prepare_mixed_program(&mut grandchild, &source_owner, execution,
+        let (checked, program) = prepare_program(&mut grandchild, &source_owner, execution,
             recipe("mixedAnswer <- pure (case (Inherited 20, Local 22) of (Inherited x, Local y) -> x + y)")).unwrap();
         assert_eq!(checked.items.len(), 1);
         let admitted = grandchild
@@ -1663,6 +1737,12 @@ mod tests {
         else {
             panic!("mixed consumer must be a checked bind");
         };
+        let tidepool_runtime::session::resident::CheckedStep::Executable(request) =
+            grandchild.checked_step(item.prefix(), item.item()).unwrap()
+        else {
+            panic!("mixed consumer needs a native image")
+        };
+        let images = request.prepare().unwrap();
         let executed = grandchild
             .with_source_compiler_transaction(
                 source_owner.original_source().clone(),
@@ -1670,14 +1750,8 @@ mod tests {
                 tidepool_runtime::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                |session, report| {
-                    session.run_bind_with_sites(
-                        "mixedAnswer",
-                        compiled.code(),
-                        &bound[0],
-                        item.value_generation().unwrap(),
-                        report,
-                    )
+                |session, _| {
+                    session.run_checked_item_with_images(compiled.into_code(), &bound, images)
                 },
             )
             .unwrap();
@@ -1704,24 +1778,12 @@ mod tests {
             .unwrap();
         let mut shadow_context = context.clone();
         shadow_context.placement.lexical_scope = shadow_scope;
-        let defined = session
-            .with_source_compiler_transaction(
-                shadow_source.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                tidepool_runtime::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, settlement| {
-                    session.define_scoped_in(
-                        shadow_scope,
-                        &["data Inherited = Inherited Bool"],
-                        settlement,
-                    )
-                },
-            )
-            .unwrap();
-        assert!(defined.close().resources_retired());
-        defined.into_outcome().action.unwrap();
+        publish_declaration(
+            &mut session,
+            &shadow_source,
+            &effects,
+            "data Inherited = Inherited Bool",
+        );
         let refusal = tidepool_testing::with_settlement(|settlement| {
             super::materialize_entry_facades(
                 &session,
@@ -1850,12 +1912,9 @@ mod tests {
         tempfile::TempDir,
     ) {
         let root = tempfile::tempdir().unwrap();
-        let lib = tidepool_runtime::session::SessionLib::open(
-            tidepool_repr::SessionId(17),
-            root.path(),
-            tidepool_runtime::session::ModuleEnv::standalone_default(),
-        )
-        .unwrap();
+        let lib =
+            tidepool_runtime::session::SessionLib::open(tidepool_repr::SessionId(17), root.path())
+                .unwrap();
         (
             tidepool_runtime::session::ResidentSession::unbootstrapped(
                 frunk::HNil,

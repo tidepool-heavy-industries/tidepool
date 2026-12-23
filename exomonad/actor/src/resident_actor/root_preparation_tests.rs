@@ -1,17 +1,12 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tidepool_runtime::session::{ModuleEnv, SessionLib};
+use tidepool_runtime::session::SessionLib;
 
 #[tokio::test]
 async fn killed_root_producer_retires_minted_native_placement_once() {
     let session_root = tempfile::tempdir().unwrap();
     let session_id = tidepool_runtime::session::fresh_session_id();
-    let lib = SessionLib::open(
-        session_id,
-        session_root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap();
+    let lib = SessionLib::open(session_id, session_root.path()).unwrap();
     let session = ResidentSession::unbootstrapped(
         frunk::HNil,
         tidepool_mcp::CapturedOutput::new(),
@@ -127,12 +122,7 @@ async fn killed_root_producer_retires_minted_native_placement_once() {
 async fn native_mint_after_producer_death_still_reaches_actual_cleanup() {
     let session_root = tempfile::tempdir().unwrap();
     let session_id = tidepool_runtime::session::fresh_session_id();
-    let lib = SessionLib::open(
-        session_id,
-        session_root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap();
+    let lib = SessionLib::open(session_id, session_root.path()).unwrap();
     let session = ResidentSession::unbootstrapped(
         frunk::HNil,
         tidepool_mcp::CapturedOutput::new(),
@@ -254,12 +244,7 @@ async fn refused_control_notification_keeps_supervisor_owned_native_cleanup() {
     use crate::local_actor::run_control::{RootPlacementPublicationFailure, RunControlClient};
     let session_root = tempfile::tempdir().unwrap();
     let session_id = tidepool_runtime::session::fresh_session_id();
-    let lib = SessionLib::open(
-        session_id,
-        session_root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap();
+    let lib = SessionLib::open(session_id, session_root.path()).unwrap();
     let session = ResidentSession::unbootstrapped(
         frunk::HNil,
         tidepool_mcp::CapturedOutput::new(),

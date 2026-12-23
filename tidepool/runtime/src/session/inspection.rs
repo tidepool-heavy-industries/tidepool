@@ -103,6 +103,19 @@ pub struct InspectionScopeSnapshot {
     pub(super) scope: NameScope,
 }
 
+/// GHC infers the type of a probe in the current inspection context. The
+/// report belongs to that observation, even if a later join preserves the
+/// original definition. A cached compile view keeps at most one batch.
+pub(super) struct BindingTypeReports {
+    provenance: ScopeProvenance,
+    displays: BTreeMap<String, DeclarationTypeReport>,
+}
+
+struct DeclarationTypeReport {
+    generation: u64,
+    display: String,
+}
+
 impl InspectionScopeSnapshot {
     pub fn provenance(&self) -> ScopeProvenance {
         inspection_provenance(
@@ -114,6 +127,60 @@ impl InspectionScopeSnapshot {
             self.actor.as_ref(),
             self.scope.clone(),
         )
+    }
+
+    /// Apply reports only to the declaration expressions visible through this
+    /// actor's current imports. Return the same pin for the outstanding queries.
+    pub fn apply_binding_type_reports(
+        &self,
+        bindings: &mut [super::WorkbenchBinding],
+    ) -> ScopeProvenance {
+        let provenance = self.provenance();
+        let reports = self.base.binding_type_reports.lock().clone();
+        if let Some(batch) = reports
+            .as_ref()
+            .filter(|batch| batch.provenance.same_view(&provenance))
+        {
+            for binding in bindings {
+                let Some(report) = batch.displays.get(&binding.name) else {
+                    continue;
+                };
+                if binding.type_query().is_some()
+                    && binding.defining_generation() == Some(report.generation)
+                {
+                    *binding = super::WorkbenchBinding::typed_declaration(
+                        binding.name.clone(),
+                        report.display.clone(),
+                    )
+                    .with_generation(Some(report.generation));
+                }
+            }
+        }
+        provenance
+    }
+
+    /// Retain optional displays only after the entire observed batch passed
+    /// its final source and view checks. This cannot edit the declaration log.
+    pub fn retain_binding_type_reports(&self, bindings: &[super::WorkbenchBinding]) {
+        let displays = bindings
+            .iter()
+            .filter(|binding| binding.kind == super::WorkbenchBindingKind::Declaration)
+            .filter_map(|binding| {
+                Some((
+                    binding.name.clone(),
+                    DeclarationTypeReport {
+                        generation: binding.defining_generation()?,
+                        display: binding.type_display.clone()?,
+                    },
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if !displays.is_empty() {
+            *self.base.binding_type_reports.lock() = Some(Arc::new(BindingTypeReports {
+                provenance: self.provenance(),
+                displays,
+            }));
+        }
     }
 }
 
@@ -1892,10 +1959,9 @@ mod tests {
 
     #[test]
     fn admitted_inspection_refuses_sibling_pairing_with_shared_root_and_context() {
-        use crate::session::{ModuleEnv, PersistentSession, SessionId, SessionLib};
+        use crate::session::{PersistentSession, SessionId, SessionLib};
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(902), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(902), root.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let first_scope = session.mint_isolated_scope();
         let second_scope = session.mint_isolated_scope();
@@ -1945,14 +2011,13 @@ mod tests {
 
     #[test]
     fn admitted_empty_snapshot_answers_type_search() {
-        use crate::session::{ModuleEnv, PersistentSession, SessionId, SessionLib};
+        use crate::session::{PersistentSession, SessionId, SessionLib};
         eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
         let include = tempfile::tempdir().unwrap();
         assert!(include.path().is_absolute());
         assert!(std::fs::read_dir(include.path()).unwrap().next().is_none());
-        let lib =
-            SessionLib::open(SessionId(903), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(903), root.path()).unwrap();
         let session = PersistentSession::new(Some(lib), 1024 * 1024);
         let view = session
             .compile_view_in(tidepool_codegen::scope::ScopeId::ROOT)

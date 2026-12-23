@@ -11,7 +11,7 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 use tidepool_bridge_effects::{
     WtBranchName, WtGitOid, WtWorktreeHandle, WtWorktreeId, WtWorktreeReceipt,
 };
-use tidepool_runtime::session::{insert_preamble_imports, ModuleEnv, SessionLib};
+use tidepool_runtime::session::{insert_preamble_imports, SessionLib};
 use tidepool_testing::eval_harness;
 
 // Session-scoped fault injection observes real publication without issuing authority.
@@ -288,7 +288,7 @@ impl CaptureFixture {
             insert_preamble_imports(&preamble, "qualified Tidepool.Model.Selection as Selection");
         let root = Arc::new(tempfile::tempdir().expect("session root"));
         let session = tidepool_repr::SessionId(u64::from(std::process::id()) * 10_000 + case);
-        let lib = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
+        let lib = SessionLib::open(session, root.path())
             .expect("declaration plane")
             .with_validation_include(include.clone());
         let machine = ResidentSession::unbootstrapped(

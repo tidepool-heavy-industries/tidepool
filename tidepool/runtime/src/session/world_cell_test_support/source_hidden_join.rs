@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::session::{
-    CertifiedDeclarationPublication, ModuleEnv, PublicManifestCommit, PublicationDecision,
+    CertifiedDeclarationPublication, PublicManifestCommit, PublicationDecision,
     RecoveryPublicOwner, SessionId, SessionLib,
 };
 use crate::CompileError;
@@ -172,7 +172,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let mut lib = SessionLib::open(SessionId(994), root.path(), ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(994), root.path())
         .unwrap()
         .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -406,14 +406,8 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     assert!(source_action_with_original(
         &mut resident,
         source.original_source().clone(),
-        |resident, report| {
-            resident.run_bind_with_sites(
-                "edited",
-                compiled.code(),
-                &edited,
-                reservation.value_generation().unwrap(),
-                report,
-            )
+        |resident, _| {
+            resident.run_checked_fixture(compiled.code(), std::slice::from_ref(&edited))
         }
     )
     .is_err());
@@ -428,15 +422,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     let outcome = source_action_with_original(
         &mut resident,
         source.original_source().clone(),
-        |resident, report| {
-            resident.run_bind_with_sites(
-                "checked",
-                compiled.code(),
-                &bound[0],
-                reservation.value_generation().unwrap(),
-                report,
-            )
-        },
+        |resident, _| resident.run_checked_fixture(compiled.code(), &bound),
     )
     .unwrap();
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -451,15 +437,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     assert!(source_action_with_original(
         &mut resident,
         source.original_source().clone(),
-        |resident, report| {
-            resident.run_bind_with_sites(
-                "replayed",
-                compiled.code(),
-                &bound[0],
-                reservation.value_generation().unwrap(),
-                report,
-            )
-        }
+        |resident, _| { resident.run_checked_fixture(compiled.code(), &bound) }
     )
     .is_err());
     resident
@@ -513,7 +491,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     let ResidentOutcome::CompletedWithoutResult { .. } = source_action_with_original(
         &mut resident,
         source.original_source().clone(),
-        |resident, report| resident.run_discarding_result(compiled.code(), report),
+        |resident, _| resident.run_discarding_result(compiled.code()),
     )
     .unwrap() else {
         panic!("retained original answer must execute")
@@ -534,7 +512,7 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let mut lib = SessionLib::open(SessionId(995), root.path(), ModuleEnv::standalone_default())
+    let mut lib = SessionLib::open(SessionId(995), root.path())
         .unwrap()
         .with_validation_include(recipe.include.clone());
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -571,7 +549,7 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
                 .unwrap()
         },
     );
-    let projection = selected.projection().unwrap();
+    let projection = selected.projection();
     let request_reference = projection
         .composition()
         .selected_facade_reference()
@@ -703,7 +681,7 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
         source_action_with_original(
             &mut resident,
             child.original_source().clone(),
-            |resident, report| { resident.run_discarding_result(compiled.code(), report) }
+            |resident, _| { resident.run_discarding_result(compiled.code()) }
         )
         .unwrap(),
         ResidentOutcome::CompletedWithoutResult { .. }
@@ -754,7 +732,7 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
     );
     let exported = resident.exact_exports_in(public, &["Overlapping"]).unwrap();
     assert_eq!(
-        exported.declarations().unwrap()[0].head.module,
+        exported.declarations()[0].head.module,
         SessionModule::lib(generation).module_name()
     );
     let check_active =
@@ -813,10 +791,9 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
     drop(resident);
     let store =
         crate::session::recovery_test_fixture::RecoveryFixture::reopen(recovery.owner.clone());
-    let mut reopened =
-        SessionLib::open(SessionId(995), root.path(), ModuleEnv::standalone_default())
-            .unwrap()
-            .with_validation_include(recipe.include.clone());
+    let mut reopened = SessionLib::open(SessionId(995), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     tidepool_testing::with_settlement(|report| store.attach_root(&mut reopened, report)).unwrap();
     let mut recovered =
         ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(reopened));

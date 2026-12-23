@@ -162,18 +162,13 @@ async fn uncertain_preparation_refuses_finish_and_keeps_actual_boot_lease() {
 
 #[tokio::test]
 async fn configured_resident_finish_clears_projection_and_releases_actual_run_lease() {
-    use tidepool_runtime::session::{ModuleEnv, ResidentSession, SessionLib};
+    use tidepool_runtime::session::{ResidentSession, SessionLib};
     let directory = Arc::new(tempfile::tempdir().unwrap());
     let (journal, registration) = boot(directory.clone()).await;
     let status = journal.owner_status();
     let session_root = tempfile::tempdir().unwrap();
     let session_id = tidepool_runtime::session::fresh_session_id();
-    let library = SessionLib::open(
-        session_id,
-        session_root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap();
+    let library = SessionLib::open(session_id, session_root.path()).unwrap();
     let machine = ResidentSession::unbootstrapped(
         frunk::HNil,
         tidepool_mcp::CapturedOutput::new(),

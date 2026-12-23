@@ -405,7 +405,7 @@ impl ActorSourceImports {
         Ok(self
             .exact_facades()?
             .iter()
-            .filter_map(|facade| facade.projection().cloned())
+            .map(|facade| facade.projection().clone())
             .collect())
     }
 
@@ -1075,7 +1075,7 @@ impl ActorSessionContext {
     }
 
     /// Installed facade projections already have a direct import in the
-    /// notebook. Preserve source-only facades, aliases and request additions.
+    /// notebook. Preserve aliases and request additions.
     pub(crate) fn world_cell_imports(
         &self,
         workbench: &SourceImports,
@@ -1088,8 +1088,7 @@ impl ActorSessionContext {
         }
         let installed = initial
             .iter()
-            .filter_map(MaterializedFacade::projection)
-            .map(|projection| projection.module_name())
+            .map(MaterializedFacade::module_name)
             .collect::<std::collections::BTreeSet<_>>();
         Ok(SourceImports::from_specs(
             imports
@@ -1212,33 +1211,50 @@ mod source_authority_tests {
 
     #[test]
     fn released_certified_facade_capture_refuses_all_retained_observations() {
-        use tidepool_runtime::session::{ModuleEnv, PersistentSession, SessionLib};
+        use tidepool_runtime::session::{ResidentSession, SessionLib, SessionRunContext};
 
         let root = tempfile::tempdir().unwrap();
         let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
-        let mut lib = SessionLib::open(
-            SessionId(9921),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(effects.include_paths().to_vec());
+        let mut lib = SessionLib::open(SessionId(9921), root.path())
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
         let recovery = crate::recovery::recovery_test_fixture::RecoveryFixture::create(root.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement));
-        let mut session = PersistentSession::new(Some(lib), tidepool_runtime::DEFAULT_NURSERY_SIZE);
-        tidepool_testing::with_settlement(|settlement| {
-            session.define_scoped_in(ScopeId::ROOT, &["data Selected = Selected Int"], settlement)
-        })
-        .unwrap();
-        let surface = session
-            .exact_exports_in(ScopeId::ROOT, &["Selected"])
+        let mut session = ResidentSession::unbootstrapped(
+            frunk::HNil,
+            tidepool_mcp::CapturedOutput::new(),
+            tidepool_runtime::DEFAULT_NURSERY_SIZE,
+            Some(lib),
+        );
+        let source = session.mint_notebook_scope_with_lease(None).unwrap();
+        let scope = source.scope();
+        session
+            .set_run_context(SessionRunContext {
+                lexical_scope: scope,
+                ..SessionRunContext::ROOT
+            })
             .unwrap();
-        let view = session.compile_view_in(ScopeId::ROOT).unwrap();
-        let facade = tidepool_testing::with_settlement(|settlement| {
-            session.materialize_facade(&surface, &view, settlement)
-        })
-        .unwrap();
-        let projection = Arc::downgrade(facade.projection().unwrap());
+        crate::start::tests::publish_declaration(
+            &mut session,
+            &source,
+            &effects,
+            "data Selected = Selected Int",
+        );
+        let surface = session.exact_exports_in(scope, &["Selected"]).unwrap();
+        let view = session.compile_view_in(scope).unwrap();
+        let settled = session
+            .with_source_compiler_transaction(
+                source.original_source().clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                tidepool_runtime::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |session, settlement| session.materialize_facade(&surface, &view, settlement),
+            )
+            .unwrap();
+        assert!(settled.close().resources_retired());
+        let facade = settled.into_outcome().action.unwrap();
+        let projection = Arc::downgrade(facade.projection());
         let imports = ActorSourceImports::from_exact_facades([&facade]);
         let retained = imports.clone();
         assert_eq!(imports.declaration_projections().unwrap().len(), 1);

@@ -270,21 +270,17 @@ async fn prepared_publication_observing_a_sibling_fence_preserves_recovery_durin
 async fn sibling_fence_before_preflight(cancel: bool, client: crate::CompilerPreparationClient) {
     use crate::recovery::recovery_test_fixture::RecoveryFixture;
     use tidepool_runtime::session::{
-        fresh_session_id, ModuleEnv, RecoveryDomainId, RecoveryPublicOwner, SessionError,
-        SessionLib, StoreErrorKind,
+        fresh_session_id, RecoveryDomainId, RecoveryPublicOwner, SessionError, SessionLib,
+        StoreErrorKind,
     };
 
     let root = tempfile::tempdir().unwrap();
     let recovery = RecoveryFixture::create(root.path());
     let surface = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
     let session_id = fresh_session_id();
-    let mut lib = SessionLib::open(
-        session_id,
-        root.path().join("machine-a"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(surface.include_paths().to_vec());
+    let mut lib = SessionLib::open(session_id, root.path().join("machine-a"))
+        .unwrap()
+        .with_validation_include(surface.include_paths().to_vec());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement));
     let mut session = tidepool_runtime::session::ResidentSession::unbootstrapped(
         frunk::HNil,
@@ -350,12 +346,7 @@ async fn sibling_fence_before_preflight(cancel: bool, client: crate::CompilerPre
     let before = session.public_visibility_snapshot_in(scope).unwrap();
 
     let sibling_id = fresh_session_id();
-    let mut sibling = SessionLib::open(
-        sibling_id,
-        root.path().join("machine-b"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap();
+    let mut sibling = SessionLib::open(sibling_id, root.path().join("machine-b")).unwrap();
     tidepool_testing::with_settlement(|settlement| {
         recovery.attach(
             &mut sibling,

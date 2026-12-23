@@ -7,8 +7,8 @@ use tidepool_effect::dispatch::{DispatchEffect, EffectContext};
 use tidepool_effect::error::EffectError;
 use tidepool_effect::Response;
 use tidepool_runtime::session::{
-    insert_preamble_imports, resident_workbench_templates, run_turn, ModuleEnv, OutputSink,
-    ResidentSession, SessionLib, TurnRequest as HaskellTurnRequest, TurnResult,
+    insert_preamble_imports, resident_workbench_templates, run_turn, OutputSink, ResidentSession,
+    SessionLib, TurnRequest as HaskellTurnRequest, TurnResult,
 };
 use tidepool_runtime::DEFAULT_NURSERY_SIZE;
 
@@ -102,13 +102,9 @@ async fn run_record_case(source: &str, discriminator: u32) {
     let templates = resident_workbench_templates(&preamble, "ActorEffects", "");
     let include_refs: Vec<_> = include.iter().map(std::path::PathBuf::as_path).collect();
     let session_root = tempfile::tempdir().unwrap();
-    let lib = SessionLib::open(
-        session,
-        session_root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(include.clone());
+    let lib = SessionLib::open(session, session_root.path())
+        .unwrap()
+        .with_validation_include(include.clone());
     let machine =
         ResidentSession::unbootstrapped(NoHandlers, Sink, DEFAULT_NURSERY_SIZE, Some(lib));
     let retained = machine.prepared_retained();

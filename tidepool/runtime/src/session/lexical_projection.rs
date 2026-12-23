@@ -12,7 +12,7 @@ use tidepool_toolchain::declaration_join::{
 };
 
 use super::render::AdmittedDeclarationSurface;
-use super::{DeclarationRetraction, SessionError, SessionLib};
+use super::{SessionError, SessionLib};
 
 /// A compiler-certified lexical interface together with the exact original
 /// implementation closure. Clones retain the same issued interface and bytes.
@@ -122,10 +122,62 @@ enum CapturedDeclarationBasisKind {
         context: Option<Arc<ExactDeclarationContext>>,
         surface: AdmittedDeclarationSurface,
     },
-    Declared {
-        tip: super::paired_publication::DeclarationTip,
-        context: Arc<ExactDeclarationContext>,
-    },
+    Declared(CapturedDeclaration),
+}
+
+/// A lexical tip with the exact context selected in its capturing scope.
+#[derive(Clone, Debug)]
+pub(super) struct CapturedDeclaration {
+    tip: super::paired_publication::DeclarationTip,
+    context: Arc<ExactDeclarationContext>,
+}
+
+impl CapturedDeclaration {
+    pub(super) fn generation(&self) -> Generation {
+        self.tip.generation
+    }
+
+    pub(super) fn exports(&self) -> &[DeclarationExport] {
+        &self.tip.exports
+    }
+
+    fn family_closure(
+        &self,
+        includes: &[PathBuf],
+        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+    ) -> Result<std::borrow::Cow<'_, [ExportIdentity]>, SessionError> {
+        // The scope may have acquired more interfaces since this tip was issued.
+        if self.context.same_authenticated_context(&self.tip.context) {
+            Ok(std::borrow::Cow::Borrowed(&self.tip.families))
+        } else {
+            Ok(std::borrow::Cow::Owned(inspect_family_closure(
+                Some(&self.context),
+                includes,
+                settlement,
+            )?))
+        }
+    }
+
+    pub(super) fn project(
+        &self,
+        exports: &[DeclarationExport],
+        includes: &[PathBuf],
+        root: &Path,
+        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+    ) -> Result<Arc<CertifiedDeclarationProjection>, SessionError> {
+        let families = self.family_closure(includes, settlement)?;
+        issue_projection(
+            &self.context,
+            &self.tip.owner,
+            &self.tip.surface,
+            exports,
+            &self.tip.instances,
+            &families,
+            includes,
+            root,
+            settlement,
+        )
+    }
 }
 
 impl CapturedDeclarationBasis {
@@ -150,10 +202,10 @@ impl CapturedDeclarationBasis {
     ) -> Result<Self, SessionError> {
         let context = lib.current_exact_context_in(scope);
         let kind = match super::paired_publication::tip(lib, generation)? {
-            Some(tip) => CapturedDeclarationBasisKind::Declared {
+            Some(tip) => CapturedDeclarationBasisKind::Declared(CapturedDeclaration {
                 tip,
                 context: context.ok_or(SessionError::StaleStagedDeclaration)?,
-            },
+            }),
             None => {
                 let selected = lib
                     .initial_facades_in(scope)
@@ -177,21 +229,28 @@ impl CapturedDeclarationBasis {
     pub(super) fn surface(&self) -> &AdmittedDeclarationSurface {
         match &self.kind {
             CapturedDeclarationBasisKind::Initial { surface, .. } => surface,
-            CapturedDeclarationBasisKind::Declared { tip, .. } => &tip.surface,
+            CapturedDeclarationBasisKind::Declared(declared) => &declared.tip.surface,
+        }
+    }
+
+    pub(super) fn into_declared(self) -> Option<CapturedDeclaration> {
+        match self.kind {
+            CapturedDeclarationBasisKind::Initial { .. } => None,
+            CapturedDeclarationBasisKind::Declared(declared) => Some(declared),
         }
     }
 
     pub(super) fn declaration(&self) -> Option<&super::paired_publication::DeclarationTip> {
         match &self.kind {
             CapturedDeclarationBasisKind::Initial { .. } => None,
-            CapturedDeclarationBasisKind::Declared { tip, .. } => Some(tip),
+            CapturedDeclarationBasisKind::Declared(declared) => Some(&declared.tip),
         }
     }
 
     pub(super) fn context(&self) -> Option<&Arc<ExactDeclarationContext>> {
         match &self.kind {
             CapturedDeclarationBasisKind::Initial { context, .. } => context.as_ref(),
-            CapturedDeclarationBasisKind::Declared { context, .. } => Some(context),
+            CapturedDeclarationBasisKind::Declared(declared) => Some(&declared.context),
         }
     }
 
@@ -210,23 +269,13 @@ impl CapturedDeclarationBasis {
                 InstanceInventory::default(),
                 inspect_family_closure(context.as_ref(), includes, settlement)?,
             ),
-            CapturedDeclarationBasisKind::Declared { tip, context } => {
-                // A scope can acquire interfaces after its declaration receipt,
-                // including source selections inherited at private birth. The
-                // receipt certifies only its own context.
-                let families = if context.same_authenticated_context(&tip.context) {
-                    tip.families.clone()
-                } else {
-                    inspect_family_closure(Some(context), includes, settlement)?
-                };
-                (
-                    tip.generation,
-                    tip.surface.clone(),
-                    tip.exports.clone(),
-                    tip.instances.clone(),
-                    families,
-                )
-            }
+            CapturedDeclarationBasisKind::Declared(declared) => (
+                declared.tip.generation,
+                declared.tip.surface.clone(),
+                declared.tip.exports.clone(),
+                declared.tip.instances.clone(),
+                declared.family_closure(includes, settlement)?.into_owned(),
+            ),
         };
         Ok(DeclarationBasis {
             parent,
@@ -297,7 +346,6 @@ pub(super) fn prepare_authored_projection(
     basis: &DeclarationBasis,
     generation: Generation,
     evidence: Arc<CertifiedAuthoredDeclaration>,
-    retractions: &[DeclarationRetraction],
     includes: &[PathBuf],
     root: &Path,
     settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
@@ -319,11 +367,8 @@ pub(super) fn prepare_authored_projection(
         unit: original.unit.clone(),
         module: original.module.clone(),
     };
-    let exports = super::render::select_authored_exports(
-        &basis.exports,
-        retractions,
-        evidence.introduced_exports(),
-    );
+    let mut exports = basis.exports.clone();
+    super::render::extend_authored_exports(&mut exports, evidence.introduced_exports());
     let instances = super::paired_publication::merge_instances(
         root,
         basis.instances.clone(),

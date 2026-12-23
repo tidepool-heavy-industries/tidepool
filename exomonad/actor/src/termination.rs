@@ -2028,7 +2028,7 @@ mod tests {
     #[test]
     fn compiler_ticket_releases_only_confirmed_source_with_live_observers() {
         use crate::resident_workbench::generation_admission::{BootstrapWorld, SourceDependency};
-        use tidepool_runtime::session::{ModuleEnv, ResidentSession, SessionLib};
+        use tidepool_runtime::session::{ResidentSession, SessionLib};
 
         #[derive(Clone, Copy, Debug)]
         enum Finish {
@@ -2045,12 +2045,7 @@ mod tests {
             Finish::Panic,
         ] {
             let root = tempfile::tempdir().unwrap();
-            let lib = SessionLib::open(
-                tidepool_repr::SessionId(8112),
-                root.path(),
-                ModuleEnv::standalone_default(),
-            )
-            .unwrap();
+            let lib = SessionLib::open(tidepool_repr::SessionId(8112), root.path()).unwrap();
             let mut session = ResidentSession::unbootstrapped(
                 frunk::HNil,
                 tidepool_mcp::CapturedOutput::new(),
@@ -2531,18 +2526,12 @@ mod tests {
     async fn inspection_ticket_keeps_residency_until_cancelled_or_unused_close_publication() {
         use crate::resident_workbench::generation_admission::{BootstrapWorld, SourceDependency};
         use tidepool_runtime::session::{
-            GenerationArtifactReference, ModuleEnv, ResidentSession, SessionLib,
-            WorldInspectionError,
+            GenerationArtifactReference, ResidentSession, SessionLib, WorldInspectionError,
         };
 
         for unused in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let lib = SessionLib::open(
-                tidepool_repr::SessionId(8101),
-                root.path(),
-                ModuleEnv::standalone_default(),
-            )
-            .unwrap();
+            let lib = SessionLib::open(tidepool_repr::SessionId(8101), root.path()).unwrap();
             let mut session = ResidentSession::unbootstrapped(
                 frunk::HNil,
                 tidepool_mcp::CapturedOutput::new(),

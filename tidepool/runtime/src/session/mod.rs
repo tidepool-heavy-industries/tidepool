@@ -1,20 +1,7 @@
-//! Session declaration accumulation.
-//!
-//! A [`SessionLib`] accumulates user declarations as **source text** across
-//! turns. Each `define` turn:
-//!   1. extracts the declaration's binder names **from GHC** (never a Rust-side
-//!      Haskell parser) — see [`turn::run_turn`]'s `Decl` verdict;
-//!   2. appends a [`render::DeclTurn`] to the ordered log and bumps the
-//!      [`Generation`];
-//!   3. regenerates the whole `Tidepool.Session.Lib.G<g>` module as a pure
-//!      function of the log (selective re-export) and writes it atomically
-//!      into the session include tree.
-//!
-//! Later turns see prior declarations by importing `Tidepool.Session.Lib.G<g>`
-//! through the batch-compile pipeline ([`crate::compile_haskell`]) with the
-//! session dir on the include path at highest precedence. The value and type
-//! persistent stores are handled elsewhere; this module is a standalone, usable
-//! declaration REPL on its own.
+//! Resident notebook sessions. Authored declarations use the original bytes,
+//! observations and reserved identity from a single checked World item.
+//! Publication composes exact selections over those immutable originals.
+//! Each scope has its own lexical tip in the library's declaration graph.
 
 mod admission;
 mod source_admission;
@@ -153,8 +140,8 @@ pub use inspection::{
 };
 
 pub use persistent::{
-    DeclarationPlaneCommit, DurablePublicBootstrap, MachineLease, MaterializationSetCommit,
-    PersistentSession, ScopeRetirement, ValuePlaneCommit,
+    DeclarationPlaneCommit, DurablePublicBootstrap, MachineLease, PersistentSession,
+    ScopeRetirement,
 };
 
 pub use admission::{
@@ -213,9 +200,7 @@ pub trait OutputSink: Clone + Send + 'static {
     fn snapshot(&self) -> Vec<String>;
 }
 
-pub use facade::{
-    ExactExportError, ExactExportSurface, ExactFacadeError, FacadeIdentity, MaterializedFacade,
-};
+pub use facade::{ExactExportError, ExactExportSurface, ExactFacadeError, MaterializedFacade};
 
 pub use resident::{
     truncate_preview_at_line, ActivationDisplayOwners, ActivationInputRefusal,
@@ -298,137 +283,8 @@ use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::{Generation, SessionId, SessionModule, SessionVarId};
 
 pub use render::{
-    subtract_import_list_names, DeclLog, DeclTurn, DeclarationKind, DeclarationRetraction,
-    ExportItem, ModuleEnv, RenderedModule,
+    subtract_import_list_names, DeclLog, DeclTurn, DeclarationKind, ExportItem, ModuleEnv,
 };
-
-/// The stdlib include dir a candidate gen module needs at validation time, or
-/// `None` when the caller's include path already carries one.
-///
-/// The candidate module imports stdlib sources (`Tidepool.Data.Text`, …), so a
-/// stdlib root must be on the GHC search path or validation fails with a bare
-/// "Could not find module" that reads like the user's declaration is wrong.
-/// Production callers pass the server's stdlib dir through
-/// [`SessionLib::with_validation_include`]; when they haven't, fall back to the
-/// one locator ([`crate::toolchain::locate_stdlib`]).
-///
-/// A missing stdlib is a CONFIGURATION error and says so, instead of
-/// surfacing as a downstream GHC scope error.
-fn stdlib_include_for_validation(
-    include: &[PathBuf],
-) -> Result<Option<PathBuf>, crate::toolchain::ToolchainError> {
-    if include.iter().any(|d| crate::toolchain::is_stdlib_root(d)) {
-        return Ok(None);
-    }
-    crate::toolchain::locate_stdlib(&crate::toolchain::StdlibFallbacks::default())
-        .map(|loc| Some(loc.dir))
-}
-
-/// Errors from the declaration-accumulation path.
-#[derive(Debug)]
-pub struct DeclarationValidationFailure {
-    diagnostics: Vec<crate::diag::ExtractDiag>,
-    anchor: String,
-    line_offset: usize,
-    source: String,
-}
-
-impl DeclarationValidationFailure {
-    /// Render the structured GHC diagnostics for one frontend-owned location.
-    #[must_use]
-    pub fn render(&self, label: &str) -> String {
-        self.render_with_offset(label, self.line_offset)
-    }
-
-    /// Render against the exact input unit a frontend submitted. Declaration
-    /// modules may hoist trusted imports ahead of that unit, so the module's
-    /// generic body offset can be intentionally unavailable. Matching the
-    /// compiler-highlighted source line back to this one unit restores local
-    /// coordinates without parsing Haskell or relabeling foreign diagnostics.
-    #[must_use]
-    pub fn render_for_input(&self, label: &str, input: &str) -> String {
-        self.rejection_for_input(label, input).output
-    }
-
-    /// [`Self::render_for_input`]'s text plus the same GHC diagnostics as
-    /// data, in the coordinates the text shows. The declaration path and the
-    /// cell path converge on one receipt type, so they converge on one
-    /// rejection shape too.
-    #[must_use]
-    pub fn rejection_for_input(
-        &self,
-        label: &str,
-        input: &str,
-    ) -> crate::session::CompileRejection {
-        let matched = self
-            .diagnostics
-            .iter()
-            .filter_map(|diagnostic| diagnostic.span.as_ref())
-            .find_map(|span| {
-                if !span.file.ends_with(&self.anchor) {
-                    return None;
-                }
-                let generated_line = (span.start_line as usize).checked_sub(1)?;
-                let generated = self.source.lines().nth(generated_line)?;
-                input
-                    .lines()
-                    .position(|line| line == generated)
-                    .and_then(|local| (span.start_line as usize).checked_sub(local + 1))
-            });
-        let offset = matched.unwrap_or(self.line_offset);
-        let mut rejection = self.rejection_with_offset(label, offset);
-        if matched.is_none() {
-            // No GHC diagnostic span matched this anchor, or the generated line
-            // it pointed at could not be found in the caller's own submitted
-            // text. `self.line_offset` is a plausible but unverified fallback —
-            // say so, rather than rendering a precise-looking line number that
-            // may not correspond to anything the caller actually wrote.
-            rejection.output.push_str(
-                "\n\n(line numbers refer to the generated module; they could not be matched to \
-                 your submitted text)",
-            );
-        }
-        rejection
-    }
-
-    fn render_with_offset(&self, label: &str, line_offset: usize) -> String {
-        self.rejection_with_offset(label, line_offset).output
-    }
-
-    fn rejection_with_offset(
-        &self,
-        label: &str,
-        line_offset: usize,
-    ) -> crate::session::CompileRejection {
-        // Generated session modules belong to main; warning selection uses the
-        // compiler's exact logical coordinate, separately from snippet suffixes.
-        let warning_coordinate = format!("main/{}", self.anchor);
-        let rendered = crate::diag::render_diagnostics_structured(
-            &self.diagnostics,
-            &crate::diag::RenderOpts {
-                anchor: &self.anchor,
-                label,
-                user_lines: None,
-                line_offset,
-                col_indent: 0,
-                generated_warnings: crate::diag::GeneratedWarningPolicy::KeepOnly(
-                    &warning_coordinate,
-                ),
-                source: &self.source,
-            },
-        );
-        crate::session::CompileRejection {
-            output: rendered.text,
-            diagnostics: rendered.diagnostics,
-        }
-    }
-}
-
-impl std::fmt::Display for DeclarationValidationFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.render("<decl>").fmt(formatter)
-    }
-}
 
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum DurablePublicAdmissionFailure {
@@ -499,8 +355,6 @@ pub enum DeclarationFactsFailure {
     },
     #[error("declaration in scope {scope:?} omits selected published source facts")]
     PublishedSourceSelectionMissing { scope: ScopeId },
-    #[error("declaration in scope {scope:?} requires certification against its published sources")]
-    PublishedSourceRequiresCertification { scope: ScopeId },
     #[error("authored declaration generation differs: expected={expected:?}, actual={actual:?}")]
     AuthoredGeneration {
         expected: Generation,
@@ -548,10 +402,6 @@ pub enum SessionError {
     /// GHC diagnostics from missing, malformed, or unreadable artifacts.
     #[error(transparent)]
     Compile(#[from] crate::CompileError),
-    /// The candidate gen module failed to type-check via GHC. The declaration
-    /// log has been rolled back; the session remains usable.
-    #[error("declaration type-check failed: {0}")]
-    ValidationFailed(DeclarationValidationFailure),
     /// The toolchain itself is misconfigured — no extract, no stdlib, or a
     /// skewed extract/stdlib pair. Never caused by the user's declaration.
     #[error("toolchain: {0}")]
@@ -579,14 +429,6 @@ pub enum SessionError {
     WorldCellPublicationIncomplete,
     #[error("live value module {0:?} has no retained compiler-certified interface")]
     MissingRetainedValueInterface(SessionModule),
-    #[error("compiler world cannot capture generic source binding {id:?} in {module:?} (scope={scope:?})")]
-    UnsupportedCompilerWorldBinding {
-        binding: tidepool_repr::BindingName,
-        identity: tidepool_repr::execution_schema::SymbolIdentity,
-        id: tidepool_repr::SessionVarId,
-        scope: ScopeId,
-        module: SessionModule,
-    },
     #[error("staged public manifest belongs to a different session, actor, or manifest")]
     WrongPublicManifestTicket,
     #[error("durable public admission owner={owner:?}, scope={scope:?}: {reason}")]
@@ -613,8 +455,6 @@ pub enum SessionError {
     UnsupportedPrivateValueReplacement,
     #[error("public binding promotion failed preflight: {0:?}")]
     InvalidPublicBindingPromotion(tidepool_codegen::binding_table::BindingPromotionError),
-    #[error("a live value already occupies host module {module:?}")]
-    HostModuleCollision { module: SessionModule },
     #[error(
         "staged declaration no longer matches this session's live declaration or value environment"
     )]
@@ -1137,14 +977,7 @@ pub struct SessionLib {
     allocation_floor: Generation,
     generation_lease: Option<generation_lease::GenerationRangeLease>,
     local_generation_issued: bool,
-    env: ModuleEnv,
-    /// Extra `--include` dirs for decl binder-extraction + candidate validation,
-    /// beyond `root` and the auto-derived stdlib `lib/`. When `env` imports
-    /// modules that live outside the stdlib tree — notably the generated
-    /// `Tidepool.Effects` (so a `session_def` helper can use `Member` constraints and call
-    /// effect verbs) — those dirs must be here or validation fails to resolve
-    /// the import. Empty by default (the pure `standalone_default` surface needs
-    /// only the stdlib). Set via [`with_validation_include`](Self::with_validation_include).
+    /// Compiler search path shared by checked projection, publication and recovery.
     extra_include: Vec<PathBuf>,
     /// Declaration tip frozen on each fork and advanced by that scope's own
     /// turns. An absent entry resolves to the empty environment, never to the
@@ -1220,33 +1053,15 @@ impl DurableDeclarationGraph {
     }
 }
 
-/// Exact declaration module prepared for cell compilation without advancing
-/// the live declaration log or scope tip.
-#[derive(Clone, Debug)]
-pub struct StagedDeclaration {
-    generation: Generation,
-    reserved: bool,
-    persistence: DeclarationPersistence,
-    module: SessionModule,
-    receipt: DeclarationReceipt,
-    exact_context:
-        Option<std::sync::Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
-    session_id: SessionId,
-    root: PathBuf,
+/// The original source and the selected projection travel together for the
+/// duration of one checked adoption. Only the preparation owns the reserved
+/// generation and parent.
+struct CheckedDeclaration<'a> {
     scope: ScopeId,
-    base_generation: Generation,
-    base_tip: Generation,
+    persistence: DeclarationPersistence,
+    prepared: Arc<lexical_projection::PreparedAuthoredDeclaration>,
+    source: &'a str,
     turn: DeclTurn,
-    visible_values: Vec<persistent::DeclarationValue>,
-    /// The exact bytes GHC validated. Installing this candidate ([`SessionLib::
-    /// adopt_staged_batch_with_receipt_and_vals_in`]) writes precisely these
-    /// bytes into the shared session root — never a re-render — so what lands
-    /// in the include tree is provably what GHC already checked, whether that
-    /// validation ran under this session's checkout (the single-checkout path)
-    /// or off it, against a private candidate directory (a split cell
-    /// preparation).
-    rendered: RenderedModule,
-    certified_authored: Option<Arc<lexical_projection::PreparedAuthoredDeclaration>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1255,122 +1070,26 @@ enum DeclarationPersistence {
     Ephemeral,
 }
 
-impl DeclarationReceipt {
+impl CheckedDeclaration<'_> {
     fn replaced_value_names(&self) -> Vec<String> {
+        use tidepool_toolchain::declaration_join::ExportNamespace;
         let mut names = self
-            .items
+            .prepared
+            .evidence
+            .introduced_exports()
             .iter()
-            .flat_map(ExportItem::value_names)
-            .map(str::to_owned)
+            .flat_map(|export| std::iter::once(&export.head).chain(export.children.iter()))
+            .filter(|identity| {
+                matches!(
+                    identity.namespace,
+                    ExportNamespace::Value | ExportNamespace::Constructor | ExportNamespace::Field
+                )
+            })
+            .map(|identity| identity.occurrence.clone())
             .collect::<Vec<_>>();
         names.sort();
         names.dedup();
         names
-    }
-}
-
-impl StagedDeclaration {
-    fn replaced_value_names(&self) -> Vec<String> {
-        use tidepool_toolchain::declaration_join::ExportNamespace;
-        let mut names = match &self.certified_authored {
-            Some(certificate) => certificate
-                .evidence
-                .introduced_exports()
-                .iter()
-                .flat_map(|export| std::iter::once(&export.head).chain(export.children.iter()))
-                .filter(|identity| {
-                    matches!(
-                        identity.namespace,
-                        ExportNamespace::Value
-                            | ExportNamespace::Constructor
-                            | ExportNamespace::Field
-                    )
-                })
-                .map(|identity| identity.occurrence.clone())
-                .collect::<Vec<_>>(),
-            None => return self.receipt.replaced_value_names(),
-        };
-        names.sort();
-        names.dedup();
-        names
-    }
-
-    #[must_use]
-    pub fn generation(&self) -> Generation {
-        self.generation
-    }
-    #[must_use]
-    pub fn module(&self) -> SessionModule {
-        self.module
-    }
-    #[must_use]
-    pub fn receipt(&self) -> &DeclarationReceipt {
-        &self.receipt
-    }
-    #[must_use]
-    pub fn scope(&self) -> ScopeId {
-        self.scope
-    }
-    #[must_use]
-    pub fn items(&self) -> &[ExportItem] {
-        &self.turn.items
-    }
-}
-
-/// A pure render of the next declaration candidate for `scope`: the exact
-/// generation, module identity, rendered `.hs` text, and the log/binding
-/// baseline it was rendered against — everything [`validate_declaration_candidate`]
-/// needs to write and GHC-validate the candidate **off** the machine
-/// checkout, and everything [`SessionLib::adopt_staged_batch_with_receipt_and_vals_in`]
-/// needs to detect that baseline moving before installing it. Building this
-/// touches no disk and runs no compiler; it is a pure function of
-/// [`SessionLib`]'s in-memory log, so it is cheap enough to compute under a
-/// checkout that is released immediately after.
-#[derive(Clone, Debug)]
-pub struct DeclarationCandidateRender {
-    /// The same lexical input must still be visible at adoption, even when
-    /// validation took place between two separate checkouts.
-    visible_values: Vec<persistent::DeclarationValue>,
-    projection_basis: Option<lexical_projection::CapturedDeclarationBasis>,
-    exact_context:
-        Option<std::sync::Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
-    session_id: SessionId,
-    root: PathBuf,
-    extra_include: Vec<PathBuf>,
-    pragmas: String,
-    scope: ScopeId,
-    base_generation: Generation,
-    base_tip: Generation,
-    generation: Generation,
-    reserved: bool,
-    rendered: RenderedModule,
-    turn: DeclTurn,
-    receipt: DeclarationReceipt,
-    inject_modules: Vec<String>,
-}
-
-impl DeclarationCandidateRender {
-    /// Use the actor's source layer when validating a declaration import.
-    /// The layer precedes shared roots, as it does for whole-cell checks.
-    #[must_use]
-    pub fn with_source_layer(mut self, roots: &[PathBuf]) -> Self {
-        let mut include = roots.to_vec();
-        include.extend(self.extra_include);
-        self.extra_include = include;
-        self
-    }
-
-    #[must_use]
-    pub fn generation(&self) -> Generation {
-        self.generation
-    }
-    #[must_use]
-    pub fn module(&self) -> SessionModule {
-        self.rendered.module
-    }
-    #[must_use]
-    pub fn scope(&self) -> ScopeId {
-        self.scope
     }
 }
 
@@ -1419,41 +1138,10 @@ impl SessionLib {
         }
     }
 
-    /// Open a session rooted at `root` (created if absent). `env` controls the
-    /// generated modules' pragma/import surface; pass
-    /// [`ModuleEnv::standalone_default`] for the pure Lane-A surface.
-    pub fn open(
-        id: SessionId,
-        root: impl Into<PathBuf>,
-        env: ModuleEnv,
-    ) -> Result<SessionLib, SessionError> {
+    /// Open the session include tree, creating its root if needed.
+    pub fn open(id: SessionId, root: impl Into<PathBuf>) -> Result<SessionLib, SessionError> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
-        // Nothing but `ResidentSession::mount_carrier_in`'s hand-written
-        // stub writes a `.hs` source under `Tidepool/Session/Val` (an
-        // ordinary compiled bind is injected from its `.hi`, never a source
-        // file at this path). Hand-written stubs belong to the old heap and
-        // must not remain on GHC's include path after restart. Original `.hi`
-        // files stay immutable; the recovery allocation fence burns their
-        // issued identities before either namespace can mint another module.
-        if let Some(val_dir) = SessionModule::val(Generation(0))
-            .relative_hs_path()
-            .rsplit_once('/')
-            .map(|(dir, _)| root.join(dir))
-        {
-            match std::fs::read_dir(&val_dir) {
-                Ok(entries) => {
-                    for entry in entries {
-                        let path = entry?.path();
-                        if path.extension().is_some_and(|extension| extension == "hs") {
-                            std::fs::remove_file(&path)?;
-                        }
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
         Ok(SessionLib {
             id,
             compile_view_identity: uuid::Uuid::new_v4(),
@@ -1463,7 +1151,6 @@ impl SessionLib {
             allocation_floor: Generation(0),
             generation_lease: None,
             local_generation_issued: false,
-            env,
             extra_include: Vec::new(),
             // ROOT starts at the empty environment. Seeding it explicitly is
             // what keeps `scope_tip`'s miss case meaning "empty" rather than
@@ -2006,19 +1693,14 @@ impl SessionLib {
         })
     }
 
-    /// Add include dirs used when extracting binders and validating candidate
-    /// gen modules (e.g. the `Tidepool.Effects` dir + stdlib `lib/` when `env`
-    /// is the full-eval [`session_decl_module_env`](crate) surface). Without
-    /// these, a decl importing `Tidepool.Effects` fails validation with
-    /// "Could not find module `Tidepool.Effects'". Chainable on `open`.
+    /// Supply the search path for compiler-issued projections and recovered interfaces.
     #[must_use]
     pub fn with_validation_include(mut self, dirs: Vec<PathBuf>) -> Self {
         self.extra_include = dirs;
         self
     }
 
-    /// Stable identity of the session whose exact gen modules this library
-    /// renders. A [`SessionModule`] is only unique together with this id.
+    /// A session module identity is unique only within this library.
     #[must_use]
     pub fn session_id(&self) -> SessionId {
         self.id
@@ -2030,7 +1712,7 @@ impl SessionLib {
         &self.root
     }
 
-    /// The current generation (`Generation(0)` until the first `define`).
+    /// Highest consumed declaration identity, including abandoned reservations.
     #[must_use]
     pub fn generation(&self) -> Generation {
         self.log.generation()
@@ -2135,13 +1817,6 @@ impl SessionLib {
         }
     }
 
-    pub(crate) fn set_scope_tip_in(&mut self, scope: ScopeId, tip: Generation) {
-        let context = self.log.joined_context_at(tip);
-        let state = self.tips.entry(scope).or_default();
-        state.tip = tip;
-        state.exact_context = context.map(recovery::ScopedCompilerContext::new);
-    }
-
     /// The current session-library module, or `None` before any declaration.
     /// `current_module() == current_module_in(ScopeId::ROOT)`.
     #[must_use]
@@ -2223,56 +1898,6 @@ impl SessionLib {
             })
     }
 
-    /// The replayable decl half of a `:program` notebook repaint: turn source
-    /// texts in log order, with fully-superseded turns dropped so a name
-    /// redefined across separate turns emits only its LATEST definition
-    /// instead of overlapping clauses GHC would reject. See
-    /// [`DeclLog::replayable_sources`] for the exact latest-wins rule (it mirrors
-    /// the eval-time module scoping).
-    #[must_use]
-    pub fn decl_sources(&self) -> Vec<&str> {
-        self.log.replayable_sources()
-    }
-
-    /// Names of every value/function binder introduced across all declaration
-    /// turns (all generations, not just the current one). Used by the eval
-    /// assembler to hide session-defined names from the Prelude import so a
-    /// user function named `over`/`view`/etc. resolves unambiguously to the
-    /// session decl rather than the Prelude re-export.
-    /// `decl_value_names() == decl_value_names_in(ScopeId::ROOT)`.
-    #[must_use]
-    pub fn decl_value_names(&self) -> Vec<&str> {
-        self.decl_value_names_in(ScopeId::ROOT)
-    }
-
-    /// [`Self::decl_value_names`], but walking only `scope`'s own parent
-    /// chain — a sibling scope's same-named value never shadows this one.
-    #[must_use]
-    pub fn decl_value_names_in(&self, scope: ScopeId) -> Vec<&str> {
-        // Latest-wins with retraction: a name removed by a later retraction turn
-        // (its binding migrated to the persistent binding store) is no longer a persistent declaration environment
-        // value, so it drops out.
-        let mut live: Vec<&str> = Vec::new();
-        for g in self.log.chain_from_root(self.scope_tip(scope)) {
-            let turn = self.log.turn(g).expect("scope tip is committed");
-            for r in &turn.retracts {
-                live.retain(|n| {
-                    !r.selects(
-                        tidepool_toolchain::declaration_join::ExportNamespace::Value,
-                        n,
-                    )
-                });
-            }
-            for item in &turn.items {
-                if let ExportItem::Value { name } = item {
-                    live.retain(|n| *n != name.as_str());
-                    live.push(name.as_str());
-                }
-            }
-        }
-        live
-    }
-
     /// The currently in-scope declaration heads paired with the generation of
     /// their latest defining turn — the persistent declaration environment half of the live
     /// `tidepool://session/bindings` resource snapshot. Latest-wins across turns.
@@ -2300,24 +1925,6 @@ impl SessionLib {
     #[must_use]
     pub fn current_declarations_in(&self, scope: ScopeId) -> Vec<(ExportItem, u64)> {
         self.log.current_items_at(self.scope_tip(scope))
-    }
-
-    /// A declaration value's compiler-rendered type, retained with its exact
-    /// defining generation.
-    #[must_use]
-    pub fn declaration_value_type(&self, generation: u64, name: &str) -> Option<&str> {
-        self.log.value_type_at(Generation(generation), name)
-    }
-
-    /// Cache one compatibility inspection batch against the exact visible
-    /// generations it described. Stale entries are ignored.
-    pub fn retain_declaration_value_types_in(
-        &mut self,
-        scope: ScopeId,
-        types: &[(String, u64, String)],
-    ) {
-        let tip = self.scope_tip(scope);
-        self.log.retain_value_types_at(tip, types);
     }
 
     /// Select a model-visible export membrane from the exact declaration
@@ -2348,425 +1955,35 @@ impl SessionLib {
         heads: &[&str],
     ) -> Result<ExactExportSurface, ExactExportError> {
         let available = self.log.exports_at(self.scope_tip(scope));
-        let mut selected = Vec::new();
+        let mut selected = std::collections::BTreeSet::new();
         for head in heads
             .iter()
             .map(|head| head.trim())
             .filter(|head| !head.is_empty())
         {
-            let matching = available
+            let mut matching = available
                 .iter()
                 .filter(|item| {
                     item.head_name() == head
                         && namespace.is_none_or(|namespace| namespace == item.head_namespace())
                 })
-                .collect::<Vec<_>>();
-            if matching.is_empty() {
+                .peekable();
+            if matching.peek().is_none() {
                 return Err(ExactExportError::UnknownExport {
                     scope,
-                    name: head.to_string(),
+                    name: head.to_owned(),
                 });
             }
-            // A spelling selects all its declaration namespaces, never an arbitrary first match.
-            for item in matching {
-                if !selected.iter().any(|prior: &ExportItem| {
-                    prior.head_namespace() == item.head_namespace()
-                        && prior.head_name() == item.head_name()
-                }) {
-                    selected.push(item.clone());
-                }
-            }
+            // Without an explicit namespace a spelling selects every visible
+            // declaration head with that spelling.
+            selected.extend(matching.map(|item| (item.head_namespace(), item.head_name())));
         }
-        let declarations = if selected.is_empty() {
-            Some(Vec::new())
-        } else {
-            self.log
-                .certified_exports_at(self.scope_tip(scope))
-                .and_then(|exports| {
-                    selected
-                        .iter()
-                        .map(|item| {
-                            exports
-                                .iter()
-                                .find(|export| {
-                                    export.head.namespace == item.head_namespace()
-                                        && export.head.occurrence == item.head_name()
-                                })
-                                .cloned()
-                        })
-                        .collect::<Option<Vec<_>>>()
-                })
-        };
-        if let Some(exports) = declarations.filter(|exports| !exports.is_empty()) {
-            let baseline =
-                lexical_projection::CapturedDeclarationBasis::capture_private(self, scope)
-                    .map_err(|_| ExactExportError::UncertifiedExports)?;
-            ExactExportSurface::certified(
-                self.id,
-                self.current_module_in(scope),
-                baseline,
-                exports,
-                self.extra_include.clone(),
-            )
-        } else {
-            Ok(ExactExportSurface::legacy(
-                self.id,
-                self.current_module_in(scope),
-                selected,
-            ))
-        }
+        ExactExportSurface::capture(self, scope, selected)
     }
 
-    /// Append a declaration turn. Extracts binder names from GHC, regenerates the
-    /// gen-versioned module, writes it atomically, validates it type-checks via GHC,
-    /// and returns the new generation.
-    ///
-    /// `decl_text` may contain several top-level declarations; their binders are
-    /// classified together as this turn's introduced names.
-    ///
-    /// Empty / whitespace-only `decl_text` is a **no-op**: returns the current
-    /// generation without bumping it.
-    ///
-    /// Syntactically-invalid declarations are rejected here as structured GHC
-    /// diagnostics (`SessionError::Compile(CompileError::Diagnostics(_))`) and
-    /// the log is left untouched.
-    ///
-    /// Declarations that parse but fail to type-check are also rejected: the
-    /// candidate gen module is compiled via a thin wrapper; on failure the log is
-    /// rolled back and the gen module file deleted so subsequent turns cannot pick
-    /// up a stale poisoned module (`SessionError::ValidationFailed`). This covers
-    /// ALL declaration kinds — `data`, `class`, `instance`, `type`, and values.
-    pub fn define(
+    fn install_checked_declaration<T>(
         &mut self,
-        decl_text: &str,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Generation, SessionError> {
-        self.define_batch(&[decl_text], settlement)
-    }
-
-    /// [`Self::define`], but against `scope`'s own persistent declaration environment rather than
-    /// ROOT's — see [`Self::define_batch_with_vals_in`].
-    pub fn define_scoped_in(
-        &mut self,
-        scope: ScopeId,
-        decl_text: &str,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Generation, SessionError> {
-        self.define_batch_with_vals_in(scope, &[decl_text], &[], &[], settlement)
-    }
-
-    /// [`Self::define`] plus scoping the declaration against live session
-    /// values: `import_modules` (current `Val.G<g>` per still-live name) are
-    /// imported unqualified into the rendered decl module; `inject_modules`
-    /// (every still-live `Val.G<g>`, including shadowed gens) are passed to the
-    /// extract as `--inject-val` so their `.hi` ifaces resolve at validation
-    /// time. Lets a decl (`f x = … g …`) reference a prior session value `g`
-    /// the way a genuine GHCi top-level definition would.
-    pub fn define_with_vals(
-        &mut self,
-        decl_text: &str,
-        import_modules: &[String],
-        inject_modules: &[String],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Generation, SessionError> {
-        self.define_batch_with_vals(&[decl_text], import_modules, inject_modules, settlement)
-    }
-
-    /// Define SEVERAL declarations as ONE generation — they land in one module
-    /// and GHC typechecks them together, so a type signature and its binding,
-    /// or a mutual-recursion SCC, split across separate block items still work
-    /// (whole-block decl elaboration). `define` is the single-decl case.
-    ///
-    /// Binders are extracted from the concatenation (one parse), the sources
-    /// ride as one `DeclTurn` (`render_module` already emits every source of a
-    /// turn into one module), and validation/rollback are identical to
-    /// `define`. Empty/whitespace sources are dropped; an all-empty batch is a
-    /// no-op.
-    ///
-    /// Always shadows wildcard-imported names (`Library`, `Tidepool.Prelude`,
-    /// …) with this session's own decl heads — GHCi parity for ANY session
-    /// decl, pure or genuine: `f x = …` at the prompt always shadows an
-    /// imported `f`, and a pure `let`/`<-` bind promoted into a decl
-    /// (`tidepool-repl`'s `try_pure_bind_as_decl`) shadows exactly the same
-    /// way, so pure and effectful binds stay interchangeable.
-    pub fn define_batch(
-        &mut self,
-        decl_texts: &[&str],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Generation, SessionError> {
-        self.define_batch_with_vals(decl_texts, &[], &[], settlement)
-    }
-
-    /// [`Self::define_batch`] plus session-value scoping — see
-    /// [`Self::define_with_vals`] for what `import_modules`/`inject_modules` do.
-    /// `define_batch_with_vals(...) == define_batch_with_vals_in(ScopeId::ROOT, ...)`.
-    pub fn define_batch_with_vals(
-        &mut self,
-        decl_texts: &[&str],
-        import_modules: &[String],
-        inject_modules: &[String],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Generation, SessionError> {
-        self.define_batch_with_vals_in(
-            ScopeId::ROOT,
-            decl_texts,
-            import_modules,
-            inject_modules,
-            settlement,
-        )
-    }
-
-    /// [`Self::define_batch_with_vals`], but the new turn chains from
-    /// `scope`'s own tip instead of ROOT's — the ONE real define
-    /// implementation; every other `define*` funnels into this one. On
-    /// failure (write or GHC validation), `scope`'s tip is restored to
-    /// exactly what it was before this call, and every OTHER scope's tip is
-    /// left untouched — a failed define in a child scope never disturbs a
-    /// sibling or the parent.
-    pub fn define_batch_with_vals_in(
-        &mut self,
-        scope: ScopeId,
-        decl_texts: &[&str],
-        import_modules: &[String],
-        inject_modules: &[String],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Generation, SessionError> {
-        let Some(receipt) = self.declaration_receipt(decl_texts, settlement)? else {
-            return Ok(self.scope_tip(scope));
-        };
-        self.define_batch_with_receipt_and_vals_in(
-            scope,
-            &SourceImports::new(),
-            &receipt,
-            import_modules,
-            inject_modules,
-            settlement,
-        )
-    }
-
-    /// Ask GHC for the declaration facts that will authorize a commit. This is
-    /// parse-only and mutates neither the log nor the generated module tree.
-    /// The returned receipt must be passed unchanged to
-    /// [`Self::define_batch_with_receipt_and_vals_in`].
-    pub(crate) fn declaration_receipt(
-        &self,
-        decl_texts: &[&str],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Option<DeclarationReceipt>, SessionError> {
-        let sources: Vec<String> = decl_texts
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| (*s).to_string())
-            .collect();
-        if sources.is_empty() {
-            return Ok(None);
-        }
-
-        let combined = sources.join("\n\n");
-        let mut binder_include: Vec<&Path> = vec![self.root.as_path()];
-        binder_include.extend(self.extra_include.iter().map(PathBuf::as_path));
-
-        let decl_template = TurnTemplate {
-            kind: TemplateSelector::Decl,
-            source: format!(
-                "{}\nmodule SessionDecls where\n{{{{CELL_IMPORTS}}}}\n{{{{TURN}}}}\n",
-                self.env.pragmas
-            ),
-        };
-        let turn_result = run_turn(
-            TurnRequest {
-                exact_context: None,
-                session_id: Some(self.session_id()),
-                turn_text: &combined,
-                templates: std::slice::from_ref(&decl_template),
-                include: &binder_include,
-                session_root: self.root.as_path(),
-                inject_modules: &[],
-                gen: 0,
-                verdict: Some(TurnClassification {
-                    kind: TurnKind::Decl,
-                    binders: Vec::new(),
-                    items: Vec::new(),
-                }),
-                retained_imports: &[],
-            },
-            settlement,
-        )
-        .map_err(|failure| SessionError::Compile(failure.error))?;
-        let receipt = match turn_result {
-            TurnResult::Decl(receipt) => receipt,
-            other => {
-                return Err(SessionError::Compile(crate::CompileError::ExtractFailed(
-                    format!("decl verdict produced an unexpected TurnResult variant: {other:?}"),
-                )))
-            }
-        };
-        Ok(Some(receipt))
-    }
-
-    /// Commit normalized source using the exact GHC receipt returned by
-    /// [`Self::declaration_receipt`]. Keeping receipt acquisition separate from
-    /// mutation lets [`PersistentSession`] derive binding-store eviction and
-    /// validation imports from the same facts before this atomic commit.
-    pub(crate) fn define_batch_with_receipt_and_vals_in(
-        &mut self,
-        scope: ScopeId,
-        external: &SourceImports,
-        receipt: &DeclarationReceipt,
-        import_modules: &[String],
-        inject_modules: &[String],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Generation, SessionError> {
-        if self.durable_graph.is_some() {
-            let candidate = self.render_admitted_candidate_in(
-                scope,
-                external,
-                receipt,
-                import_modules,
-                inject_modules,
-            )?;
-            let staged = validate_declaration_candidate(candidate, &self.root, settlement)?;
-            return self.adopt_staged_batch_with_receipt_and_vals_in(staged, &[]);
-        }
-        let sources = vec![receipt.source.replay_source(external)];
-        let workbench_imports = receipt.source.prologue.workbench_imports();
-
-        let tip_before = self.tips.get(&scope).cloned();
-        let gen = self.push_turn_in(
-            scope,
-            DeclTurn {
-                normalized: receipt.source.clone(),
-                external_imports: external.clone(),
-                sources: sources.clone(),
-                workbench_imports,
-                items: receipt.items.clone(),
-                value_types: BTreeMap::new(),
-                retracts: Vec::new(),
-                parent: None, // set inside push_turn_in from scope's tip
-            },
-        )?;
-        let rendered = render::render_module_with_vals(&self.log, gen, &self.env, import_modules);
-        // Roll the just-pushed turn back on a write failure, exactly as the
-        // validation-failure path below does — a bare `?` here would bump the
-        // generation permanently while leaving no on-disk module, poisoning
-        // every later turn that imports the (missing) gen module.
-        if let Err(e) = self.write_module(&rendered) {
-            assert!(self.log.pop_latest_committed(gen));
-            self.restore_tip(scope, tip_before);
-            return Err(e);
-        }
-
-        // Validate ALL turns via GHC. On failure, roll back the log and delete
-        // the gen module file so later turns don't import a poisoned module.
-        let value_types =
-            match self.validate_candidate(&rendered, &receipt.items, inject_modules, settlement) {
-                Ok(types) => types,
-                Err(error) => {
-                    assert!(self.log.pop_latest_committed(gen));
-                    let gen_path = self.root.join(rendered.module.relative_hs_path());
-                    if let Err(err) = std::fs::remove_file(&gen_path) {
-                        tracing::warn!(
-                            ?err,
-                            path = %gen_path.display(),
-                            "failed to delete poisoned generated module after validation failure"
-                        );
-                    }
-                    self.restore_tip(scope, tip_before);
-                    return Err(error);
-                }
-            };
-        self.log
-            .turn_mut(gen)
-            .expect("just committed declaration")
-            .value_types = value_types;
-
-        Ok(gen)
-    }
-
-    /// The pure half of declaration staging: render the next candidate
-    /// module against a cloned log, without writing it to disk or invoking
-    /// GHC. Cheap enough to run under a checkout that is released
-    /// immediately after — see [`DeclarationCandidateRender`].
-    pub(crate) fn render_candidate_in(
-        &self,
-        scope: ScopeId,
-        external: &SourceImports,
-        receipt: &DeclarationReceipt,
-        import_modules: &[String],
-        inject_modules: &[String],
-    ) -> DeclarationCandidateRender {
-        let sources = vec![receipt.source.replay_source(external)];
-        let workbench_imports = receipt.source.prologue.workbench_imports();
-        let mut log = self.log.clone();
-        let turn = DeclTurn {
-            normalized: receipt.source.clone(),
-            external_imports: external.clone(),
-            sources,
-            workbench_imports,
-            items: receipt.items.clone(),
-            value_types: BTreeMap::new(),
-            retracts: Vec::new(),
-            parent: (self.scope_tip(scope).0 > 0).then_some(self.scope_tip(scope)),
-        };
-        let generation = log.push(turn.clone());
-        let rendered = render::render_module_with_vals(&log, generation, &self.env, import_modules);
-        DeclarationCandidateRender {
-            visible_values: Vec::new(),
-            projection_basis: None,
-            exact_context: self.current_exact_context_in(scope),
-            session_id: self.id,
-            root: self.root.clone(),
-            extra_include: self.extra_include.clone(),
-            pragmas: self.env.pragmas.clone(),
-            scope,
-            base_generation: self.log.generation(),
-            base_tip: self.scope_tip(scope),
-            generation,
-            reserved: false,
-            rendered,
-            turn,
-            receipt: receipt.clone(),
-            inject_modules: inject_modules.to_vec(),
-        }
-    }
-
-    /// In attached v2, burn the rendered candidate's identity durably before
-    /// it leaves the checkout for compiler validation. Unattached sessions
-    /// keep the existing sequential candidate path.
-    pub(crate) fn render_admitted_candidate_in(
-        &mut self,
-        scope: ScopeId,
-        external: &SourceImports,
-        receipt: &DeclarationReceipt,
-        import_modules: &[String],
-        inject_modules: &[String],
-    ) -> Result<DeclarationCandidateRender, SessionError> {
-        self.next_module()?;
-        let mut candidate =
-            self.render_candidate_in(scope, external, receipt, import_modules, inject_modules);
-        if self.durable_graph.is_some() {
-            let reserved = self.reserve_declaration_generation_durable()?;
-            assert_eq!(candidate.generation, reserved);
-            candidate.base_generation = reserved;
-            candidate.reserved = true;
-            candidate.projection_basis =
-                Some(lexical_projection::CapturedDeclarationBasis::capture_private(self, scope)?);
-        }
-        Ok(candidate)
-    }
-
-    fn adopt_staged_batch_with_receipt_and_vals_in(
-        &mut self,
-        staged: StagedDeclaration,
-        visible_values: &[persistent::DeclarationValue],
-    ) -> Result<Generation, SessionError> {
-        self.admit_staged_declaration_in(staged, visible_values, |_, generation| generation)
-    }
-
-    fn admit_staged_declaration_in<T>(
-        &mut self,
-        staged: StagedDeclaration,
-        visible_values: &[persistent::DeclarationValue],
+        declaration: CheckedDeclaration<'_>,
         activate: impl FnOnce(&mut Self, Generation) -> T,
     ) -> Result<T, SessionError> {
         let mut timing = tidepool_toolchain::timing::InvocationTiming::start_scoped(
@@ -2774,119 +1991,61 @@ impl SessionLib {
             "validate",
         );
         let result = (|| {
-            let slot_matches = if staged.reserved {
-                staged.certified_authored.is_some()
-                    && staged.base_generation == staged.generation
-                    && self.log.is_reserved(staged.generation)
-                    && staged.module == SessionModule::lib(staged.generation)
-            } else {
-                self.durable_graph.is_none()
-                    && generation_lease::requested_end(self.log.generation(), 1)?
-                        == staged.generation
-                    && self.next_module()? == staged.module
-            };
-            if staged.session_id != self.id || staged.root != self.root {
-                return Err(SessionTransitionReason::OwnerChanged.into());
-            }
-            if (!staged.reserved && staged.base_generation != self.log.generation())
-                || staged.base_tip != self.scope_tip(staged.scope)
-                || !match (
-                    &staged.exact_context,
-                    self.current_exact_context_in(staged.scope).as_ref(),
-                ) {
-                    (Some(staged), Some(current)) => staged.same_authenticated_context(current),
-                    (None, None) => true,
-                    _ => false,
-                }
-            {
+            let scope = declaration.scope;
+            let generation = declaration.prepared.generation;
+            if declaration.prepared.parent != self.scope_tip(scope) {
                 return Err(SessionTransitionReason::PublicBaselineChanged.into());
             }
-            if !slot_matches {
-                return Err(SessionTransitionReason::WrongPhase.into());
-            }
-            if staged.visible_values != visible_values {
-                return Err(SessionTransitionReason::PreparedValueChanged.into());
-            }
-            if let Some(prepared) = &staged.certified_authored {
-                if prepared.generation != staged.generation {
-                    return Err(DeclarationFactsFailure::AuthoredGeneration {
-                        expected: staged.generation,
-                        actual: prepared.generation,
-                    }
-                    .into());
-                }
-                if prepared.parent != staged.base_tip {
-                    return Err(DeclarationFactsFailure::AuthoredParent {
-                        generation: staged.generation,
-                        expected: staged.base_tip,
-                        actual: prepared.parent,
-                    }
-                    .into());
-                }
-            }
-            if !self.source_selections_preserved(
-                staged.scope,
-                staged
-                    .certified_authored
-                    .as_ref()
-                    .map(|prepared| prepared.projection.context()),
-            ) {
-                return Err(DeclarationFactsFailure::PublishedSourceSelectionMissing {
-                    scope: staged.scope,
-                }
-                .into());
+            let context = declaration.prepared.projection.context();
+            if !self.source_selections_preserved(scope, Some(context)) {
+                return Err(
+                    DeclarationFactsFailure::PublishedSourceSelectionMissing { scope }.into(),
+                );
             }
             timing.advance("stage_recovery_graph");
-            let staged_graph = if staged.reserved
-                && staged.persistence == DeclarationPersistence::Durable
-                && self.durable_graph.is_some()
-            {
-                let prepared = staged
-                    .certified_authored
-                    .as_ref()
-                    .ok_or(SessionTransitionReason::WrongPhase)?;
-                Some(self.stage_private_authored_graph(&staged, prepared.projection.context())?)
-            } else {
-                None
+            let staged_graph = match declaration.persistence {
+                DeclarationPersistence::Durable => {
+                    Some(self.stage_private_authored_graph(&declaration)?)
+                }
+                DeclarationPersistence::Ephemeral => None,
             };
-            // Install exactly the bytes GHC already validated — never a
-            // re-render — into the shared session root. For the single-checkout
-            // caller this rewrites the same bytes already written there at stage
-            // time; for a split cell preparation this is the FIRST time the
-            // candidate touches the shared root, moving it out of the private
-            // directory it was validated against.
-            timing.advance("write_source");
-            self.write_module(&staged.rendered)?;
             timing.advance("prepare_commit");
+            let mut tip = self
+                .tips
+                .get(&scope)
+                .cloned()
+                .ok_or(SessionTransitionReason::ScopeRevoked)?;
+            tip.tip = generation;
+            tip.exact_context = Some(recovery::ScopedCompilerContext::new(context.clone()));
+            let prepared = self.log.prepare_certified_authored_commit(
+                generation,
+                declaration.turn,
+                declaration.prepared,
+            )?;
+            timing.advance("write_source");
+            let path = self
+                .root
+                .join(SessionModule::lib(generation).relative_hs_path());
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            tidepool_atomic_write::write_best_effort(&path, declaration.source.as_bytes())
+                .map_err(|error| SessionError::Io(error.source))?;
+
+            // Both persistence modes activate the prevalidated slot, binding
+            // changes and World successor before acknowledging installation.
+            let install = |lib: &mut Self| {
+                lib.log.activate_prepared_commit(prepared);
+                *lib.tips.get_mut(&scope).expect("prepared authored tip") = tip;
+                activate(lib, generation)
+            };
             if let Some(staged_graph) = staged_graph {
-                let generation = staged.generation;
-                let evidence = staged
-                    .certified_authored
-                    .expect("authored evidence preflight");
-                let next_context = Some(recovery::ScopedCompilerContext::new(
-                    evidence.projection.context().clone(),
-                ));
-                let prepared = self.log.prepare_certified_authored_commit(
-                    generation,
-                    staged.turn,
-                    evidence,
-                )?;
-                let mut tip = self
-                    .tips
-                    .get(&staged.scope)
-                    .cloned()
-                    .ok_or(SessionTransitionReason::ScopeRevoked)?;
-                tip.tip = generation;
-                tip.exact_context = next_context;
-                let scope = staged.scope;
                 timing.advance("commit_recovery_store");
                 return match staged_graph.commit() {
                     recovery_store::StoreDisposition::Committed((graph, receipt)) => {
                         timing.advance("activate_committed");
                         self.install_committed_recovery_graph(graph, receipt.state().clone());
-                        self.log.activate_prepared_commit(prepared);
-                        *self.tips.get_mut(&scope).expect("prepared authored tip") = tip;
-                        let value = activate(self, generation);
+                        let value = install(self);
                         timing.advance("acknowledge_installation");
                         let context = receipt
                             .installed_blocking()
@@ -2905,42 +2064,15 @@ impl SessionLib {
                     }
                 };
             }
-            if staged.reserved {
-                let evidence = staged
-                    .certified_authored
-                    .expect("authored evidence preflight");
-                let next_context = Some(recovery::ScopedCompilerContext::new(
-                    evidence.projection.context().clone(),
-                ));
-                let prepared = self.log.prepare_certified_authored_commit(
-                    staged.generation,
-                    staged.turn,
-                    evidence,
-                )?;
-                let mut tip = self
-                    .tips
-                    .get(&staged.scope)
-                    .cloned()
-                    .ok_or(SessionTransitionReason::ScopeRevoked)?;
-                tip.tip = staged.generation;
-                tip.exact_context = next_context;
-                let store = self.held_recovery_store()?;
-                let admission = store
-                    .as_ref()
-                    .map(|store| store.begin_native_transition())
-                    .transpose()
-                    .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-                self.log.activate_prepared_commit(prepared);
-                *self
-                    .tips
-                    .get_mut(&staged.scope)
-                    .expect("prepared authored tip") = tip;
-                let activated = activate(self, staged.generation);
-                complete_native_transition(admission)?;
-                return Ok(activated);
-            }
-            let generation = self.push_turn_in(staged.scope, staged.turn)?;
-            Ok(activate(self, generation))
+            let store = self.held_recovery_store()?;
+            let admission = store
+                .as_ref()
+                .map(|store| store.begin_native_transition())
+                .transpose()
+                .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
+            let activated = install(self);
+            complete_native_transition(admission)?;
+            Ok(activated)
         })();
         timing.finish(result.is_ok());
         result
@@ -2948,9 +2080,10 @@ impl SessionLib {
 
     fn stage_private_authored_graph(
         &self,
-        staged: &StagedDeclaration,
-        context: &Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>,
+        declaration: &CheckedDeclaration<'_>,
     ) -> Result<recovery::StagedCompilerContextPublication, SessionError> {
+        let prepared = &declaration.prepared;
+        let context = prepared.projection.context();
         let state = self
             .durable_graph
             .as_ref()
@@ -2963,16 +2096,12 @@ impl SessionLib {
             .store
             .ensure_ready()
             .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-        if state.allocation_ceiling < staged.generation {
+        if state.allocation_ceiling < prepared.generation {
             return Err(SessionTransitionReason::WrongPhase.into());
         }
-        let prepared = staged
-            .certified_authored
-            .as_ref()
-            .ok_or_else(|| invalid("reserved declaration has no certified authored product"))?;
         let certified = &prepared.evidence;
-        if staged.turn.parent != (staged.base_tip.0 > 0).then_some(staged.base_tip)
-            || staged.base_tip.0 > 0 && staged.exact_context.is_none()
+        if declaration.turn.parent != (prepared.parent.0 > 0).then_some(prepared.parent)
+            || prepared.parent.0 > 0 && self.current_exact_context_in(declaration.scope).is_none()
         {
             return Err(invalid(
                 "authored ancestry lacks its admitted exact context",
@@ -2984,7 +2113,8 @@ impl SessionLib {
             .is_some_and(|admission| {
                 admission.admits_source(certified.product().owner(), &certified.source_sha256())
             })
-            || certified.product().owner().module != staged.module.module_name()
+            || certified.product().owner().module
+                != SessionModule::lib(prepared.generation).module_name()
         {
             return Err(invalid(
                 "authored recovery product does not match validated source",
@@ -3004,16 +2134,16 @@ impl SessionLib {
                 "authored inventory includes nonlocal export identities",
             ));
         }
-        let previous = if staged.base_tip.0 > 0 {
+        let previous = if prepared.parent.0 > 0 {
             state
                 .graph
-                .node(staged.base_tip)
+                .node(prepared.parent)
                 .map_err(|error| recovery::graph_error(&state.path, error))?
                 .map(|node| node.context_root.clone())
         } else {
             // The inherited initial context can already have committed
             // representation custody without a declaration parent.
-            self.current_scoped_compiler_context_in(staged.scope)
+            self.current_scoped_compiler_context_in(declaration.scope)
                 .and_then(|context| state.graph.stored_context_baseline(&context))
         };
         let (graph, prepared_context) = state.graph.stage_compiler_context(
@@ -3026,7 +2156,7 @@ impl SessionLib {
             .iter()
             .map(certified_recovery_export)
             .collect();
-        let certified_root = context.authored_native_root(staged.generation.0)?;
+        let certified_root = context.authored_native_root(prepared.generation.0)?;
         if !graph.contains_artifact(certified_root) {
             return Err(invalid(
                 "authored native root is absent from its staged exact closure",
@@ -3038,8 +2168,8 @@ impl SessionLib {
         let mut graph = graph.candidate();
         graph
             .insert_node(recovery::RecoveryNode {
-                id: staged.generation,
-                parent: staged.turn.parent,
+                id: prepared.generation,
+                parent: declaration.turn.parent,
                 kind: recovery::RecoveryNodeKind::Authored,
                 implementation_refs: Vec::new(),
                 artifact_refs: vec![authored_root],
@@ -3049,15 +2179,8 @@ impl SessionLib {
                     module: prepared.projection.module_name().to_owned(),
                 }],
                 exports,
-                retracts: paired_publication::exact_retractions(
-                    self,
-                    staged.base_tip,
-                    &staged.turn.retracts,
-                )?
-                .iter()
-                .map(authored_identity)
-                .collect(),
-                workbench_imports: staged.turn.workbench_imports.specs().to_vec(),
+                retracts: Vec::new(),
+                workbench_imports: declaration.turn.workbench_imports.specs().to_vec(),
                 instances: paired_publication::recovery_instances(
                     prepared.projection.receipt().instances(),
                     prepared.projection.receipt().family_closure(),
@@ -3077,552 +2200,21 @@ impl SessionLib {
             .and_then(|staged| staged.with_compiler_context(Some(prepared_context)))
             .map_err(|e| recovery::graph_error(&state.path, e))
     }
-
-    pub(crate) fn discard_staged(&self, staged: &StagedDeclaration) {
-        if staged.session_id == self.id
-            && staged.root == self.root
-            && if staged.reserved {
-                self.log.is_reserved(staged.generation)
-            } else {
-                staged.base_generation == self.log.generation()
-                    && generation_lease::requested_end(self.log.generation(), 1)
-                        == Ok(staged.generation)
-            }
-        {
-            // A no-op when the candidate was validated off-checkout, against
-            // a private directory this session root never received — there
-            // is nothing here to remove; the caller owns that directory's
-            // lifetime (e.g. a `tempfile::TempDir` cleaned up on drop).
-            remove_module_artifacts(&self.root, staged.module);
-        }
-    }
-
-    /// Append `turn` as `scope`'s next turn: chains its `parent` from
-    /// [`Self::scope_tip`], pushes it to the shared log, and advances
-    /// `scope`'s tip to the new generation. Returns the new generation.
-    fn push_turn_in(
-        &mut self,
-        scope: ScopeId,
-        mut turn: DeclTurn,
-    ) -> Result<Generation, SessionError> {
-        if !self.published_source_selections_in(scope).is_empty() {
-            return Err(
-                DeclarationFactsFailure::PublishedSourceRequiresCertification { scope }.into(),
-            );
-        }
-        let tip = self.scope_tip(scope);
-        turn.parent = (tip.0 > 0).then_some(tip);
-        if self.durable_graph.is_some() {
-            let generation = self.reserve_declaration_generation_durable()?;
-            let store = self
-                .held_recovery_store()?
-                .expect("attached store preflighted");
-            let admission = store
-                .begin_native_transition()
-                .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-            self.log.commit_reserved_authored(generation, turn)?;
-            self.set_scope_tip_in(scope, generation);
-            complete_native_transition(Some(admission))?;
-            Ok(generation)
-        } else {
-            self.next_module()?;
-            let generation = self.log.push(turn);
-            self.set_scope_tip_in(scope, generation);
-            Ok(generation)
-        }
-    }
-
-    /// Undo [`Self::push_turn_in`]'s tip bump for `scope` — restores it to
-    /// `tip_before` (the value read from `self.tips` immediately before the
-    /// push), which may be `None` if `scope` had never been used yet. Paired
-    /// with a reserved tombstone at the failed generation on every rollback
-    /// path so its identity cannot be reused, and touches no other tip.
-    fn restore_tip(&mut self, scope: ScopeId, tip_before: Option<ScopeDeclarationState>) {
-        match tip_before {
-            Some(g) => {
-                self.tips.insert(scope, g);
-            }
-            None => {
-                self.tips.remove(&scope);
-            }
-        }
-    }
-
-    /// Retract `name` from the persistent declaration environment: after its binding migrates to the
-    /// persistent binding store, the declaration module must stop exporting it, or a later
-    /// `let`/`def` would compile against the stale decl (a value bound
-    /// `findings <- pure []` then rebound `findings <- pure (findings ++ xs)`
-    /// otherwise leaves `findings = []` defined forever). The dual of
-    /// `tidepool-repl`'s binding-store eviction — call it when a persistent declaration environment name is
-    /// materialized.
-    ///
-    /// No-op when `name` is not a current decl head. Otherwise appends a
-    /// pure-retraction turn and re-renders the current module as a re-export
-    /// shell minus `name`. Unattached sessions skip compiler validation because
-    /// the shell only subtracts exports. Durable sessions certify the shell as
-    /// an authored product before committing its generation.
-    /// `retract(name) == retract_in(ScopeId::ROOT, name)`.
-    pub fn retract(
-        &mut self,
-        name: &str,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), SessionError> {
-        self.retract_in(ScopeId::ROOT, name, settlement)
-    }
-
-    /// [`Self::retract`], but against `scope`'s own persistent declaration environment — a name
-    /// retracted in a child scope never touches the parent's (or a sibling's)
-    /// tip or heads.
-    pub fn retract_in(
-        &mut self,
-        scope: ScopeId,
-        name: &str,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), SessionError> {
-        self.retract_many_in(scope, &[name.to_string()], settlement)
-    }
-
-    /// Retract all current declaration heads in `names` with ONE durable
-    /// generation.  This is the declaration-side commit used by an atomic
-    /// materialization set: either the rendered re-export shell removes every
-    /// requested current head, or the log/tip stay exactly as they were.
-    pub fn retract_many_in(
-        &mut self,
-        scope: ScopeId,
-        names: &[String],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), SessionError> {
-        if let Some(staged) = self.prepare_retraction_in(scope, names, None, settlement)? {
-            self.adopt_staged_batch_with_receipt_and_vals_in(staged, &[])?;
-        }
-        Ok(())
-    }
-
-    /// Durable retractions carry authored certificates and must be adopted by
-    /// the persistent session when it owns the source-instance environment.
-    /// Unattached retractions commit their uncertified shell here.
-    pub(crate) fn prepare_retraction_in(
-        &mut self,
-        scope: ScopeId,
-        names: &[String],
-        namespace: Option<tidepool_toolchain::declaration_join::ExportNamespace>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Option<StagedDeclaration>, SessionError> {
-        let tip = self.scope_tip(scope);
-        let heads = self.log.current_items_at(tip);
-        let mut retracts: Vec<DeclarationRetraction> = names
-            .iter()
-            .filter(|name| {
-                heads.iter().any(|(head, _)| {
-                    head.head_name() == name.as_str()
-                        && namespace.is_none_or(|namespace| namespace == head.head_namespace())
-                })
-            })
-            .map(|name| match namespace {
-                Some(namespace) => DeclarationRetraction::Head {
-                    namespace,
-                    occurrence: name.clone(),
-                },
-                None => DeclarationRetraction::Name(name.clone()),
-            })
-            .collect();
-        retracts.sort();
-        retracts.dedup();
-        if retracts.is_empty() {
-            return Ok(None);
-        }
-        if self.durable_graph.is_some() {
-            paired_publication::exact_retractions(self, tip, &retracts)?;
-            let receipt = DeclarationReceipt {
-                source: DeclarationSource::default(),
-                binders: Vec::new(),
-                items: Vec::new(),
-            };
-            let mut candidate = self.render_admitted_candidate_in(
-                scope,
-                &SourceImports::new(),
-                &receipt,
-                &[],
-                &[],
-            )?;
-            candidate.turn.retracts = retracts;
-            let mut log = self.log.clone();
-            log.commit_reserved_authored(candidate.generation, candidate.turn.clone())?;
-            candidate.rendered = render::render_module(&log, candidate.generation, &self.env);
-            let scratch = tempfile::tempdir()?;
-            let staged = validate_declaration_candidate(candidate, scratch.path(), settlement)?;
-            return Ok(Some(staged));
-        }
-        let tip_before = self.tips.get(&scope).cloned();
-        let gen = self.push_turn_in(
-            scope,
-            DeclTurn {
-                normalized: Default::default(),
-                external_imports: SourceImports::new(),
-                sources: Vec::new(),
-                workbench_imports: SourceImports::new(),
-                items: Vec::new(),
-                value_types: BTreeMap::new(),
-                retracts: retracts.clone(),
-                parent: None, // set inside push_turn_in from scope's tip
-            },
-        )?;
-        let rendered = render::render_module(&self.log, gen, &self.env);
-        if let Err(e) = self.write_module(&rendered) {
-            assert!(self.log.pop_latest_committed(gen)); // keep the log consistent with disk
-            self.restore_tip(scope, tip_before);
-            return Err(e);
-        }
-        Ok(None)
-    }
-
-    /// Validate one declaration generation and capture its visible value types
-    /// from the same checked environment. Importing the candidate forces GHC to
-    /// check the complete module; no executable target is produced.
-    fn validate_candidate(
-        &self,
-        rendered: &RenderedModule,
-        items: &[ExportItem],
-        inject_modules: &[String],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<BTreeMap<String, String>, SessionError> {
-        let stdlib_include = stdlib_include_for_validation(&self.extra_include)?;
-        let mut includes = vec![self.root.clone()];
-        includes.extend(self.extra_include.iter().cloned());
-        if let Some(stdlib) = stdlib_include {
-            includes.push(stdlib);
-        }
-        validate_rendered_module(
-            rendered,
-            items,
-            inject_modules,
-            &includes,
-            &self.root,
-            &self.env.pragmas,
-            None,
-            settlement,
-        )
-    }
-
-    /// Atomically write a rendered module to its place in the include tree.
-    /// Best-effort (no fsync): this is a regenerable compile artifact, not
-    /// durable state — a write lost to a crash just recompiles on next use.
-    fn write_module(&self, rendered: &RenderedModule) -> Result<(), SessionError> {
-        write_module_at(&self.root, rendered)
-    }
-}
-
-/// [`SessionLib::write_module`], generalized to an explicit root so a split
-/// cell preparation can write a candidate into a private directory instead of
-/// the shared session root.
-fn write_module_at(root: &Path, rendered: &RenderedModule) -> Result<(), SessionError> {
-    let rel = rendered.module.relative_hs_path();
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    tidepool_atomic_write::write_best_effort(&path, rendered.source.as_bytes())
-        .map_err(|e| SessionError::Io(e.source))?;
-    Ok(())
-}
-
-/// [`SessionLib`]'s unpublished-artifact cleanup, generalized to an explicit
-/// root. Shared compiler caches own their own content-based invalidation;
-/// this only removes the source and any session-local compiler products
-/// written beside it.
-fn remove_module_artifacts(root: &Path, module: SessionModule) {
-    let source = root.join(module.relative_hs_path());
-    for extension in ["hs", "hi", "dyn_hi", "o", "dyn_o", "hie"] {
-        let path = source.with_extension(extension);
-        if let Err(error) = std::fs::remove_file(&path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(path = %path.display(), %error, "could not remove unpublished declaration artifact");
-            }
-        }
-    }
-}
-
-/// GHC-validate one already-rendered candidate module: importing it forces
-/// GHC to check the complete module (no executable target is produced), and
-/// this also captures each declared value's compiler-rendered type. `includes`
-/// is the exact, ordered search path — callers assemble it (a private
-/// candidate directory ahead of the session root and any extra include dirs,
-/// or just the session root itself for the single-checkout caller) because
-/// this function has no [`SessionLib`] of its own to derive one from.
-/// `session_root` is separate from `includes`: it is where already-committed
-/// `Tidepool.Session.Val.G<g>` interfaces live for `--inject-val` lookup, and
-/// stays the session's real root even when `includes`' primary entry is a
-/// private candidate directory — a candidate never has value interfaces of
-/// its own.
-fn validate_rendered_module(
-    rendered: &RenderedModule,
-    items: &[ExportItem],
-    inject_modules: &[String],
-    includes: &[PathBuf],
-    session_root: &Path,
-    pragmas: &str,
-    exact_context: Option<
-        &std::sync::Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>,
-    >,
-    settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-) -> Result<BTreeMap<String, String>, SessionError> {
-    let mut values = Vec::new();
-    for item in items {
-        let term_names: &[String] = match item {
-            ExportItem::Value { name } => std::slice::from_ref(name),
-            ExportItem::Pattern { .. } => &[],
-            ExportItem::Type { cons, .. } => cons,
-            ExportItem::Class { methods, .. } => methods,
-        };
-        for name in term_names {
-            if !values.contains(name) {
-                values.push(name.clone());
-            }
-        }
-    }
-    let expressions = if values.is_empty() {
-        vec!["()".to_owned()]
-    } else {
-        values
-            .iter()
-            .map(|name| {
-                let occurrence = name
-                    .strip_prefix('(')
-                    .and_then(|name| name.strip_suffix(')'))
-                    .unwrap_or(name);
-                match occurrence.chars().next() {
-                    Some(c) if c.is_alphanumeric() || c == '_' => {
-                        format!("TidepoolCandidate.{occurrence}")
-                    }
-                    _ => format!("(TidepoolCandidate.{occurrence})"),
-                }
-            })
-            .collect()
-    };
-    let queries = expressions
-        .iter()
-        .cloned()
-        .map(InspectionQuery::TypeOf)
-        .collect::<Vec<_>>();
-    let imports = format!(
-        "{}\nqualified {} as TidepoolCandidate\n",
-        rendered.module.module_name(),
-        rendered.module.module_name()
-    );
-    let preamble = format!("{pragmas}\nmodule TidepoolDeclarationTypes where\n");
-    let include_refs = includes.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-    let results = match inspection::run_inspections_strict(
-        InspectionRequest {
-            exact_context: exact_context.map(|declarations| {
-                std::sync::Arc::new(
-                    tidepool_toolchain::declaration_join::ExactCompileContext::new(
-                        std::sync::Arc::clone(declarations),
-                    ),
-                )
-            }),
-            preamble: &preamble,
-            imports: &imports,
-            include: &include_refs,
-            session_root,
-            inject_modules,
-            queries: &queries,
-            effects: None,
-        },
-        settlement,
-    ) {
-        Ok(results) => results,
-        Err(crate::CompileError::Diagnostics(diagnostics)) => {
-            let line_offset = if rendered.body_line > 0 && !rendered.hoisted_lines {
-                rendered.body_line
-            } else {
-                0
-            };
-            return Err(SessionError::ValidationFailed(
-                DeclarationValidationFailure {
-                    diagnostics,
-                    anchor: rendered.module.relative_hs_path(),
-                    line_offset,
-                    source: rendered.source.clone(),
-                },
-            ));
-        }
-        Err(error) => return Err(SessionError::Compile(error)),
-    };
-
-    let mut types = BTreeMap::new();
-    for (index, result) in results.into_iter().enumerate() {
-        match result {
-            InspectionResult::Type { display, .. } if index < values.len() => {
-                types.insert(values[index].clone(), display);
-            }
-            InspectionResult::Type { .. } => {}
-            InspectionResult::Rejected { diagnostic } => {
-                return Err(SessionError::Compile(crate::CompileError::ExtractFailed(
-                    format!("strict declaration type capture was rejected: {diagnostic}"),
-                )));
-            }
-            other => {
-                return Err(SessionError::Compile(crate::CompileError::ExtractFailed(
-                    format!("declaration type capture returned {}", other.render()),
-                )));
-            }
-        }
-    }
-    Ok(types)
-}
-
-/// Write `candidate`'s rendered module into `primary_root` and GHC-validate
-/// it there — with `candidate`'s own session root and extra include dirs
-/// available afterward on the search path (in that order) so prior
-/// generations and configured vocabulary still resolve. Runs no checkout and
-/// needs none: everything it reads is already owned by `candidate`.
-///
-/// `primary_root` may be a private, per-attempt directory (a split cell
-/// preparation validating off-checkout) or the session's own root (the
-/// single-checkout caller, where this is the whole of staging). Either way,
-/// nothing is written to the *session's* root unless `primary_root` already
-/// **is** that root — a private candidate never touches the shared include
-/// tree; installing it for real is
-/// [`SessionLib::adopt_staged_batch_with_receipt_and_vals_in`]'s job, from the
-/// exact bytes recorded on the returned [`StagedDeclaration`].
-pub fn validate_declaration_candidate(
-    candidate: DeclarationCandidateRender,
-    primary_root: &Path,
-    settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-) -> Result<StagedDeclaration, SessionError> {
-    write_module_at(primary_root, &candidate.rendered)?;
-
-    let mut includes = vec![primary_root.to_path_buf()];
-    if primary_root != candidate.root {
-        includes.push(candidate.root.clone());
-    }
-    includes.extend(candidate.extra_include.iter().cloned());
-    if let Some(stdlib) = stdlib_include_for_validation(&candidate.extra_include)? {
-        includes.push(stdlib);
-    }
-
-    let value_types = match validate_rendered_module(
-        &candidate.rendered,
-        &candidate.turn.items,
-        &candidate.inject_modules,
-        &includes,
-        &candidate.root,
-        &candidate.pragmas,
-        candidate.exact_context.as_ref(),
-        settlement,
-    ) {
-        Ok(types) => types,
-        Err(error) => {
-            remove_module_artifacts(primary_root, candidate.rendered.module);
-            return Err(error);
-        }
-    };
-
-    let certified_authored = if candidate.reserved {
-        let source_path = primary_root.join(candidate.rendered.module.relative_hs_path());
-        let certified = match &candidate.exact_context {
-            Some(context) => {
-                tidepool_toolchain::declaration_join::certify_authored_declaration_in_context(
-                    candidate.rendered.module,
-                    &source_path,
-                    &candidate.rendered.source,
-                    &includes,
-                    &candidate.root,
-                    context.clone(),
-                    settlement,
-                )
-            }
-            None => tidepool_toolchain::declaration_join::certify_authored_declaration(
-                candidate.rendered.module,
-                &source_path,
-                &candidate.rendered.source,
-                &includes,
-                &candidate.root,
-                settlement,
-            ),
-        };
-        match certified {
-            Ok(certified) => Some(lexical_projection::prepare_authored_projection(
-                &candidate
-                    .projection_basis
-                    .as_ref()
-                    .ok_or(SessionError::StaleStagedDeclaration)?
-                    .resolve(&includes, settlement)?,
-                candidate.generation,
-                Arc::new(certified),
-                &candidate.turn.retracts,
-                &includes,
-                &candidate.root,
-                settlement,
-            )?),
-            Err(error) => {
-                remove_module_artifacts(primary_root, candidate.rendered.module);
-                return Err(SessionError::Compile(error));
-            }
-        }
-    } else {
-        None
-    };
-
-    let mut turn = candidate.turn;
-    turn.value_types = value_types;
-    Ok(StagedDeclaration {
-        generation: candidate.generation,
-        reserved: candidate.reserved,
-        persistence: DeclarationPersistence::Durable,
-        module: candidate.rendered.module,
-        receipt: candidate.receipt,
-        exact_context: candidate.exact_context,
-        session_id: candidate.session_id,
-        root: candidate.root,
-        scope: candidate.scope,
-        base_generation: candidate.base_generation,
-        base_tip: candidate.base_tip,
-        turn,
-        visible_values: candidate.visible_values,
-        rendered: candidate.rendered,
-        certified_authored,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn declaration_warnings_keep_the_exact_logical_coordinate() {
-        let diagnostic = |file: &str, message: &str| crate::diag::ExtractDiag {
-            span: Some(crate::diag::DiagSpan {
-                file: file.to_owned(),
-                start_line: 1,
-                start_col: 1,
-                end_line: 1,
-                end_col: 6,
-            }),
-            severity: crate::diag::DiagnosticSeverity::Warning,
-            message: message.to_owned(),
-        };
-        let failure = DeclarationValidationFailure {
-            diagnostics: vec![
-                diagnostic("main/Tidepool/Session/Lib/G42.hs", "target warning"),
-                diagnostic("main/Tidepool/Session/Lib/G41.hs", "other generation"),
-                diagnostic("foreign/Tidepool/Session/Lib/G42.hs", "other unit"),
-            ],
-            anchor: "Tidepool/Session/Lib/G42.hs".to_owned(),
-            line_offset: 0,
-            source: "value = 1\n".to_owned(),
-        };
-        let rejection = failure.rejection_with_offset("<decl>", 0);
-        assert_eq!(rejection.diagnostics.len(), 1);
-        assert_eq!(rejection.diagnostics[0].message, "target warning");
-        assert!(rejection.output.contains("<decl>"));
-    }
+    use world_cell_test_support::{
+        begin_state_fixture_execution, check_state_fixture_cell, declare_state_fixture_cell,
+        execute_fixture_cell_for, state_source_action, FixtureOutput, InputRecipe,
+    };
 
     #[test]
     fn empty_session_has_no_module() {
         let dir = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(1), dir.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(1), dir.path()).unwrap();
         assert_eq!(lib.generation(), Generation(0));
         assert!(lib.current_module().is_none());
         assert!(lib.import_line().is_none());
@@ -3631,8 +2223,7 @@ mod tests {
     #[test]
     fn an_unseeded_scope_is_empty_not_the_global_tip() {
         let dir = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(1), dir.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(1), dir.path()).unwrap();
         assert_eq!(lib.scope_tip(ScopeId::ROOT), Generation(0));
         assert_eq!(
             lib.scope_tip(ScopeId(42)),
@@ -3647,8 +2238,7 @@ mod tests {
     #[test]
     fn seed_scope_inherits_once_and_never_rewinds() {
         let dir = tempfile::tempdir().unwrap();
-        let mut lib =
-            SessionLib::open(SessionId(1), dir.path(), ModuleEnv::standalone_default()).unwrap();
+        let mut lib = SessionLib::open(SessionId(1), dir.path()).unwrap();
 
         lib.seed_scope(ScopeId(1), Generation(3));
         assert_eq!(lib.scope_tip(ScopeId(1)), Generation(3));
@@ -3667,206 +2257,227 @@ mod tests {
 
     #[test]
     fn workbench_imports_follow_the_scoped_declaration_chain() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut lib =
-            SessionLib::open(SessionId(1), dir.path(), ModuleEnv::standalone_default()).unwrap();
-        let root = lib
-            .push_turn_in(
-                ScopeId::ROOT,
-                DeclTurn {
-                    normalized: Default::default(),
-                    external_imports: SourceImports::new(),
-                    sources: vec!["import qualified Data.Set as Set".into()],
-                    workbench_imports: SourceImports::from_specs(["qualified Data.Set as Set"]),
-                    items: Vec::new(),
-                    value_types: BTreeMap::new(),
-                    retracts: Vec::new(),
-                    parent: None,
-                },
-            )
-            .unwrap();
-        let child = ScopeId(1);
-        lib.seed_scope(child, root);
-        lib.push_turn_in(
-            child,
-            DeclTurn {
-                normalized: Default::default(),
-                external_imports: SourceImports::new(),
-                sources: vec!["import Data.Proxy (Proxy (..))".into()],
-                workbench_imports: SourceImports::from_specs(["Data.Proxy (Proxy (..))"]),
-                items: Vec::new(),
-                value_types: BTreeMap::new(),
-                retracts: Vec::new(),
-                parent: None,
-            },
-        )
-        .unwrap();
-        lib.push_turn_in(
-            ScopeId::ROOT,
-            DeclTurn {
-                normalized: Default::default(),
-                external_imports: SourceImports::new(),
-                sources: vec!["import qualified Data.Map.Strict as Map".into()],
-                workbench_imports: SourceImports::from_specs(["qualified Data.Map.Strict as Map"]),
-                items: Vec::new(),
-                value_types: BTreeMap::new(),
-                retracts: Vec::new(),
-                parent: None,
-            },
-        )
-        .unwrap();
-
+        let root = tempfile::tempdir().unwrap();
+        let recovery = recovery_test_fixture::RecoveryFixture::create(root.path());
+        let (mut state, source, recipe) = checked_session(&root, &recovery, &[]);
+        let parent = begin_state_fixture_execution(&mut state, &source, &recipe);
+        let first = declare_state_fixture_cell(
+            &mut state,
+            &parent,
+            &recipe,
+            "import qualified Data.Set as Set\nanswer :: Int\nanswer = 1",
+        );
+        let fork = state.fork_scope(parent.private_scope()).unwrap();
+        let child_source = state.adopt_initial_notebook_scope(fork).unwrap();
+        let child = begin_state_fixture_execution(&mut state, &child_source, &recipe);
+        declare_state_fixture_cell(
+            &mut state,
+            &child,
+            &recipe,
+            "import qualified Data.Proxy as Proxy",
+        );
+        let next = declare_state_fixture_cell(
+            &mut state,
+            &parent,
+            &recipe,
+            "import qualified Data.Map.Strict as Map\nanswer :: Bool\nanswer = True",
+        );
+        let lib = state.lib();
         assert_eq!(
-            lib.workbench_imports_in(child).source_lines(),
+            lib.workbench_imports_in(child.private_scope())
+                .source_lines(),
             [
                 "import qualified Data.Set as Set",
-                "import Data.Proxy (Proxy (..))"
+                "import qualified Data.Proxy as Proxy"
             ]
         );
         assert_eq!(
-            lib.workbench_imports_in(ScopeId::ROOT).source_lines(),
+            lib.workbench_imports_in(parent.private_scope())
+                .source_lines(),
             [
                 "import qualified Data.Set as Set",
                 "import qualified Data.Map.Strict as Map"
             ]
         );
+        let child_tip = lib.scope_tip(child.private_scope());
+        assert_eq!(lib.log.suffix_after(child_tip, next).unwrap(), None);
+        assert!(lib
+            .log
+            .suffix_after(first, next)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .all(|tip| *tip != child_tip));
+        assert_eq!(
+            lib.log.current_heads_at(child_tip),
+            [("answer".to_owned(), first.0)]
+        );
+        assert_eq!(
+            lib.log.current_heads_at(next),
+            [("answer".to_owned(), next.0)]
+        );
     }
 
-    fn validated_staged_declaration(lib: &SessionLib, source: &str) -> StagedDeclaration {
-        let receipt = tidepool_testing::with_settlement(|settlement| {
-            lib.declaration_receipt(&[source], settlement)
-        })
-        .expect("extract declaration receipt")
-        .expect("non-empty declaration receipt");
-        let candidate =
-            lib.render_candidate_in(ScopeId::ROOT, &SourceImports::new(), &receipt, &[], &[]);
-        tidepool_testing::with_settlement(|settlement| {
-            validate_declaration_candidate(candidate, lib.include_dir(), settlement)
-        })
-        .expect("stage and validate declaration")
+    fn checked_session(
+        root: &tempfile::TempDir,
+        recovery: &recovery_test_fixture::RecoveryFixture,
+        extra: &[PathBuf],
+    ) -> (
+        PersistentSession,
+        Arc<RuntimeLexicalScopeLease>,
+        InputRecipe,
+    ) {
+        tidepool_testing::eval_harness::require_extract();
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+        let mut include = effects.include_paths().to_vec();
+        include.extend_from_slice(extra);
+        let recipe = InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            include,
+        );
+        let mut lib = SessionLib::open(SessionId(991), root.path())
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
+        tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
+            .unwrap();
+        let mut state = PersistentSession::new(Some(lib), crate::DEFAULT_NURSERY_SIZE);
+        let public = state.fork_scope(ScopeId::ROOT).unwrap();
+        let owner = RecoveryPublicOwner::new(
+            &tidepool_repr::ActorPath::parse("root/authored").unwrap(),
+            1,
+        )
+        .unwrap();
+        state
+            .initialize_durable_public_scope(owner, public)
+            .unwrap();
+        let source = state.adopt_initial_notebook_scope(public).unwrap();
+        (state, source, recipe)
     }
 
     #[test]
     fn declaration_validation_uses_the_actor_source_layer() {
-        let root = tempfile::tempdir().unwrap();
         let helper = tempfile::tempdir().unwrap();
         std::fs::write(
             helper.path().join("SessionHelpers.hs"),
             "module SessionHelpers where\nhelper :: Int\nhelper = 42\n",
         )
         .unwrap();
-        let lib = staged_test_lib(&root);
-        let receipt = tidepool_testing::with_settlement(|settlement| {
-            lib.declaration_receipt(
-                &["import SessionHelpers\nanswer :: Int\nanswer = helper"],
-                settlement,
-            )
-        })
-        .unwrap()
-        .unwrap();
-        let candidate =
-            lib.render_candidate_in(ScopeId::ROOT, &SourceImports::new(), &receipt, &[], &[]);
-        assert!(
-            tidepool_testing::with_settlement(|settlement| validate_declaration_candidate(
-                candidate.clone(),
-                lib.include_dir(),
-                settlement
-            ))
-            .is_err()
-        );
-        let staged = tidepool_testing::with_settlement(|settlement| {
-            validate_declaration_candidate(
-                candidate.with_source_layer(&[helper.path().to_path_buf()]),
-                lib.include_dir(),
-                settlement,
-            )
-        })
-        .expect("actor helper import must resolve while staging the declaration");
-        assert!(staged
-            .items()
-            .iter()
-            .any(|item| item.head_name() == "answer"));
-    }
-
-    fn validated_staged_answer(lib: &SessionLib) -> StagedDeclaration {
-        validated_staged_declaration(lib, "data Flag = On\nanswer :: Int\nanswer = 42")
-    }
-
-    fn staged_test_lib(root: &tempfile::TempDir) -> SessionLib {
-        tidepool_testing::eval_harness::require_extract();
-        SessionLib::open(SessionId(991), root.path(), ModuleEnv::standalone_default())
-            .expect("open declaration library")
-            .with_validation_include(vec![tidepool_testing::eval_harness::prelude_path()])
+        let cell = "import SessionHelpers\nanswer :: Int\nanswer = helper";
+        for include in [vec![], vec![helper.path().to_path_buf()]] {
+            let root = tempfile::tempdir().unwrap();
+            let recovery = recovery_test_fixture::RecoveryFixture::create(root.path());
+            let (mut state, source, recipe) = checked_session(&root, &recovery, &include);
+            let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
+            let private = execution.private_scope();
+            if include.is_empty() {
+                let result = check_state_fixture_cell(&mut state, &execution, &recipe, cell);
+                assert!(
+                    matches!(result, Err(crate::CompileError::Diagnostics(ref diagnostics))
+                    if diagnostics.iter().any(|diagnostic| diagnostic.message.contains("SessionHelpers")))
+                );
+                assert!(state.lib().current_declarations_in(private).is_empty());
+            } else {
+                declare_state_fixture_cell(&mut state, &execution, &recipe, cell);
+                assert!(state
+                    .lib()
+                    .current_declarations_in(private)
+                    .iter()
+                    .any(|(item, _)| item.head_name() == "answer"));
+            }
+            assert_eq!(state.lib().scope_tip(source.scope()), Generation(0));
+        }
     }
 
     #[test]
     fn attached_domain_private_authored_commit_can_reserve_join_and_restart_without_reuse() {
         let root = tempfile::tempdir().unwrap();
         let recovery = recovery_test_fixture::RecoveryFixture::create(root.path());
-        let mut lib = staged_test_lib(&root);
-        tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
-            .unwrap();
-        let private = ScopeId(2);
-        lib.seed_scope(private, Generation(0));
-        let receipt = tidepool_testing::with_settlement(|settlement| {
-            lib.declaration_receipt(&["data PrivateFlag = PrivateFlag"], settlement)
-        })
-        .unwrap()
+        let (mut state, source, recipe) = checked_session(&root, &recovery, &[]);
+        let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
+        let private = execution.private_scope();
+        let program = check_state_fixture_cell(
+            &mut state,
+            &execution,
+            &recipe,
+            "data PrivateFlag = PrivateFlag",
+        )
         .unwrap();
-        let candidate = lib
-            .render_admitted_candidate_in(private, &SourceImports::new(), &receipt, &[], &[])
-            .unwrap();
-        assert_eq!(candidate.generation, Generation(1));
-        assert!(lib.log.is_reserved(Generation(1)));
-        assert_eq!(lib.scope_tip(private), Generation(0));
-        let reserved = recovery.state();
-        assert!(reserved.allocation_ceiling >= Generation(1));
-        let staged = tidepool_testing::with_settlement(|settlement| {
-            validate_declaration_candidate(candidate, lib.include_dir(), settlement)
+        let [item] = program.items() else {
+            panic!("one declaration required")
+        };
+        let item = item.checked_item().clone();
+        let prefix = state.begin_cell_program(program).unwrap().unwrap();
+        let original = execution.original_source().unwrap();
+        let reservation = state_source_action(&mut state, original.clone(), |state| {
+            state.admit_checked_item(prefix.clone(), item)
         })
         .unwrap();
-        let exact_evidence = staged.certified_authored.clone().unwrap();
+        assert!(state.lib().log.is_reserved(Generation(1)));
+        assert_eq!(state.lib().scope_tip(private), Generation(0));
+        assert!(recovery.state().allocation_ceiling >= Generation(1));
+        let exact_evidence = prefix
+            .admission()
+            .prepared_declaration(reservation.item())
+            .unwrap();
         let original_root = exact_evidence
             .projection
             .context()
             .authored_native_root(1)
             .unwrap();
-        let committed_copy = staged.clone();
         assert_eq!(
-            lib.reserve_join_generation_durable().unwrap(),
+            state.lib_mut().reserve_join_generation_durable().unwrap(),
             Generation(2)
         );
-        assert_eq!(lib.scope_tip(private), Generation(0));
-        assert_eq!(
-            lib.adopt_staged_batch_with_receipt_and_vals_in(staged, &[])
-                .unwrap(),
-            Generation(1)
-        );
-        assert_eq!(lib.scope_tip(private), Generation(1));
-        assert!(lib
+        let adopt = |state: &mut PersistentSession| {
+            state_source_action(state, original.clone(), |state| {
+                state.adopt_checked_declaration(reservation.clone())
+            })
+        };
+        let committed = adopt(&mut state).unwrap();
+        assert_eq!(committed.generation, Generation(1));
+        assert_eq!(state.lib().scope_tip(private), Generation(1));
+        assert_eq!(state.lib().scope_tip(source.scope()), Generation(0));
+        assert!(state
+            .lib()
             .log
             .certified_authored_at(Generation(1))
-            .expect("the actual staged certificate was published")
+            .unwrap()
             .same_selected_acquisitions(exact_evidence.evidence.as_ref()));
-        assert_eq!(lib.scope_tip(ScopeId::ROOT), Generation(0));
+        let module_path = root.path().join(committed.module.relative_hs_path());
+        let bytes = std::fs::read(&module_path).unwrap();
+        assert_eq!(
+            bytes,
+            reservation
+                .item()
+                .planned_declaration_source()
+                .unwrap()
+                .as_bytes()
+        );
         assert!(matches!(
-            lib.adopt_staged_batch_with_receipt_and_vals_in(committed_copy.clone(), &[]),
-            Err(SessionError::TransitionRefused(
-                SessionTransitionReason::PublicBaselineChanged
-            ))
+            adopt(&mut state),
+            Err(SessionError::StaleStagedDeclaration)
         ));
-        lib.discard_staged(&committed_copy);
-        assert!(root
-            .path()
-            .join(committed_copy.module().relative_hs_path())
-            .exists());
-        let retained = recovery_test_fixture::graph(&lib);
-        let node = retained.node(Generation(1)).unwrap().unwrap();
+        assert_eq!(std::fs::read(&module_path).unwrap(), bytes);
+        assert!(matches!(
+            state
+                .lib()
+                .log
+                .suffix_after(Generation(2), committed.generation),
+            Err(SessionError::StaleStagedDeclaration)
+        ));
+        exercise_log_refusals(
+            state.lib().log.turn(committed.generation).unwrap(),
+            &exact_evidence,
+        );
+        let graph = recovery_test_fixture::graph(state.lib());
+        let node = graph.node(Generation(1)).unwrap().unwrap();
         assert_eq!(node.kind, recovery::RecoveryNodeKind::Authored);
         assert_eq!(node.id, Generation(1));
-        assert!(retained.public_surfaces().next().is_none());
         assert_eq!(
-            lib.log
+            state
+                .lib()
+                .log
                 .projection_at(Generation(1))
                 .unwrap()
                 .context()
@@ -3875,13 +2486,12 @@ mod tests {
             original_root
         );
         assert_eq!(
-            lib.reserve_join_generation_durable().unwrap(),
+            state.lib_mut().reserve_join_generation_durable().unwrap(),
             Generation(3)
         );
         let ceiling = recovery.state().allocation_ceiling;
-        drop(lib);
-
-        let mut restarted = staged_test_lib(&root);
+        drop(state);
+        let mut restarted = SessionLib::open(SessionId(991), root.path()).unwrap();
         tidepool_testing::with_settlement(|settlement| {
             recovery.attach_root(&mut restarted, settlement)
         })
@@ -3894,30 +2504,74 @@ mod tests {
         assert!(restarted.current_declarations().is_empty());
     }
 
+    fn exercise_log_refusals(
+        turn: &DeclTurn,
+        exact: &Arc<lexical_projection::PreparedAuthoredDeclaration>,
+    ) {
+        let mut log = DeclLog::new();
+        let generation = log.reserve();
+        assert_eq!(generation, exact.generation);
+        let revision = log.publication_revision();
+        let prepare = |log: &DeclLog| {
+            log.prepare_certified_authored_commit(generation, turn.clone(), exact.clone())
+        };
+        drop(prepare(&log).unwrap());
+        assert!(log.is_reserved(generation));
+        assert_eq!(log.publication_revision(), revision);
+        let mut invalid = turn.clone();
+        invalid.parent = Some(generation);
+        let mut invalid_owner = exact.clone();
+        Arc::make_mut(&mut invalid_owner).parent = generation;
+        for level in [
+            tracing::level_filters::LevelFilter::OFF,
+            tracing::level_filters::LevelFilter::TRACE,
+        ] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(level)
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(matches!(
+                    log.prepare_certified_authored_commit(generation, invalid.clone(), invalid_owner.clone()),
+                    Err(SessionError::DeclarationFacts(DeclarationFactsFailure::InvalidParent { generation: actual, parent }))
+                        if actual == generation && parent == generation
+                ));
+            });
+        }
+        assert!(log.is_reserved(generation));
+        assert_eq!(log.publication_revision(), revision);
+        let prepared = prepare(&log).unwrap();
+        log.activate_prepared_commit(prepared);
+        assert_ne!(log.publication_revision(), revision);
+        let revision = log.publication_revision();
+        assert!(matches!(
+            prepare(&log),
+            Err(SessionError::TransitionRefused(
+                SessionTransitionReason::WrongPhase
+            ))
+        ));
+        assert_eq!(log.turn(generation), Some(turn));
+        assert_eq!(log.publication_revision(), revision);
+    }
+
     #[test]
-    fn attached_domain_direct_define_uses_certified_private_graph_admission() {
+    fn checked_authored_recovery_requires_matching_origin_kind_and_generation() {
         let root = tempfile::tempdir().unwrap();
         let recovery = recovery_test_fixture::RecoveryFixture::create(root.path());
-        let mut lib = staged_test_lib(&root);
-        tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
-            .unwrap();
+        let (mut state, source, recipe) = checked_session(&root, &recovery, &[]);
+        let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
+        let private = execution.private_scope();
         assert_eq!(
-            tidepool_testing::with_settlement(
-                |settlement| lib.define_batch(&["data DirectFlag = DirectFlag"], settlement)
-            )
-            .unwrap(),
+            declare_state_fixture_cell(
+                &mut state,
+                &execution,
+                &recipe,
+                "data DirectFlag = DirectFlag",
+            ),
             Generation(1)
         );
-        let retained = recovery_test_fixture::graph(&lib);
-        let node = retained.node(Generation(1)).unwrap().unwrap();
-        assert_eq!(node.kind, recovery::RecoveryNodeKind::Authored);
-        assert_eq!(node.id, Generation(1));
-        assert!(retained.public_surfaces().next().is_none());
-        assert_eq!(lib.scope_tip(ScopeId::ROOT), Generation(1));
-        assert_eq!(lib.generation(), Generation(1));
-        let projection = lib
-            .current_declaration_projection_in(ScopeId::ROOT)
-            .unwrap();
+        let lib = state.lib_mut();
+        let projection = lib.current_declaration_projection_in(private).unwrap();
         let recovered = Arc::new(
             tidepool_testing::with_settlement(|settlement| {
                 tidepool_toolchain::declaration_join::certify_recovered_declaration_tip_in_context(
@@ -3975,273 +2629,58 @@ mod tests {
         ));
         lib.log = recovered_log;
         assert!(Arc::ptr_eq(
-            &lib.current_recovered_declaration_in(ScopeId::ROOT).unwrap(),
+            &lib.current_recovered_declaration_in(private).unwrap(),
             &recovered
         ));
         assert_eq!(
-            lib.current_module_in(ScopeId::ROOT),
+            lib.current_module_in(private),
             Some(SessionModule::lib(Generation(1)))
         );
         assert_eq!(
-            lib.import_line().unwrap(),
+            lib.import_line_in(private).unwrap(),
             format!("import {}", projection.module_name())
         );
     }
 
     #[test]
-    fn attached_domain_certified_retraction_rolls_back_then_preserves_original_roots() {
-        let root = tempfile::tempdir().unwrap();
-        let recovery = recovery_test_fixture::RecoveryFixture::create(root.path());
-        let mut lib = staged_test_lib(&root);
-        tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
-            .unwrap();
-        let original = tidepool_testing::with_settlement(|settlement| {
-            lib.define_batch(&["data DirectFlag = DirectFlag"], settlement)
-        })
-        .unwrap();
-        let original_node = recovery_test_fixture::graph(&lib)
-            .node(original)
-            .unwrap()
-            .unwrap();
-        let original_root = lib
-            .log
-            .projection_at(original)
-            .unwrap()
-            .context()
-            .authored_native_root(original.0)
-            .unwrap();
-        let before = recovery.state();
-        let declarations = lib.current_declarations();
-        recovery
-            .store
-            .inject_fault(recovery_store::StoreFault::BeforeCommit);
-        let refused =
-            tidepool_testing::with_settlement(|settlement| lib.retract("DirectFlag", settlement));
-        assert!(
-            matches!(
-                &refused,
-                Err(SessionError::RecoveryStoreRefused(
-                    recovery_store::StoreRefusal::Storage(_)
-                ))
-            ),
-            "retraction must reach the injected storage refusal: {refused:?}"
-        );
-        assert!(recovery.store.ensure_ready().is_ok());
-        assert_eq!(recovery.state(), before);
-        assert_eq!(lib.scope_tip(ScopeId::ROOT), original);
-        assert_eq!(lib.current_declarations(), declarations);
-        let refused_identity = lib.generation();
-        tidepool_testing::with_settlement(|settlement| lib.retract("DirectFlag", settlement))
-            .unwrap();
-        let tip = lib.scope_tip(ScopeId::ROOT);
-        assert!(tip > refused_identity);
-        assert!(lib.current_declarations().is_empty());
-        let after = recovery.state();
-        assert!(after.content_revision.0 > before.content_revision.0);
-        assert_ne!(after.snapshot_root, before.snapshot_root);
-        let graph = recovery_test_fixture::graph(&lib);
-        assert_eq!(graph.node(original).unwrap().unwrap(), original_node);
-        let retraction = graph.node(tip).unwrap().unwrap();
-        assert_eq!(retraction.kind, recovery::RecoveryNodeKind::Authored);
-        assert_eq!(retraction.parent, Some(original));
-        assert!(!retraction.retracts.is_empty());
-        assert!(retraction
-            .retracts
-            .iter()
-            .all(|head| head.occurrence == "DirectFlag"));
-        assert_eq!(
-            lib.log
-                .projection_at(original)
-                .unwrap()
-                .context()
-                .authored_native_root(original.0)
-                .unwrap(),
-            original_root
-        );
-        let published = recovery.state();
-        let hidden = tidepool_testing::with_settlement(|settlement| {
-            lib.define("mustStayHidden = DirectFlag", settlement)
-        });
-        assert!(
-            matches!(hidden, Err(SessionError::ValidationFailed(_))),
-            "a retracted constructor must fail the actual typecheck: {hidden:?}"
-        );
-        assert_eq!(recovery.state(), published);
-        assert_eq!(lib.scope_tip(ScopeId::ROOT), tip);
-    }
-
-    #[test]
-    fn adopting_a_validated_candidate_commits_it_once_and_keeps_its_artifact() {
-        let root = tempfile::tempdir().unwrap();
-        let mut lib = staged_test_lib(&root);
-        let staged = validated_staged_answer(&lib);
-        assert_eq!(
-            staged.turn.value_types.get("answer").map(String::as_str),
-            Some("Int")
-        );
-        assert_eq!(
-            staged.turn.value_types.get("On").map(String::as_str),
-            Some("Flag")
-        );
-        let module_path = root.path().join(staged.module().relative_hs_path());
-        assert!(
-            module_path.exists(),
-            "validation wrote the candidate module"
-        );
-
-        assert_eq!(
-            lib.adopt_staged_batch_with_receipt_and_vals_in(staged.clone(), &[])
-                .expect("adopt the validated candidate"),
-            Generation(1)
-        );
-        assert_eq!(lib.generation(), Generation(1));
-        assert_eq!(lib.declaration_value_type(1, "answer"), Some("Int"));
-
-        lib.discard_staged(&staged);
-        assert!(
-            module_path.exists(),
-            "a copied post-adoption token cannot delete a committed module"
-        );
-    }
-
-    #[test]
-    fn failed_staging_keeps_structured_diagnostics_and_publishes_no_types() {
-        let root = tempfile::tempdir().unwrap();
-        let lib = staged_test_lib(&root);
-        let receipt = tidepool_testing::with_settlement(|settlement| {
-            lib.declaration_receipt(&["bad :: Int\nbad = True"], settlement)
-        })
-        .expect("extract declaration receipt")
-        .expect("non-empty declaration receipt");
-        let candidate =
-            lib.render_candidate_in(ScopeId::ROOT, &SourceImports::new(), &receipt, &[], &[]);
-        let error = tidepool_testing::with_settlement(|settlement| {
-            validate_declaration_candidate(candidate, lib.include_dir(), settlement)
-        })
-        .expect_err("ill-typed declaration must fail staging");
-        let SessionError::ValidationFailed(failure) = error else {
-            panic!("expected structured validation failure, got {error:?}");
-        };
-        assert!(!failure.diagnostics.is_empty());
-        assert_eq!(lib.generation(), Generation(0));
-        assert_eq!(lib.declaration_value_type(1, "bad"), None);
-    }
-
-    #[test]
     fn later_data_declaration_shadows_a_type_referenced_by_a_live_value() {
         let root = tempfile::tempdir().unwrap();
-        let mut lib = staged_test_lib(&root);
-        let first =
-            validated_staged_declaration(&lib, "data Version = OldVersion Int deriving Show");
-        lib.adopt_staged_batch_with_receipt_and_vals_in(first, &[])
-            .expect("commit the original Version declaration");
-
-        let bind_template = TurnTemplate {
-            kind: TemplateSelector::Bind,
-            source: assemble_bind_module(
-                concat!(
-                    "{-# LANGUAGE DataKinds, TypeOperators #-}\n",
-                    "module SessionBind where\n",
-                    "import Tidepool.Prelude\n",
-                    "import Tidepool.Effects\n",
-                    "import Control.Monad.Freer (Eff)\n",
-                    "import Tidepool.Session.Lib.G1\n",
-                ),
-                "",
-                "__result",
-                "'[]",
-                "{{TURN_STMT}}",
-                "{{BINDERS}}",
-            ),
-        };
-        let prelude = tidepool_testing::eval_harness::prelude_path();
-        let effects = tidepool_testing::eval_harness::effects_include();
-        let includes = [
-            root.path(),
-            prelude.as_path(),
-            effects[0].as_path(),
-            effects[1].as_path(),
-        ];
-        let bound = tidepool_testing::with_settlement(|settlement| {
-            run_turn(
-                TurnRequest {
-                    exact_context: None,
-                    session_id: None,
-                    turn_text: "old <- pure (OldVersion 1)",
-                    templates: std::slice::from_ref(&bind_template),
-                    include: &includes,
-                    session_root: root.path(),
-                    inject_modules: &[],
-                    gen: 1,
-                    verdict: Some(TurnClassification {
-                        kind: TurnKind::Bind,
-                        binders: vec!["old".to_owned()],
-                        items: Vec::new(),
-                    }),
-                    retained_imports: &[],
-                },
-                settlement,
-            )
-        })
-        .expect("compile the value against the original type");
-        let TurnResult::Bind { bound, .. } = bound else {
-            panic!("the original value must compile as a bind")
-        };
-        let injected = vec![bound[0].module.clone()];
-        let receipt = tidepool_testing::with_settlement(|settlement| {
-            lib.declaration_receipt(
-                &["data Version = NewVersion Bool deriving Show"],
-                settlement,
-            )
-        })
-        .expect("extract replacement declaration")
-        .expect("non-empty replacement declaration");
-        let candidate = lib.render_candidate_in(
-            ScopeId::ROOT,
-            &SourceImports::new(),
-            &receipt,
-            &injected,
-            &injected,
+        let recovery = recovery_test_fixture::RecoveryFixture::create(root.path());
+        let (mut state, source, recipe) = checked_session(&root, &recovery, &[]);
+        let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
+        let mut resident =
+            ResidentSession::from_persistent_for_test(frunk::HNil, FixtureOutput, state);
+        let private = execution.private_scope();
+        let (before, _, _) = execute_fixture_cell_for(
+            &mut resident,
+            &source,
+            &recipe,
+            &execution,
+            "data Version = OldVersion Int deriving Show\nold <- pure (OldVersion 1)",
         );
-        tidepool_testing::with_settlement(|settlement| {
-            validate_declaration_candidate(candidate, lib.include_dir(), settlement)
-        })
-        .expect("a replacement type may shadow the type of a live value");
-    }
-
-    #[test]
-    fn stale_candidate_cannot_remove_a_sibling_committed_artifact() {
-        let root = tempfile::tempdir().unwrap();
-        let mut lib = staged_test_lib(&root);
-        let stale = validated_staged_declaration(&lib, "stale :: Int\nstale = 1");
-        // A second checkout prepares and commits the same next generation
-        // before the first candidate can adopt. Its module supersedes the
-        // provisional artifact at that generation.
-        let sibling = validated_staged_declaration(&lib, "winner :: Int\nwinner = 7");
-        let module_path = root.path().join(sibling.module().relative_hs_path());
+        let original = resident
+            .public_visibility_snapshot_in(private)
+            .unwrap()
+            .bindings;
+        assert!(original.iter().any(|(name, _)| name == "old"));
+        let (after, _, _) = execute_fixture_cell_for(
+            &mut resident,
+            &source,
+            &recipe,
+            &execution,
+            "data Version = NewVersion Bool deriving Show",
+        );
+        assert!(after > before);
         assert_eq!(
-            lib.adopt_staged_batch_with_receipt_and_vals_in(sibling, &[])
-                .expect("adopt sibling candidate"),
-            Generation(1)
+            resident
+                .public_visibility_snapshot_in(private)
+                .unwrap()
+                .bindings,
+            original
         );
-        assert!(
-            std::fs::read_to_string(&module_path)
-                .expect("read sibling module")
-                .contains("winner = 7"),
-            "the sibling committed source owns G1"
-        );
-        assert!(matches!(
-            lib.adopt_staged_batch_with_receipt_and_vals_in(stale.clone(), &[]),
-            Err(SessionError::TransitionRefused(
-                SessionTransitionReason::PublicBaselineChanged
-            ))
-        ));
-        lib.discard_staged(&stale);
-        assert!(
-            std::fs::read_to_string(&module_path)
-                .expect("read sibling module after stale discard")
-                .contains("winner = 7"),
-            "a stale candidate cannot delete its sibling's committed module"
+        execute_fixture_cell_for(
+            &mut resident, &source, &recipe, &execution,
+            "if show old == \"OldVersion 1\" && show (NewVersion True) == \"NewVersion True\" then pure () else error \"wrong Version\"",
         );
     }
 }

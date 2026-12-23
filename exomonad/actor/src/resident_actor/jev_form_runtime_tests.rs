@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use tidepool_bridge_effects::{FormAttempt, FormAttemptId, FormCause, FormTransition};
-use tidepool_runtime::session::{insert_preamble_imports, ModuleEnv, SessionLib};
+use tidepool_runtime::session::{insert_preamble_imports, SessionLib};
 use tidepool_testing::eval_harness;
 
 mod composed;
@@ -315,7 +315,7 @@ impl Fixture {
         .unwrap();
         include.insert(0, directory.path().to_path_buf());
         let session = tidepool_repr::SessionId(u64::from(std::process::id()) * 10_000 + case);
-        let lib = SessionLib::open(session, directory.path(), ModuleEnv::standalone_default())
+        let lib = SessionLib::open(session, directory.path())
             .expect("session declaration environment")
             .with_validation_include(include.clone());
         let machine = ResidentSession::unbootstrapped(

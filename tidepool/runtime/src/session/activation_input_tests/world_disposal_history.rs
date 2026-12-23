@@ -113,13 +113,9 @@ fn released_compiler_world_restores_while_retained_native_custody_executes() {
         effects.include_paths().to_vec(),
     );
     let root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1800),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let library = SessionLib::open(SessionId(1800), root.path())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let mut resident = TestSession::unbootstrapped(
         frunk::HNil,
         EmptyOutput,
@@ -147,7 +143,7 @@ fn released_compiler_world_restores_while_retained_native_custody_executes() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let (bound, compiled, reservation) = checked.compile_binding(&mut resident, 0);
+    let (bound, compiled, _) = checked.compile_binding(&mut resident, 0);
     let held_program = compiled.prepared().clone();
     let held_target = compiled
         .certification
@@ -163,14 +159,8 @@ fn released_compiler_world_restores_while_retained_native_custody_executes() {
     ));
 
     let requests = tidepool_extract_cmd::extract_spawn_count();
-    let result = source_action(&mut resident, |resident, settlement| {
-        resident.run_bind_with_sites(
-            "heldNative",
-            compiled.code(),
-            &bound[0],
-            reservation.value_generation().unwrap(),
-            settlement,
-        )
+    let result = source_action(&mut resident, |resident, _| {
+        resident.run_checked_fixture(compiled.code(), &bound)
     })
     .expect("retained native execution survives actual compiler World release");
     let ResidentOutcome::Completed { result, .. } = result else {

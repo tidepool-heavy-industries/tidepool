@@ -1,18 +1,22 @@
-//! Physical indexes over the session's resident bindings.
+//! The resident binding index follows the physical lifetime of entries in
+//! the engine's binding table. A module owns its compiler interface through
+//! its last binding. Handle aliases and native import identities can span
+//! modules, so each has its own index.
 //!
-//! [`super::persistent::PersistentSession`] records one insertion and one
-//! eviction per stored identity. Losing a lexical name does not remove
-//! physical custody. Distinct identities can share a handle or module,
-//! which are released only on their last physical eviction.
+//! [`super::persistent::PersistentSession`] records each successful insertion
+//! and funnels every physical eviction through `release_binding_roots`.
+//! Losing lexical visibility alone must not release retained evidence.
 
 use super::HostInputVisibility;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use tidepool_codegen::binding_table::{BindingEntry, BoundValue};
 use tidepool_codegen::suspension::ValueHandle;
 use tidepool_repr::execution_schema::SymbolIdentity;
 use tidepool_repr::{SessionModule, SessionVarId};
+use tidepool_toolchain::checked_cell::CheckedValueArtifact;
 
 /// Immutable index facts captured before the entry is moved into the store.
 /// Exact typed handle identity determines alias custody; the machine alone
@@ -41,17 +45,12 @@ impl BindRecord {
 /// eviction. Never constructed or mutated anywhere else.
 #[derive(Default)]
 pub(crate) struct BindingIndex {
-    /// Live `Val.G<g>` module names -- `PersistentSession::live_val_modules`.
-    /// One generated interface can publish several bindings, so this is a refcount rather
-    /// than a set. Removing one name must not make the shared interface vanish
-    /// from later compiler injection while another name still imports it.
-    live_modules: BTreeMap<String, usize>,
+    /// Several binders can share an interface. Removing the last binding
+    /// drops its evidence in the same operation.
+    live_modules: HashMap<SessionModule, LiveModule>,
     /// The name projection is fixed at installation. Frozen readers can
     /// still hold the same row after its original scope drops the binding.
     hidden_inputs: HashSet<SessionVarId>,
-    /// Compiler-owned thin interfaces share the exact live binding lifetime.
-    /// They carry type evidence only; native imports still resolve live roots.
-    value_interfaces: BTreeMap<String, RetainedValueInterface>,
     /// Import identity -> generation -> live binding ids. Generation membership
     /// is the single owner of both retained-pair enumeration and exact/latest
     /// resolution. Distinct live ids can share one identity/generation pair;
@@ -63,30 +62,16 @@ pub(crate) struct BindingIndex {
     handle_refs: HashMap<ValueHandle, usize>,
 }
 
-enum RetainedValueInterface {
-    LegacyDisk,
-    Certified(Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>),
-    #[cfg(test)]
-    Fixture(Arc<[u8]>),
-}
-impl RetainedValueInterface {
-    fn bytes(&self) -> Option<&Arc<[u8]>> {
-        match self {
-            Self::LegacyDisk => None,
-            Self::Certified(interface) => Some(interface.bytes_owned()),
-            #[cfg(test)]
-            Self::Fixture(bytes) => Some(bytes),
-        }
-    }
+struct LiveModule {
+    bindings: NonZeroUsize,
+    interface: ValueInterface,
 }
 
-/// A repeated Val module may retain the same issued authority, never replace
-/// it with equal interface bytes from another receipt or dependency selection.
-fn same_issued_value_authority(
-    retained: &Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
-    candidate: &Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
-) -> bool {
-    retained.same_issued_value_authority(candidate)
+enum ValueInterface {
+    Missing,
+    Certified(Arc<CheckedValueArtifact>),
+    #[cfg(test)]
+    Fixture(Arc<[u8]>),
 }
 
 impl BindingIndex {
@@ -94,80 +79,60 @@ impl BindingIndex {
         Self::default()
     }
 
-    pub(super) fn retain_value_interface(
-        &mut self,
-        interface: Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
-    ) -> bool {
-        if !self.accepts_value_interface(&interface) {
-            return false;
+    /// Staging may precede the first binding. Repeated staging must keep
+    /// the exact compiler authority, even when other receipts have equal bytes.
+    pub(super) fn accepts_value_interface(&self, interface: &CheckedValueArtifact) -> bool {
+        match self
+            .live_modules
+            .get(&interface.owner())
+            .map(|module| &module.interface)
+        {
+            None | Some(ValueInterface::Missing) => true,
+            Some(ValueInterface::Certified(old)) => old.same_issued_value_authority(interface),
+            #[cfg(test)]
+            Some(ValueInterface::Fixture(_)) => false,
         }
-        let name = interface.owner().module_name();
-        if self.value_interfaces.contains_key(&name) {
-            return true;
-        }
-        // A failed display may settle type evidence without retaining a value.
-        if self.is_module_live(&name) {
-            self.value_interfaces
-                .insert(name, RetainedValueInterface::Certified(interface));
-        }
-        true
     }
 
-    /// The binding transaction validated this original certificate before its
-    /// native write. Retention is an in-memory part of that same commit.
-    pub(super) fn commit_value_interface(
-        &mut self,
-        interface: Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
-    ) {
-        let name = interface.owner().module_name();
-        debug_assert!(self.is_module_live(&name));
+    /// Checked capture and host installation both insert their binding set
+    /// under this checkout before publishing the staged row.
+    pub(super) fn commit_value_interface(&mut self, interface: Arc<CheckedValueArtifact>) {
         debug_assert!(self.accepts_value_interface(&interface));
-        self.value_interfaces
-            .insert(name, RetainedValueInterface::Certified(interface));
-    }
-
-    pub(super) fn accepts_value_interface(
-        &self,
-        interface: &Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
-    ) -> bool {
-        self.value_interfaces
-            .get(&interface.owner().module_name())
-            .is_none_or(|existing| {
-                matches!(existing, RetainedValueInterface::Certified(old)
-                if same_issued_value_authority(old, interface))
-            })
-    }
-
-    pub(super) fn value_interface(&self, module: SessionModule) -> Option<&Arc<[u8]>> {
-        self.value_interfaces
-            .get(&module.module_name())
-            .and_then(RetainedValueInterface::bytes)
+        #[allow(
+            clippy::expect_used,
+            reason = "validated nonempty binding set committed first"
+        )]
+        let module = self
+            .live_modules
+            .get_mut(&interface.owner())
+            .expect("committed value interface must have a live binding");
+        module.interface = ValueInterface::Certified(interface);
     }
 
     pub(super) fn checked_value_artifact(
         &self,
         module: SessionModule,
-    ) -> Option<&Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>> {
-        match self.value_interfaces.get(&module.module_name())? {
-            RetainedValueInterface::Certified(artifact) => Some(artifact),
-            _ => None,
+    ) -> Option<&Arc<CheckedValueArtifact>> {
+        match &self.live_modules.get(&module)?.interface {
+            ValueInterface::Certified(artifact) => Some(artifact),
+            ValueInterface::Missing => None,
+            #[cfg(test)]
+            ValueInterface::Fixture(_) => None,
         }
     }
 
-    pub(super) fn mark_legacy_interface(&mut self, module: SessionModule) {
-        let name = module.module_name();
-        if self.is_module_live(&name) {
-            self.value_interfaces
-                .entry(name)
-                .or_insert(RetainedValueInterface::LegacyDisk);
+    #[cfg(test)]
+    pub(super) fn value_interface(&self, module: SessionModule) -> Option<&Arc<[u8]>> {
+        match &self.live_modules.get(&module)?.interface {
+            ValueInterface::Missing => None,
+            ValueInterface::Certified(artifact) => Some(artifact.bytes_owned()),
+            ValueInterface::Fixture(bytes) => Some(bytes),
         }
     }
 
     #[cfg(test)]
     pub(super) fn retain_fixture_interface(&mut self, module: SessionModule, bytes: Arc<[u8]>) {
-        assert!(self.is_module_live(&module.module_name()));
-        self.value_interfaces
-            .insert(module.module_name(), RetainedValueInterface::Fixture(bytes));
+        self.live_modules.get_mut(&module).unwrap().interface = ValueInterface::Fixture(bytes);
     }
 
     #[cfg(test)]
@@ -197,10 +162,20 @@ impl BindingIndex {
         if visibility == HostInputVisibility::Hidden {
             self.hidden_inputs.insert(record.id);
         }
-        *self
-            .live_modules
-            .entry(record.module.module_name())
-            .or_insert(0) += 1;
+        self.live_modules
+            .entry(record.module)
+            .and_modify(|module| {
+                #[allow(
+                    clippy::expect_used,
+                    reason = "each count is bounded by allocated bindings"
+                )]
+                let bindings = module.bindings.checked_add(1).expect("live binding count");
+                module.bindings = bindings;
+            })
+            .or_insert(LiveModule {
+                bindings: NonZeroUsize::MIN,
+                interface: ValueInterface::Missing,
+            });
         *self.handle_refs.entry(record.handle).or_insert(0) += 1;
         let generation = record.module.gen().0;
         self.prepared_by_identity
@@ -215,12 +190,12 @@ impl BindingIndex {
     /// [`Self::on_bind_record`]'s rationale).
     pub(super) fn on_evict_record(&mut self, record: &BindRecord) -> bool {
         self.hidden_inputs.remove(&record.id);
-        let module = record.module.module_name();
-        if let Some(count) = self.live_modules.get_mut(&module) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.live_modules.remove(&module);
-                self.value_interfaces.remove(&module);
+        if let Some(module) = self.live_modules.get_mut(&record.module) {
+            match NonZeroUsize::new(module.bindings.get() - 1) {
+                Some(remaining) => module.bindings = remaining,
+                None => {
+                    self.live_modules.remove(&record.module);
+                }
             }
         }
         if let Some(generations) = self.prepared_by_identity.get_mut(&record.identity) {
@@ -255,15 +230,13 @@ impl BindingIndex {
 
     /// Sorted, deduplicated live `Val.G<g>` module names.
     pub(super) fn live_modules(&self) -> Vec<String> {
-        self.live_modules.keys().cloned().collect()
-    }
-
-    /// Whether any live binding still resolves to `module_name` — the exact
-    /// refcount `on_evict_record` maintains, read without mutating it. Used
-    /// to tell whether a just-evicted stub generation's module has become
-    /// fully unreferenced (see `PersistentSession::release_binding_roots`).
-    pub(super) fn is_module_live(&self, module_name: &str) -> bool {
-        self.live_modules.contains_key(module_name)
+        let mut names = self
+            .live_modules
+            .keys()
+            .map(SessionModule::module_name)
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
     }
 
     /// Sorted, deduplicated `(identity, generation)` pairs for every live
@@ -491,17 +464,26 @@ mod tests {
         index.on_bind_record(&first);
         index.on_bind_record(&second);
         let bytes: Arc<[u8]> = Arc::from([9]);
-        index.retain_fixture_interface(first.module, bytes.clone());
+        let row = Arc::downgrade(&bytes);
+        index.retain_fixture_interface(first.module, bytes);
 
         assert!(!index.on_evict_record(&first));
         assert_eq!(index.prepared_retained(), vec![(name.clone(), 7)]);
         assert_eq!(index.resolve_prepared(&name, Some(7)), Some(second.id));
         assert_eq!(index.resolve_prepared(&name, None), Some(second.id));
-        assert_eq!(index.value_interface(second.module), Some(&bytes));
+        assert!(Arc::ptr_eq(
+            index.value_interface(second.module).unwrap(),
+            &row.upgrade().unwrap()
+        ));
         assert!(index.on_evict_record(&second));
+        assert!(row.upgrade().is_none());
         assert!(index.prepared_retained().is_empty());
         assert!(index.live_modules().is_empty());
         assert!(index.value_interface(second.module).is_none());
+
+        index.on_bind_record(&first);
+        assert!(index.value_interface(first.module).is_none());
+        assert!(index.on_evict_record(&first));
     }
 
     mod properties {
@@ -526,7 +508,6 @@ mod tests {
             Bind(Binding),
             Evict(u64),
             Read(u8, Option<u64>),
-            Legacy(u64),
             Fixture(u64, u8),
         }
 
@@ -537,7 +518,6 @@ mod tests {
             Alias(usize, u8, u64),
             Evict(usize),
             Read(u8, Option<u64>),
-            Legacy(u64),
             Fixture(usize, u8),
         }
 
@@ -552,7 +532,6 @@ mod tests {
                 3 => (0usize..16).prop_map(Choice::Evict),
                 2 => (0..IDENTITIES, proptest::option::of(0u64..10))
                     .prop_map(|(identity, generation)| Choice::Read(identity, generation)),
-                1 => (0u64..8).prop_map(Choice::Legacy),
                 1 => (0usize..16, any::<u8>())
                     .prop_map(|(selector, byte)| Choice::Fixture(selector, byte)),
             ]
@@ -622,7 +601,6 @@ mod tests {
                         Choice::Read(identity, generation) => {
                             self.ops.push(Op::Read(identity, generation));
                         }
-                        Choice::Legacy(generation) => self.ops.push(Op::Legacy(generation)),
                         Choice::Fixture(selector, byte) => {
                             let source = self.source(selector);
                             self.ops.push(Op::Fixture(source.generation, byte));
@@ -653,7 +631,6 @@ mod tests {
                     }
                     1 => {
                         let alias = self.bind(1, generation, ROOTS);
-                        self.ops.push(Op::Legacy(generation));
                         self.ops.push(Op::Read(1, Some(generation)));
                         self.evict(original.id);
                         self.ops.push(Op::Read(1, None));
@@ -667,7 +644,7 @@ mod tests {
                         // Reinstall the exact immutable id after eviction,
                         // as well as new-id reinsertion in the shared cohort.
                         self.rebind(original);
-                        self.ops.push(Op::Legacy(generation));
+                        self.ops.push(Op::Fixture(generation, 22));
                         self.ops.push(Op::Read(0, Some(generation)));
                     }
                     3 => {
@@ -728,7 +705,6 @@ mod tests {
             released_roots: usize,
             reads: usize,
             fixtures: usize,
-            legacy: usize,
         }
 
         fn check_resolution(
@@ -761,7 +737,7 @@ mod tests {
         fn check_observables(
             index: &BindingIndex,
             live: &[BindRecord],
-            interfaces: &[(u64, Option<Arc<[u8]>>)],
+            interfaces: &[(u64, Arc<[u8]>)],
             max_generation: u64,
         ) {
             let brute = BruteForce { live };
@@ -776,12 +752,15 @@ mod tests {
             assert_eq!(index.prepared_retained(), brute.prepared_retained());
             for generation in 0..=max_generation + 1 {
                 let module = SessionModule::val(Generation(generation));
-                let is_live = live.iter().any(|entry| entry.module == module);
-                assert_eq!(index.is_module_live(&module.module_name()), is_live);
+                let count = live.iter().filter(|entry| entry.module == module).count();
+                assert_eq!(
+                    index.live_modules.get(&module).map(|entry| entry.bindings),
+                    NonZeroUsize::new(count),
+                );
                 let expected = interfaces.iter().find(|(gen, _)| *gen == generation);
                 assert_eq!(
                     index.value_interface(module),
-                    expected.and_then(|(_, bytes)| bytes.as_ref())
+                    expected.map(|(_, bytes)| bytes)
                 );
                 assert!(index.checked_value_artifact(module).is_none());
                 for name in 0..IDENTITIES {
@@ -795,8 +774,8 @@ mod tests {
             }
         }
 
-        /// Vec records and Vec interface markers are the independent model;
-        /// no production refcount or candidate map is copied into the oracle.
+        /// Independent lists of bindings and interface bytes serve as the model.
+        /// The oracle copies neither the production counts nor the candidate map.
         fn replay(ops: &[Op]) -> Support {
             // Bounded groups select aliases. A group's later admission gets
             // a fresh handle once its last binding has released the old one.
@@ -804,7 +783,7 @@ mod tests {
             let mut next_handle = 1u64;
             let mut index = BindingIndex::new();
             let mut live = Vec::<BindRecord>::new();
-            let mut interfaces = Vec::<(u64, Option<Arc<[u8]>>)>::new();
+            let mut interfaces = Vec::<(u64, Arc<[u8]>)>::new();
             let mut seen = Vec::<(u8, u64)>::new();
             let mut support = Support::default();
             let mut max_generation = 0;
@@ -877,17 +856,6 @@ mod tests {
                         check_resolution(&index, &live, &name, generation);
                         support.reads += 1;
                     }
-                    Op::Legacy(generation) => {
-                        let module = SessionModule::val(Generation(generation));
-                        index.mark_legacy_interface(module);
-                        if live.iter().any(|entry| entry.module == module)
-                            && !interfaces.iter().any(|(gen, _)| *gen == generation)
-                        {
-                            interfaces.push((generation, None));
-                        }
-                        max_generation = max_generation.max(generation);
-                        support.legacy += 1;
-                    }
                     Op::Fixture(generation, byte) => {
                         let bytes: Arc<[u8]> = Arc::from([byte]);
                         index.retain_fixture_interface(
@@ -895,7 +863,7 @@ mod tests {
                             bytes.clone(),
                         );
                         interfaces.retain(|(gen, _)| *gen != generation);
-                        interfaces.push((generation, Some(bytes)));
+                        interfaces.push((generation, bytes));
                         support.fixtures += 1;
                     }
                 }
@@ -1003,7 +971,10 @@ mod tests {
                         prop_assert!(support.held_roots >= 1, "{support:?}");
                         prop_assert!(support.reinsertions >= 1, "{support:?}");
                     }
-                    2 => prop_assert!(support.reinsertions >= 1, "{support:?}"),
+                    2 => {
+                        prop_assert!(support.reinsertions >= 1, "{support:?}");
+                        prop_assert!(support.fixtures >= 2, "{support:?}");
+                    }
                     3 => {
                         prop_assert!(support.shared_pairs >= 1, "{support:?}");
                         prop_assert!(support.held_roots >= 1, "{support:?}");
@@ -1052,7 +1023,7 @@ mod tests {
                         "{support:?}"
                     ),
                     2 => assert!(
-                        support.reinsertions > 0 && support.legacy > 0,
+                        support.reinsertions > 0 && support.fixtures >= 2,
                         "{support:?}"
                     ),
                     3 => assert!(

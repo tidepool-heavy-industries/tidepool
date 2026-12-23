@@ -1031,7 +1031,7 @@ where
             .await;
         let source = self.access.source.config.clone();
         self.access
-            .with_compiler_machine(context, move |session, context, _, settlement| {
+            .with_compiler_machine(context, move |session, context, _| {
                 let answer = match inspected {
                     Ok(inspected) => {
                         match finish_scoped_world_inspection(session, context, &source, inspected)?
@@ -1062,7 +1062,7 @@ where
                     }
                 };
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await
@@ -1080,7 +1080,7 @@ where
         let Some(question) = query.world_question() else {
             return self
                 .access
-                .with_continuation_machine(context, move |session, context, _, settlement| {
+                .with_continuation_machine(context, move |session, context, _, _| {
                     let answer =
                         match source.inspection_provenance(session, context, NameScope::Current) {
                             Ok(provenance) => CompilerQueryAnswer::ScopeView(provenance),
@@ -1089,7 +1089,7 @@ where
                             ),
                         };
                     session
-                        .resume_classified(hole, answer, settlement)
+                        .resume_classified(hole, answer)
                         .map_err(classify_resumption)
                 })
                 .await;
@@ -1098,7 +1098,7 @@ where
             .query_scoped_world(context.clone(), question, query.expected_scope().cloned())
             .await;
         self.access
-            .with_compiler_machine(context, move |session, context, _, settlement| {
+            .with_compiler_machine(context, move |session, context, _| {
                 let answer = match inspected {
                     Ok(inspected) => {
                         match finish_scoped_world_inspection(session, context, &source, inspected)?
@@ -1127,7 +1127,7 @@ where
                     Err(error) => compiler_query_failure(&query, error),
                 };
                 session
-                    .resume_classified(hole, answer, settlement)
+                    .resume_classified(hole, answer)
                     .map_err(classify_resumption)
             })
             .await

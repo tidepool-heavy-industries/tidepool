@@ -2072,76 +2072,32 @@ mod tests {
     fn fencing_source_refuses_late_binding_without_retiring_custody() {
         let mut session = PersistentSession::new(None, 1024 * 1024);
         let scope = session.mint_isolated_scope_with_lease().unwrap();
-        let mut before = session
-            .with_source_compiler_transaction(
-                scope.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                crate::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, _| {
-                    crate::session::prepared::tests::rooted_publication_fixture(
-                        session, "before", 70,
-                    )
-                },
-            )
-            .unwrap()
-            .into_outcome()
-            .action;
-        before.scope = scope.scope();
-        session
-            .with_source_compiler_transaction(
-                scope.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                crate::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, report| {
-                    session.bind_replacing_decls_in(scope.scope(), vec![before], report)
-                },
-            )
-            .unwrap()
-            .into_outcome()
-            .action
-            .unwrap();
-        let mut late = session
-            .with_source_compiler_transaction(
-                scope.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                crate::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, _| {
-                    crate::session::prepared::tests::rooted_publication_fixture(session, "late", 71)
-                },
-            )
-            .unwrap()
-            .into_outcome()
-            .action;
-        late.scope = scope.scope();
+        use crate::session::admission::native_source_action;
+        use crate::session::prepared::tests::rooted_publication_fixture;
+
+        let late = native_source_action(&mut session, &scope, |session| {
+            let mut before = rooted_publication_fixture(session, "before", 70);
+            before.scope = scope.scope();
+            session.bind_in(scope.scope(), before).unwrap();
+            let mut late = rooted_publication_fixture(session, "late", 71);
+            late.scope = scope.scope();
+            late
+        });
+        let handle = late.value.handle;
         let before_handles = session.value_handle_count();
         let fence = scope.source_admission().fence().unwrap();
         assert!(matches!(
-            session
-                .with_source_compiler_transaction(
-                    scope.original_source().clone(),
-                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                    crate::CompilerTransactionCancellation::new(),
-                    None,
-                    |_| {},
-                    |session, report| session.bind_replacing_decls_in(
-                        scope.scope(),
-                        vec![late],
-                        report
-                    )
-                )
-                .unwrap()
-                .into_outcome()
-                .action,
+            native_source_action(&mut session, &scope, |session| {
+                session.bind_in(scope.scope(), late)
+            }),
             Err(SessionError::SourceAdmission(
                 SourceAdmissionError::Closed { .. }
             ))
         ));
+        // The low-level table never acquired this handle. The original
+        // caller can still release it, and the earlier root stays live.
+        assert_eq!(session.value_handle_count(), before_handles);
+        assert!(session.prepared_mut().unwrap().release(handle));
         assert!(session.resolve_in(scope.scope(), "before").is_some());
         assert!(session.resolve_in(scope.scope(), "late").is_none());
         assert_eq!(session.value_handle_count() + 1, before_handles);

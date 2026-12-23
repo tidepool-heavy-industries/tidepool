@@ -1178,7 +1178,7 @@ use super::persistent::{PersistentSession, ScopeRetirement};
 use super::turn::{BoundBinder, HostBindingAuthority, ValueTier};
 use super::HostInputVisibility;
 use super::OutputSink;
-use super::{SessionError, SessionLib, SourceImports};
+use super::{SessionError, SessionLib};
 
 /// Runtime context applied to every entry into a resident session.
 ///
@@ -1265,15 +1265,7 @@ impl HostRepresentation {
     }
 }
 
-#[derive(Debug)]
-struct HostCarrierShape {
-    tier: ValueTier,
-    type_display: String,
-    root: TypeIdentity,
-}
-
 enum HostCarrierOrigin {
-    Reusable(HostCarrierShape),
     Checked {
         request: CheckedImageRequest,
         admission: Arc<super::RuntimeCheckedItemAdmission>,
@@ -1293,34 +1285,38 @@ enum HostBindingReservation<'a> {
 }
 
 impl HostBindingReservation<'_> {
-    fn validate_target(
-        &self,
-        state: &PersistentSession,
-        scope: ScopeId,
-        binding: &str,
-    ) -> Result<(), SessionError> {
+    fn scope(&self) -> ScopeId {
         match self {
-            Self::Interface(consumed) => consumed.validate_placement(state),
-            Self::Carrier(_) => state.validate_fresh_host_binding_in(scope, binding),
+            Self::Interface(consumed) => consumed.reserved().scope(),
+            Self::Carrier(admission) => admission.prefix().admission().lexical_scope(),
         }
     }
 
-    fn matches(&self, scope: ScopeId, generation: Generation, binder: &BoundBinder) -> bool {
+    fn validate_placement(
+        &self,
+        state: &PersistentSession,
+        binder: &BoundBinder,
+    ) -> Result<Generation, SessionError> {
         match self {
             Self::Interface(consumed) => {
                 let reservation = consumed.reserved();
-                reservation.scope() == scope
-                    && reservation.request.generation() == generation
-                    && reservation.request.binding() == binder.name
+                if reservation.request.binding() != binder.name {
+                    return Err(SessionError::StaleStagedDeclaration);
+                }
+                consumed.validate_placement(state)?;
+                Ok(reservation.request.generation())
             }
             Self::Carrier(admission) => {
-                admission.prefix().admission().lexical_scope() == scope
-                    && admission.generation() == Some(generation)
-                    && admission
-                        .prefix()
-                        .admission()
-                        .host_carrier()
-                        .is_some_and(|(binding, _)| binding == binder.name)
+                if !admission
+                    .prefix()
+                    .admission()
+                    .host_carrier()
+                    .is_some_and(|(binding, _)| binding == binder.name)
+                {
+                    return Err(SessionError::StaleStagedDeclaration);
+                }
+                state.validate_fresh_host_binding_in(self.scope(), &binder.name)?;
+                admission.value_generation()
             }
         }
     }
@@ -1363,47 +1359,43 @@ impl<'a> PrivateHostBinding<'a> {
     }
 }
 
-enum PreparedBindingInstall<'a> {
-    Turn(ProgramId),
-    CheckedTurn(&'a CheckedTurnCompletion),
-    Host(HostBindingInstall<'a>),
-}
-
 enum HostBindingCapture {
-    Ordinary,
+    Public,
     Private(super::persistent::PrivateHostBindingCommit),
 }
 
 impl HostBindingCapture {
-    fn require_ordinary(self) -> Result<(), ResidentError> {
+    fn require_public(self) -> Result<(), ResidentError> {
         match self {
-            Self::Ordinary => Ok(()),
+            Self::Public => Ok(()),
             Self::Private(_) => Err(ResidentError::UnsupportedCheckedTurn),
         }
     }
 }
 
-enum PreparedBindingCapture {
-    Ordinary,
-    Checked(CapturedCheckedValues),
-    Host(HostBindingCapture),
-}
-
-impl PreparedBindingCapture {
-    fn into_checked(self) -> Result<Option<CapturedCheckedValues>, ResidentError> {
-        match self {
-            Self::Ordinary => Ok(None),
-            Self::Checked(values) => Ok(Some(values)),
-            Self::Host(_) => Err(ResidentError::UnsupportedCheckedTurn),
-        }
-    }
-
-    fn into_host(self) -> Result<HostBindingCapture, ResidentError> {
-        match self {
-            Self::Ordinary => Ok(HostBindingCapture::Ordinary),
-            Self::Host(capture) => Ok(capture),
-            Self::Checked(_) => Err(ResidentError::UnsupportedCheckedTurn),
-        }
+fn checked_binding_entry(
+    scope: ScopeId,
+    generation: Generation,
+    binder: &BoundBinder,
+    handle: PreparedHandle,
+) -> BindingEntry {
+    BindingEntry {
+        name: BindingName(binder.name.clone()),
+        id: SessionVarId::from_extract(binder.var_id),
+        module: SessionModule::val(generation),
+        value: BoundValue {
+            handle,
+            identity: SymbolIdentity {
+                unit: "main".into(),
+                module: binder.module.clone(),
+                namespace: "value".into(),
+                occurrence: binder.name.clone(),
+                record_parent: None,
+            },
+        },
+        type_display: Some(binder.type_display.clone()),
+        defining_expr: None,
+        scope,
     }
 }
 
@@ -1428,7 +1420,7 @@ impl HostBindingPrototype {
 
 /// Complete representation for one fixed host builder. Checked carriers retain
 /// their original reservation; interface instances retain a fresh sealed host
-/// admission. Reusable carriers provide only generic embedding authority.
+/// admission.
 pub struct HostCarrier {
     code: Arc<TurnCode<'static>>,
     representation: HostRepresentation,
@@ -1453,13 +1445,10 @@ impl std::ops::Deref for PreparedHostCarrier {
 impl HostCarrier {
     /// Copy only immutable input into the image task. Reservations and source
     /// custody remain with this carrier until installation or cancellation.
-    pub fn image_request(&self) -> Result<CheckedImageRequest, ResidentError> {
+    pub fn image_request(&self) -> CheckedImageRequest {
         match &self.origin {
-            HostCarrierOrigin::Checked { request, .. } => Ok(request.clone()),
-            HostCarrierOrigin::Interface { admission, .. } => {
-                Ok(admission.prototype.request.clone())
-            }
-            HostCarrierOrigin::Reusable(_) => Err(ResidentError::UnsupportedCheckedTurn),
+            HostCarrierOrigin::Checked { request, .. } => request.clone(),
+            HostCarrierOrigin::Interface { admission, .. } => admission.prototype.request.clone(),
         }
     }
 
@@ -1471,27 +1460,6 @@ impl HostCarrier {
         Ok(PreparedHostCarrier {
             carrier: self,
             images,
-        })
-    }
-
-    /// Validate a reusable representation from the generic embedding caller's
-    /// code. This supplies no checked authority: a checked compilation cannot
-    /// be converted into a fresh-name mount or stripped of its reservation.
-    pub fn from_compiled(
-        binder: &BoundBinder,
-        code: TurnCode<'_>,
-        host_type: HostBindingType,
-    ) -> Result<Self, ResidentError> {
-        refuse_checked_turn(&code)?;
-        let (root, representation) = host_representation(binder, &code, host_type)?;
-        Ok(Self {
-            code: Arc::new(code.into_owned()),
-            representation,
-            origin: HostCarrierOrigin::Reusable(HostCarrierShape {
-                tier: binder.tier,
-                type_display: binder.type_display.clone(),
-                root,
-            }),
         })
     }
 
@@ -1547,7 +1515,7 @@ impl HostCarrier {
         if interface.owner() != SessionModule::val(generation) {
             return Err(ResidentError::UnsupportedCheckedTurn);
         }
-        let (_, representation) = host_representation(&binder, &code, expected)?;
+        let representation = host_representation(&binder, &code, expected)?;
         let type_owner =
             tidepool_toolchain::checked_cell::ExactHostBindingPrototype::from_checked(execution)
                 .map_err(SessionError::Compile)?;
@@ -1571,42 +1539,25 @@ impl HostCarrier {
             HostCarrierOrigin::Checked {
                 admission, binder, ..
             } => Ok((admission, binder)),
-            HostCarrierOrigin::Reusable(_) | HostCarrierOrigin::Interface { .. } => {
-                Err(ResidentError::UnsupportedCheckedTurn)
-            }
+            HostCarrierOrigin::Interface { .. } => Err(ResidentError::UnsupportedCheckedTurn),
         }
     }
 
     /// Preserve the original compiler-issued binding across both checked host
-    /// admission forms. Reusable generic embeddings have no such authority.
-    pub fn binding(&self) -> Result<&BoundBinder, ResidentError> {
+    /// admission forms.
+    pub fn binding(&self) -> &BoundBinder {
         match &self.origin {
             HostCarrierOrigin::Checked { binder, .. }
-            | HostCarrierOrigin::Interface { binder, .. } => Ok(binder),
-            HostCarrierOrigin::Reusable(_) => Err(ResidentError::UnsupportedCheckedTurn),
+            | HostCarrierOrigin::Interface { binder, .. } => binder,
         }
     }
 
     /// Borrow the original prototype. Its native signature and TYPE selection
     /// must travel together across observation and host binding issuance.
-    pub fn type_owner(
-        &self,
-    ) -> Result<&Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>, ResidentError>
-    {
+    pub fn type_owner(&self) -> &Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype> {
         match &self.origin {
-            HostCarrierOrigin::Checked { type_owner, .. } => Ok(type_owner),
-            HostCarrierOrigin::Interface { proof, .. } => Ok(proof.prototype()),
-            HostCarrierOrigin::Reusable(_) => Err(ResidentError::UnsupportedCheckedTurn),
-        }
-    }
-
-    pub fn session_root(&self) -> Result<&Path, ResidentError> {
-        match &self.origin {
-            HostCarrierOrigin::Checked { admission, .. } => Ok(admission.snapshot().session_root()),
-            HostCarrierOrigin::Interface { admission, .. } => {
-                Ok(&admission.reservation.session_root)
-            }
-            HostCarrierOrigin::Reusable(_) => Err(ResidentError::UnsupportedCheckedTurn),
+            HostCarrierOrigin::Checked { type_owner, .. } => type_owner,
+            HostCarrierOrigin::Interface { proof, .. } => proof.prototype(),
         }
     }
 
@@ -1625,7 +1576,7 @@ impl HostCarrier {
             return Err(ResidentError::UnsupportedCheckedTurn);
         }
         let prototype = &admission.prototype;
-        let (_, representation) = host_representation(
+        let representation = host_representation(
             &binder,
             &prototype.code.borrowed(),
             prototype.representation.host_type(),
@@ -1644,47 +1595,6 @@ impl HostCarrier {
     /// Borrow the immutable compiler proof without changing carrier ownership.
     pub fn code(&self) -> TurnCode<'_> {
         self.code.borrowed()
-    }
-
-    /// The hand-written source stub a mount under `module_name`/`binder_name`
-    /// writes at `<session_root>/<relative_hs_path>` — an ordinary home
-    /// module GHC's downsweep finds on the session include path, never
-    /// passed as `--inject-val` (it has no `.hi`). Its self-referential
-    /// `NOINLINE` body is never evaluated: only the binder's `Name` (and
-    /// through it, its `stableVarId`) is real; the persistent binding store
-    /// supplies the actual value at link time.
-    ///
-    /// The `GHC.Magic.lazy` wrapper is load-bearing, not cosmetic. The
-    /// session pipeline compiles every home module (this stub included) at
-    /// `OptimizeEveryModule`, and a bare self-reference `x = x` at that tier
-    /// gets a bottoming strictness signature from GHC's demand analysis (it
-    /// provably loops if forced). A reference turn compiled in the same
-    /// multi-module session sees that signature -- no cross-module
-    /// unfolding needed for it, a signature alone drives case-of-bottom --
-    /// and simplifies a later `case binder_name of { Con ... }` down to
-    /// just `binder_name`, dropping every alternative; at runtime
-    /// `binder_name` resolves to the real, non-bottoming retained value and
-    /// the dropped case has nothing to dispatch to (a JIT `CaseMiss`).
-    /// `OPTIONS_GHC -fomit-interface-pragmas` on the stub does NOT fix this:
-    /// `canonicalizeDFlags`'s unconditional `updOptLevel 2` (re-applied per
-    /// module, `GhcPipeline.hs`) resets `Opt_OmitInterfacePragmas` back to
-    /// its `-O2` default regardless of a per-module pragma requesting
-    /// otherwise. `GHC.Magic.lazy` instead defeats the *inference itself*:
-    /// it is a standard, safe (no `unsafeCoerce`) library primitive whose
-    /// specific purpose is to make demand analysis not see through an
-    /// expression, so `x = lazy x` never earns a bottoming signature to
-    /// begin with, regardless of optimization tier.
-    fn stub_source(&self, module_name: &str, binder_name: &str) -> String {
-        format!(
-            "module {module_name} ({binder_name}) where\n\
-             import qualified {ty_module} as TidepoolCarrierType\n\
-             import qualified GHC.Magic as TidepoolCarrierMagic\n\
-             {{-# NOINLINE {binder_name} #-}}\n\
-             {binder_name} :: TidepoolCarrierType.{ty_name}\n\
-             {binder_name} = TidepoolCarrierMagic.lazy {binder_name}\n",
-            ty_module = self.representation.host_type().module,
-            ty_name = self.representation.host_type().name,
-        )
     }
 }
 
@@ -1761,7 +1671,7 @@ fn host_representation(
     binder: &BoundBinder,
     code: &TurnCode<'_>,
     expected: HostBindingType,
-) -> Result<(TypeIdentity, HostRepresentation), ResidentError> {
+) -> Result<HostRepresentation, ResidentError> {
     require_host_binding_authority(binder, expected)?;
     let root = binder
         .root_head
@@ -1833,7 +1743,7 @@ fn host_representation(
             )?,
         },
     };
-    Ok((root.clone(), representation))
+    Ok(representation)
 }
 
 /// Require the compiler-issued sidecar before any host mount can merge a
@@ -2947,7 +2857,7 @@ impl Drop for CustodyTransfer {
 }
 
 /// A parked turn's own completion obligation, carried on the token
-/// [`ResidentSession::run_with_sites`]/[`ResidentSession::run_bind_with_sites`]/[`ResidentSession::run_rooted_entry`]
+/// [`ResidentSession::run_with_sites`]/[`ResidentSession::run_checked_item_with_images`]/[`ResidentSession::run_rooted_entry`]
 /// hand back on suspension. The parked continuation retains the actual
 /// completion obligation; public holes identify and describe that continuation.
 #[derive(Clone, Debug)]
@@ -3721,20 +3631,6 @@ fn binding_ids_of(mode: &PreparedTurnMode<'_>) -> Vec<SessionVarId> {
             .map(|binder| SessionVarId::from_extract(binder.var_id))
             .collect(),
     }
-}
-
-fn is_checked_turn(code: &TurnCode<'_>) -> bool {
-    code.certification
-        .as_ref()
-        .as_ref()
-        .is_some_and(|certification| !matches!(certification.purpose(), TurnPurpose::Ordinary))
-}
-
-fn refuse_checked_turn(code: &TurnCode<'_>) -> Result<(), ResidentError> {
-    if is_checked_turn(code) {
-        return Err(ResidentError::UnsupportedCheckedTurn);
-    }
-    Ok(())
 }
 
 impl PreparedCheckedTurn {
@@ -4791,7 +4687,7 @@ where
 
     /// Build a resident session with no live machine yet. Construction cannot
     /// fail or compile a seed program. The machine comes up on the first real
-    /// turn ([`Self::run_with_sites`]/[`Self::run_bind_with_sites`]/
+    /// turn ([`Self::run_with_sites`]/[`Self::run_checked_item_with_images`]/
     /// [`Self::run_child`]/[`Self::run_child_pure`]) when that turn's prepared
     /// program is installed.
     #[allow(clippy::too_many_arguments)]
@@ -5771,89 +5667,6 @@ where
             frame.resource_owners.push(owner);
         }
         Ok(())
-    }
-
-    /// Accumulate `decls` on the persistent declaration environment (mirrors the repl's
-    /// `Session::define_scoped`): a declaration turn appends to the gen-versioned
-    /// `Lib.G<g>` module a later turn imports. Requires a persistent declaration environment (`Some(lib)`
-    /// at bootstrap). Each node's declaration environment is independent, so a parent's accumulated
-    /// declarations survive across a child run on a different node.
-    pub fn define_scoped(
-        &mut self,
-        decls: &[&str],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<tidepool_repr::Generation, SessionError> {
-        self.define_scoped_in(ScopeId::ROOT, decls, settlement)
-    }
-
-    /// Append to this scope's declaration tip. Future forks capture the
-    /// resulting view, while existing captures retain their own tips.
-    pub fn define_scoped_in(
-        &mut self,
-        scope: ScopeId,
-        decls: &[&str],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<tidepool_repr::Generation, SessionError> {
-        self.state.define_scoped_in(scope, decls, settlement)
-    }
-
-    /// Commit declarations against frontend-owned imports without recording
-    /// those trusted imports as user-authored workbench state.
-    pub fn define_scoped_with_imports_in(
-        &mut self,
-        scope: ScopeId,
-        decls: &[&str],
-        imports: &SourceImports,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<tidepool_repr::Generation, SessionError> {
-        self.state
-            .define_scoped_with_imports_in(scope, decls, imports, settlement)
-    }
-
-    pub fn stage_declarations_in(
-        &mut self,
-        scope: ScopeId,
-        receipt: &super::DeclarationReceipt,
-        imports: &super::SourceImports,
-        source_layer: &[PathBuf],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<super::StagedDeclaration, SessionError> {
-        self.state
-            .stage_declarations_in(scope, receipt, imports, source_layer, settlement)
-    }
-
-    /// The checkout-only half of staging a declaration off-checkout: see
-    /// [`PersistentSession::render_declaration_candidate_in`].
-    pub fn render_declaration_candidate_in(
-        &mut self,
-        scope: ScopeId,
-        receipt: &super::DeclarationReceipt,
-        imports: &super::SourceImports,
-    ) -> Result<super::DeclarationCandidateRender, SessionError> {
-        self.state
-            .render_declaration_candidate_in(scope, receipt, imports)
-    }
-
-    pub fn commit_declaration_receipt_in(
-        &mut self,
-        scope: ScopeId,
-        receipt: &super::DeclarationReceipt,
-        imports: &SourceImports,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<super::DeclarationPlaneCommit, SessionError> {
-        self.state
-            .commit_declaration_receipt_in(scope, receipt, imports, settlement)
-    }
-
-    pub fn adopt_staged_declaration_in(
-        &mut self,
-        staged: super::StagedDeclaration,
-    ) -> Result<super::DeclarationPlaneCommit, SessionError> {
-        self.state.adopt_staged_declaration_in(staged)
-    }
-
-    pub fn discard_staged_declaration(&self, staged: &super::StagedDeclaration) {
-        self.state.discard_staged_declaration(staged);
     }
 
     /// The compiler-issued cumulative lexical interface for ROOT.
@@ -7050,9 +6863,8 @@ where
         &mut self,
         hole: ResidentHole,
         custody: RootCustody,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
-        self.resume_handle_classified(hole, custody, settlement)
+        self.resume_handle_classified(hole, custody)
             .map_err(ResidentResumeError::into_inner)
     }
 
@@ -7062,7 +6874,6 @@ where
         &mut self,
         hole: ResidentHole,
         custody: RootCustody,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentResumeError> {
         custody
             .checked_handle(&self.custody_cleanup)
@@ -7086,7 +6897,6 @@ where
             &cont_id,
             ResidentResumeInput::Handle(transfer.handle),
             Some(&provenance),
-            settlement,
         );
         if result.is_ok() {
             transfer.commit();
@@ -7141,7 +6951,6 @@ where
         &mut self,
         owner: RuntimeActivationInputAdmission,
         interface: Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<MountedActivationInput, ResidentError> {
         self.settle_dropped_custody();
         let reservation = &owner.reservation;
@@ -7237,13 +7046,7 @@ where
             })
             .map_err(SessionError::SourceAdmission)??;
         let binding_capture = self
-            .mount_activation_binding_prepared(
-                &binder,
-                consumed,
-                owner.input.custody,
-                staged,
-                settlement,
-            )
+            .mount_activation_binding_prepared(&binder, consumed, owner.input.custody, staged)
             .map_err(|source| ResidentError::ActivationInputConsumed {
                 binding,
                 source: Box::new(source),
@@ -7310,94 +7113,6 @@ where
         })
     }
 
-    /// Build and mount a compiler-typed JSON value without putting the
-    /// payload into generated Haskell source. `binder` is the one binder the
-    /// compiler produced for the payload-independent `Aeson.Value` interface;
-    /// its `Val.G<gen>` module remains the sole type authority.
-    pub fn mount_json_binding_in(
-        &mut self,
-        scope: ScopeId,
-        binder: &BoundBinder,
-        gen: Generation,
-        code: TurnCode<'_>,
-        value: &serde_json::Value,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), ResidentError> {
-        refuse_checked_turn(&code)?;
-        self.settle_dropped_custody();
-        let representation = self.validate_compiled_mount_target(
-            scope,
-            binder,
-            gen,
-            &code,
-            HostBindingType::JSON_VALUE,
-        )?;
-        self.mount_host_value_in(
-            scope,
-            binder,
-            gen,
-            code,
-            |engine, realm, _| representation.build(engine, realm, HostPayload::Json(value)),
-            settlement,
-        )
-    }
-
-    /// The `Text` sibling of [`Self::mount_json_binding_in`]. It is for host
-    /// strings whose compiler-produced binder has type `Text`; the UTF-8
-    /// bytes stream directly into the same managed builder and never become a
-    /// Haskell source literal.
-    pub fn mount_text_binding_in(
-        &mut self,
-        scope: ScopeId,
-        binder: &BoundBinder,
-        gen: Generation,
-        code: TurnCode<'_>,
-        text: &str,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), ResidentError> {
-        refuse_checked_turn(&code)?;
-        self.settle_dropped_custody();
-        let representation =
-            self.validate_compiled_mount_target(scope, binder, gen, &code, HostBindingType::TEXT)?;
-        self.mount_host_value_in(
-            scope,
-            binder,
-            gen,
-            code,
-            |engine, realm, _| representation.build(engine, realm, HostPayload::Text(text)),
-            settlement,
-        )
-    }
-
-    /// Build and mount a compiler-typed structural host value. The caller's
-    /// compiler-issued binder and constructor table are the type authority;
-    /// the host value is never rendered as Haskell source.
-    pub fn mount_typed_binding_in<T>(
-        &mut self,
-        scope: ScopeId,
-        binder: &BoundBinder,
-        gen: Generation,
-        code: TurnCode<'_>,
-        expected: HostBindingType,
-        value: &T,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), ResidentError>
-    where
-        T: tidepool_bridge::ToHaskell,
-    {
-        refuse_checked_turn(&code)?;
-        self.settle_dropped_custody();
-        self.validate_compiled_mount_target(scope, binder, gen, &code, expected)?;
-        self.mount_host_value_in(
-            scope,
-            binder,
-            gen,
-            code,
-            |engine, realm, table| engine.build_host_value(realm, value, table),
-            settlement,
-        )
-    }
-
     /// Retain a prototype only from this machine's original checked host mount.
     pub fn retain_host_binding_prototype(
         &mut self,
@@ -7407,14 +7122,14 @@ where
         if !admission.prefix().admission().belongs_to(&self.state) {
             return Err(ResidentError::UnsupportedCheckedTurn);
         }
-        let compiler = carrier.type_owner()?.clone();
+        let compiler = carrier.type_owner().clone();
         let code = carrier
             .code()
             .into_host_prototype()
             .map_err(SessionError::Compile)?;
         let receipt = admission.prefix().admission().host_prototype_receipt()?;
         let prototype = Arc::new(HostBindingPrototype {
-            request: carrier.image_request()?.for_prototype(),
+            request: carrier.image_request().for_prototype(),
             compiler,
             code: Arc::new(code),
             representation: carrier.representation,
@@ -7480,7 +7195,6 @@ where
         &mut self,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
         target: HostBindingTarget<'_>,
     ) -> Result<(super::PendingHostValueWrite, HostBindingCapture), ResidentError> {
         let HostCarrierOrigin::Interface {
@@ -7510,22 +7224,14 @@ where
             return Err(PreparedRuntimeError::Cancelled.into());
         }
         let consumed = self.state.consume_binding_interface(reservation, proof)?;
-        let representation = carrier.representation;
-        let binding_capture = self.mount_host_value_with_interface_in(
-            reservation.scope(),
-            binder,
-            reservation.request.generation(),
-            carrier.code(),
-            Some((
-                HostBindingInstall {
-                    reservation: HostBindingReservation::Interface(consumed),
-                    interface: staged,
-                    target,
-                },
-                &carrier.images.0,
-            )),
-            move |engine, realm, _| representation.build(engine, realm, payload),
-            settlement,
+        let binding_capture = self.mount_prepared_host_value(
+            carrier,
+            payload,
+            HostBindingInstall {
+                reservation: HostBindingReservation::Interface(consumed),
+                interface: staged,
+                target,
+            },
         )?;
         match super::PendingHostValueWrite::mounted_host_interface(
             &self.state,
@@ -7540,7 +7246,6 @@ where
                     SessionVarId::from_extract(binder.var_id),
                     binding_capture,
                 )?;
-                self.reap_evicted_stub_sources_in(&reservation.session_root);
                 Err(error.into())
             }
         }
@@ -7552,16 +7257,14 @@ where
         visibility: HostInputVisibility,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<super::PendingHostValueWrite, ResidentError> {
         self.settle_dropped_custody();
         let (write, capture) = self.mount_checked_host_input_settled(
             carrier,
             payload,
-            settlement,
             HostBindingTarget::Public(visibility),
         )?;
-        capture.require_ordinary()?;
+        capture.require_public()?;
         Ok(write)
     }
 
@@ -7573,10 +7276,8 @@ where
         execution: &Arc<super::PrivateExecutionAdmission>,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<PrivateHostBindingLease, ResidentError> {
-        let write =
-            self.install_private_host_input(execution, carrier, payload, settlement, visibility)?;
+        let write = self.install_private_host_input(execution, carrier, payload, visibility)?;
         Ok(self.retain_private_host_binding(write))
     }
 
@@ -7585,7 +7286,6 @@ where
         execution: &Arc<super::PrivateExecutionAdmission>,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
         kind: HostInputVisibility,
     ) -> Result<super::PendingHostValueWrite, ResidentError> {
         let hidden = kind == HostInputVisibility::Hidden;
@@ -7595,7 +7295,7 @@ where
             return Err(SessionError::MissingDeclarationLibrary.into());
         }
         let scope = execution.private_scope();
-        let binder = carrier.binding()?.clone();
+        let binder = carrier.binding().clone();
         let id = SessionVarId::from_extract(binder.var_id);
         let facts = execution.world_execution_facts();
         let target = execution.retained_lexical_scope();
@@ -7662,7 +7362,6 @@ where
         let (write, binding_capture) = match self.mount_checked_host_input_settled(
             carrier,
             payload,
-            settlement,
             HostBindingTarget::Private(PrivateHostBinding::Carrier {
                 execution,
                 before: &before,
@@ -7773,11 +7472,10 @@ where
         &mut self,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
         target: HostBindingTarget<'_>,
     ) -> Result<(super::PendingHostValueWrite, HostBindingCapture), ResidentError> {
         if matches!(&carrier.origin, HostCarrierOrigin::Interface { .. }) {
-            return self.mount_host_interface_input(carrier, payload, settlement, target);
+            return self.mount_host_interface_input(carrier, payload, target);
         }
         let (admission, binder) = carrier.checked_binding()?;
         if !carrier.representation.matches_payload(&payload) {
@@ -7799,7 +7497,6 @@ where
         let interface = execution
             .value_interface_certificate()
             .ok_or(ResidentError::UnsupportedCheckedTurn)?;
-        let session_root = admission.snapshot().session_root().to_path_buf();
         let staged = self.state.stage_checked_value_interface(interface)?;
         self.state.validate_staged_value_interface(&staged)?;
         if self.state.mount_cancelled(self.run_context.resource_scope) {
@@ -7812,22 +7509,14 @@ where
             carrier.representation.host_type(),
         )?;
         let execution = execution.clone();
-        let representation = carrier.representation;
-        let binding_capture = self.mount_host_value_with_interface_in(
-            scope,
-            binder,
-            generation,
-            carrier.code(),
-            Some((
-                HostBindingInstall {
-                    reservation: HostBindingReservation::Carrier(admission),
-                    interface: staged,
-                    target,
-                },
-                &carrier.images.0,
-            )),
-            move |engine, realm, _| representation.build(engine, realm, payload),
-            settlement,
+        let binding_capture = self.mount_prepared_host_value(
+            carrier,
+            payload,
+            HostBindingInstall {
+                reservation: HostBindingReservation::Carrier(admission),
+                interface: staged,
+                target,
+            },
         )?;
         match super::PendingHostValueWrite::mounted(&self.state, scope, binder, execution) {
             Ok(write) => Ok((write, binding_capture)),
@@ -7837,121 +7526,8 @@ where
                     SessionVarId::from_extract(binder.var_id),
                     binding_capture,
                 )?;
-                self.reap_evicted_stub_sources_in(&session_root);
                 Err(error.into())
             }
-        }
-    }
-
-    /// Mount `payload` under a freshly minted `name`/`gen` binder through a
-    /// [`HostCarrier`] built once from a real compiled turn, with NO GHC
-    /// compile for this mount: the binder's `var_id` is minted directly
-    /// ([`tidepool_codegen::prepared_program::session_var_id`]), its
-    /// `Val.G<gen>` source is a hand-written stub written at
-    /// `<session_root>/Tidepool/Session/Val/G<gen>.hs` (an ordinary home
-    /// module a later turn's downsweep finds on the include path -- never
-    /// injected via `--inject-val`, since it has no `.hi`). The reusable
-    /// carrier already retains validated representation evidence; this mount
-    /// validates the fresh binding slot and payload kind.
-    ///
-    /// `gen`'s module is recorded as a stub generation
-    /// ([`super::persistent::PersistentSession::commit_stub_module`]) so
-    /// `compile_view_in` and [`Self::inject_val_modules`] never name it as
-    /// `--inject-val`.
-    pub fn mount_carrier_in(
-        &mut self,
-        session_root: &Path,
-        scope: ScopeId,
-        name: &str,
-        gen: Generation,
-        carrier: &HostCarrier,
-        payload: HostPayload<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<BoundBinder, ResidentError> {
-        let HostCarrierOrigin::Reusable(shape) = &carrier.origin else {
-            return Err(ResidentError::UnsupportedCheckedTurn);
-        };
-        if !carrier.representation.matches_payload(&payload) {
-            return Err(ResidentError::UnsupportedCheckedTurn);
-        }
-        self.settle_dropped_custody();
-        // Reap any stub sources a prior eviction (in this or an earlier
-        // call) left pending -- opportunistic, since this call already has
-        // the session root a reap needs.
-        self.reap_evicted_stub_sources_in(session_root);
-        let module = SessionModule::val(gen).module_name();
-        let binder = BoundBinder {
-            name: name.to_string(),
-            var_id: session_var_id(&module, name),
-            module: module.clone(),
-            tier: shape.tier,
-            type_display: shape.type_display.clone(),
-            root_head: Some(shape.root.clone()),
-            host_authority: Some(carrier.representation.host_type().authority),
-        };
-        self.validate_host_mount_geometry(scope, &binder, gen)?;
-
-        let _source_claim = self
-            .state
-            .admit_source_work_in(scope)
-            .map_err(SessionError::from)?;
-        let fresh = self.state.fresh_stub_module(gen)?;
-        let stub_source = carrier.stub_source(&module, name);
-        let stub_path = session_root.join(SessionModule::val(gen).relative_hs_path());
-        if let Some(parent) = stub_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                ResidentError::Run(RuntimeError::Jit(EffectError::Handler(format!(
-                    "host carrier stub directory {}: {error}",
-                    parent.display()
-                ))))
-            })?;
-        }
-        tidepool_atomic_write::write_durable(&stub_path, stub_source.as_bytes()).map_err(
-            |error| {
-                ResidentError::Run(RuntimeError::Jit(EffectError::Handler(format!(
-                    "host carrier stub {}: {error}",
-                    error.path.display()
-                ))))
-            },
-        )?;
-
-        // write + mount is one transaction: a failed mount below must not
-        // leave a stub source on disk with no binding to authorize it --
-        // that source has never been marked a stub generation, so it would
-        // sit on the include path as an ordinary, undocumented home module.
-        let representation = carrier.representation;
-        let mount_result = self.mount_host_value_in(
-            scope,
-            &binder,
-            gen,
-            carrier.code(),
-            |engine, realm, _| representation.build(engine, realm, payload),
-            settlement,
-        );
-        if let Err(error) = mount_result {
-            std::fs::remove_file(&stub_path).ok();
-            return Err(error);
-        }
-        self.state.commit_stub_module(fresh);
-        Ok(binder)
-    }
-
-    /// Delete the on-disk `.hs` source for every stub generation
-    /// [`super::persistent::PersistentSession::release_binding_roots`] has
-    /// found fully unreferenced since the last reap (any eviction path: a
-    /// request-carrier retire, a scope close, a declaration replacing a
-    /// same-scope name -- see
-    /// [`PersistentSession::take_retired_stub_sources`]). Best-effort: a
-    /// generation with no file (already reaped, or never on this session
-    /// incarnation -- see [`SessionLib::open`]'s stale-stub sweep) is not an
-    /// error.
-    ///
-    /// [`PersistentSession::take_retired_stub_sources`]: super::persistent::PersistentSession::take_retired_stub_sources
-    /// [`SessionLib::open`]: super::SessionLib::open
-    pub fn reap_evicted_stub_sources_in(&mut self, session_root: &Path) {
-        for gen in self.state.take_retired_stub_sources() {
-            let path = session_root.join(SessionModule::val(gen).relative_hs_path());
-            std::fs::remove_file(path).ok();
         }
     }
 
@@ -8022,9 +7598,7 @@ where
                             || (kind == HostInputVisibility::Visible
                                 && execution.completed_values.lock().contains_key(&id))
                             || self.state.bindings().get(id).is_none_or(|entry| {
-                                entry.scope != scope
-                                    || entry.name.0 != binder.name
-                                    || self.state.is_stub_module(entry.module)
+                                entry.scope != scope || entry.name.0 != binder.name
                             })
                         {
                             return Err(SessionError::StaleStagedDeclaration);
@@ -8081,20 +7655,6 @@ where
         Ok(())
     }
 
-    /// Withdraw a private request carrier from future source views while any
-    /// prepared work that already leased it retains its exact generation.
-    ///
-    /// `session_root` is used only to reap a stub generation's `.hs` source
-    /// if this retirement is what drops it to zero live references (see
-    /// [`Self::reap_evicted_stub_sources_in`]); an ordinary compiler-issued
-    /// binding has no stub source and this is then a no-op past the retire
-    /// itself.
-    pub fn retire_host_binding_owner(&mut self, session_root: &Path, binder: &BoundBinder) {
-        let id = SessionVarId::from_extract(binder.var_id);
-        self.retire_binding_owner(id);
-        self.reap_evicted_stub_sources_in(session_root);
-    }
-
     /// Retire an exact binding owner while preserving existing dependency leases.
     pub fn retire_binding_owner(&mut self, id: SessionVarId) {
         self.settle_dropped_custody();
@@ -8114,7 +7674,7 @@ where
         capture: HostBindingCapture,
     ) -> Result<(), ResidentError> {
         match capture {
-            HostBindingCapture::Ordinary => {
+            HostBindingCapture::Public => {
                 self.retire_binding_owner_settled(binding);
                 Ok(())
             }
@@ -8175,113 +7735,53 @@ where
         Ok(())
     }
 
-    fn validate_compiled_mount_target(
-        &self,
-        scope: ScopeId,
-        binder: &BoundBinder,
-        gen: Generation,
-        code: &TurnCode<'_>,
-        expected: HostBindingType,
-    ) -> Result<HostRepresentation, ResidentError> {
-        self.validate_host_mount_geometry(scope, binder, gen)?;
-        let (_, representation) = host_representation(binder, code, expected)?;
-        Ok(representation)
-    }
-
-    /// Install, build, bind, and unpin one payload-independent interface as
-    /// one transaction. A carrier program is needed to bootstrap a fresh
-    /// machine, but it owns no live value after the handle is adopted by the
-    /// binding table, so its install pin must never escape this method.
-    fn mount_host_value_in(
+    fn mount_prepared_host_value(
         &mut self,
-        scope: ScopeId,
-        binder: &BoundBinder,
-        gen: Generation,
-        code: TurnCode<'_>,
-        build: impl FnOnce(
-            &mut super::prepared::PreparedEngine,
-            RealmId,
-            &DataConTable,
-        ) -> Result<PreparedHandle, PreparedRuntimeError>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), ResidentError> {
-        refuse_checked_turn(&code)?;
-        self.mount_host_value_with_interface_in(scope, binder, gen, code, None, build, settlement)?
-            .require_ordinary()
-    }
-
-    fn mount_host_value_with_interface_in(
-        &mut self,
-        scope: ScopeId,
-        binder: &BoundBinder,
-        gen: Generation,
-        code: TurnCode<'_>,
-        prepared: Option<(HostBindingInstall<'_>, &NativeImageBundle)>,
-        build: impl FnOnce(
-            &mut super::prepared::PreparedEngine,
-            RealmId,
-            &DataConTable,
-        ) -> Result<PreparedHandle, PreparedRuntimeError>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+        carrier: &PreparedHostCarrier,
+        payload: HostPayload<'_>,
+        install: HostBindingInstall<'_>,
     ) -> Result<HostBindingCapture, ResidentError> {
-        let (install, images) = prepared.unzip();
-        if matches!(
-            &install,
-            Some(HostBindingInstall {
-                target: HostBindingTarget::Private(_),
-                ..
-            })
-        ) {
+        let scope = install.reservation.scope();
+        if matches!(install.target, HostBindingTarget::Private(_)) {
             self.state.ensure_public_visibility_capacity(scope, 2)?;
         }
         let _source_claim = self
             .state
             .admit_source_work_in(scope)
             .map_err(SessionError::from)?;
-        self.state
-            .validate_new_binding_ids([SessionVarId::from_extract(binder.var_id)])?;
-        let table = code
-            .table()
-            .with_json_layout(json_runtime_layout_optional(code.prepared()));
+        let bundle = &carrier.images.0;
         let admission = self.admit_turn_code_with_images_in(
             scope,
-            code,
+            carrier.code(),
             TurnInstallationAdmission::Compilation,
-            images,
+            Some(bundle),
         )?;
         let provenance = self.provenance_for(&admission)?;
         let installed = self.install_admitted_turn(
             admission,
-            match images {
-                Some(bundle) => TurnImageAcquisition::Ready { bundle },
-                None => TurnImageAcquisition::Compile,
-            },
+            TurnImageAcquisition::Ready { bundle },
             provenance,
             None,
         )?;
-        let program = installed.program;
         let mut source_keys = installed.source_keys;
         if let (
-            Some(HostBindingTarget::Private(PrivateHostBinding::Carrier { before, .. })),
+            HostBindingTarget::Private(PrivateHostBinding::Carrier { before, .. }),
             Some(registration),
-        ) = (
-            install.as_ref().map(|host| host.target),
-            source_keys.as_mut(),
-        ) {
+        ) = (install.target, source_keys.as_mut())
+        {
             registration.stage_private_host(&self.state, before);
         }
         let realm = self.run_context.resource_scope;
         let mounted = (|| {
-            let handle = {
-                let engine = self.state.require_prepared()?;
-                build(engine, realm, &table)?
-            };
-            self.mount_host_handle_prepared(
-                program, scope, binder, gen, handle, install, settlement,
-            )
+            let handle =
+                carrier
+                    .representation
+                    .build(self.state.require_prepared()?, realm, payload)?;
+            // A host representation has no authored callbacks of its own.
+            self.bind_host(carrier.binding(), handle, install, Arc::default())
         })();
         if let Some(engine) = self.state.prepared_mut() {
-            engine.unpin(program);
+            engine.unpin(installed.program);
         }
         if mounted.is_err() {
             self.retire_failed_turn_source_instances(scope, source_keys.as_ref());
@@ -8289,32 +7789,73 @@ where
         mounted
     }
 
-    /// Install a just-built host handle. Unlike externally supplied custody,
-    /// this method owns the handle outright, so each failure releases it in
-    /// this same checkout instead of relying on deferred custody cleanup. The
-    /// pinned carrier supplies the entry unit; host-built values can be ownerless.
-    fn mount_host_handle_prepared(
+    /// A host installation consumes exactly one root. It has no authored
+    /// declaration effects and cannot be used to settle a checked cell.
+    fn bind_host(
         &mut self,
-        program: ProgramId,
-        scope: ScopeId,
         binder: &BoundBinder,
-        gen: Generation,
         handle: PreparedHandle,
-        install: Option<HostBindingInstall<'_>>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+        install: HostBindingInstall<'_>,
+        provenance: Arc<ProgramProvenance>,
     ) -> Result<HostBindingCapture, ResidentError> {
-        self.bind_prepared(
-            scope,
-            gen,
-            &[(binder, handle)],
-            match install {
-                Some(install) => PreparedBindingInstall::Host(install),
-                None => PreparedBindingInstall::Turn(program),
-            },
-            &Arc::new(ProgramProvenance::default()),
-            settlement,
-        )?
-        .into_host()
+        let binding = (|| -> Result<_, ResidentError> {
+            let scope = install.reservation.scope();
+            let generation = install
+                .reservation
+                .validate_placement(&self.state, binder)?;
+            self.state
+                .validate_staged_value_interface(&install.interface)?;
+            if install.interface.module() != SessionModule::val(generation)
+                || binder.module != install.interface.module().module_name()
+            {
+                return Err(SessionError::StaleStagedDeclaration.into());
+            }
+            if !self.state.bindings().is_live(scope) {
+                return Err(SessionError::DeadScope(scope).into());
+            }
+            let entry = checked_binding_entry(scope, generation, binder, handle);
+            self.state.validate_new_binding_ids([entry.id])?;
+            if !self.state.require_prepared()?.adopt(handle) {
+                return Err(PreparedRuntimeError::Run(
+                    tidepool_codegen::prepared_program::ExecutionError::UnknownPreparedHandle,
+                )
+                .into());
+            }
+            let capture = match install.target {
+                HostBindingTarget::Private(input) => {
+                    let execution = input.admission();
+                    if execution.private_scope() != scope
+                        || !Arc::ptr_eq(&execution.owner, self.state.admission_owner())
+                        || execution.owner_epoch != self.state.admission_owner().epoch()
+                    {
+                        return Err(SessionError::StaleStagedDeclaration.into());
+                    }
+                    HostBindingCapture::Private(self.state.bind_in_with_scope_snapshot(
+                        scope,
+                        entry,
+                        &execution.owner_stamp(),
+                        input.visibility(),
+                    )?)
+                }
+                HostBindingTarget::Public(visibility) => {
+                    self.state
+                        .bind_with_visibility_in(scope, entry, visibility)?;
+                    self.advance_public_visibility(scope);
+                    HostBindingCapture::Public
+                }
+            };
+            self.state.commit_staged_value_interface(install.interface);
+            self.state
+                .record_binding_provenance(binder.var_id, provenance);
+            self.state.set_val_gen(generation);
+            Ok(capture)
+        })();
+        if binding.is_err() {
+            if let Some(engine) = self.state.prepared_mut() {
+                engine.release(handle);
+            }
+        }
+        binding
     }
 
     /// Transfer an admitted activation input to its compiler-typed binding.
@@ -8324,7 +7865,6 @@ where
         consumed: super::admission::ConsumedBindingInterface<'_>,
         custody: RootCustody,
         staged_interface: super::persistent::StagedCheckedValueInterface,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<HostBindingCapture, ResidentError> {
         custody.checked_handle(&self.custody_cleanup)?;
         let transfer = custody.into_transfer();
@@ -8337,14 +7877,13 @@ where
             )
             .into());
         };
-        // `bind_prepared` owns the handle from here, releasing it on failure.
+        // `bind_host` owns the handle from here, releasing it on failure.
         transfer.commit();
         let reservation = consumed.reserved();
-        self.bind_prepared(
-            reservation.scope(),
-            reservation.request.generation(),
-            &[(binder, handle)],
-            PreparedBindingInstall::Host(HostBindingInstall {
+        self.bind_host(
+            binder,
+            handle,
+            HostBindingInstall {
                 reservation: HostBindingReservation::Interface(consumed),
                 interface: staged_interface,
                 target: reservation.activation_snapshot().map_or(
@@ -8355,11 +7894,9 @@ where
                         ))
                     },
                 ),
-            }),
-            &provenance,
-            settlement,
-        )?
-        .into_host()
+            },
+            provenance,
+        )
     }
 
     /// Borrow a retained value as the final field of a typed constructor.
@@ -8371,9 +7908,8 @@ where
         custody: &RootCustody,
         constructor: tidepool_repr::DataConId,
         prefix: Vec<HaskellValue>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
-        self.resume_framed_custody_classified(hole, custody, constructor, prefix, settlement)
+        self.resume_framed_custody_classified(hole, custody, constructor, prefix)
             .map_err(ResidentResumeError::into_inner)
     }
 
@@ -8385,7 +7921,6 @@ where
         custody: &RootCustody,
         constructor: tidepool_repr::DataConId,
         prefix: Vec<HaskellValue>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentResumeError> {
         let handle = custody
             .checked_handle(&self.custody_cleanup)
@@ -8403,7 +7938,6 @@ where
                 prefix,
             },
             Some(&custody.provenance),
-            settlement,
         )
     }
 
@@ -8417,7 +7951,6 @@ where
         custody: &RootCustody,
         constructor: tidepool_repr::DataConId,
         prefix: Vec<T>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentResumeError>
     where
         T: tidepool_bridge::ToHaskell + Send + 'static,
@@ -8441,7 +7974,6 @@ where
                     .collect(),
             },
             Some(&custody.provenance),
-            settlement,
         )
     }
 
@@ -8452,7 +7984,6 @@ where
         hole: ResidentHole,
         custody: &RootCustody,
         constructors: Vec<DataConId>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentResumeError> {
         let handle = custody
             .checked_handle(&self.custody_cleanup)
@@ -8465,13 +7996,12 @@ where
                 constructors,
             },
             Some(&custody.provenance),
-            settlement,
         )
     }
 
     /// Whether the resident machine has been bootstrapped yet. `false` from
     /// [`Self::unbootstrapped`] until the session's first real turn brings the
-    /// machine up (`run_with_sites`/`run_bind_with_sites`/`run_child`/
+    /// machine up (`run_with_sites`/`run_checked_item_with_images`/`run_child`/
     /// `run_child_pure`).
     pub fn is_bootstrapped(&self) -> bool {
         self.state.is_bootstrapped()
@@ -8620,12 +8150,8 @@ where
         let mut bindings = std::collections::BTreeMap::new();
         for (item, generation) in self.state.lib().current_declarations_in(scope) {
             if let super::ExportItem::Value { name } = &item {
-                let binding = match self.state.lib().declaration_value_type(generation, name) {
-                    Some(ty) => {
-                        super::WorkbenchBinding::typed_declaration(name.clone(), ty.to_owned())
-                    }
-                    None => super::WorkbenchBinding::declaration(name.clone(), item.render_entry()),
-                };
+                let binding =
+                    super::WorkbenchBinding::declaration(name.clone(), item.render_entry());
                 bindings.insert(name.clone(), binding.with_generation(Some(generation)));
             }
         }
@@ -8641,52 +8167,6 @@ where
             );
         }
         bindings.into_values().collect()
-    }
-
-    /// Retain one compatibility inspection batch against the exact declaration
-    /// generations it observed. Stale entries are ignored by the declaration
-    /// log owner.
-    pub fn retain_declaration_value_types_in(
-        &mut self,
-        scope: ScopeId,
-        types: &[(String, u64, String)],
-    ) {
-        self.state
-            .lib_mut()
-            .retain_declaration_value_types_in(scope, types);
-    }
-
-    /// Check exact current declaration source without evaluating a live value.
-    /// Materialized bindings shadow declarations in the resident lexical view.
-    pub fn workbench_declaration_matches_in(
-        &self,
-        scope: ScopeId,
-        name: &str,
-        source: &str,
-        required_imports: &super::SourceImports,
-    ) -> bool {
-        if self.current_binding_in(scope, name).is_some() {
-            return false;
-        }
-        let library = self.state.lib();
-        library
-            .current_declarations_in(scope)
-            .into_iter()
-            .any(|(item, generation)| {
-                matches!(item, super::ExportItem::Value { name: ref declared } if declared == name)
-                    && library
-                        .log
-                        .turn(tidepool_repr::Generation(generation))
-                        .is_some_and(|turn| {
-                            let mut imports = turn.external_imports.clone();
-                            imports.extend(&turn.normalized.prologue.workbench_imports());
-                            required_imports
-                                .specs()
-                                .iter()
-                                .all(|required| imports.specs().contains(required))
-                                && turn.normalized.body.trim() == source.trim()
-                        })
-            })
     }
 
     /// Exact restored declaration tips and unavailable prior-machine bindings.
@@ -8930,9 +8410,8 @@ where
         &mut self,
         name_hint: &str,
         code: TurnCode<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
-        self.run_transient_with_sites(name_hint, code, settlement)
+        self.run_transient_with_sites(name_hint, code)
     }
 
     /// Run the effects and pattern match of a checked item with no captures.
@@ -8940,13 +8419,8 @@ where
     pub fn run_discarding_result(
         &mut self,
         code: TurnCode<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
-        self.run_prepared(
-            code,
-            PreparedTurnMode::Value(ResultObservation::Discard),
-            settlement,
-        )
+        self.run_prepared(code, PreparedTurnMode::Value(ResultObservation::Discard))
     }
 
     fn validate_mounted_activation_input(
@@ -9069,7 +8543,6 @@ where
     pub fn run_activation_preview(
         &mut self,
         compiled: CompiledActivationPreview,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.settle_dropped_custody();
         let CompiledActivationPreview { bound, renderer } = compiled;
@@ -9155,7 +8628,6 @@ where
                 images,
             },
             provenance,
-            settlement,
         )
     }
 
@@ -9175,9 +8647,8 @@ where
         &mut self,
         code: TurnCode<'_>,
         mode: PreparedTurnMode<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
-        self.run_prepared_with_images(code, mode, None, settlement)
+        self.run_prepared_with_images(code, mode, None)
     }
 
     /// Consume images prepared before checkout. The checked execution owns
@@ -9188,7 +8659,6 @@ where
         code: TurnCode<'_>,
         binders: &[BoundBinder],
         images: CheckedItemImages,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         use tidepool_toolchain::checked_cell::CheckedPlannedCellSlot as Slot;
         let execution = code
@@ -9209,7 +8679,7 @@ where
             },
             _ => return Err(PreparedRuntimeError::certified_target_owners().into()),
         };
-        self.run_prepared_with_images(code, mode, Some(&images.0), settlement)
+        self.run_prepared_with_images(code, mode, Some(&images.0))
     }
 
     fn run_prepared_with_images(
@@ -9217,7 +8687,6 @@ where
         code: TurnCode<'_>,
         mode: PreparedTurnMode<'_>,
         images: Option<&NativeImageBundle>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.observe_native_phase("before_resolve");
         let mut measurement =
@@ -9252,7 +8721,6 @@ where
                 images,
             },
             provenance,
-            settlement,
         );
         measurement.finish(result.is_ok());
         result
@@ -9265,7 +8733,6 @@ where
         argument: Option<PreparedHandle>,
         purpose: PreparedExecutionPurpose<'_>,
         provenance: PreparedProgramProvenance,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         let mut measurement = timing::InvocationTiming::start_diagnostic_summary(
             "runtime.native_execution",
@@ -9371,7 +8838,6 @@ where
                 .as_ref()
                 .map(|ticket| HoleCheckedAuthority::Root(Arc::clone(ticket.completion())))
                 .unwrap_or_default(),
-            settlement,
         );
         if completed.is_ok() {
             if let Some(ticket) = checked {
@@ -9584,7 +9050,6 @@ where
     pub fn run_source_startup_entry(
         &mut self,
         entry: PreparedSourceStartupEntry,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         if self.run_context.lexical_scope != entry.installation_scope.scope() {
             return Err(ResidentError::StaleStartupEntry);
@@ -9613,7 +9078,7 @@ where
             entry.installation_scope.scope(),
             &entry.installation_scope,
         )?;
-        self.run_startup_entry(entry.entry, settlement)
+        self.run_startup_entry(entry.entry)
     }
 
     /// Consume the original startup capsule under the admitted actor's current
@@ -9623,7 +9088,6 @@ where
     pub fn run_startup_entry(
         &mut self,
         mut entry: PreparedStartupEntry,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.settle_dropped_custody();
         if !Arc::ptr_eq(&entry.cleanup, &self.custody_cleanup) {
@@ -9690,7 +9154,6 @@ where
             provenance,
             None,
             HoleCheckedAuthority::None,
-            settlement,
         )
     }
 
@@ -9707,7 +9170,6 @@ where
         provenance: Arc<ProgramProvenance>,
         resumed: Option<&str>,
         checked: HoleCheckedAuthority,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.observe_native_phase("before_capture_or_park");
         let mut measurement = timing::InvocationTiming::start_diagnostic_summary(
@@ -9757,21 +9219,13 @@ where
                         }
                     }
                     PreparedTurnMode::Binding { binder, generation } => {
-                        captured = self
-                            .bind_prepared(
-                                lexical_scope,
-                                generation,
-                                &[(binder, handle)],
-                                match checked.root() {
-                                    Some(completion) => {
-                                        PreparedBindingInstall::CheckedTurn(completion)
-                                    }
-                                    None => PreparedBindingInstall::Turn(program),
-                                },
-                                &provenance,
-                                settlement,
-                            )?
-                            .into_checked()?;
+                        captured = Some(self.capture_checked_bindings(
+                            lexical_scope,
+                            generation,
+                            &[(binder, handle)],
+                            &checked,
+                            &provenance,
+                        )?);
                     }
                     PreparedTurnMode::Projected { .. } => {
                         // The eval thread splits a projected tuple
@@ -9824,19 +9278,13 @@ where
                 }
                 let bound: Vec<(&BoundBinder, PreparedHandle)> =
                     binders.iter().zip(fields).collect();
-                captured = self
-                    .bind_prepared(
-                        lexical_scope,
-                        generation,
-                        &bound,
-                        match checked.root() {
-                            Some(completion) => PreparedBindingInstall::CheckedTurn(completion),
-                            None => PreparedBindingInstall::Turn(program),
-                        },
-                        &provenance,
-                        settlement,
-                    )?
-                    .into_checked()?;
+                captured = Some(self.capture_checked_bindings(
+                    lexical_scope,
+                    generation,
+                    &bound,
+                    &checked,
+                    &provenance,
+                )?);
                 self.classify_parked(ParkedRun::CompletedValue(None), resumed, seed, provenance)
             }
             PreparedRun::Suspended {
@@ -9942,269 +9390,76 @@ where
         Ok(outcome)
     }
 
-    /// Bind retained prepared handles into the persistent binding store at `scope`, one
-    /// entry per `(binder, handle)`, all at `generation`. Every handle is
-    /// adopted into the machine's ROOT scope first (no resource-scope close releases
-    /// it), so the binding owns its lifetime and scope retirement releases
-    /// it. The lexical scope is validated before any handle is adopted; a
-    /// failure releases every handle not yet bound, so nothing is left rooted
-    /// outside both the resource-scope registry and the binding table.
-    fn bind_prepared(
+    /// A checked result owns every projected root until the entire item is
+    /// published. No result becomes visible in the middle of a pattern bind.
+    fn capture_checked_bindings(
         &mut self,
         scope: ScopeId,
         generation: Generation,
         bound: &[(&BoundBinder, PreparedHandle)],
-        install: PreparedBindingInstall<'_>,
+        checked: &HoleCheckedAuthority,
         provenance: &Arc<ProgramProvenance>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<PreparedBindingCapture, ResidentError> {
-        if let PreparedBindingInstall::Host(host) = &install {
-            let valid = bound.len() == 1 && host.reservation.matches(scope, generation, bound[0].0);
-            let fresh = if valid {
-                host.reservation
-                    .validate_target(&self.state, scope, &bound[0].0.name)
-            } else {
-                Err(SessionError::StaleStagedDeclaration)
-            };
-            if let Err(error) = fresh {
-                if let Some(engine) = self.state.prepared_mut() {
-                    engine.release_all(bound.iter().map(|(_, handle)| *handle));
-                }
-                return Err(error.into());
+    ) -> Result<CapturedCheckedValues, ResidentError> {
+        let prepared = (|| -> Result<_, ResidentError> {
+            let completion = checked
+                .root()
+                .ok_or(ResidentError::UnsupportedCheckedTurn)?;
+            let ticket = completion.binding_capture_ticket(
+                &self.state,
+                scope,
+                generation,
+                bound.iter().map(|(binder, _)| *binder),
+            )?;
+            let stage = CheckedCaptureStage::prepare(&self.state, &ticket)?;
+            if !self.state.bindings().is_live(scope) {
+                return Err(SessionError::DeadScope(scope).into());
             }
-        }
-        if let PreparedBindingInstall::Host(host) = &install {
-            let staged = &host.interface;
-            let validated = self
-                .state
-                .validate_staged_value_interface(staged)
-                .and_then(|()| {
-                    if staged.module() != SessionModule::val(generation)
-                        || bound
-                            .iter()
-                            .any(|(binder, _)| binder.module != staged.module().module_name())
-                    {
-                        Err(SessionError::StaleStagedDeclaration)
-                    } else {
-                        Ok(())
-                    }
-                });
-            if let Err(error) = validated {
-                if let Some(engine) = self.state.prepared_mut() {
-                    engine.release_all(bound.iter().map(|(_, handle)| *handle));
+            let engine = self.state.require_prepared()?;
+            for (_, handle) in bound {
+                if !engine.adopt(*handle) {
+                    return Err(PreparedRuntimeError::Run(
+                        tidepool_codegen::prepared_program::ExecutionError::UnknownPreparedHandle,
+                    )
+                    .into());
                 }
-                return Err(error.into());
             }
-        }
-        let binders = bound.iter().map(|(binder, _)| *binder).collect::<Vec<_>>();
-        let overlay_validation = match &install {
-            PreparedBindingInstall::CheckedTurn(completion) => completion
-                .validates_private_overlay(&self.state, scope, &binders)
-                .map(|private| private.then_some(completion)),
-            _ => Ok(None),
-        };
-        let private_overlay = match overlay_validation {
-            Ok(completion) => completion,
+            Ok((ticket, stage))
+        })();
+        let (ticket, stage) = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
-                if let PreparedBindingInstall::CheckedTurn(completion) = &install {
+                if let Some(completion) = checked.root() {
                     completion.fail();
                 }
                 if let Some(engine) = self.state.prepared_mut() {
                     engine.release_all(bound.iter().map(|(_, handle)| *handle));
                 }
-                return Err(error.into());
+                return Err(error);
             }
         };
-        let capture_preflight = (|| -> Result<_, SessionError> {
-            let PreparedBindingInstall::CheckedTurn(completion) = &install else {
-                return Ok(None);
-            };
-            let ticket = completion.capture_ticket()?;
-            if ticket.scope() != scope || ticket.execution().generation() != Some(generation.0) {
-                return Err(SessionError::StaleStagedDeclaration);
-            }
-            ticket.execution().validate_bound_binders(
-                &binders
-                    .iter()
-                    .map(|binder| super::turn::encode_bound_binder_authority(binder))
-                    .collect::<Vec<_>>(),
-            )?;
-            let stage = CheckedCaptureStage::prepare(&self.state, &ticket)?;
-            Ok(Some((ticket, stage)))
-        })();
-        let (ticket, mut checked_stage) = match capture_preflight {
-            Ok(Some((ticket, stage))) => (Some(ticket), Some(stage)),
-            Ok(None) => (None, None),
-            Err(error) => {
-                if let Some(engine) = self.state.prepared_mut() {
-                    engine.release_all(bound.iter().map(|(_, handle)| *handle));
-                }
-                return Err(error.into());
-            }
-        };
-        let scope_is_live = self.state.bindings().is_live(scope);
-        let engine = self.state.require_prepared()?;
-        if !scope_is_live {
-            engine.release_all(bound.iter().map(|(_, handle)| *handle));
-            return Err(SessionError::DeadScope(scope).into());
-        }
-        let unit = match &install {
-            PreparedBindingInstall::Turn(program) => {
-                engine.entry_unit(*program).unwrap_or_default()
-            }
-            PreparedBindingInstall::CheckedTurn(_) | PreparedBindingInstall::Host(_) => {
-                "main".to_owned()
-            }
-        };
-        for (_, handle) in bound {
-            if !engine.adopt(*handle) {
-                engine.release_all(bound.iter().map(|(_, handle)| *handle));
-                return Err(PreparedRuntimeError::Run(
-                    tidepool_codegen::prepared_program::ExecutionError::UnknownPreparedHandle,
-                )
-                .into());
-            }
-        }
-        let mut entries = Vec::with_capacity(bound.len());
-        for (binder, handle) in bound {
-            // The identity a later turn's `GlobalDecl` names when it imports
-            // this binder: its thin value module and name.
-            let identity = SymbolIdentity {
-                unit: unit.clone(),
-                module: binder.module.clone(),
-                namespace: "value".into(),
-                occurrence: binder.name.clone(),
-                record_parent: None,
-            };
-            let entry = BindingEntry {
-                name: BindingName(binder.name.clone()),
-                id: SessionVarId::from_extract(binder.var_id),
-                module: SessionModule::val(generation),
-                value: BoundValue {
-                    handle: *handle,
-                    identity,
-                },
-                type_display: Some(binder.type_display.clone()),
-                defining_expr: None,
-                scope,
-            };
-            entries.push(entry);
-        }
-        if let Some(ticket) = ticket {
-            // The completed result owns its roots while compiler and runtime
-            // publication are prepared. No binding is visible yet.
-            if private_overlay.is_none() {
-                engine.release_all(entries.iter().map(|entry| entry.value.handle));
-                return Err(SessionError::WorldCellRequiresServicePreparation.into());
-            }
-            let stage = checked_stage.take().expect("checked capture stage");
-            let values = entries
-                .into_iter()
-                .map(|entry| CapturedCheckedValue {
+        let values = bound
+            .iter()
+            .map(|(binder, handle)| {
+                let entry = checked_binding_entry(scope, generation, binder, *handle);
+                CapturedCheckedValue {
                     binding_lease: Arc::new(
                         self.state.lease_binding_ids(std::iter::once(entry.id)),
                     ),
                     custody: RootCustody::new(
-                        entry.value.handle.raw(),
+                        handle.raw(),
                         self.custody_cleanup.clone(),
                         Arc::clone(provenance),
                     ),
                     entry,
-                })
-                .collect();
-            return Ok(PreparedBindingCapture::Checked(CapturedCheckedValues {
-                ticket,
-                values: CapturedCheckedValueSet {
-                    payload: CapturedCheckedValuePayload::Values { stage, values },
-                    provenance: Arc::clone(provenance),
-                },
-            }));
-        }
-        let mut host_capture = HostBindingCapture::Ordinary;
-        if let PreparedBindingInstall::Host(HostBindingInstall {
-            target: HostBindingTarget::Private(private_input),
-            reservation,
-            ..
-        }) = &install
-        {
-            let execution = private_input.admission();
-            if execution.private_scope() != scope
-                || !Arc::ptr_eq(&execution.owner, self.state.admission_owner())
-                || execution.owner_epoch != self.state.admission_owner().epoch()
-                || entries.len() != 1
-                || self.state.bindings().get(entries[0].id).is_some()
-                || reservation
-                    .validate_target(&self.state, scope, &entries[0].name.0)
-                    .is_err()
-            {
-                if let Some(engine) = self.state.prepared_mut() {
-                    engine.release_all(entries.into_iter().map(|entry| entry.value.handle));
                 }
-                return Err(SessionError::StaleStagedDeclaration.into());
-            }
-            // Explicit input is never a logical declaration/value head. It
-            // must not retract a declaration with the same spelling.
-            let entry = entries.pop().expect("one private host entry");
-            let handle = entry.value.handle;
-            let snapshot = match self.state.bind_in_with_scope_snapshot(
-                scope,
-                entry,
-                &execution.owner_stamp(),
-                private_input.visibility(),
-            ) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    if let Some(engine) = self.state.prepared_mut() {
-                        engine.release(handle);
-                    }
-                    return Err(error.into());
-                }
-            };
-            host_capture = HostBindingCapture::Private(snapshot);
-        } else if let PreparedBindingInstall::Host(HostBindingInstall {
-            target: HostBindingTarget::Public(visibility),
-            ..
-        }) = &install
-        {
-            let entry = entries.pop().expect("one reserved host binding");
-            let handle = entry.value.handle;
-            if let Err(error) = self
-                .state
-                .bind_with_visibility_in(scope, entry, *visibility)
-            {
-                if let Some(engine) = self.state.prepared_mut() {
-                    engine.release(handle);
-                }
-                return Err(error.into());
-            }
-        } else {
-            self.state
-                .bind_replacing_decls_in(scope, entries, settlement)?;
-        }
-        if let Some(stage) = checked_stage {
-            stage.commit(&mut self.state);
-        }
-        // Checked row publication and provenance accompany the actual binding
-        // mutation under this same exclusive resident checkout.
-        let host = match install {
-            PreparedBindingInstall::Host(host) => {
-                self.state.commit_staged_value_interface(host.interface);
-                true
-            }
-            PreparedBindingInstall::Turn(_) | PreparedBindingInstall::CheckedTurn(_) => false,
-        };
-        for (binder, _) in bound {
-            self.state
-                .record_binding_provenance(binder.var_id, Arc::clone(provenance));
-            if matches!(&host_capture, HostBindingCapture::Ordinary) {
-                self.advance_public_visibility(scope);
-            }
-        }
-        self.state.set_val_gen(generation);
-        Ok(if host {
-            PreparedBindingCapture::Host(host_capture)
-        } else {
-            PreparedBindingCapture::Ordinary
+            })
+            .collect();
+        Ok(CapturedCheckedValues {
+            ticket,
+            values: CapturedCheckedValueSet {
+                payload: CapturedCheckedValuePayload::Values { stage, values },
+                provenance: Arc::clone(provenance),
+            },
         })
     }
 
@@ -10212,68 +9467,10 @@ where
         &mut self,
         _name_hint: &str,
         code: TurnCode<'_>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.run_prepared(
             code,
             PreparedTurnMode::Value(ResultObservation::Presentation),
-            settlement,
-        )
-    }
-
-    /// Run a persistent-binding BIND turn (`x <- e`): seed the env from prior bindings,
-    /// add the fragment, and drive it through the suspendable BIND path
-    /// (tenure-on-completion). On completion, materialize `binder` into the value
-    /// store at `gen` (the SAME generation the extract stamped into
-    /// `binder.module` — mint it once at compile, thread it here). A fork bind
-    /// SUSPENDS here (no value yet); the returned [`ResidentHole::Binding`]
-    /// carries `binder`/`gen` forward, so the eventual [`Self::resume`] on
-    /// that hole materializes it without the caller re-supplying either.
-    pub fn run_bind_with_sites(
-        &mut self,
-        name_hint: &str,
-        code: TurnCode<'_>,
-        binder: &BoundBinder,
-        gen: Generation,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<ResidentOutcome, ResidentError> {
-        let _ = name_hint;
-        self.run_prepared(
-            code,
-            PreparedTurnMode::Binding {
-                binder,
-                generation: gen,
-            },
-            settlement,
-        )
-    }
-
-    /// Run one GHC-classified pattern bind and materialize every projected
-    /// component atomically into the current lexical scope. The JIT owns tuple
-    /// projection; Rust receives only GHC's binder metadata and never parses
-    /// the authored pattern.
-    pub fn run_projected_bind_with_sites(
-        &mut self,
-        _name_hint: &str,
-        code: TurnCode<'_>,
-        binders: &[BoundBinder],
-        gen: Generation,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<ResidentOutcome, ResidentError> {
-        if binders.is_empty() {
-            return Err(PreparedRuntimeError::ProjectionShape {
-                binders: 0,
-                fields: 0,
-            }
-            .into());
-        }
-        self.run_prepared(
-            code,
-            PreparedTurnMode::Projected {
-                binders,
-                generation: gen,
-            },
-            settlement,
         )
     }
 
@@ -10307,10 +9504,9 @@ where
         argument: i64,
         realm: RealmId,
         run_table: Option<&DataConTable>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
-        let outcome = self
-            .run_rooted_entry_borrowed(name_hint, &entry, argument, realm, run_table, settlement)?;
+        let outcome =
+            self.run_rooted_entry_borrowed(name_hint, &entry, argument, realm, run_table)?;
         entry.into_transfer().commit();
         Ok(outcome)
     }
@@ -10322,7 +9518,6 @@ where
         entry: RootCustody,
         argument: i64,
         realm: RealmId,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.settle_dropped_custody();
         if !Arc::ptr_eq(&entry.cleanup.0, &self.custody_cleanup) {
@@ -10343,7 +9538,6 @@ where
             ResultObservation::Presentation,
             HoleCheckedAuthority::BorrowedChild(child.clone()),
             child.lexical_scope,
-            settlement,
         )?;
         // Native apply borrows the callback handle. The settled result/frame
         // now roots its own reachability; release the invocation's input root.
@@ -10356,7 +9550,6 @@ where
     pub fn run_request_receiver_entry(
         &mut self,
         entry: RequestReceiverEntry,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.run_rooted_entry(
             "agent_request_receiver",
@@ -10364,7 +9557,6 @@ where
             0,
             entry.realm,
             None,
-            settlement,
         )
     }
 
@@ -10376,7 +9568,6 @@ where
         argument: i64,
         realm: RealmId,
         run_table: Option<&DataConTable>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.run_rooted_entry_observed(
             entry,
@@ -10384,7 +9575,6 @@ where
             realm,
             run_table,
             ResultObservation::Presentation,
-            settlement,
         )
     }
 
@@ -10397,7 +9587,6 @@ where
         argument: i64,
         realm: RealmId,
         run_table: Option<&DataConTable>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.run_rooted_entry_observed(
             entry,
@@ -10405,7 +9594,6 @@ where
             realm,
             run_table,
             ResultObservation::Protocol,
-            settlement,
         )
     }
 
@@ -10416,7 +9604,6 @@ where
         realm: RealmId,
         run_table: Option<&DataConTable>,
         observation: ResultObservation,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.settle_dropped_custody();
         if entry.child_borrow.is_some() {
@@ -10439,7 +9626,6 @@ where
             observation,
             HoleCheckedAuthority::None,
             self.run_context.lexical_scope,
-            settlement,
         )
     }
 
@@ -10460,7 +9646,6 @@ where
         argument: &RootCustody,
         realm: RealmId,
         run_table: Option<&DataConTable>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.settle_dropped_custody();
         let function_handle = function.checked_handle(&self.custody_cleanup)?;
@@ -10474,7 +9659,6 @@ where
             realm,
             run_table,
             Arc::new(provenance),
-            settlement,
         )
     }
 
@@ -10527,7 +9711,6 @@ where
         observation: ResultObservation,
         checked: HoleCheckedAuthority,
         lexical_scope: ScopeId,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         let table = run_table
             .cloned()
@@ -10559,7 +9742,6 @@ where
             provenance,
             None,
             checked,
-            settlement,
         )
     }
 
@@ -10573,7 +9755,6 @@ where
         realm: RealmId,
         run_table: Option<&DataConTable>,
         provenance: Arc<ProgramProvenance>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         let table = run_table
             .cloned()
@@ -10589,13 +9770,7 @@ where
             ))
         })?;
         let (program, run) = ran?;
-        self.finish_rooted_prepared(
-            run,
-            program,
-            provenance,
-            ResultObservation::Presentation,
-            settlement,
-        )
+        self.finish_rooted_prepared(run, program, provenance, ResultObservation::Presentation)
     }
 
     /// Finish a rooted apply's settled layer through the same
@@ -10613,7 +9788,6 @@ where
         program: ProgramId,
         provenance: Arc<ProgramProvenance>,
         observation: ResultObservation,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         let lexical_scope = self.run_context.lexical_scope;
         self.complete_prepared(
@@ -10624,7 +9798,6 @@ where
             provenance,
             None,
             HoleCheckedAuthority::None,
-            settlement,
         )
     }
 
@@ -10647,12 +9820,11 @@ where
         &mut self,
         hole: ResidentHole,
         answer: T,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError>
     where
         T: tidepool_bridge::ToHaskell + Send + 'static,
     {
-        self.resume_classified(hole, answer, settlement)
+        self.resume_classified(hole, answer)
             .map_err(ResidentResumeError::into_inner)
     }
 
@@ -10709,12 +9881,11 @@ where
         &mut self,
         hole: ResidentHole,
         answer: T,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentResumeError>
     where
         T: tidepool_bridge::ToHaskell + Send + 'static,
     {
-        self.resume_response_classified(hole, Response::new(answer), settlement)
+        self.resume_response_classified(hole, Response::new(answer))
     }
 
     /// Resume a suspended turn from one owned structural source. Conversion
@@ -10724,9 +9895,8 @@ where
         &mut self,
         hole: ResidentHole,
         answer: Response,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
-        self.resume_response_classified(hole, answer, settlement)
+        self.resume_response_classified(hole, answer)
             .map_err(ResidentResumeError::into_inner)
     }
 
@@ -10737,14 +9907,13 @@ where
         &mut self,
         hole: ResidentHole,
         answer: Response,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentResumeError> {
         let id = match hole {
             ResidentHole::Plain(h) => h.id,
             ResidentHole::Binding(h) => h.id,
             ResidentHole::ProjectedBinding(h) => h.id,
         };
-        self.reenter(&id, ResidentResumeInput::Response(answer), None, settlement)
+        self.reenter(&id, ResidentResumeInput::Response(answer), None)
     }
 
     /// Abort the suspended turn without entering its continuation. Validate the
@@ -10869,14 +10038,12 @@ where
         cont_id: &str,
         input: ResidentResumeInput,
         additional_provenance: Option<&ProgramProvenance>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentResumeError> {
         self.reenter_with_observation(
             cont_id,
             input,
             ResumeObservation::Original,
             additional_provenance,
-            settlement,
         )
     }
 
@@ -10886,7 +10053,6 @@ where
         input: ResidentResumeInput,
         observation: ResumeObservation,
         additional_provenance: Option<&ProgramProvenance>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentResumeError> {
         // Validate BEFORE consuming: `cont_id` must be a MEMBER of the parked
         // set (any-order resume — the machine imposes no order and neither do
@@ -10952,7 +10118,7 @@ where
             .root()
             .map(|completion| RunningCheckedTicket::new(Arc::clone(completion)));
         let resumed = self
-            .reenter_prepared(cont_id, frame_id, input, seed, provenance, settlement)
+            .reenter_prepared(cont_id, frame_id, input, seed, provenance)
             .map_err(|error| {
                 if self.state.parked_ids().contains(&frame_id) {
                     if let Some(checked) = checked.root() {
@@ -11327,14 +10493,12 @@ where
     pub fn resume_tool_presentation(
         &mut self,
         hole: ResidentHole,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentResumeError> {
         self.reenter_with_observation(
             hole.cont_id(),
             ResidentResumeInput::Response(Response::new(())),
             ResumeObservation::ToolPresentation,
             None,
-            settlement,
         )
     }
 
@@ -11354,7 +10518,6 @@ where
         input: ResidentResumeInput,
         seed: HoleSeed,
         provenance: Arc<ProgramProvenance>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         let HoleSeed {
             lexical_scope,
@@ -11445,7 +10608,6 @@ where
             provenance,
             Some(cont_id),
             checked,
-            settlement,
         )
     }
 
@@ -11528,7 +10690,6 @@ where
         expected: SessionVarId,
         constructor: tidepool_repr::DataConId,
         prefix: Vec<T>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<Option<ResidentOutcome>, ResidentResumeError>
     where
         T: tidepool_bridge::ToHaskell + Send + 'static,
@@ -11555,7 +10716,6 @@ where
                     .collect(),
             },
             Some(&provenance),
-            settlement,
         )
         .map(Some)
     }
@@ -11618,23 +10778,20 @@ mod custody_release_tests {
             if fields_count == 0 {
                 engine.release(handles[0]);
             }
-            let outcome = tidepool_testing::with_settlement(|settlement| {
-                resident.complete_prepared(
-                    PreparedRun::Projected {
-                        fields: handles.iter().copied().take(fields_count).collect(),
-                    },
-                    PreparedTurnMode::Projected {
-                        binders: std::slice::from_ref(&binder),
-                        generation: Generation(801),
-                    },
-                    program,
-                    ScopeId::ROOT,
-                    Arc::default(),
-                    None,
-                    HoleCheckedAuthority::None,
-                    settlement,
-                )
-            });
+            let outcome = resident.complete_prepared(
+                PreparedRun::Projected {
+                    fields: handles.iter().copied().take(fields_count).collect(),
+                },
+                PreparedTurnMode::Projected {
+                    binders: std::slice::from_ref(&binder),
+                    generation: Generation(801),
+                },
+                program,
+                ScopeId::ROOT,
+                Arc::default(),
+                None,
+                HoleCheckedAuthority::None,
+            );
             assert!(matches!(
                 outcome,
                 Err(ResidentError::Prepared(PreparedRuntimeError::ProjectionShape {
@@ -11999,32 +11156,23 @@ mod custody_release_tests {
         let hole = ResidentHole::plain("not-a-parked-hole");
         let before = destination.value_handle_count();
         for outcome in [
-            tidepool_testing::with_settlement(|settlement| {
-                destination.resume_framed_custody_classified(
-                    hole.clone(),
-                    &foreign,
-                    DataConId(0),
-                    vec![],
-                    settlement,
-                )
-            }),
-            tidepool_testing::with_settlement(|settlement| {
-                destination.resume_framed_custody_sources_classified(
-                    hole.clone(),
-                    &foreign,
-                    DataConId(0),
-                    Vec::<i64>::new(),
-                    settlement,
-                )
-            }),
-            tidepool_testing::with_settlement(|settlement| {
-                destination.resume_nested_custody_classified(
-                    hole.clone(),
-                    &foreign,
-                    vec![DataConId(0)],
-                    settlement,
-                )
-            }),
+            destination.resume_framed_custody_classified(
+                hole.clone(),
+                &foreign,
+                DataConId(0),
+                vec![],
+            ),
+            destination.resume_framed_custody_sources_classified(
+                hole.clone(),
+                &foreign,
+                DataConId(0),
+                Vec::<i64>::new(),
+            ),
+            destination.resume_nested_custody_classified(
+                hole.clone(),
+                &foreign,
+                vec![DataConId(0)],
+            ),
         ] {
             assert!(matches!(
                 outcome,
@@ -12032,9 +11180,7 @@ mod custody_release_tests {
             ));
         }
         assert!(matches!(
-            tidepool_testing::with_settlement(
-                |settlement| destination.resume_handle_classified(hole, foreign, settlement)
-            ),
+            destination.resume_handle_classified(hole, foreign),
             Err(ResidentResumeError::Rejected(ResidentError::ForeignCustody))
         ));
         source.settle_dropped_custody();
@@ -12198,16 +11344,14 @@ mod custody_release_tests {
         let hole = ResidentHole::plain("not-a-parked-hole");
         let before = session.value_handle_count();
         assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session
-                .resume_framed_binding_sources_classified(
-                    &hole,
-                    ScopeId::ROOT,
-                    "x",
-                    id,
-                    DataConId(0),
-                    Vec::<i64>::new(),
-                    settlement
-                )),
+            session.resume_framed_binding_sources_classified(
+                &hole,
+                ScopeId::ROOT,
+                "x",
+                id,
+                DataConId(0),
+                Vec::<i64>::new()
+            ),
             Err(ResidentResumeError::Rejected(
                 ResidentError::WrongContinuation { .. }
             ))
@@ -12224,48 +11368,43 @@ mod custody_release_tests {
                 ..SessionRunContext::ROOT
             })
             .unwrap();
-        assert!(tidepool_testing::with_settlement(|settlement| session
+        assert!(session
             .resume_framed_binding_sources_classified(
                 &hole,
                 ScopeId::ROOT,
                 "x",
                 id,
                 DataConId(0),
-                Vec::<i64>::new(),
-                settlement
-            ))
-        .unwrap()
-        .is_none());
+                Vec::<i64>::new()
+            )
+            .unwrap()
+            .is_none());
         let foreign_source = session.mint_isolated_scope_with_lease().unwrap();
         let foreign_scope = foreign_source.scope();
         let foreign_id = bind_fixture(&mut session, &foreign_source, foreign_scope, 45);
         assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session
-                .resume_framed_binding_sources_classified(
-                    &hole,
-                    foreign_scope,
-                    "x",
-                    foreign_id,
-                    DataConId(0),
-                    Vec::<i64>::new(),
-                    settlement
-                )),
+            session.resume_framed_binding_sources_classified(
+                &hole,
+                foreign_scope,
+                "x",
+                foreign_id,
+                DataConId(0),
+                Vec::<i64>::new()
+            ),
             Err(ResidentResumeError::Rejected(ResidentError::Prepared(
                 PreparedRuntimeError::SourceScopeAdmission
             )))
         ));
         session.retire_scope(foreign_scope);
         assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session
-                .resume_framed_binding_sources_classified(
-                    &hole,
-                    foreign_scope,
-                    "x",
-                    foreign_id,
-                    DataConId(0),
-                    Vec::<i64>::new(),
-                    settlement
-                )),
+            session.resume_framed_binding_sources_classified(
+                &hole,
+                foreign_scope,
+                "x",
+                foreign_id,
+                DataConId(0),
+                Vec::<i64>::new()
+            ),
             Err(ResidentResumeError::Rejected(ResidentError::Session(
                 SessionError::DeadScope(_)
             )))
@@ -12301,8 +11440,7 @@ mod authored_publication_tests {
     use super::*;
     use crate::session::recovery_test_fixture::{domain_state, graph, RecoveryFixture};
     use crate::session::{
-        prepared, ModuleEnv, PersistentSession, PublicManifestCommit,
-        RecoveryInitializationFailure, SessionId,
+        prepared, PersistentSession, PublicManifestCommit, RecoveryInitializationFailure, SessionId,
     };
     use tidepool_codegen::scope::ScopeId;
 
@@ -12335,19 +11473,9 @@ mod authored_publication_tests {
         let mut fixture = checked_capture_fixture(SessionId(1000));
         let binder = &fixture.bound[0];
         let id = SessionVarId::from_extract(binder.var_id);
-        let outcome = source_action(
-            &mut fixture.resident,
-            &fixture.original,
-            |resident, report| {
-                resident.run_bind_with_sites(
-                    &binder.name,
-                    fixture.compiled.code(),
-                    binder,
-                    fixture.reservation.value_generation().unwrap(),
-                    report,
-                )
-            },
-        )
+        let outcome = source_action(&mut fixture.resident, &fixture.original, |resident, _| {
+            resident.run_checked_fixture(fixture.compiled.code(), std::slice::from_ref(binder))
+        })
         .unwrap();
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
         assert_eq!(fixture.prefix.snapshot().compiler_prefix().next_item(), 1);
@@ -12447,19 +11575,9 @@ mod authored_publication_tests {
         let mut invalid = fixture.bound.clone();
         invalid[1].var_id = invalid[0].var_id;
         let before = fixture.prefix.snapshot();
-        let refused = source_action(
-            &mut fixture.resident,
-            &fixture.original,
-            |resident, report| {
-                resident.run_projected_bind_with_sites(
-                    "pair",
-                    fixture.compiled.code(),
-                    &invalid,
-                    fixture.reservation.value_generation().unwrap(),
-                    report,
-                )
-            },
-        );
+        let refused = source_action(&mut fixture.resident, &fixture.original, |resident, _| {
+            resident.run_checked_fixture(fixture.compiled.code(), &invalid)
+        });
         assert!(matches!(
             refused,
             Err(ResidentError::Session(SessionError::InvalidBindingIdentity(error))) if error.id == SessionVarId::from_extract(invalid[0].var_id)
@@ -12486,19 +11604,9 @@ mod authored_publication_tests {
         added.var_id ^= 1 << 63;
         extra.push(added);
         for malformed in [&fixture.bound[..1], extra.as_slice()] {
-            let refused = source_action(
-                &mut fixture.resident,
-                &fixture.original,
-                |resident, report| {
-                    resident.run_projected_bind_with_sites(
-                        "pair",
-                        fixture.compiled.code(),
-                        malformed,
-                        fixture.reservation.value_generation().unwrap(),
-                        report,
-                    )
-                },
-            );
+            let refused = source_action(&mut fixture.resident, &fixture.original, |resident, _| {
+                resident.run_checked_fixture(fixture.compiled.code(), malformed)
+            });
             assert!(matches!(
                 refused,
                 Err(ResidentError::Session(SessionError::Compile(_)))
@@ -12521,19 +11629,9 @@ mod authored_publication_tests {
                     .is_none());
             }
         }
-        let completed = source_action(
-            &mut fixture.resident,
-            &fixture.original,
-            |resident, report| {
-                resident.run_projected_bind_with_sites(
-                    "pair",
-                    fixture.compiled.code(),
-                    &fixture.bound,
-                    fixture.reservation.value_generation().unwrap(),
-                    report,
-                )
-            },
-        )
+        let completed = source_action(&mut fixture.resident, &fixture.original, |resident, _| {
+            resident.run_checked_fixture(fixture.compiled.code(), &fixture.bound)
+        })
         .unwrap();
         assert!(matches!(
             completed,
@@ -12640,8 +11738,8 @@ mod authored_publication_tests {
             compiled_count,
             CompiledProgram::successful_image_compilations()
         );
-        source_action(&mut resident, &original, |resident, report| {
-            resident.run_checked_item_with_images(compiled.code(), &bound, warm, report)
+        source_action(&mut resident, &original, |resident, _| {
+            resident.run_checked_item_with_images(compiled.code(), &bound, warm)
         })
         .unwrap();
         assert_eq!(
@@ -12732,8 +11830,8 @@ mod authored_publication_tests {
             .verify_retained_slot(&retained.0, retained.1, retained.2, &wrong_leaf)
             .is_err());
         let compiled_count = CompiledProgram::successful_image_compilations();
-        source_action(&mut resident, &original, |resident, report| {
-            resident.run_checked_item_with_images(compiled.code(), &bound, consumer, report)
+        source_action(&mut resident, &original, |resident, _| {
+            resident.run_checked_item_with_images(compiled.code(), &bound, consumer)
         })
         .unwrap();
         assert_eq!(
@@ -12765,21 +11863,15 @@ mod authored_publication_tests {
             execution,
             checked,
             prefix,
-            reservation,
+            reservation: _,
             bound,
             compiled,
         } = checked_capture_fixture_from(
             SessionId(1014),
             include_str!("fixtures/checked-native-resolver-history.hs"),
         );
-        source_action(&mut resident, &original, |resident, report| {
-            resident.run_bind_with_sites(
-                &bound[0].name,
-                compiled.code(),
-                &bound[0],
-                reservation.value_generation().unwrap(),
-                report,
-            )
+        source_action(&mut resident, &original, |resident, _| {
+            resident.run_checked_fixture(compiled.code(), &bound)
         })
         .unwrap();
         let declaration = source_action(&mut resident, &original, |resident, _| {
@@ -13056,14 +12148,8 @@ mod authored_publication_tests {
             probe(&mut resident, &compiled, Probe::WrongAdmission, index == 3);
             probe(&mut resident, &compiled, Probe::MissingContext, index == 3);
             probe(&mut resident, &compiled, Probe::Resolve, index == 3);
-            source_action(&mut resident, &original, |resident, report| {
-                resident.run_bind_with_sites(
-                    &bound[0].name,
-                    compiled.code(),
-                    &bound[0],
-                    next.value_generation().unwrap(),
-                    report,
-                )
+            source_action(&mut resident, &original, |resident, _| {
+                resident.run_checked_fixture(compiled.code(), &bound)
             })
             .unwrap();
             let handles = resident
@@ -13105,19 +12191,9 @@ mod authored_publication_tests {
             )
             .unwrap();
         let binder = &fixture.bound[0];
-        let outcome = source_action(
-            &mut fixture.resident,
-            &fixture.original,
-            |resident, report| {
-                resident.run_bind_with_sites(
-                    &binder.name,
-                    fixture.compiled.code(),
-                    binder,
-                    fixture.reservation.value_generation().unwrap(),
-                    report,
-                )
-            },
-        )
+        let outcome = source_action(&mut fixture.resident, &fixture.original, |resident, _| {
+            resident.run_checked_fixture(fixture.compiled.code(), std::slice::from_ref(binder))
+        })
         .unwrap();
         let ResidentOutcome::Suspended { hole, .. } = outcome else {
             panic!("the checked binding must reach its actual AgentTools effect");
@@ -13297,7 +12373,7 @@ mod authored_publication_tests {
             includes.push(tidepool_testing::eval_harness::actor_sources_path());
         }
         let recipe = InputRecipe::capture(preamble, effects.row().to_owned(), includes);
-        let library = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
+        let library = SessionLib::open(session, root.path())
             .unwrap()
             .with_validation_include(recipe.include.clone());
         let mut resident =
@@ -13397,14 +12473,8 @@ mod authored_publication_tests {
         };
         let before = prefix.snapshot();
         let public_bindings = resident.workbench_bindings_in(public);
-        let outcome = source_action(&mut resident, &original, |resident, settlement| {
-            resident.run_bind_with_sites(
-                "checkedPublication",
-                compiled.code(),
-                &bound[0],
-                reservation.value_generation().unwrap(),
-                settlement,
-            )
+        let outcome = source_action(&mut resident, &original, |resident, _| {
+            resident.run_checked_fixture(compiled.code(), &bound)
         });
         drop(restore);
         let error = outcome.err().expect("interface publication must fail");
@@ -13451,8 +12521,7 @@ mod authored_publication_tests {
 
     fn startup_session() -> (tempfile::TempDir, TestSession) {
         let root = tempfile::tempdir().unwrap();
-        let library =
-            SessionLib::open(SessionId(402), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let library = SessionLib::open(SessionId(402), root.path()).unwrap();
         let session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, Some(library));
         (root, session)
     }
@@ -13488,7 +12557,6 @@ mod authored_publication_tests {
 
         let orphan_owner = session.mint_isolated_scope();
         let _orphan = session.adopt_initial_notebook_scope(orphan_owner).unwrap();
-        let fresh = session.state.fresh_stub_module(Generation(702)).unwrap();
         let orphan = fixture_value_in(
             &mut session,
             orphan_owner,
@@ -13496,7 +12564,6 @@ mod authored_publication_tests {
             702,
             HostInputVisibility::Visible,
         );
-        session.state.commit_stub_module(fresh);
         let lease = session.lease_binding(orphan);
         session.state.retire_scope(orphan_owner);
         assert!(session.state.bindings().get(orphan).is_some());
@@ -13504,7 +12571,6 @@ mod authored_publication_tests {
         drop(lease);
         session.settle_dropped_custody();
         assert!(session.state.bindings().get(orphan).is_none());
-        assert_eq!(session.state.take_retired_stub_sources(), [Generation(702)]);
         assert_eq!(
             session.retire_scope(orphan_owner),
             ScopeRetirement::default()
@@ -13630,25 +12696,17 @@ mod authored_publication_tests {
             919,
             HostInputVisibility::Visible,
         );
-        let receipt = crate::session::DeclarationReceipt {
-            source: crate::session::DeclarationSource::default(),
-            items: vec![],
-            binders: vec![],
+        let declaration_inputs = |session: &TestSession| {
+            session
+                .state
+                .compiler_visible_bindings_in(ScopeId::ROOT)
+                .map(|(name, entry)| (name.0.clone(), entry.id, entry.module))
+                .collect::<Vec<_>>()
         };
-        let external = crate::session::SourceImports::default();
-        let original = session.state.mint_notebook_scope_with_lease(None).unwrap();
-        let observe = |session: &mut TestSession| {
-            source_action(session, &original, |session, _| {
-                session
-                    .render_declaration_candidate_in(ScopeId::ROOT, &receipt, &external)
-                    .unwrap()
-            })
-        };
-        let visible = observe(&mut session);
-        assert!(visible
-            .rendered
-            .source
-            .contains("Tidepool.Session.Val.G919 (sort)"));
+        assert_eq!(
+            declaration_inputs(&session),
+            [("sort".to_string(), id, SessionModule::val(Generation(919)))]
+        );
         session.retire_binding_owner(id);
         fixture_value_in(
             &mut session,
@@ -13657,10 +12715,7 @@ mod authored_publication_tests {
             920,
             HostInputVisibility::Hidden,
         );
-        let hidden = observe(&mut session);
-        assert!(!hidden.rendered.source.contains("Tidepool.Session.Val.G"));
-        assert_ne!(visible.visible_values, hidden.visible_values);
-        assert!(hidden.visible_values.is_empty());
+        assert!(declaration_inputs(&session).is_empty());
     }
 
     #[test]
@@ -13705,12 +12760,7 @@ mod authored_publication_tests {
             .reachable_values()
             .is_empty());
         let foreign_root = tempfile::tempdir().unwrap();
-        let foreign_lib = SessionLib::open(
-            SessionId(403),
-            foreign_root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap();
+        let foreign_lib = SessionLib::open(SessionId(403), foreign_root.path()).unwrap();
         let foreign =
             TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, Some(foreign_lib));
         assert!(matches!(
@@ -13911,7 +12961,7 @@ mod authored_publication_tests {
             value.scope = scope.scope();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _settled = session.with_source_compiler_transaction(scope.original_source().clone(), tidepool_toolchain::artifacts::CompileWorkload::Foreground, crate::CompilerTransactionCancellation::new(), None, |_| {}, |session, report| {
-                    session.state.bind_replacing_decls_in(scope.scope(), vec![value], report).unwrap();
+                    session.state.bind_in(scope.scope(), value).unwrap();
                     let fence = scope.source_admission().fence().unwrap();
                     assert_eq!(fence.pending_claims(), 1, "actual binding claim remains held inside its owner");
                     fence.reopen(scope.original_source()).unwrap();
@@ -13942,7 +12992,7 @@ mod authored_publication_tests {
                 original.mint_isolated_scope_with_lease().unwrap()
             };
             let original_binding = (!shared_gate).then(|| {
-                source_action(&mut original, &source, |session, report| {
+                source_action(&mut original, &source, |session, _| {
                     let mut value = super::super::prepared::tests::rooted_publication_fixture(
                         &mut session.state,
                         "originalRetained",
@@ -13950,10 +13000,7 @@ mod authored_publication_tests {
                     );
                     value.scope = source.scope();
                     let id = value.id;
-                    session
-                        .state
-                        .bind_replacing_decls_in(source.scope(), vec![value], report)
-                        .unwrap();
+                    session.state.bind_in(source.scope(), value).unwrap();
                     id
                 })
             });
@@ -13986,7 +13033,7 @@ mod authored_publication_tests {
                 source.original_source().clone(), tidepool_toolchain::artifacts::CompileWorkload::Foreground,
                 crate::CompilerTransactionCancellation::new(), None, |_| {},
                 |session, report| {
-                    session.state.bind_replacing_decls_in(target_scope, vec![value], report).unwrap();
+                    session.state.bind_in(target_scope, value).unwrap();
                     // Injected aggregate uncertainty; not a physical GHC END fault.
                     report(crate::CompilerTransactionClose::Unconfirmed(tidepool_extract_cmd::CompilerTransactionCloseEvidence::new(
                         tidepool_extract_cmd::CompilerTransactionCloseReason::Cancelled,
@@ -14098,7 +13145,7 @@ mod authored_publication_tests {
         let ancestor = original.mint_isolated_scope_with_lease().unwrap();
         let ancestor_scope = ancestor.scope();
         let ancestor_weak = Arc::downgrade(&ancestor);
-        let ancestor_binding = source_action(&mut original, &ancestor, |session, report| {
+        let ancestor_binding = source_action(&mut original, &ancestor, |session, _| {
             let mut value = super::super::prepared::tests::rooted_publication_fixture(
                 &mut session.state,
                 "ancestorRetained",
@@ -14106,10 +13153,7 @@ mod authored_publication_tests {
             );
             value.scope = ancestor_scope;
             let id = value.id;
-            session
-                .state
-                .bind_replacing_decls_in(ancestor_scope, vec![value], report)
-                .unwrap();
+            session.state.bind_in(ancestor_scope, value).unwrap();
             id
         });
         let child = child_session
@@ -14142,10 +13186,7 @@ mod authored_publication_tests {
                 None,
                 |_| {},
                 |session, report| {
-                    session
-                        .state
-                        .bind_replacing_decls_in(captured_scope, vec![value], report)
-                        .unwrap();
+                    session.state.bind_in(captured_scope, value).unwrap();
                     // Synthetic aggregate uncertainty tests exact lease custody;
                     // no physical GHC END-loss claim is made by this fixture.
                     report(crate::CompilerTransactionClose::Unconfirmed(
@@ -14196,7 +13237,7 @@ mod authored_publication_tests {
         let (_original_root, mut original) = startup_session();
         let (_recipient_root, mut recipient) = startup_session();
         let source = original.mint_isolated_scope_with_lease().unwrap();
-        let original_binding = source_action(&mut original, &source, |session, report| {
+        let original_binding = source_action(&mut original, &source, |session, _| {
             let mut value = super::super::prepared::tests::rooted_publication_fixture(
                 &mut session.state,
                 "foreignOriginal",
@@ -14204,10 +13245,7 @@ mod authored_publication_tests {
             );
             value.scope = source.scope();
             let id = value.id;
-            session
-                .state
-                .bind_replacing_decls_in(source.scope(), vec![value], report)
-                .unwrap();
+            session.state.bind_in(source.scope(), value).unwrap();
             id
         });
         // Real capture uses the original source owner while minting recipient
@@ -14221,7 +13259,7 @@ mod authored_publication_tests {
             .source_admission()
             .same_owner(source.source_admission()));
         let native_roots = original.state.persistent_roots_count();
-        let recipient_binding = source_action(&mut recipient, &source, |session, report| {
+        let recipient_binding = source_action(&mut recipient, &source, |session, _| {
             let mut value = super::super::prepared::tests::rooted_publication_fixture(
                 &mut session.state,
                 "foreignRecipient",
@@ -14229,10 +13267,7 @@ mod authored_publication_tests {
             );
             value.scope = captured.scope();
             let id = value.id;
-            session
-                .state
-                .bind_replacing_decls_in(captured.scope(), vec![value], report)
-                .unwrap();
+            session.state.bind_in(captured.scope(), value).unwrap();
             let fence = source.source_admission().fence().unwrap();
             assert_eq!(
                 fence.pending_claims(),
@@ -14334,7 +13369,7 @@ mod authored_publication_tests {
         };
         let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
         let library = |id| {
-            let mut lib = SessionLib::open(id, &compiler, ModuleEnv::standalone_default())
+            let mut lib = SessionLib::open(id, &compiler)
                 .unwrap()
                 .with_validation_include(effects.include_paths().to_vec());
             tidepool_testing::with_settlement(|report| recovery.attach_root(&mut lib, report))
@@ -14652,10 +13687,7 @@ mod authored_publication_tests {
             "preparation does not run an authored entry"
         );
         assert!(
-            tidepool_testing::with_settlement(
-                |settlement| session.run_startup_entry(entry, settlement)
-            )
-            .is_err(),
+            session.run_startup_entry(entry).is_err(),
             "the original native entry fails when consumed"
         );
     }
@@ -14676,9 +13708,7 @@ mod authored_publication_tests {
             .quiesce_and_collect_now()
             .unwrap();
         assert!(matches!(
-            tidepool_testing::with_settlement(
-                |settlement| session.run_startup_entry(entry, settlement)
-            ),
+            session.run_startup_entry(entry),
             Ok(ResidentOutcome::Completed { .. })
         ));
         // The transfer invalidated the old owner's source lease.
@@ -14693,9 +13723,7 @@ mod authored_publication_tests {
             session.state.bind(binding).unwrap();
         });
         assert!(matches!(
-            tidepool_testing::with_settlement(
-                |settlement| session.run_startup_entry(entry, settlement)
-            ),
+            session.run_startup_entry(entry),
             Err(ResidentError::StaleStartupEntry)
         ));
     }
@@ -14745,7 +13773,7 @@ mod authored_publication_tests {
             .unwrap()
         };
         let library = |id, source: &std::path::Path| {
-            let mut lib = SessionLib::open(id, source, ModuleEnv::standalone_default())
+            let mut lib = SessionLib::open(id, source)
                 .unwrap()
                 .with_validation_include(vec![tidepool_testing::eval_harness::prelude_path()]);
             tidepool_testing::with_settlement(|settlement| {
@@ -14844,9 +13872,7 @@ mod authored_publication_tests {
                 .quiesce_and_collect_now()
                 .unwrap();
             assert!(matches!(
-                tidepool_testing::with_settlement(
-                    |settlement| session.run_startup_entry(entry, settlement)
-                ),
+                session.run_startup_entry(entry),
                 Ok(ResidentOutcome::Completed { .. })
             ));
             assert_eq!(session.outstanding_custody(), 0);
@@ -14870,9 +13896,7 @@ mod authored_publication_tests {
             .state
             .retire_failed_turn_source_instances(ScopeId::ROOT, &keys));
         assert!(matches!(
-            tidepool_testing::with_settlement(
-                |settlement| session.run_startup_entry(entry, settlement)
-            ),
+            session.run_startup_entry(entry),
             Err(ResidentError::StaleStartupEntry)
         ));
         session.state.require_prepared().unwrap().unpin(producer);
@@ -14885,9 +13909,7 @@ mod authored_publication_tests {
         let (_foreign_root, mut foreign) = startup_session();
         let entry = prepare_startup_fixture(&mut session, &source, false);
         assert!(matches!(
-            tidepool_testing::with_settlement(
-                |settlement| foreign.run_startup_entry(entry, settlement)
-            ),
+            foreign.run_startup_entry(entry),
             Err(ResidentError::ForeignCustody)
         ));
         session.settle_dropped_custody();
@@ -14899,9 +13921,7 @@ mod authored_publication_tests {
             })
             .unwrap();
         assert!(matches!(
-            tidepool_testing::with_settlement(
-                |settlement| session.run_startup_entry(entry, settlement)
-            ),
+            session.run_startup_entry(entry),
             Err(ResidentError::StaleStartupEntry)
         ));
         session.set_run_context(SessionRunContext::ROOT).unwrap();
@@ -14915,9 +13935,7 @@ mod authored_publication_tests {
             })
             .unwrap();
         assert!(matches!(
-            tidepool_testing::with_settlement(
-                |settlement| session.run_startup_entry(entry, settlement)
-            ),
+            session.run_startup_entry(entry),
             Err(ResidentError::StaleStartupEntry)
         ));
     }
@@ -14977,9 +13995,7 @@ mod authored_publication_tests {
                         let mut destination =
                             TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
                         assert!(matches!(
-                            tidepool_testing::with_settlement(|settlement| {
-                                destination.run_source_startup_entry(entry, settlement)
-                            }),
+                            destination.run_source_startup_entry(entry),
                             Err(ResidentError::StaleStartupEntry)
                         ));
                     })
@@ -15032,7 +14048,6 @@ mod authored_publication_tests {
             let mut lib = SessionLib::open(
                 SessionId(4441),
                 recovery.store.path().parent().unwrap().join("compiler"),
-                ModuleEnv::standalone_default(),
             )
             .unwrap();
             tidepool_testing::with_settlement(|settlement| {
@@ -15118,7 +14133,6 @@ mod authored_publication_tests {
             let mut lib = SessionLib::open(
                 SessionId(4443),
                 recovery.store.path().parent().unwrap().join("compiler"),
-                ModuleEnv::standalone_default(),
             )
             .unwrap();
             tidepool_testing::with_settlement(|settlement| {
@@ -15231,8 +14245,7 @@ mod authored_publication_tests {
         }
 
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(403), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(403), root.path()).unwrap();
         let mut session =
             ResidentSession::unbootstrapped(frunk::HNil, PanicCloneOutput, 1024 * 1024, Some(lib));
         let (prior, _, _placement) =
@@ -15271,9 +14284,7 @@ mod authored_publication_tests {
             _residency: session.acquire_session_residency(),
         };
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tidepool_testing::with_settlement(|settlement| {
-                session.run_startup_entry(entry, settlement)
-            })
+            session.run_startup_entry(entry)
         }))
         .expect_err("output Clone panics before native execution");
         assert_eq!(
@@ -15385,15 +14396,8 @@ mod authored_publication_tests {
             let Group::NonRecursive(top) = &wire.bindings[0] else {
                 unreachable!()
             };
-            let binder = BoundBinder {
-                name: name.into(),
-                var_id: session_var_id(&top.identity.module, name),
-                module: top.identity.module.clone(),
-                tier: ValueTier::RetainOpaque,
-                type_display: "Field".into(),
-                root_head: None,
-                host_authority: None,
-            };
+            let identity = top.identity.clone();
+            let var_id = session_var_id(&identity.module, name);
             let mut table = DataConTable::new();
             for constructor in &wire.constructors {
                 table
@@ -15423,7 +14427,7 @@ mod authored_publication_tests {
             )
             .unwrap()
             .into_code();
-            source_action(source, source_lease, |source, report| {
+            source_action(source, source_lease, |source, _| {
                 let admission = source
                     .admit_turn_code_in(ScopeId::ROOT, code, TurnInstallationAdmission::Compilation)
                     .unwrap();
@@ -15442,16 +14446,26 @@ mod authored_publication_tests {
                     top,
                 );
                 // Keep the original thunk and its complete import graph unforced.
+                assert!(source.state.require_prepared().unwrap().adopt(handle));
                 source
-                    .bind_prepared(
+                    .state
+                    .bind_in(
                         ScopeId::ROOT,
-                        Generation(generation),
-                        &[(&binder, handle)],
-                        PreparedBindingInstall::Turn(installed.program),
-                        &installed.provenance,
-                        report,
+                        BindingEntry {
+                            name: BindingName(name.into()),
+                            id: SessionVarId::from_extract(var_id),
+                            module: SessionModule::val(Generation(generation)),
+                            value: BoundValue { handle, identity },
+                            type_display: Some("Field".into()),
+                            defining_expr: None,
+                            scope: ScopeId::ROOT,
+                        },
                     )
                     .unwrap();
+                source
+                    .state
+                    .record_binding_provenance(var_id, Arc::clone(&installed.provenance));
+                source.state.set_val_gen(Generation(generation));
                 assert!(source
                     .state
                     .require_prepared()
@@ -15780,13 +14794,9 @@ mod authored_publication_tests {
 
         tidepool_testing::eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
-        let mut lib = SessionLib::open(
-            SessionId(4487),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(vec![tidepool_testing::eval_harness::prelude_path()]);
+        let mut lib = SessionLib::open(SessionId(4487), root.path())
+            .unwrap()
+            .with_validation_include(vec![tidepool_testing::eval_harness::prelude_path()]);
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
@@ -16009,59 +15019,59 @@ mod authored_publication_tests {
 
     #[test]
     fn native_binding_identity_conflicts_refuse_before_install_and_snapshot() {
-        use tidepool_repr::execution_schema::testing;
-
-        let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(407), root.path(), ModuleEnv::standalone_default()).unwrap();
-        let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, Some(lib));
-        let entry = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session.state,
-            "existing",
-            407,
+        let mut fixture = checked_capture_fixture_from(
+            SessionId(407),
+            include_str!("fixtures/checked-pattern-capture.hs"),
         );
-        let id = entry.id;
-        session.state.bind(entry).unwrap();
+        let session = &mut fixture.resident;
+        let (id, handle) = source_action(session, &fixture.original, |session, _| {
+            let entry = crate::session::prepared::tests::rooted_publication_fixture(
+                &mut session.state,
+                "existing",
+                407,
+            );
+            let id = entry.id;
+            let handle = entry.value.handle;
+            session.state.bind(entry).unwrap();
+            (id, handle)
+        });
         let before = session
             .state
             .public_visibility_snapshot_in(ScopeId::ROOT)
             .unwrap();
+        let private = session
+            .state
+            .public_visibility_snapshot_in(fixture.execution.private_scope())
+            .unwrap();
+        let before_prefix = fixture.prefix.snapshot();
         let residency = session.residency();
         let roots = session.state.persistent_roots_count();
         let table = session.state.session_table().clone();
-        let prepared = testing::prepare(testing::wire_program()).unwrap();
-        let code = crate::session::turn::CompiledTurn::from_prepared(
-            Arc::new(prepared),
-            table.clone(),
-            Default::default(),
-            Vec::new(),
-        )
-        .unwrap()
-        .into_code();
-        let occupied = BoundBinder {
-            name: "replacement".into(),
-            var_id: id.raw(),
-            module: SessionModule::val(Generation(408)).module_name(),
-            tier: ValueTier::RetainOpaque,
-            type_display: "Int".into(),
-            root_head: None,
-            host_authority: None,
-        };
-        let fresh = BoundBinder {
-            name: "fresh".into(),
-            var_id: 408,
-            ..occupied.clone()
-        };
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session.run_projected_bind_with_sites("projected", code.clone(), &[fresh, occupied.clone()], Generation(408), settlement)),
-            Err(ResidentError::Session(SessionError::InvalidBindingIdentity(error))) if error.id == id
-        ));
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session.run_bind_with_sites("replacement", code.clone(), &occupied, Generation(408), settlement)),
-            Err(ResidentError::Session(SessionError::InvalidBindingIdentity(error))) if error.id == id
-        ));
+        let mut bound = fixture.bound;
+        assert_eq!(bound.len(), 2);
+        bound[1].var_id = id.raw();
+        for occupied in [&bound[..], &bound[1..]] {
+            let result = source_action(session, &fixture.original, |session, _| {
+                session.run_checked_fixture(fixture.compiled.code(), occupied)
+            });
+            assert!(
+                matches!(result, Err(ResidentError::Session(SessionError::InvalidBindingIdentity(error))) if error.id == id)
+            );
+        }
+        assert!(Arc::ptr_eq(&before_prefix, &fixture.prefix.snapshot()));
+        assert_eq!(
+            session
+                .state
+                .public_visibility_snapshot_in(fixture.execution.private_scope())
+                .unwrap(),
+            private
+        );
         assert_eq!(session.residency(), residency);
         assert_eq!(session.state.persistent_roots_count(), roots);
+        assert_eq!(
+            session.state.bindings().get(id).unwrap().value.handle,
+            handle
+        );
         assert_eq!(session.state.session_table(), &table);
         assert_eq!(
             session
@@ -16086,10 +15096,9 @@ mod authored_publication_tests {
         tidepool_testing::eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
         let effects = TestEffectSurface::minimal(&[]).unwrap();
-        let mut lib =
-            SessionLib::open(SessionId(993), root.path(), ModuleEnv::standalone_default())
-                .unwrap()
-                .with_validation_include(effects.include_paths().to_vec());
+        let mut lib = SessionLib::open(SessionId(993), root.path())
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
@@ -16158,7 +15167,6 @@ mod authored_publication_tests {
             |session, _| session.admit_checked_item(prefix.clone(), item),
         )
         .unwrap();
-        let generation = item_admission.value_generation().unwrap();
         let TurnResult::Bind {
             bound, compiled, ..
         } = consume_cell_program_item(item_admission.clone()).unwrap()
@@ -16196,55 +15204,6 @@ mod authored_publication_tests {
             Err(ResidentError::UnsupportedCheckedTurn)
         ));
 
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session.mount_json_binding_in(
-                scope,
-                page,
-                generation,
-                code.clone(),
-                &serde_json::Value::Null,
-                settlement
-            )),
-            Err(ResidentError::UnsupportedCheckedTurn)
-        ));
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session.mount_text_binding_in(
-                scope,
-                page,
-                generation,
-                code.clone(),
-                "host value",
-                settlement
-            )),
-            Err(ResidentError::UnsupportedCheckedTurn)
-        ));
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session.mount_typed_binding_in(
-                scope,
-                page,
-                generation,
-                code.clone(),
-                HostBindingType::TEXT,
-                &(),
-                settlement
-            )),
-            Err(ResidentError::UnsupportedCheckedTurn)
-        ));
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session.mount_host_value_in(
-                scope,
-                page,
-                generation,
-                code.clone(),
-                |_, _, _| panic!("unsupported checked recipe must not build a host value"),
-                settlement
-            )),
-            Err(ResidentError::UnsupportedCheckedTurn)
-        ));
-        assert!(matches!(
-            HostCarrier::from_compiled(page, code.clone(), HostBindingType::TEXT),
-            Err(ResidentError::UnsupportedCheckedTurn)
-        ));
         assert!(
             !session.state.is_bootstrapped(),
             "refusal must precede native installation"
@@ -16271,43 +15230,11 @@ mod authored_publication_tests {
             crate::session::world_cell_test_support::source_action_with_original(
                 &mut session,
                 original_source,
-                |session, settlement| session.run_bind_with_sites(
-                    "checked bind",
-                    code,
-                    page,
-                    generation,
-                    settlement
-                )
+                |session, _| session.run_checked_fixture(code, std::slice::from_ref(page))
             ),
             Ok(ResidentOutcome::Completed { .. })
         ));
         assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 1);
-    }
-
-    fn authored_lib(root: &Path) -> SessionLib {
-        tidepool_testing::eval_harness::require_extract();
-        let mut lib = SessionLib::open(SessionId(991), root, ModuleEnv::standalone_default())
-            .unwrap()
-            .with_validation_include(vec![tidepool_testing::eval_harness::prelude_path()]);
-        let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root);
-        tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
-            .unwrap();
-        lib
-    }
-
-    fn resident_with_replaced_binding(lib: SessionLib) -> TestSession {
-        let mut session =
-            ResidentSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, Some(lib));
-        let fresh = session.state.fresh_stub_module(Generation(71)).unwrap();
-        fixture_value_in(
-            &mut session,
-            ScopeId::ROOT,
-            "answer",
-            71,
-            HostInputVisibility::Visible,
-        );
-        session.state.commit_stub_module(fresh);
-        session
     }
 
     #[test]
@@ -16362,12 +15289,8 @@ mod authored_publication_tests {
             else {
                 panic!("expected the real compiler's expression target");
             };
-            let lib = SessionLib::open(
-                SessionId(if startup { 993 } else { 994 }),
-                root.path(),
-                ModuleEnv::standalone_default(),
-            )
-            .unwrap();
+            let lib =
+                SessionLib::open(SessionId(if startup { 993 } else { 994 }), root.path()).unwrap();
             let mut session =
                 TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024 * 1024, Some(lib));
             assert!(session
@@ -16395,7 +15318,7 @@ mod authored_publication_tests {
                 )
                 .unwrap();
                 let registry = session.image_registry();
-                source_action(&mut session, &source, |session, settlement| {
+                source_action(&mut session, &source, |session, _| {
                     let entry = session.prepare_startup_entry(&prepared).unwrap();
                     assert_eq!(
                         registry.hits() + registry.misses(),
@@ -16403,7 +15326,7 @@ mod authored_publication_tests {
                         "install uses the exact prepared plan"
                     );
                     drop(prepared);
-                    session.run_startup_entry(entry, settlement)
+                    session.run_startup_entry(entry)
                 })
             } else {
                 // Keep the exact target, metadata and dependencies, but remove
@@ -16412,8 +15335,8 @@ mod authored_publication_tests {
                 let linked = compiled.certification().unwrap().linked_target().unwrap();
                 *detached.certification.to_mut() =
                     Some(crate::session::turn::TurnCertification::closed(linked));
-                let refused = source_action(&mut session, &source, |session, settlement| {
-                    session.run_with_sites("detached ordinary admission", detached, settlement)
+                let refused = source_action(&mut session, &source, |session, _| {
+                    session.run_with_sites("detached ordinary admission", detached)
                 });
                 assert!(
                     matches!(
@@ -16428,8 +15351,8 @@ mod authored_publication_tests {
                 assert!(!session.is_bootstrapped());
 
                 let code = compiled.into_code();
-                source_action(&mut session, &source, |session, settlement| {
-                    session.run_with_sites("owned ordinary admission", code, settlement)
+                source_action(&mut session, &source, |session, _| {
+                    session.run_with_sites("owned ordinary admission", code)
                 })
             }
             .unwrap();
@@ -16478,8 +15401,8 @@ mod authored_publication_tests {
                 "the captured real receiver keeps the installing source"
             );
             drop(callback);
-            let completed = source_action(&mut session, &source, |session, settlement| {
-                session.resume_classified(hole, (), settlement).unwrap()
+            let completed = source_action(&mut session, &source, |session, _| {
+                session.resume_classified(hole, ()).unwrap()
             });
             let ResidentOutcome::Completed { result, .. } = completed else {
                 panic!("the admitted real effect must resume to completion");
@@ -16552,8 +15475,7 @@ mod authored_publication_tests {
         )
         .unwrap();
         let prepared_images = CompiledProgram::successful_image_compilations();
-        let lib =
-            SessionLib::open(SessionId(995), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(995), root.path()).unwrap();
         let mut session =
             TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024 * 1024, Some(lib));
         let prior = session.mint_unpublished_notebook_scope(None).unwrap();
@@ -16671,7 +15593,7 @@ mod authored_publication_tests {
                 crate::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                |session, settlement| session.run_source_startup_entry(entry, settlement),
+                |session, _| session.run_source_startup_entry(entry),
             )
             .unwrap()
             .into_outcome()
@@ -16692,7 +15614,7 @@ mod authored_publication_tests {
                 crate::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                |session, settlement| session.run_source_startup_entry(entry, settlement),
+                |session, _| session.run_source_startup_entry(entry),
             )
             .unwrap()
             .into_outcome()
@@ -16789,7 +15711,7 @@ mod authored_publication_tests {
                 crate::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                |session, settlement| session.run_source_startup_entry(entry, settlement),
+                |session, _| session.run_source_startup_entry(entry),
             )
             .unwrap()
             .into_outcome()
@@ -16805,7 +15727,7 @@ mod authored_publication_tests {
                 crate::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                |session, settlement| session.resume_classified(hole, (), settlement).unwrap(),
+                |session, _| session.resume_classified(hole, ()).unwrap(),
             )
             .unwrap()
             .into_outcome()
@@ -16829,162 +15751,208 @@ mod authored_publication_tests {
     }
 
     #[test]
-    fn staged_authored_refusal_preserves_binding_visibility_before_retry() {
-        let root = tempfile::tempdir().unwrap();
-        let lib = authored_lib(root.path());
-        let mut session = resident_with_replaced_binding(lib);
-        let receipt = tidepool_testing::with_settlement(|settlement| {
-            session
-                .state
-                .lib()
-                .declaration_receipt(&["answer :: Int\nanswer = 42"], settlement)
-        })
-        .unwrap()
-        .unwrap();
-        let source = session.state.mint_notebook_scope_with_lease(None).unwrap();
-        let staged = source_action(&mut session, &source, |session, settlement| {
-            session.stage_declarations_in(
-                ScopeId::ROOT,
-                &receipt,
-                &SourceImports::new(),
-                &[],
-                settlement,
-            )
-        })
-        .unwrap();
-        let before = session
-            .public_visibility_snapshot_in(ScopeId::ROOT)
-            .unwrap();
-        let durable_before =
-            crate::session::recovery_test_fixture::domain_state(session.state.lib());
-        let store = session
-            .state
-            .lib()
-            .durable_graph
-            .as_ref()
-            .unwrap()
-            .store
-            .clone();
-        store.inject_fault(crate::session::recovery_store::StoreFault::BeforeCommit);
-        let adopt = |session: &mut TestSession| {
-            source_action(session, &source, |session, _| {
-                session.adopt_staged_declaration_in(staged.clone())
-            })
+    fn scoped_view_rebuilds_for_owned_binding_declaration_and_library_changes() {
+        use super::world_cell_test_support::{
+            begin_state_fixture_execution, execute_fixture_cell_for, InputRecipe,
         };
-        assert!(adopt(&mut session).is_err());
-        assert_eq!(
-            session.public_visibility_snapshot_in(ScopeId::ROOT),
-            Some(before)
+        tidepool_testing::eval_harness::require_extract();
+        let root = tempfile::tempdir().unwrap();
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+        let recipe = InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            effects.include_paths().to_vec(),
         );
-        assert!(session.state.resolve_in(ScopeId::ROOT, "answer").is_some());
-        assert_eq!(
-            crate::session::recovery_test_fixture::domain_state(session.state.lib()),
-            durable_before
+        let start = || {
+            let lib = SessionLib::open(SessionId(412), root.path())
+                .unwrap()
+                .with_validation_include(effects.include_paths().to_vec());
+            let mut resident = ResidentSession::unbootstrapped(
+                frunk::HNil,
+                EmptyOutput,
+                crate::DEFAULT_NURSERY_SIZE,
+                Some(lib),
+            );
+            let source = resident.mint_notebook_scope_with_lease(None).unwrap();
+            let execution = begin_state_fixture_execution(&mut resident.state, &source, &recipe);
+            (resident, source, execution)
+        };
+        let (mut resident, source, execution) = start();
+        let scope = execution.private_scope();
+        execute_fixture_cell_for(
+            &mut resident,
+            &source,
+            &recipe,
+            &execution,
+            "let value = (41 :: Int)",
         );
-        assert!(store.ensure_ready().is_ok());
-        let commit = adopt(&mut session).unwrap();
-        assert_eq!(commit.generation, Generation(1));
-        assert_eq!(commit.evicted_values, ["answer"]);
-        assert!(session.state.resolve_in(ScopeId::ROOT, "answer").is_none());
-        let published = session
-            .public_visibility_snapshot_in(ScopeId::ROOT)
-            .unwrap();
-        assert_eq!(published.epoch, 1);
-        assert_eq!(published.declaration_tip, Generation(1));
-        assert!(published.bindings.is_empty());
-        let replay = adopt(&mut session);
-        assert!(
-            matches!(
-                replay,
-                Err(SessionError::TransitionRefused(
-                    crate::session::SessionTransitionReason::PublicBaselineChanged
-                ))
-            ),
-            "{replay:?}"
+        let before = resident.state.scoped_compile_view_in(scope).unwrap();
+        execute_fixture_cell_for(
+            &mut resident,
+            &source,
+            &recipe,
+            &execution,
+            "let value = (42 :: Int)",
         );
-        session.discard_staged_declaration(&staged);
-        assert!(root
-            .path()
-            .join(staged.module().relative_hs_path())
-            .exists());
+        let rebound = resident.state.scoped_compile_view_in(scope).unwrap();
+        assert!(!Arc::ptr_eq(&before, &rebound));
+        assert_ne!(before.digest(), rebound.digest());
+        let (tip, _, _) = execute_fixture_cell_for(
+            &mut resident,
+            &source,
+            &recipe,
+            &execution,
+            "import qualified Data.Set as Set",
+        );
+        let declared = resident.state.scoped_compile_view_in(scope).unwrap();
+        assert_ne!(declared.digest(), rebound.digest());
+
+        // Independently issue the same counters in a fresh library. The old
+        // checkout's scope cache still contains its original exact selection.
+        let (mut other, other_source, other_execution) = start();
+        assert_eq!(other_execution.private_scope(), scope);
+        let (other_tip, _, _) = execute_fixture_cell_for(
+            &mut other,
+            &other_source,
+            &recipe,
+            &other_execution,
+            "import qualified Data.Map as Map",
+        );
+        assert_eq!(tip, other_tip);
+        *resident.state.lib_mut() = other.state.detach_library_for_test().unwrap();
+        let replaced = resident.state.scoped_compile_view_in(scope).unwrap();
+        assert!(!Arc::ptr_eq(&declared, &replaced));
+        assert_ne!(declared.digest(), replaced.digest());
     }
 
     #[test]
-    fn direct_authored_reservation_refusal_preserves_visibility_before_retry() {
+    fn checked_authored_reservation_and_commit_refusals_preserve_binding_visibility_before_retry() {
+        use super::world_cell_test_support::{
+            check_state_fixture_cell, plan_fixture_cell_for, source_action_with_original,
+        };
+        use crate::session::{recovery_store::StoreFault, WorldInspectionError};
+
+        tidepool_testing::eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
-        let lib = authored_lib(root.path());
-        let mut session = resident_with_replaced_binding(lib);
-        let source = session.state.mint_notebook_scope_with_lease(None).unwrap();
-        let before = session
-            .public_visibility_snapshot_in(ScopeId::ROOT)
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+        let mut lib = SessionLib::open(SessionId(991), root.path())
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
+        let recovery = RecoveryFixture::create(root.path());
+        tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
-        let original = session
-            .state
-            .resolve_in(ScopeId::ROOT, "answer")
+        let mut world = recovery_world(lib, &effects, Some(owner(1)));
+        let execution = begin_recovery_execution(&mut world);
+        let private = execution.private_scope();
+        complete_recovery_cell(&mut world, &execution, "let answer = (41 :: Int)");
+        let original = world
+            .resident
+            .current_binding_in(private, "answer")
             .unwrap()
-            .id;
-        let durable_before =
-            crate::session::recovery_test_fixture::domain_state(session.state.lib());
-        let store = session
-            .state
-            .lib()
-            .durable_graph
-            .as_ref()
-            .unwrap()
-            .store
-            .clone();
-        store.inject_fault(crate::session::recovery_store::StoreFault::BeforeCommit);
-        let refused = source_action(&mut session, &source, |session, settlement| {
-            session.define_scoped_with_imports_in(
-                ScopeId::ROOT,
-                &["answer :: Int\nanswer = 42"],
-                &SourceImports::new(),
-                settlement,
-            )
-        })
-        .unwrap_err();
-        assert!(matches!(refused, SessionError::RecoveryStoreRefused(_)));
+            .0;
+        let before = world
+            .resident
+            .public_visibility_snapshot_in(private)
+            .unwrap();
+        let session = &mut world.resident;
+        let text = "answer :: Int\nanswer = 42";
+
+        // Exhaust the declaration side of the range already acquired by the
+        // value. The next real declaration must durably reserve a new range.
+        let stored = recovery.state();
+        let lib = session.state.lib_mut();
+        let tail = stored.allocation_ceiling.0 - lib.generation().0;
+        lib.reserve_declaration_generations_durable(tail.try_into().unwrap())
+            .unwrap();
+        assert_eq!(lib.generation(), stored.allocation_ceiling);
+        recovery.store.inject_fault(StoreFault::BeforeCommit);
+        let refused = plan_fixture_cell_for(session, &world.recipe, text, execution.clone());
+        assert!(matches!(
+            refused,
+            Err(WorldInspectionError::Runtime(crate::RuntimeError::Session(
+                SessionError::RecoveryStoreRefused(_)
+            )))
+        ));
         assert_eq!(
-            session.public_visibility_snapshot_in(ScopeId::ROOT),
-            Some(before)
+            session.public_visibility_snapshot_in(private).as_ref(),
+            Some(&before)
         );
         assert_eq!(
-            session
-                .state
-                .resolve_in(ScopeId::ROOT, "answer")
-                .unwrap()
-                .id,
+            session.current_binding_in(private, "answer").unwrap().0,
             original
         );
-        assert_eq!(session.state.lib().generation(), Generation(0));
-        assert_eq!(
-            crate::session::recovery_test_fixture::domain_state(session.state.lib()),
-            durable_before
-        );
-        assert!(store.ensure_ready().is_ok());
-        let committed = source_action(&mut session, &source, |session, settlement| {
-            session.define_scoped_with_imports_in(
-                ScopeId::ROOT,
-                &["answer :: Int\nanswer = 42"],
-                &SourceImports::new(),
-                settlement,
-            )
-        })
-        .unwrap();
-        assert_eq!(committed, Generation(1));
-        assert!(session.state.resolve_in(ScopeId::ROOT, "answer").is_none());
-        let published = session
-            .public_visibility_snapshot_in(ScopeId::ROOT)
+        assert_eq!(session.state.lib().generation(), stored.allocation_ceiling);
+        assert_eq!(recovery.state(), stored);
+        assert!(recovery.store.ensure_ready().is_ok());
+
+        let program =
+            check_state_fixture_cell(&mut session.state, &execution, &world.recipe, text).unwrap();
+        let [item] = program.items() else {
+            panic!("one replacement declaration required")
+        };
+        let item = item.checked_item().clone();
+        let prefix = session.begin_cell_program(program).unwrap().unwrap();
+        session
+            .set_run_context(SessionRunContext {
+                lexical_scope: private,
+                ..SessionRunContext::ROOT
+            })
             .unwrap();
-        assert_eq!(published.epoch, 1);
-        assert_eq!(published.declaration_tip, Generation(1));
-        assert!(published.bindings.is_empty());
+        let original_source = execution.original_source().unwrap();
+        let reservation =
+            source_action_with_original(session, original_source.clone(), |session, _| {
+                session.admit_checked_item(prefix.clone(), item)
+            })
+            .unwrap();
+        let adopt = |session: &mut ResidentSession<
+            frunk::HNil,
+            super::world_cell_test_support::FixtureOutput,
+        >| {
+            source_action_with_original(session, original_source.clone(), |session, _| {
+                session.adopt_checked_declaration(reservation.clone())
+            })
+        };
+        let before_commit = recovery.state();
+        recovery.store.inject_fault(StoreFault::BeforeCommit);
+        assert!(matches!(
+            adopt(session),
+            Err(SessionError::RecoveryStoreRefused(_))
+        ));
+        assert_eq!(
+            session.public_visibility_snapshot_in(private).as_ref(),
+            Some(&before)
+        );
+        assert_eq!(
+            session.current_binding_in(private, "answer").unwrap().0,
+            original
+        );
+        assert_eq!(recovery.state(), before_commit);
+        assert!(recovery.store.ensure_ready().is_ok());
+        let committed = adopt(session).unwrap();
+        assert_eq!(
+            committed.generation,
+            Generation(stored.allocation_ceiling.0 + 1)
+        );
+        assert_eq!(committed.evicted_values, ["answer"]);
+        assert!(session.current_binding_in(private, "answer").is_none());
+        let after = session.public_visibility_snapshot_in(private).unwrap();
+        assert_eq!(after.epoch, before.epoch + 1);
+        assert_eq!(after.declaration_tip, committed.generation);
+        assert!(after.bindings.is_empty());
         assert!(session
             .state
             .lib()
             .log
-            .certified_authored_at(Generation(1))
+            .certified_authored_at(committed.generation)
             .is_some());
+        assert!(matches!(
+            adopt(session),
+            Err(SessionError::StaleStagedDeclaration)
+        ));
+        assert!(root
+            .path()
+            .join(committed.module.relative_hs_path())
+            .exists());
     }
 
     #[test]
@@ -17010,10 +15978,9 @@ mod authored_publication_tests {
         };
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
-        let mut lib =
-            SessionLib::open(SessionId(997), root.path(), ModuleEnv::standalone_default())
-                .unwrap()
-                .with_validation_include(recipe.include.clone());
+        let mut lib = SessionLib::open(SessionId(997), root.path())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut session =
@@ -17081,8 +16048,7 @@ mod authored_publication_tests {
         let reopened =
             crate::session::recovery_test_fixture::RecoveryFixture::reopen(recovery.owner.clone());
         assert!(reopened.state().allocation_ceiling >= Generation(1));
-        let mut lib =
-            SessionLib::open(SessionId(998), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let mut lib = SessionLib::open(SessionId(998), root.path()).unwrap();
         tidepool_testing::with_settlement(|settlement| reopened.attach_root(&mut lib, settlement))
             .unwrap();
         let mut recovered = PersistentSession::new(

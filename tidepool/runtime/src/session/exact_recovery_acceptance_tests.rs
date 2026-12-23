@@ -241,13 +241,9 @@ impl RecoverySuccessorAuthority for TestSuccessor {
 
 fn library(id: u64, recovery: &RecoveryFixture, include: &[PathBuf]) -> SessionLib {
     let artifact_root = recovery.store.path().parent().unwrap().join("compiler");
-    let mut lib = SessionLib::open(
-        SessionId(id),
-        &artifact_root,
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(include.to_vec());
+    let mut lib = SessionLib::open(SessionId(id), &artifact_root)
+        .unwrap()
+        .with_validation_include(include.to_vec());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
     lib
@@ -417,7 +413,6 @@ fn recovered_owner_validation_retains_and_revalidates_the_actual_run_authority()
     let mut lib = SessionLib::open(
         SessionId(4411),
         recovery.store.path().parent().unwrap().join("compiler"),
-        ModuleEnv::standalone_default(),
     )
     .unwrap();
     tidepool_testing::with_settlement(|settlement| {
@@ -578,18 +573,6 @@ fn materialization_retraction_attaches_authored_owner_before_publication() {
             .unwrap(),
         selection.current()
     );
-    let before = session.public_visibility_snapshot_in(private).unwrap();
-    super::world_cell_test_support::source_action_with_original(
-        &mut world.resident,
-        world.source.original_source().clone(),
-        |resident, settlement| resident.state.retract_in(private, "absent", settlement),
-    )
-    .unwrap();
-    let session = &world.resident.state;
-    assert_eq!(
-        session.public_visibility_snapshot_in(private).unwrap(),
-        before
-    );
     publish_recovery_world(&mut world, &admission, owner(1));
     for name in ["existing", "answer"] {
         assert_eq!(
@@ -674,30 +657,29 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         Some(owner(1)),
     );
     let public = world.source.scope();
-    // A raw declaration retraction does not issue completed World progress.
+    // Withdrawing a completed value invalidates the checked private frontier.
     let unsupported = begin_recovery_execution(&mut world);
     let (_, _, completed) = complete_recovery_cell(
         &mut world,
         &unsupported,
-        "data TemporaryHead = TemporaryHead",
+        "data TemporaryHead = TemporaryHead\nlet temporaryValue = (7 :: Int)",
     );
     let before_public = world
         .resident
         .public_visibility_snapshot_in(public)
         .unwrap();
     let before_prefix = completed.snapshot();
-    super::world_cell_test_support::source_action_with_original(
-        &mut world.resident,
-        world.source.original_source().clone(),
-        |resident, report| {
-            resident.state.retract_many_in(
-                unsupported.private_scope(),
-                &["TemporaryHead".into()],
-                report,
-            )
-        },
-    )
-    .unwrap();
+    let private = unsupported.private_scope();
+    let id = world
+        .resident
+        .current_binding_in(private, "temporaryValue")
+        .unwrap()
+        .0;
+    world.resident.retire_binding_owner(id);
+    assert!(world
+        .resident
+        .current_binding_in(private, "temporaryValue")
+        .is_none());
     let before_store = recovery.state();
     let before_freeze = tidepool_extract_cmd::extract_spawn_count();
     assert!(matches!(
@@ -1326,12 +1308,7 @@ fn owned_domain_attachment_refuses_foreign_run_and_artifact_directory() {
     persist_empty_public(&recovery, 4410);
     let foreign = tempfile::tempdir().unwrap();
     let foreign_recovery = RecoveryFixture::create(foreign.path());
-    let mut lib = SessionLib::open(
-        SessionId(4411),
-        durable.path().join("compiler"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap();
+    let mut lib = SessionLib::open(SessionId(4411), durable.path().join("compiler")).unwrap();
     let artifact_root = lib.include_dir().canonicalize().unwrap();
     assert!(
         tidepool_testing::with_settlement(|settlement| lib.attach_owned_recovery_domain(
@@ -1344,12 +1321,8 @@ fn owned_domain_attachment_refuses_foreign_run_and_artifact_directory() {
         .is_err()
     );
     assert!(lib.durable_graph.is_none());
-    let foreign_artifacts = SessionLib::open(
-        SessionId(4412),
-        foreign.path().join("compiler"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap();
+    let foreign_artifacts =
+        SessionLib::open(SessionId(4412), foreign.path().join("compiler")).unwrap();
     assert!(
         tidepool_testing::with_settlement(|settlement| lib.attach_owned_recovery_domain(
             recovery.store.clone(),

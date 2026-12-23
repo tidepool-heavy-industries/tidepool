@@ -1,108 +1,69 @@
-//! Compiler-issued selected declaration interfaces. Source-only compatibility
-//! facades remain separate and cannot authorize nominal actor payloads.
+//! Declaration facades narrow an issued lexical interface to selected
+//! original export groups and retain their compiler-owned dependencies.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tidepool_repr::{SessionId, SessionModule};
 use tidepool_toolchain::declaration_join::{
-    DeclarationExport, ExactModuleIdentity, ExportIdentity,
+    DeclarationExport, ExactModuleIdentity, ExportIdentity, ExportNamespace,
 };
 
-use super::lexical_projection::{issue_projection, CapturedDeclarationBasis};
+use super::lexical_projection::{issue_projection, CapturedDeclaration, CapturedDeclarationBasis};
 use super::{CertifiedDeclarationProjection, ExportItem, SessionCompileView};
 
-#[derive(Clone, Debug)]
-enum ExportAuthority {
-    Empty,
-    Legacy,
-    Certified {
-        baseline: Arc<CapturedDeclarationBasis>,
-        exports: Vec<DeclarationExport>,
-        includes: Vec<PathBuf>,
-    },
-}
-
-/// Selected compiler identities with their original owned lexical closure.
-/// Callers cannot turn names or available interfaces into export authority.
+/// A nonempty selection of original compiler identities from a declared scope.
 #[derive(Clone, Debug)]
 pub struct ExactExportSurface {
     session: SessionId,
-    source: Option<SessionModule>,
-    items: Vec<ExportItem>,
-    authority: ExportAuthority,
+    baseline: Arc<CapturedDeclaration>,
+    exports: Vec<DeclarationExport>,
+    includes: Vec<PathBuf>,
 }
 
 impl ExactExportSurface {
-    pub(crate) fn legacy(
-        session: SessionId,
-        source: Option<SessionModule>,
-        mut items: Vec<ExportItem>,
-    ) -> Self {
-        items.sort_by_key(ExportItem::render_entry);
-        items.dedup_by(|left, right| {
-            left.head_namespace() == right.head_namespace() && left.head_name() == right.head_name()
-        });
-        let authority = if items.is_empty() {
-            ExportAuthority::Empty
-        } else {
-            ExportAuthority::Legacy
-        };
-        Self {
-            session,
-            source,
-            items,
-            authority,
-        }
-    }
-
-    pub(super) fn certified(
-        session: SessionId,
-        source: Option<SessionModule>,
-        baseline: CapturedDeclarationBasis,
-        mut exports: Vec<DeclarationExport>,
-        includes: Vec<PathBuf>,
+    pub(super) fn capture(
+        lib: &super::SessionLib,
+        scope: tidepool_codegen::scope::ScopeId,
+        selected: BTreeSet<(ExportNamespace, &str)>,
     ) -> Result<Self, ExactExportError> {
-        if baseline.declaration().is_none() {
+        if selected.is_empty() {
+            return Err(ExactExportError::EmptySelection);
+        }
+        let baseline = CapturedDeclarationBasis::capture_private(lib, scope)
+            .map_err(|_| ExactExportError::UncertifiedExports)?
+            .into_declared()
+            .ok_or(ExactExportError::UncertifiedExports)?;
+        let mut exports = Vec::with_capacity(selected.len());
+        let mut pending: BTreeSet<(ExportNamespace, &str)> = selected;
+        for export in baseline.exports() {
+            if pending.remove(&(export.head.namespace, export.head.occurrence.as_str())) {
+                ExportItem::try_from(export)
+                    .map_err(|_| ExactExportError::UnsupportedCertifiedExports)?;
+                let mut export = export.clone();
+                export.children.sort();
+                exports.push(export);
+            }
+        }
+        if !pending.is_empty() {
             return Err(ExactExportError::UncertifiedExports);
         }
-        for export in &mut exports {
-            export.children.sort();
-        }
         exports.sort_by(|left, right| left.head.cmp(&right.head));
-        let items = exports
-            .iter()
-            .map(ExportItem::try_from)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ExactExportError::UnsupportedCertifiedExports)?;
         Ok(Self {
-            session,
-            source,
-            items,
-            authority: ExportAuthority::Certified {
-                baseline: Arc::new(baseline),
-                exports,
-                includes,
-            },
+            session: lib.session_id(),
+            baseline: Arc::new(baseline),
+            exports,
+            includes: lib.extra_include.clone(),
         })
     }
 
-    pub fn session(&self) -> SessionId {
-        self.session
-    }
-    pub fn source_module(&self) -> Option<SessionModule> {
-        self.source
-    }
-    pub fn items(&self) -> &[ExportItem] {
-        &self.items
+    pub fn source_module(&self) -> SessionModule {
+        SessionModule::lib(self.baseline.generation())
     }
 
-    pub fn declarations(&self) -> Result<&[DeclarationExport], ExactExportError> {
-        match &self.authority {
-            ExportAuthority::Empty => Ok(&[]),
-            ExportAuthority::Legacy => Err(ExactExportError::UncertifiedExports),
-            ExportAuthority::Certified { exports, .. } => Ok(exports),
-        }
+    pub fn declarations(&self) -> &[DeclarationExport] {
+        &self.exports
     }
 
     /// Issue a selected interface through the same compiler join owner used by
@@ -120,110 +81,24 @@ impl ExactExportSurface {
                 view: view.session(),
             });
         }
-        if let ExportAuthority::Certified {
-            baseline,
-            exports,
-            includes,
-        } = &self.authority
-        {
-            admit().map_err(super::SessionError::SourceAdmission)?;
-            let declared = baseline
-                .declaration()
-                .ok_or(super::SessionError::StaleStagedDeclaration)?;
-            let basis = baseline.resolve(includes, settlement)?;
-            let projection = issue_projection(
-                basis
-                    .context()
-                    .ok_or(super::SessionError::StaleStagedDeclaration)?,
-                &declared.owner,
-                basis.surface(),
-                exports,
-                basis.instances(),
-                basis.families(),
-                includes,
+        admit().map_err(super::SessionError::SourceAdmission)?;
+        self.baseline
+            .project(
+                &self.exports,
+                &self.includes,
                 view.session_root(),
                 settlement,
-            )?;
-            let identity = FacadeIdentity {
-                digest: projection.receipt().expected_public_version().to_owned(),
-            };
-            return Ok(MaterializedFacade {
-                identity,
-                artifact: FacadeArtifact::Certified(projection),
-            });
-        }
-        let identity = FacadeIdentity::for_legacy_surface(self);
-        let source = render_legacy_facade(&identity, self);
-        let path = view.session_root().join(identity.relative_hs_path());
-        if !std::fs::read(&path).is_ok_and(|existing| existing == source.as_bytes()) {
-            admit().map_err(super::SessionError::SourceAdmission)?;
-            let parent = path
-                .parent()
-                .ok_or_else(|| ExactFacadeError::InvalidPath(path.clone()))?;
-            std::fs::create_dir_all(parent).map_err(|source| ExactFacadeError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-            tidepool_atomic_write::write_best_effort(&path, source.as_bytes()).map_err(
-                |error| ExactFacadeError::Io {
-                    path: error.path,
-                    source: error.source,
-                },
-            )?;
-        }
-        Ok(MaterializedFacade {
-            identity,
-            artifact: FacadeArtifact::Source { path, source },
-        })
+            )
+            .map(MaterializedFacade)
+            .map_err(ExactFacadeError::Projection)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FacadeIdentity {
-    digest: String,
-}
-
-impl FacadeIdentity {
-    fn for_legacy_surface(surface: &ExactExportSurface) -> Self {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"tidepool-source-only-export-facade-v2\0");
-        hash.update(&surface.session.0.to_le_bytes());
-        if let Some(module) = surface.source {
-            hash.update(module.module_name().as_bytes());
-        }
-        hash.update(b"\0");
-        for item in &surface.items {
-            hash.update(item.render_entry().as_bytes());
-            hash.update(b"\0");
-        }
-        Self {
-            digest: hash.finalize().to_hex().to_string(),
-        }
-    }
-    pub fn digest(&self) -> &str {
-        &self.digest
-    }
-    pub fn module_name(&self) -> String {
-        format!("Tidepool.Actor.Surface.H{}", self.digest)
-    }
-    pub fn relative_hs_path(&self) -> PathBuf {
-        PathBuf::from(format!("Tidepool/Actor/Surface/H{}.hs", self.digest))
-    }
-}
-
+/// A selected interface issued by the compiler. Capture, installation and
+/// inheritance share this same projection and its exact original identities.
 #[derive(Clone, Debug)]
-enum FacadeArtifact {
-    Source { path: PathBuf, source: String },
-    Certified(Arc<CertifiedDeclarationProjection>),
-}
+pub struct MaterializedFacade(Arc<CertifiedDeclarationProjection>);
 
-/// The same issued projection survives descriptor, installation and seed
-/// transfers. Certified interfaces are never reduced to source import strings.
-#[derive(Clone, Debug)]
-pub struct MaterializedFacade {
-    identity: FacadeIdentity,
-    artifact: FacadeArtifact,
-}
 impl MaterializedFacade {
     /// Narrow this issued interface by original identities. The selected groups
     /// and implementation closure come from this owner, never caller evidence.
@@ -235,10 +110,8 @@ impl MaterializedFacade {
         admit: &dyn Fn() -> Result<(), super::SourceAdmissionError>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<Option<Self>, ExactFacadeError> {
-        let inherited = self
-            .projection()
-            .ok_or(ExactFacadeError::UncertifiedSelection)?;
-        let wanted: std::collections::BTreeSet<_> = selected.iter().collect();
+        let inherited = self.projection();
+        let wanted: BTreeSet<_> = selected.iter().collect();
         if wanted.is_empty() {
             return Ok(None);
         }
@@ -274,56 +147,32 @@ impl MaterializedFacade {
             root,
             settlement,
         )?;
-        Ok(Some(Self {
-            identity: FacadeIdentity {
-                digest: projection.receipt().expected_public_version().to_owned(),
-            },
-            artifact: FacadeArtifact::Certified(projection),
-        }))
+        Ok(Some(Self(projection)))
     }
 
-    pub fn identity(&self) -> &FacadeIdentity {
-        &self.identity
+    pub fn module_name(&self) -> &str {
+        self.0.module_name()
     }
-    pub fn module_name(&self) -> String {
-        self.identity.module_name()
-    }
-    pub fn projection(&self) -> Option<&Arc<CertifiedDeclarationProjection>> {
-        match &self.artifact {
-            FacadeArtifact::Certified(projection) => Some(projection),
-            FacadeArtifact::Source { .. } => None,
-        }
-    }
-    pub fn source_artifact(&self) -> Option<(&Path, &str)> {
-        match &self.artifact {
-            FacadeArtifact::Source { path, source } => Some((path, source)),
-            FacadeArtifact::Certified(_) => None,
-        }
+
+    pub fn projection(&self) -> &Arc<CertifiedDeclarationProjection> {
+        &self.0
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExactFacadeError {
-    #[error("facade selection requires compiler-certified original identities")]
-    UncertifiedSelection,
     #[error("declaration {0:?} was not selected by this facade owner")]
     UnselectedExport(ExportIdentity),
     #[error(transparent)]
     Projection(#[from] super::SessionError),
     #[error("exact export surface belongs to session {surface}, not compile view {view}")]
     WrongSession { surface: SessionId, view: SessionId },
-    #[error("facade target has no parent directory: {}", .0.display())]
-    InvalidPath(PathBuf),
-    #[error("facade I/O at {}: {source}", path.display())]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExactExportError {
+    #[error("a declaration surface requires at least one selected head")]
+    EmptySelection,
     #[error("selected declaration exports have no compiler-certified original identities")]
     UncertifiedExports,
     #[error("selected compiler-certified exports have an unsupported runtime projection")]
@@ -337,37 +186,6 @@ pub enum ExactExportError {
         scope: tidepool_codegen::scope::ScopeId,
         name: String,
     },
-}
-
-fn render_legacy_facade(identity: &FacadeIdentity, surface: &ExactExportSurface) -> String {
-    let entries = surface
-        .items
-        .iter()
-        .map(ExportItem::render_entry)
-        .collect::<Vec<_>>();
-    let pattern_pragma = if surface
-        .items
-        .iter()
-        .any(|item| matches!(item, ExportItem::Pattern { .. }))
-    {
-        "{-# LANGUAGE PatternSynonyms #-}\n"
-    } else {
-        ""
-    };
-    let mut source = format!("-- GENERATED — source-only export membrane.\n{{-# LANGUAGE NoImplicitPrelude, ExplicitNamespaces, TypeOperators #-}}\n{pattern_pragma}module {}", identity.module_name());
-    if entries.is_empty() {
-        source.push_str(" () where\n");
-        return source;
-    }
-    source.push_str(&format!("\n  ( {}\n  ) where\n", entries.join("\n  , ")));
-    if let Some(module) = surface.source {
-        source.push_str(&format!(
-            "import {} ({})\n",
-            module.module_name(),
-            entries.join(", ")
-        ));
-    }
-    source
 }
 
 impl super::PersistentSession {
@@ -427,7 +245,6 @@ impl super::PersistentSession {
 mod tests {
     use super::*;
     use tidepool_codegen::scope::ScopeId;
-    use tidepool_repr::Generation;
 
     fn source_action<T>(
         session: &mut super::super::PersistentSession,
@@ -454,30 +271,26 @@ mod tests {
     #[test]
     fn certified_surface_refuses_an_initial_basis() {
         let root = tempfile::tempdir().unwrap();
-        let lib = crate::session::SessionLib::open(
-            SessionId(9918),
-            root.path(),
-            crate::session::ModuleEnv::standalone_default(),
-        )
-        .unwrap();
-        let basis = CapturedDeclarationBasis::capture_private(&lib, ScopeId::ROOT).unwrap();
+        let lib = crate::session::SessionLib::open(SessionId(9918), root.path()).unwrap();
         assert!(matches!(
-            ExactExportSurface::certified(SessionId(9918), None, basis, Vec::new(), Vec::new()),
+            ExactExportSurface::capture(
+                &lib,
+                ScopeId::ROOT,
+                BTreeSet::from([(ExportNamespace::Value, "answer")])
+            ),
             Err(ExactExportError::UncertifiedExports)
         ));
     }
 
     #[test]
     fn inherited_certified_facade_subset_preserves_original_owners_and_default_visibility() {
-        use crate::session::{ModuleEnv, PersistentSession, SessionLib};
+        use crate::session::{PersistentSession, SessionLib};
         use tidepool_toolchain::artifacts::{compile_invocation_in_context, CompileInvocation};
         use tidepool_toolchain::declaration_join::{ExactDeclarationContext, ExactModuleIdentity};
 
         let root = tempfile::tempdir().unwrap();
         let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
-        let mut env = ModuleEnv::standalone_default();
-        env.pragmas.push_str("\n{-# LANGUAGE TypeFamilies #-}");
-        let mut lib = SessionLib::open(SessionId(9917), root.path(), env)
+        let mut lib = SessionLib::open(SessionId(9917), root.path())
             .unwrap()
             .with_validation_include(effects.include_paths().to_vec());
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -502,15 +315,38 @@ mod tests {
             }
             _ => panic!("detached capture changes the root's exact context"),
         }
-        let declarations = include_str!("fixtures/inherited-facade-subset.hs")
-            .trim()
-            .split("\n\n")
-            .collect::<Vec<_>>();
-        let generation = source_action(&mut session, &scope_lease, |session, settlement| {
-            session.define_scoped_in(scope, &declarations, settlement)
-        })
-        .unwrap();
-        let full_surface = session
+        use crate::session::world_cell_test_support::{
+            begin_state_fixture_execution, check_state_fixture_cell, declare_state_fixture_cell,
+        };
+        let recipe = InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            effects.include_paths().to_vec(),
+        );
+        let authored = begin_state_fixture_execution(&mut session, &scope_lease, &recipe);
+        let scope = authored.private_scope();
+        let generation = declare_state_fixture_cell(
+            &mut session,
+            &authored,
+            &recipe,
+            concat!(
+                "{-# LANGUAGE TypeFamilies #-}\n",
+                include_str!("fixtures/inherited-facade-subset.hs")
+            ),
+        );
+        // A matching name in another namespace cannot complete a partial selection.
+        assert!(matches!(
+            ExactExportSurface::capture(
+                session.lib(),
+                scope,
+                BTreeSet::from([
+                    (ExportNamespace::Value, "runHidden"),
+                    (ExportNamespace::Value, "Kept")
+                ]),
+            ),
+            Err(ExactExportError::UncertifiedExports)
+        ));
+        let mut full_surface = session
             .exact_exports_in(
                 scope,
                 &[
@@ -524,16 +360,10 @@ mod tests {
                 ],
             )
             .unwrap();
-        let ExportAuthority::Certified {
-            baseline,
-            includes,
-            exports,
-        } = &full_surface.authority
-        else {
-            panic!("expected the authored declaration basis")
-        };
-        let mut partial = exports.clone();
-        let class = partial
+        // Exercise narrowing a class whose inherited surface already selects
+        // only some of its children.
+        let class = full_surface
+            .exports
             .iter_mut()
             .find(|export| export.head.occurrence == "KeptClass")
             .unwrap();
@@ -544,20 +374,12 @@ mod tests {
         class
             .children
             .retain(|child| child.occurrence == "keptNumber");
-        let full_surface = ExactExportSurface::certified(
-            full_surface.session(),
-            full_surface.source_module(),
-            baseline.as_ref().clone(),
-            partial,
-            includes.clone(),
-        )
-        .unwrap();
         let view = session.compile_view_in(scope).unwrap();
         let facade = source_action(&mut session, &scope_lease, |session, settlement| {
             session.materialize_facade(&full_surface, &view, settlement)
         })
         .unwrap();
-        let inherited = facade.projection().unwrap();
+        let inherited = facade.projection();
         for class in ["KeptClass", "HiddenClass"] {
             assert!(inherited
                 .receipt()
@@ -581,10 +403,9 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(Arc::ptr_eq(inherited, reused.projection().unwrap()));
+        assert!(Arc::ptr_eq(inherited, reused.projection()));
         let selected = full_surface
             .declarations()
-            .unwrap()
             .iter()
             .filter(|export| {
                 matches!(
@@ -620,7 +441,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        let narrowed = narrowed_facade.projection().unwrap();
+        let narrowed = narrowed_facade.projection();
         let mut wrong = wanted[0].clone();
         wrong.unit = "foreign".into();
         assert!(
@@ -708,13 +529,9 @@ mod tests {
             let reopened_store = crate::session::recovery_test_fixture::RecoveryFixture::reopen(
                 recovery.owner.clone(),
             );
-            let mut reopened_lib = SessionLib::open(
-                SessionId(9917),
-                root.path(),
-                ModuleEnv::standalone_default(),
-            )
-            .unwrap()
-            .with_validation_include(effects.include_paths().to_vec());
+            let mut reopened_lib = SessionLib::open(SessionId(9917), root.path())
+                .unwrap()
+                .with_validation_include(effects.include_paths().to_vec());
             tidepool_testing::with_settlement(|settlement| {
                 reopened_store.attach_root(&mut reopened_lib, settlement)
             })
@@ -771,11 +588,6 @@ mod tests {
             PublicationDecision, ResidentSession, SessionRunContext,
         };
         let lease = reopened.adopt_initial_notebook_scope(restored).unwrap();
-        let recipe = InputRecipe::capture(
-            effects.preamble().to_owned(),
-            effects.row().to_owned(),
-            effects.include_paths().to_vec(),
-        );
         let mut resident =
             ResidentSession::from_persistent_for_test(frunk::HNil, FixtureOutput, reopened);
         resident
@@ -912,30 +724,31 @@ mod tests {
         let recovered_lease = after_local
             .adopt_initial_notebook_scope(recovered_local)
             .unwrap();
-        let applied = source_action(&mut after_local, &recovered_lease, |session, settlement| {
-            session.define_scoped_in(
-                recovered_local,
-                &["appliedInstalled :: Int\nappliedInstalled = fromInstalled (Kept 41)"],
-                settlement,
-            )
-        })
-        .expect("recovered local and installed declarations compose");
-        let hidden = "excludedInstalled :: Hidden -> Int\nexcludedInstalled _ = 0";
-        let error = source_action(&mut after_local, &recovered_lease, |session, settlement| {
-            session.define_scoped_in(recovered_local, &[hidden], settlement)
-        })
-        .expect_err("the full parent's hidden type stays outside the installed facade");
-        let crate::session::SessionError::ValidationFailed(failure) = error else {
-            panic!("expected declaration validation to reject the hidden type: {error:?}");
-        };
-        let rejection = failure.rejection_for_input("<installed facade>", hidden);
-        assert!(
-            rejection.diagnostics.iter().any(|diagnostic| {
-                diagnostic.message.contains("Not in scope") && diagnostic.message.contains("Hidden")
-            }),
-            "{rejection:?}"
+        let execution = begin_state_fixture_execution(&mut after_local, &recovered_lease, &recipe);
+        let applied = declare_state_fixture_cell(
+            &mut after_local,
+            &execution,
+            &recipe,
+            "appliedInstalled :: Int\nappliedInstalled = fromInstalled (Kept 41)",
         );
-        assert_eq!(after_local.lib().scope_tip(recovered_local), applied);
+        let hidden = "excludedInstalled :: Hidden -> Int\nexcludedInstalled _ = 0";
+        let Err(crate::CompileError::Diagnostics(diagnostics)) =
+            check_state_fixture_cell(&mut after_local, &execution, &recipe, hidden)
+        else {
+            panic!("the full parent's hidden type must be rejected with compiler diagnostics");
+        };
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.message.to_lowercase().contains("not in scope")
+                    && diagnostic.message.contains("Hidden")
+            }),
+            "{diagnostics:?}"
+        );
+        assert_eq!(
+            after_local.lib().scope_tip(execution.private_scope()),
+            applied
+        );
+        assert_eq!(after_local.lib().scope_tip(recovered_local), local);
 
         let source = include_str!("fixtures/inherited-facade-subset-consumer.hs")
             .replace("DECLARATION_FACADE_MODULE", narrowed.module_name());
@@ -1148,7 +961,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-            assert!(Arc::ptr_eq(inherited, unchanged.projection().unwrap()));
+            assert!(Arc::ptr_eq(inherited, unchanged.projection()));
             assert!(session
                 .select_facade_exact_exports(
                     scope,
@@ -1178,59 +991,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_pattern_facade_owns_namespace_syntax() {
-        let surface = ExactExportSurface::legacy(
-            SessionId(8),
-            Some(SessionModule::lib(Generation(4))),
-            vec![ExportItem::Pattern { name: ":~:".into() }],
-        );
-        let identity = FacadeIdentity::for_legacy_surface(&surface);
-        let rendered = render_legacy_facade(&identity, &surface);
-        assert!(rendered.contains("{-# LANGUAGE PatternSynonyms #-}"));
-        assert!(rendered.contains("( pattern (:~:)\n"));
-        assert!(rendered.contains("import Tidepool.Session.Lib.G4 (pattern (:~:))"));
-    }
-
-    #[test]
-    fn materialized_facade_reexports_only_selected_exact_items() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let lib = crate::session::SessionLib::open(
-            SessionId(8),
-            dir.path(),
-            crate::session::ModuleEnv::standalone_default(),
-        )
-        .unwrap();
-        let mut session =
-            crate::session::PersistentSession::new(Some(lib), crate::DEFAULT_NURSERY_SIZE);
-        let scope = session.fork_scope(ScopeId::ROOT).unwrap();
-        let source = session.adopt_initial_notebook_scope(scope).unwrap();
-        let view = session.compile_view_in(scope).unwrap();
-        let surface = ExactExportSurface::legacy(
-            SessionId(8),
-            Some(SessionModule::lib(Generation(4))),
-            vec![
-                ExportItem::Value {
-                    name: "review".into(),
-                },
-                ExportItem::Type {
-                    name: "Finding".into(),
-                    cons: vec!["Finding".into()],
-                },
-            ],
-        );
-
+    fn empty_export_selection_never_creates_a_facade() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = crate::session::SessionLib::open(SessionId(8), root.path()).unwrap();
+        for heads in [&[][..], &["", "  "][..]] {
+            assert!(matches!(
+                lib.exact_exports_in(ScopeId::ROOT, heads),
+                Err(ExactExportError::EmptySelection)
+            ));
+        }
         assert!(matches!(
-            surface.declarations(),
-            Err(ExactExportError::UncertifiedExports)
+            lib.exact_exports_in(ScopeId::ROOT, &["Missing"]),
+            Err(ExactExportError::UnknownExport { scope: ScopeId::ROOT, name }) if name == "Missing"
         ));
-        let facade = source_action(&mut session, &source, |session, settlement| {
-            session.materialize_facade(&surface, &view, settlement)
-        })
-        .expect("materialize facade");
-        let (path, source) = facade.source_artifact().unwrap();
-        assert!(source.contains("Finding(..)"));
-        assert!(source.contains("review"));
-        assert!(source.contains("import Tidepool.Session.Lib.G4 (Finding(..), review)"));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
     }
 }

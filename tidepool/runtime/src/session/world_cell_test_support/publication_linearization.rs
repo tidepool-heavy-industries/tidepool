@@ -3,8 +3,8 @@
 use super::*;
 use crate::session::paired_publication::ExecutionPublication;
 use crate::session::{
-    ModuleEnv, PersistentSession, PublicManifestCommit, PublicationCancellation,
-    PublicationDecision, PublicationPhase, RecoveryPublicOwner, SessionId,
+    PersistentSession, PublicManifestCommit, PublicationCancellation, PublicationDecision,
+    PublicationPhase, RecoveryPublicOwner, SessionId,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use tidepool_codegen::prepared_program::{PreparedOuter, PreparedResult};
@@ -46,13 +46,9 @@ fn actual_binding_publication_keeps_winner(persistence: Persistence, first: Firs
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(
-        SessionId(4483),
-        root.path().join("session"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let mut lib = SessionLib::open(SessionId(4483), root.path().join("session"))
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     if let Some(recovery) = &recovery {
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
@@ -382,13 +378,9 @@ fn fixed_sibling_intents_restage_after_observation_and_domain_changes_without_re
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let mut lib = SessionLib::open(
-        SessionId(4484),
-        root.path().join("session"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(recipe.include.clone());
+    let mut lib = SessionLib::open(SessionId(4484), root.path().join("session"))
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
     let recovery = RecoveryFixture::create(root.path());
     tidepool_testing::with_settlement(|report| recovery.attach_root(&mut lib, report)).unwrap();
     let mut resident =

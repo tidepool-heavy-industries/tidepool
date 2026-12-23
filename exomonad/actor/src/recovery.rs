@@ -2928,21 +2928,14 @@ mod tests {
         Arc<tidepool_runtime::session::RunRecoveryStore>,
         Arc<LockedRun>,
     ) {
-        use tidepool_runtime::session::{
-            ModuleEnv, PersistentSession, RecoveryDomainId, SessionLib,
-        };
+        use tidepool_runtime::session::{PersistentSession, RecoveryDomainId, SessionLib};
         let root = path.parent().unwrap().canonicalize().unwrap();
         let fixture = RecoveryFixture::create(&root);
         assert_eq!(fixture.store.path(), path);
         let authority = Arc::clone(&fixture.authority);
         let store = Arc::clone(&fixture.store);
         let artifact_root = root.join("haskell-session");
-        let mut library = SessionLib::open(
-            SessionId(1),
-            &artifact_root,
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap();
+        let mut library = SessionLib::open(SessionId(1), &artifact_root).unwrap();
         tidepool_testing::with_settlement(|settlement| {
             library.attach_owned_recovery_domain(
                 Arc::clone(&store),
@@ -3186,15 +3179,10 @@ mod tests {
         let selected = if publish_replacement {
             use tidepool_runtime::session::{
                 ComposedPromptSnapshot, DurableGenerationReferences, GenerationArtifactReference,
-                ModuleEnv, PersistentSession, PublicationDecision, RecoveryDomainId, SessionLib,
+                PersistentSession, PublicationDecision, RecoveryDomainId, SessionLib,
             };
             let artifact_root = run.path().join("generation-session");
-            let mut library = SessionLib::open(
-                SessionId(2),
-                &artifact_root,
-                ModuleEnv::standalone_default(),
-            )
-            .unwrap();
+            let mut library = SessionLib::open(SessionId(2), &artifact_root).unwrap();
             tidepool_testing::with_settlement(|settlement| {
                 library.attach_owned_recovery_domain(
                     store.clone(),
@@ -3304,14 +3292,9 @@ mod tests {
             .admit_with_startup(next, &root, &[], Some(successor.clone()), Some(&permit))
             .await
             .unwrap();
-        use tidepool_runtime::session::{ModuleEnv, RecoveryDomainId, ResidentSession, SessionLib};
+        use tidepool_runtime::session::{RecoveryDomainId, ResidentSession, SessionLib};
         let artifact_root = run.path().join("recovered-session");
-        let mut library = SessionLib::open(
-            SessionId(1),
-            &artifact_root,
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap();
+        let mut library = SessionLib::open(SessionId(1), &artifact_root).unwrap();
         tidepool_testing::with_settlement(|settlement| {
             library.attach_owned_recovery_domain(
                 store.clone(),

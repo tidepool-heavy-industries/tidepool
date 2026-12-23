@@ -38,60 +38,14 @@ use super::binding_table::{BindRecord, BindingIndex};
 use super::prepared::{PreparedEngine, PreparedRuntimeError};
 use super::resident::NativeSourceCustody;
 use super::{
-    DeclarationCandidateRender, DurableScopeBinding, ExactExportError, ExactExportSurface,
-    HostInputVisibility, PublicManifestBase, PublicManifestCommit, PublicationDecision,
-    RecoveryPublicOwner, SessionCompileView, SessionError, SessionLib, SourceImports,
-    StagedPublicManifest,
+    DurableScopeBinding, ExactExportError, ExactExportSurface, HostInputVisibility,
+    PublicManifestBase, PublicManifestCommit, PublicationDecision, RecoveryPublicOwner,
+    SessionCompileView, SessionError, SessionLib, SourceImports, StagedPublicManifest,
 };
 
 #[cfg(test)]
 #[path = "package_runtime_tests.rs"]
 mod package_runtime_tests;
-
-/// A visible value as captured by a declaration. The full set witnesses
-/// the lexical environment. Only names surviving replacement are imported.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct DeclarationValue {
-    name: BindingName,
-    id: SessionVarId,
-    module: SessionModule,
-}
-
-struct DeclarationBindings<'a> {
-    imported: Vec<&'a DeclarationValue>,
-    replaced: Vec<String>,
-}
-
-impl<'a> DeclarationBindings<'a> {
-    fn new(values: &'a [DeclarationValue], replaced_names: &[String]) -> Self {
-        let mut imported = Vec::new();
-        let mut replaced = Vec::new();
-        for value in values {
-            if replaced_names.binary_search(&value.name.0).is_ok() {
-                replaced.push(value.name.0.clone());
-            } else {
-                imported.push(value);
-            }
-        }
-        Self { imported, replaced }
-    }
-
-    /// A generated module can export unpublished helpers alongside the
-    /// visible binders. Import each selected name explicitly.
-    fn import_specs(&self) -> Vec<String> {
-        let mut grouped = std::collections::BTreeMap::<String, Vec<&str>>::new();
-        for value in &self.imported {
-            grouped
-                .entry(value.module.module_name())
-                .or_default()
-                .push(&value.name.0);
-        }
-        grouped
-            .into_iter()
-            .map(|(module, names)| format!("{} ({})", module, names.join(", ")))
-            .collect()
-    }
-}
 
 pub(super) struct PrivateHostBindingCommit {
     pub(super) snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
@@ -290,10 +244,6 @@ impl super::recovery::RecoveryNativeBinding {
         }
     }
 }
-
-/// A reusable carrier needs a whole unused module for its source stub.
-/// Hold this across the write and bind under the same exclusive checkout.
-pub(super) struct FreshStubModule(Generation);
 
 impl PersistentSession {
     pub(super) fn binding_runtime_origin(
@@ -534,25 +484,6 @@ pub struct PersistentSession {
     live_payload: LivePayloadPolicy,
     /// JIT nursery size for the resident machine.
     nursery_size: usize,
-    /// Value-binding generations minted by [`super::resident::ResidentSession::mount_carrier_in`]
-    /// rather than a real bind turn: their `Val.G<g>` source is a hand-written
-    /// stub on the session include path, not an extract-compiled `.hi`. A
-    /// stub generation must never be named `--inject-val` (no `.hi` exists
-    /// for it) — [`Self::live_val_modules`] and [`Self::compile_view_in`]'s
-    /// injected set both exclude it, while it stays an ordinary member of
-    /// every other live-module computation (unqualified imports, shadowing,
-    /// eviction) exactly like a real bind's generation.
-    stub_generations: std::collections::BTreeSet<u64>,
-    /// Stub generations [`Self::release_binding_roots`] just found fully
-    /// unreferenced (no live binding resolves to their `Val.G<g>` module
-    /// any more), drained by [`Self::take_retired_stub_sources`]. A caller
-    /// with the session root reaps each one's on-disk source
-    /// (`super::resident::ResidentSession::reap_evicted_stub_sources_in`) so
-    /// a later turn that still names the generation (a declaration module
-    /// that imported it before eviction) fails to find the module instead of
-    /// silently compiling the stub's own self-referential body — see
-    /// `mount_carrier_in`'s doc comment for why that body must never run.
-    retired_stub_sources: Vec<Generation>,
 }
 
 pub(super) struct WorldDeclarationVisibleBinding {
@@ -734,6 +665,8 @@ impl super::PreparedNotebookGeneration {
 }
 
 pub(super) struct CachedCompileView {
+    pub(super) binding_type_reports:
+        parking_lot::Mutex<Option<Arc<super::inspection::BindingTypeReports>>>,
     key: Option<ScopeVersion>,
     view: SessionCompileView,
     digest: std::sync::OnceLock<[u8; 32]>,
@@ -769,20 +702,6 @@ struct RecoveryInitialization {
     owner_epoch: u64,
     machine_incarnation: Option<tidepool_repr::SessionId>,
     sources: Vec<NativeInstanceLease>,
-}
-
-/// The committed fact from moving one name into the persistent binding store.
-/// Callers use this rather than inferring success from a partly-mutated view.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ValuePlaneCommit {
-    pub name: String,
-    pub module: SessionModule,
-}
-
-/// The committed facts from materializing one complete binding set.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MaterializationSetCommit {
-    pub bindings: Vec<ValuePlaneCommit>,
 }
 
 /// The committed fact from adding declarations and evicting their same-scope
@@ -901,48 +820,11 @@ impl PersistentSession {
             effect_policy: EffectRunPolicy::HandleOrSuspend,
             live_payload: LivePayloadPolicy::HASKELL_EFFECT_VALUE,
             nursery_size,
-            stub_generations: std::collections::BTreeSet::new(),
-            retired_stub_sources: Vec::new(),
         }
     }
 
     pub(super) fn admission_owner(&self) -> &Arc<super::admission::RuntimeAdmissionOwner> {
         &self.admission_owner
-    }
-
-    pub(super) fn fresh_stub_module(
-        &self,
-        generation: Generation,
-    ) -> Result<FreshStubModule, SessionError> {
-        let module = SessionModule::val(generation);
-        if self.binding_index.is_module_live(&module.module_name()) {
-            return Err(SessionError::HostModuleCollision { module });
-        }
-        Ok(FreshStubModule(generation))
-    }
-
-    pub(super) fn commit_stub_module(&mut self, FreshStubModule(generation): FreshStubModule) {
-        // The first bind already advanced the only scope that can see it.
-        debug_assert!(self
-            .binding_index
-            .is_module_live(&SessionModule::val(generation).module_name()));
-        let inserted = self.stub_generations.insert(generation.0);
-        debug_assert!(inserted);
-    }
-
-    pub(super) fn is_stub_module(&self, module: SessionModule) -> bool {
-        self.stub_generations.contains(&module.gen().0)
-    }
-
-    /// Drain the stub generations [`Self::release_binding_roots`] has found
-    /// fully unreferenced since the last drain. Each one's `.hs` source
-    /// should be deleted by a caller holding the session root; the
-    /// generation itself has already left [`Self::stub_generations`], so it
-    /// no longer appears in [`Self::live_val_modules`] or
-    /// [`Self::prepared_retained`] regardless of when (or whether) the file
-    /// is actually reaped.
-    pub(super) fn take_retired_stub_sources(&mut self) -> Vec<Generation> {
-        std::mem::take(&mut self.retired_stub_sources)
     }
 
     // -- accessors ---------------------------------------------------------
@@ -1034,27 +916,7 @@ impl PersistentSession {
         }
     }
 
-    pub(super) fn retain_checked_value_interface(
-        &mut self,
-        interface: Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
-    ) -> Result<(), SessionError> {
-        let module = interface.owner();
-        if module != SessionModule::val(module.gen())
-            || !self.binding_index.accepts_value_interface(&interface)
-        {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
-        // Ordinary completion may settle type evidence before any root is bound.
-        // That evidence belongs to its checked snapshot, not the live include tree.
-        if !self.binding_index.is_module_live(&module.module_name()) {
-            return Ok(());
-        }
-        let staged = self.stage_checked_value_interface(interface)?;
-        self.validate_staged_value_interface(&staged)?;
-        self.commit_staged_value_interface(staged);
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub(super) fn retained_value_interface(&self, module: SessionModule) -> Option<&Arc<[u8]>> {
         self.binding_index.value_interface(module)
     }
@@ -1066,8 +928,14 @@ impl PersistentSession {
         self.binding_index.checked_value_artifact(module)
     }
 
-    pub(super) fn mark_legacy_value_interface(&mut self, module: SessionModule) {
-        self.binding_index.mark_legacy_interface(module);
+    /// A live module or on-disk interface alone cannot supply compiler evidence.
+    pub(super) fn require_checked_value_artifact(
+        &self,
+        module: SessionModule,
+    ) -> Result<Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>, SessionError> {
+        self.retained_checked_value_artifact(module)
+            .cloned()
+            .ok_or(SessionError::MissingRetainedValueInterface(module))
     }
 
     #[cfg(test)]
@@ -1521,17 +1389,9 @@ impl PersistentSession {
         let mut released = 0usize;
         for entry in entries {
             self.binding_provenance.remove(&entry.id.raw());
-            let module = entry.module;
-            // Distinct binding identities can share a single machine root.
-            let safe_to_release = self.binding_index.on_evict(&entry);
-            if self.is_stub_module(module)
-                && !self.binding_index.is_module_live(&module.module_name())
-            {
-                // No scope can read this module after its last physical eviction.
-                self.stub_generations.remove(&module.gen().0);
-                self.retired_stub_sources.push(module.gen());
-            }
-            if !safe_to_release {
+            // Distinct bindings can share a handle. Only the last eviction
+            // releases its root, including when aliases leave in the same batch.
+            if !self.binding_index.on_evict(&entry) {
                 continue;
             }
             // A prepared binding's root IS its adopted handle: releasing
@@ -1993,28 +1853,15 @@ impl PersistentSession {
 
     // -- persistent binding bookkeeping ----------------------------------
 
-    /// Record a materialized value binding in the persistent binding store.
-    pub fn bind(&mut self, entry: BindingEntry) -> Result<(), SessionError> {
+    #[cfg(test)]
+    pub(super) fn bind(&mut self, entry: BindingEntry) -> Result<(), SessionError> {
         self.bind_in(ScopeId::ROOT, entry)
     }
 
-    /// Module names of every live value binding — injected (`--inject-val`) AND
-    /// so already-compiled fragments / closure captures keep resolving. Includes
-    /// shadowed older gens.
+    /// All live value modules, including shadowed generations retained by
+    /// compiled fragments and captured closures.
     pub fn live_val_modules(&self) -> Vec<String> {
-        if self.stub_generations.is_empty() {
-            return self.binding_index.live_modules();
-        }
-        let stub_names: std::collections::BTreeSet<String> = self
-            .stub_generations
-            .iter()
-            .map(|gen| SessionModule::val(Generation(*gen)).module_name())
-            .collect();
-        self.binding_index
-            .live_modules()
-            .into_iter()
-            .filter(|module| !stub_names.contains(module))
-            .collect()
+        self.binding_index.live_modules()
     }
 
     /// The CURRENT (newest) `Val.G<g>` module per still-live name — what a turn
@@ -2049,7 +1896,6 @@ impl PersistentSession {
                     1,
                 );
             })
-            .filter(|module| !self.is_stub_module(*module))
             .collect();
         Some(
             cached
@@ -2151,64 +1997,39 @@ impl PersistentSession {
         key: ScopeVersion,
         primary: Option<Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
     ) -> Result<super::inspection::AdmittedInspectionWorld, SessionError> {
-        residency.validate_for(self)?;
         use super::inspection::{
-            AdmittedInspectionWorld, InspectionWorldBase, InspectionWorldInputs,
+            AdmittedInspectionWorld, InspectionWorldBase, InspectionWorldCustody,
+            InspectionWorldInputs, InspectionWorldLeaseObservation,
+            InspectionWorldSourceObservation,
         };
-        tidepool_toolchain::timing::record_host_work(
-            tidepool_toolchain::timing::HostWorkCounter::ColdBootstrap,
-            1,
-        );
-        let visible = self.compiler_visible_bindings_in(scope).collect::<Vec<_>>();
-        // A generic source stub has no checked row. Refuse the whole captured
-        // namespace before constructing bindings, including when a different
-        // visible entry also lacks retained interface custody.
-        if let Some((name, entry)) = visible
-            .iter()
-            .find(|(_, entry)| self.is_stub_module(entry.module))
-        {
-            return Err(SessionError::UnsupportedCompilerWorldBinding {
-                binding: (*name).clone(),
-                identity: entry.value.identity.clone(),
-                id: entry.id,
-                scope: entry.scope,
-                module: entry.module,
-            });
-        }
-        let mut bindings = Vec::with_capacity(visible.len());
-        tidepool_toolchain::timing::record_host_work(
-            tidepool_toolchain::timing::HostWorkCounter::ValueInterfaceCapture,
-            1,
-        );
-        for (name, entry) in visible {
-            tidepool_toolchain::timing::record_host_work(
-                tidepool_toolchain::timing::HostWorkCounter::ReachableValueVisit,
-                1,
-            );
-            let row = self
-                .retained_checked_value_artifact(entry.module)
-                .ok_or(SessionError::MissingRetainedValueInterface(entry.module))?;
-            bindings.push(
-                tidepool_toolchain::compiler_world::CompilerWorldBinding::from_checked_value(
+        use tidepool_toolchain::{
+            compiler_world::{CompilerWorldBinding, VisibleWorldBindings},
+            timing::{record_host_work, HostWorkCounter},
+        };
+        residency.validate_for(self)?;
+        record_host_work(HostWorkCounter::ColdBootstrap, 1);
+        record_host_work(HostWorkCounter::ValueInterfaceCapture, 1);
+        let bindings = self
+            .compiler_visible_bindings_in(scope)
+            .map(|(name, entry)| {
+                record_host_work(HostWorkCounter::ReachableValueVisit, 1);
+                Ok(CompilerWorldBinding::from_checked_value(
                     &name.0,
                     &entry.value.identity,
                     entry.id,
                     entry.scope.0,
-                    row.clone(),
-                ),
-            );
-        }
-        let bindings =
-            tidepool_toolchain::compiler_world::VisibleWorldBindings::from_published_bindings(
-                scope.0, bindings,
-            )?;
+                    self.require_checked_value_artifact(entry.module)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, SessionError>>()?;
+        let bindings = VisibleWorldBindings::from_published_bindings(scope.0, bindings)?;
         let lexical = self.capture_compiler_world_lexical_in(scope)?;
+        let custody = InspectionWorldCustody {
+            original_source: original_source.clone(),
+            target: self.source_lease_in(scope)?,
+            residency,
+        };
         Ok(AdmittedInspectionWorld {
-            custody: super::inspection::InspectionWorldCustody {
-                original_source: original_source.clone(),
-                target: self.source_lease_in(scope)?,
-                residency,
-            },
             base: InspectionWorldBase {
                 scope,
                 key,
@@ -2220,13 +2041,10 @@ impl PersistentSession {
                 owner: self.admission_owner().clone(),
                 epoch: self.admission_owner().epoch(),
                 source: Arc::new(source.clone()),
-                original_source: super::inspection::InspectionWorldSourceObservation::new(
-                    original_source,
-                ),
-                target: super::inspection::InspectionWorldLeaseObservation::new(
-                    &self.source_lease_in(scope)?,
-                ),
+                original_source: InspectionWorldSourceObservation::new(&custody.original_source),
+                target: InspectionWorldLeaseObservation::new(&custody.target),
             },
+            custody,
             inputs: InspectionWorldInputs::Cold {
                 completion: self
                     .lib()
@@ -2479,6 +2297,7 @@ impl PersistentSession {
         }
         let view = self.build_scoped_compile_view(scope, lib);
         let cached = Arc::new(CachedCompileView {
+            binding_type_reports: Default::default(),
             view,
             key,
             digest: std::sync::OnceLock::new(),
@@ -2507,11 +2326,7 @@ impl PersistentSession {
         }
         let visible_values = grouped.keys().copied().collect();
         let visible_value_names = grouped.into_iter().collect::<Vec<_>>();
-        let reachable_values = self
-            .bindings
-            .scope_reachable_modules(scope)
-            .filter(|module| !self.is_stub_module(*module))
-            .collect();
+        let reachable_values = self.bindings.scope_reachable_modules(scope).collect();
         let mut shadowing = lib
             .current_declarations_in(scope)
             .into_iter()
@@ -2601,134 +2416,11 @@ impl PersistentSession {
         self.lib.as_ref().map(|l| l.include_dir())
     }
 
-    /// Define decl text(s) scoped against live session values: the current
-    /// `Val.G<g>` per still-live name are imported unqualified, every live
-    /// `Val.G<g>` is injected for validation. The persistent declaration environment analogue of GHCi
-    /// seeing earlier bindings from a new top-level definition.
-    pub fn define_scoped(
-        &mut self,
-        decl_texts: &[&str],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Generation, SessionError> {
-        self.define_scoped_in(ScopeId::ROOT, decl_texts, settlement)
-    }
-
-    /// Scoped [`Self::define_scoped`]: append to `scope`'s own decl tip,
-    /// validated against the value bindings VISIBLE at `scope` (its frame plus
-    /// every ancestor's). `define_scoped(d) == define_scoped_in(ScopeId::ROOT,
-    /// d)`.
-    ///
-    /// Injection stays the FULL live set — `--inject-val` only has to make the
-    /// referenced `Val.G<g>` modules findable, and restricting it by scope
-    /// would buy nothing while risking a missing module for a shadowed gen.
-    /// Visibility is decided by the IMPORT list, which is scoped.
-    pub fn define_scoped_in(
-        &mut self,
-        scope: ScopeId,
-        decl_texts: &[&str],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Generation, SessionError> {
-        self.define_scoped_with_imports_in(scope, decl_texts, &SourceImports::new(), settlement)
-    }
-
-    /// Scoped declaration commit with frontend-owned persistent imports.
-    /// Trusted imports participate in this declaration but are not recorded as
-    /// user-authored state; callers provide them again for later turns.
-    pub fn define_scoped_with_imports_in(
-        &mut self,
-        scope: ScopeId,
-        decl_texts: &[&str],
-        external: &SourceImports,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<Generation, SessionError> {
-        self.commit_declarations_in(scope, decl_texts, external, settlement)
-            .map(|receipt| receipt.generation)
-    }
-
-    pub(super) fn declaration_values_in(&self, scope: ScopeId) -> Vec<DeclarationValue> {
-        self.compiler_visible_bindings_in(scope)
-            .map(|(name, entry)| DeclarationValue {
-                name: name.clone(),
-                id: entry.id,
-                module: entry.module,
-            })
-            .collect()
-    }
-
-    fn declaration_imports_in(&self, scope: ScopeId, external: &SourceImports) -> SourceImports {
-        let mut imports = external.clone();
-        imports.extend(&self.workbench_imports_in(scope));
-        imports
-    }
-
-    /// Render and validate the exact next declaration module against the
-    /// actor's source layer without changing the live scope tip or binding
-    /// store. Attached-v2 sessions first burn the module identity durably.
-    pub fn stage_declarations_in(
-        &mut self,
-        scope: ScopeId,
-        receipt: &super::DeclarationReceipt,
-        external: &SourceImports,
-        source_layer: &[PathBuf],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<super::StagedDeclaration, SessionError> {
-        let candidate = self
-            .render_declaration_candidate_in(scope, receipt, external)?
-            .with_source_layer(source_layer);
-        super::validate_declaration_candidate(candidate, &self.lib().root, settlement)
-    }
-
-    /// Capture the values alongside the render. Validation transfers the
-    /// exact observation to the staged declaration without a caller handoff.
-    pub fn render_declaration_candidate_in(
-        &mut self,
-        scope: ScopeId,
-        receipt: &super::DeclarationReceipt,
-        external: &SourceImports,
-    ) -> Result<DeclarationCandidateRender, SessionError> {
-        self.admit_source_work_in(scope)?;
-        if !self.bindings.is_live(scope) {
-            return Err(SessionError::DeadScope(scope));
-        }
-        let imports = self.declaration_imports_in(scope, external);
-        let values = self.declaration_values_in(scope);
-        let bindings = DeclarationBindings::new(&values, &receipt.replaced_value_names());
-        let live_modules = self.live_val_modules();
-        let mut candidate = self
-            .lib
-            .as_mut()
-            .ok_or(SessionError::MissingDeclarationLibrary)?
-            .render_admitted_candidate_in(
-                scope,
-                &imports,
-                receipt,
-                &bindings.import_specs(),
-                &live_modules,
-            )?;
-        candidate.visible_values = values;
-        Ok(candidate)
-    }
-
-    /// Adopt a declaration candidate which this session already rendered and
-    /// validated. The opaque candidate carries its normalized source, imports,
-    /// and declaration/value environment; this entry point only accepts it
-    /// while that exact live environment still exists.
-    pub fn adopt_staged_declaration_in(
-        &mut self,
-        staged: super::StagedDeclaration,
-    ) -> Result<DeclarationPlaneCommit, SessionError> {
-        self.adopt_staged_declaration_prepared(staged, |_, _, _, _, _| {
-            Ok((None, |_: &mut super::SessionLib| {}))
-        })
-    }
-
     /// Prepare the immutable World and runtime witness from the same binding
     /// delta that the declaration commit consumes. No compiler view is rebuilt.
-    pub(super) fn adopt_staged_declaration_with_world_activation<
-        A: FnOnce(&mut super::SessionLib),
-    >(
+    pub(super) fn install_checked_declaration_with_world<A: FnOnce(&mut super::SessionLib)>(
         &mut self,
-        staged: super::StagedDeclaration,
+        declaration: super::CheckedDeclaration<'_>,
         prior: &super::PublicVisibilitySnapshot,
         prepare: impl FnOnce(
             ScopeVersion,
@@ -2736,142 +2428,49 @@ impl PersistentSession {
             Vec<(String, Option<WorldDeclarationVisibleBinding>)>,
         ) -> Result<A, SessionError>,
     ) -> Result<DeclarationPlaneCommit, SessionError> {
-        self.adopt_staged_declaration_prepared(
-            staged,
-            |session, staged, origin, changes, next_epoch| {
-                let scope = staged.scope();
-                if prior.scope != scope
-                    || session.public_visibility_snapshot_in(scope).as_ref() != Some(prior)
-                {
-                    return Err(SessionError::StaleStagedDeclaration);
-                }
-                let projected = session
-                    .bindings
-                    .prepared_declaration_projection(origin, changes)
-                    .map_err(SessionError::InvalidPublicBindingPromotion)?;
-                let delta = projected
-                    .visible_changes()
-                    .map(|(name, entry)| {
-                        let binding = entry
-                            .map(
-                                |entry| -> Result<WorldDeclarationVisibleBinding, SessionError> {
-                                    let row = session
-                                        .retained_checked_value_artifact(entry.module)
-                                        .ok_or(SessionError::MissingRetainedValueInterface(
-                                            entry.module,
-                                        ))?;
-                                    Ok(WorldDeclarationVisibleBinding {
-                                        identity: entry.value.identity.clone(),
-                                        id: entry.id,
-                                        defining_scope: entry.scope.0,
-                                        row: row.clone(),
-                                    })
-                                },
-                            )
-                            .transpose()?;
-                        Ok((name.0.clone(), binding))
-                    })
-                    .collect::<Result<Vec<_>, SessionError>>()?;
-                let mut visibility = prior.clone();
-                visibility.epoch = next_epoch;
-                visibility.declaration_tip = staged.generation;
-                for (name, entry) in &delta {
-                    match (
-                        visibility
-                            .bindings
-                            .binary_search_by(|(existing, _)| existing.cmp(name)),
-                        entry,
-                    ) {
-                        (Ok(index), Some(binding)) => visibility.bindings[index].1 = binding.id,
-                        (Err(index), Some(binding)) => visibility
-                            .bindings
-                            .insert(index, (name.clone(), binding.id)),
-                        (Ok(index), None) => {
-                            visibility.bindings.remove(index);
-                        }
-                        (Err(_), None) => {}
-                    }
-                }
-                let (bindings, snapshot) = projected
-                    .into_scope_facts()
-                    .map_err(SessionError::InvalidPublicBindingPromotion)?;
-                let key = session
-                    .projected_version(staged.generation, bindings, next_epoch)
-                    .ok_or(SessionError::DeadScope(scope))?;
-                visibility.source_selection = Arc::new(snapshot);
-                let activate = prepare(key.clone(), visibility, delta)?;
-                Ok((Some(key), activate))
-            },
-        )
-    }
-
-    fn adopt_staged_declaration_prepared<A: FnOnce(&mut super::SessionLib)>(
-        &mut self,
-        staged: super::StagedDeclaration,
-        prepare: impl FnOnce(
-            &Self,
-            &super::StagedDeclaration,
-            Option<&tidepool_codegen::binding_table::PreparedSourceOwnerOrigin>,
-            &tidepool_codegen::binding_table::PreparedDeclarationBindingChanges,
-            u64,
-        ) -> Result<(Option<ScopeVersion>, A), SessionError>,
-    ) -> Result<DeclarationPlaneCommit, SessionError> {
         let mut timing = tidepool_toolchain::timing::InvocationTiming::start_scoped(
             "runtime.declaration_adoption.install",
             "prepare_binding_custody",
         );
         let result = (|| {
-            let scope = staged.scope();
+            let scope = declaration.scope;
+            let generation = declaration.prepared.generation;
             self.admit_source_work_in(scope)?;
             if !self.bindings.is_live(scope) {
                 return Err(SessionError::DeadScope(scope));
             }
-            let next_epoch = self.prepare_public_visibility_advance(scope)?;
-            let replaced_names = staged.replaced_value_names();
-            let visible_values = self.declaration_values_in(scope);
-            let bindings = DeclarationBindings::new(&visible_values, &replaced_names);
-            let evicted_values = bindings.replaced;
-            let items = staged.items().to_vec();
-            let mut source_origin = staged
-                .certified_authored
-                .as_ref()
-                .map(|certificate| {
-                    self.bindings.prepare_source_owner_origin_in(
-                        scope,
-                        certificate.evidence.product().home_code_owner(),
-                    )
-                })
-                .transpose()
-                .map_err(SessionError::InvalidPublicBindingPromotion)?;
-            // The accepted native body owns its complete retained-value closure,
-            // including hidden dependencies that Haskell did not directly observe.
-            let retained = staged
-                .certified_authored
-                .as_ref()
-                .map(|certificate| {
-                    let requirements = certificate
-                        .projection
-                        .receipt()
-                        .native_binding_custody_requirements()?;
-                    self.resolve_native_binding_custody(scope, &requirements)
-                })
-                .transpose()?;
-            let retained_ids = retained.as_deref().unwrap_or(&[]);
-            let binding_changes = match source_origin.as_mut() {
-                Some(origin) => self
-                    .bindings
-                    .prepare_declaration_binding_changes_with_custody_in(
-                        scope,
-                        origin,
-                        &replaced_names,
-                        retained_ids,
-                    ),
-                None if retained_ids.is_empty() => self
-                    .bindings
-                    .prepare_declaration_binding_changes_in(scope, &replaced_names),
-                None => return Err(SessionError::StaleStagedDeclaration),
+            if prior.scope != scope
+                || self.public_visibility_snapshot_in(scope).as_ref() != Some(prior)
+            {
+                return Err(SessionError::StaleStagedDeclaration);
             }
-            .map_err(SessionError::InvalidPublicBindingPromotion)?;
+            let next_epoch = self.prepare_public_visibility_advance(scope)?;
+            let replaced_names = declaration.replaced_value_names();
+            let items = declaration.turn.items.clone();
+            let mut source_origin = self
+                .bindings
+                .prepare_source_owner_origin_in(
+                    scope,
+                    declaration.prepared.evidence.product().home_code_owner(),
+                )
+                .map_err(SessionError::InvalidPublicBindingPromotion)?;
+            // The checked projection also owns hidden dependencies that the
+            // direct Haskell observations cannot identify.
+            let requirements = declaration
+                .prepared
+                .projection
+                .receipt()
+                .native_binding_custody_requirements()?;
+            let retained = self.resolve_native_binding_custody(scope, &requirements)?;
+            let binding_changes = self
+                .bindings
+                .prepare_declaration_binding_changes_with_custody_in(
+                    scope,
+                    &mut source_origin,
+                    &replaced_names,
+                    &retained,
+                )
+                .map_err(SessionError::InvalidPublicBindingPromotion)?;
             self.live_scopes.get_mut().try_reserve(1).map_err(|error| {
                 SessionError::RecoveryManifest {
                     path: self.lib().root.clone(),
@@ -2879,30 +2478,78 @@ impl PersistentSession {
                 }
             })?;
             timing.advance("prepare_world_activation");
-            let (version, activate) = prepare(
-                self,
-                &staged,
-                source_origin.as_ref(),
-                &binding_changes,
-                next_epoch,
-            )?;
+            let projected = self
+                .bindings
+                .prepared_declaration_projection(Some(&source_origin), &binding_changes)
+                .map_err(SessionError::InvalidPublicBindingPromotion)?;
+            let delta = projected
+                .visible_changes()
+                .map(|(name, entry)| {
+                    let binding = entry
+                        .map(
+                            |entry| -> Result<WorldDeclarationVisibleBinding, SessionError> {
+                                let row =
+                                    self.retained_checked_value_artifact(entry.module).ok_or(
+                                        SessionError::MissingRetainedValueInterface(entry.module),
+                                    )?;
+                                Ok(WorldDeclarationVisibleBinding {
+                                    identity: entry.value.identity.clone(),
+                                    id: entry.id,
+                                    defining_scope: entry.scope.0,
+                                    row: row.clone(),
+                                })
+                            },
+                        )
+                        .transpose()?;
+                    Ok((name.0.clone(), binding))
+                })
+                .collect::<Result<Vec<_>, SessionError>>()?;
+            let mut visibility = prior.clone();
+            visibility.epoch = next_epoch;
+            visibility.declaration_tip = generation;
+            let mut evicted_values = Vec::new();
+            for (name, entry) in &delta {
+                match (
+                    visibility
+                        .bindings
+                        .binary_search_by(|(existing, _)| existing.cmp(name)),
+                    entry,
+                ) {
+                    (Ok(index), Some(binding)) => visibility.bindings[index].1 = binding.id,
+                    (Err(index), Some(binding)) => visibility
+                        .bindings
+                        .insert(index, (name.clone(), binding.id)),
+                    (Ok(index), None) => {
+                        let (removed, id) = visibility.bindings.remove(index);
+                        if !self.is_hidden_host_binding(id) {
+                            evicted_values.push(removed);
+                        }
+                    }
+                    (Err(_), None) => {}
+                }
+            }
+            let (bindings, snapshot) = projected
+                .into_scope_facts()
+                .map_err(SessionError::InvalidPublicBindingPromotion)?;
+            let key = self
+                .projected_version(generation, bindings, next_epoch)
+                .ok_or(SessionError::DeadScope(scope))?;
+            visibility.source_selection = Arc::new(snapshot);
+            let activate = prepare(key.clone(), visibility, delta)?;
             timing.advance("admit_declaration");
             let reservation = self
                 .bindings
-                .reserve_declaration(source_origin, binding_changes)
+                .reserve_declaration(Some(source_origin), binding_changes)
                 .map_err(SessionError::InvalidPublicBindingPromotion)?;
             let machine = &mut self.machine;
             let versions = self.live_scopes.get_mut();
             self.lib
                 .as_mut()
                 .ok_or(SessionError::StaleStagedDeclaration)?
-                .admit_staged_declaration_in(staged, &visible_values, |lib, generation| {
+                .install_checked_declaration(declaration, |lib, generation| {
                     let bindings = reservation.commit();
                     Self::settle_native_domain_retirements(bindings, machine.as_mut());
-                    versions.insert(
-                        scope,
-                        version.map_or(LiveScope::Unobserved(next_epoch), LiveScope::issued),
-                    );
+                    versions.insert(scope, LiveScope::issued(key));
                     activate(lib);
                     DeclarationPlaneCommit {
                         generation,
@@ -2914,88 +2561,6 @@ impl PersistentSession {
         })();
         timing.finish(result.is_ok());
         result
-    }
-    pub fn discard_staged_declaration(&self, staged: &super::StagedDeclaration) {
-        if let Some(lib) = &self.lib {
-            lib.discard_staged(staged);
-        }
-    }
-
-    /// Retract `name` from the persistent declaration environment (its binding migrated to the
-    /// binding store). No-op when `name` is not a current declaration head.
-    pub fn retract(
-        &mut self,
-        name: &str,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), SessionError> {
-        self.retract_in(ScopeId::ROOT, name, settlement)
-    }
-
-    /// Scoped [`Self::retract`]: retract `name` from `scope`'s decl tip only.
-    /// `retract(n) == retract_in(ScopeId::ROOT, n)`.
-    ///
-    /// A name lives in at most one store per scope, so a child binding
-    /// `helper` must not retract the parent's persistent declaration environment
-    /// `helper` — the parent's name is still the parent's, and nothing ever
-    /// walks downward.
-    pub fn retract_in(
-        &mut self,
-        scope: ScopeId,
-        name: &str,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), SessionError> {
-        self.retract_many_in(scope, &[name.to_string()], settlement)
-    }
-
-    /// Retract current declaration heads in one generation while retaining
-    /// their authored source origins in this scope's source-instance environment.
-    /// Names without a current declaration head are ignored.
-    pub fn retract_many_in(
-        &mut self,
-        scope: ScopeId,
-        names: &[String],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), SessionError> {
-        self.retract_heads_in(scope, names, None, settlement)
-    }
-
-    /// Retract a set of declaration heads through one durable declaration
-    /// generation. Used by set materialization so a later name cannot fail
-    /// after an earlier name has already entered the persistent binding store.
-    fn retract_value_heads_in(
-        &mut self,
-        scope: ScopeId,
-        names: &[String],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), SessionError> {
-        self.retract_heads_in(
-            scope,
-            names,
-            Some(tidepool_toolchain::declaration_join::ExportNamespace::Value),
-            settlement,
-        )
-    }
-
-    fn retract_heads_in(
-        &mut self,
-        scope: ScopeId,
-        names: &[String],
-        namespace: Option<tidepool_toolchain::declaration_join::ExportNamespace>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<(), SessionError> {
-        self.admit_source_work_in(scope)?;
-
-        if !self.bindings.is_live(scope) {
-            return Err(SessionError::DeadScope(scope));
-        }
-        let Some(lib) = self.lib.as_mut() else {
-            return Ok(());
-        };
-        if let Some(mut staged) = lib.prepare_retraction_in(scope, names, namespace, settlement)? {
-            staged.visible_values = self.declaration_values_in(scope);
-            self.adopt_staged_declaration_in(staged)?;
-        }
-        Ok(())
     }
 
     // -- scopes --------------------------------------------------------------
@@ -4659,20 +4224,12 @@ impl PersistentSession {
             && self.public_visibility_snapshot_in(private.scope).as_ref() == Some(private)
     }
 
-    /// Record a materialized value binding in `scope`'s frame.
-    /// `bind(e) == bind_in(ScopeId::ROOT, e)`.
-    ///
-    /// Rejects a dead `scope` (never minted, or already retired) BEFORE
-    /// touching the binding table: a binding written under a dead scope
-    /// would sit in a frame no lookup chain ever walks and
-    /// [`Self::retire_scope`] can never drain — for a mounted persistent
-    /// root, a permanent GC root by construction. Every caller must check
-    /// liveness before consuming whatever ownership transfer led here (a
-    /// [`super::resident::RootCustody`] or an adopted
-    /// [`ValueHandle`](tidepool_codegen::suspension::ValueHandle)) — this
-    /// check is the backstop, not the first line, since `bind_in` failing here
-    /// is too late to return an adopted root to the machine's registry.
-    pub fn bind_in(&mut self, scope: ScopeId, entry: BindingEntry) -> Result<(), SessionError> {
+    #[cfg(test)]
+    pub(super) fn bind_in(
+        &mut self,
+        scope: ScopeId,
+        entry: BindingEntry,
+    ) -> Result<(), SessionError> {
         self.bind_with_visibility_in(scope, entry, HostInputVisibility::Visible)
     }
 
@@ -4712,10 +4269,7 @@ impl PersistentSession {
         stamp: &super::OwnerStamp,
         visibility: HostInputVisibility,
     ) -> Result<PrivateHostBindingCommit, SessionError> {
-        if !stamp.matches(self.admission_owner())
-            || self.bindings.get(entry.id).is_some()
-            || self.is_stub_module(entry.module)
-        {
+        if !stamp.matches(self.admission_owner()) || self.bindings.get(entry.id).is_some() {
             return Err(SessionError::StaleStagedDeclaration);
         }
         self.ensure_public_visibility_capacity(scope, 2)?;
@@ -4740,85 +4294,6 @@ impl PersistentSession {
                 epoch: rollback_epoch,
             },
         })
-    }
-
-    /// Atomically move `entry.name` from this scope's persistent declaration environment to its
-    /// materialized value store. Durable retraction is the commit point: if
-    /// it fails, the binding table is untouched and the caller must report the
-    /// failure rather than a successful bind.
-    pub fn bind_replacing_decl_in(
-        &mut self,
-        scope: ScopeId,
-        entry: BindingEntry,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<ValuePlaneCommit, SessionError> {
-        let receipt = self.bind_replacing_decls_in(scope, vec![entry], settlement)?;
-        #[allow(clippy::expect_used, reason = "one entry yields one receipt")]
-        Ok(receipt
-            .bindings
-            .into_iter()
-            .next()
-            .expect("one materialization receipt"))
-    }
-
-    /// Root-scope [`Self::bind_replacing_decl_in`].
-    pub fn bind_replacing_decl(
-        &mut self,
-        entry: BindingEntry,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<ValuePlaneCommit, SessionError> {
-        self.bind_replacing_decl_in(ScopeId::ROOT, entry, settlement)
-    }
-
-    /// Atomically materialize a whole binding set. The declaration-environment
-    /// retraction is one durable generation for every affected name; only after
-    /// it succeeds are entries installed in the value table.  On any failure,
-    /// every produced root is retired before the error returns, so none becomes
-    /// an unowned persistent GC root.
-    #[allow(
-        clippy::expect_used,
-        reason = "the complete set is preflighted under the exclusive session checkout"
-    )]
-    pub fn bind_replacing_decls_in(
-        &mut self,
-        scope: ScopeId,
-        entries: Vec<BindingEntry>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<MaterializationSetCommit, SessionError> {
-        match self.admit_source_work_in(scope) {
-            Ok(()) => (),
-            Err(error) => {
-                self.discard_unbound_entries(entries);
-                return Err(error.into());
-            }
-        };
-
-        if let Err(error) = self.validate_binding_set_in(scope, &entries) {
-            self.discard_unbound_entries(entries);
-            return Err(error);
-        }
-        let names: Vec<String> = entries
-            .iter()
-            .filter(|entry| self.bindings.get(entry.id).is_none())
-            .map(|entry| entry.name.0.clone())
-            .collect();
-        if let Err(error) = self.retract_value_heads_in(scope, &names, settlement) {
-            self.discard_unbound_entries(entries);
-            return Err(error);
-        }
-        let bindings = entries
-            .into_iter()
-            .map(|entry| {
-                let receipt = ValuePlaneCommit {
-                    name: entry.name.0.clone(),
-                    module: entry.module,
-                };
-                self.bind_in(scope, entry)
-                    .expect("complete binding set preflighted before declaration retraction");
-                receipt
-            })
-            .collect();
-        Ok(MaterializationSetCommit { bindings })
     }
 
     /// Prepare the sealed item's complete private overlay before publication.
@@ -4859,13 +4334,8 @@ impl PersistentSession {
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        let mut ids = std::collections::HashSet::new();
+        self.validate_new_binding_ids(entries.iter().map(|entry| entry.id))?;
         for entry in &entries {
-            if !ids.insert(entry.id) || self.bindings.get(entry.id).is_some() {
-                return Err(
-                    tidepool_codegen::binding_table::BindingIdentityError { id: entry.id }.into(),
-                );
-            }
             self.bindings.validate_bind_in(scope, entry)?;
         }
         self.bindings
@@ -4904,26 +4374,6 @@ impl PersistentSession {
         self.commit_public_visibility_advance(scope, epoch);
     }
 
-    fn validate_binding_set_in(
-        &self,
-        scope: ScopeId,
-        entries: &[BindingEntry],
-    ) -> Result<(), SessionError> {
-        if !self.bindings.is_live(scope) {
-            return Err(SessionError::DeadScope(scope));
-        }
-        let mut ids = std::collections::HashSet::new();
-        for entry in entries {
-            if !ids.insert(entry.id) {
-                return Err(
-                    tidepool_codegen::binding_table::BindingIdentityError { id: entry.id }.into(),
-                );
-            }
-            self.bindings.validate_bind_in(scope, entry)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn validate_new_binding_ids(
         &self,
         ids: impl IntoIterator<Item = SessionVarId>,
@@ -4937,149 +4387,7 @@ impl PersistentSession {
         Ok(())
     }
 
-    /// Root-scope [`Self::bind_replacing_decls_in`].
-    pub fn bind_replacing_decls(
-        &mut self,
-        entries: Vec<BindingEntry>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<MaterializationSetCommit, SessionError> {
-        self.bind_replacing_decls_in(ScopeId::ROOT, entries, settlement)
-    }
-
-    /// Dispose roots that were produced by a completed materialization but
-    /// could not enter the persistent binding store. Dropping their copied
-    /// handle identities does not release the machine's retained values.
-    fn discard_unbound_entries(&mut self, entries: Vec<BindingEntry>) {
-        let owned = self
-            .bindings
-            .iter_live()
-            .map(|entry| entry.value.handle.raw().0)
-            .collect::<std::collections::HashSet<_>>();
-        let mut released = std::collections::HashSet::new();
-        if let Some(engine) = self.machine.as_mut() {
-            // A prepared entry's root is its adopted handle.
-            for entry in entries {
-                let BoundValue { handle, .. } = entry.value;
-                if !owned.contains(&handle.raw().0) && released.insert(handle.raw().0) {
-                    engine.release(handle);
-                }
-            }
-        }
-    }
-
-    /// Commit declarations, then remove any same-scope materialized names they
-    /// replace.  Definition is fallible and happens first, so a failed module
-    /// write/validation leaves the old value view intact.  Once it succeeds,
-    /// frame removal is in-memory and infallible; the receipt is the single
-    /// committed source of truth for frontend metadata updates.
-    pub fn define_replacing_values_in(
-        &mut self,
-        scope: ScopeId,
-        decl_texts: &[&str],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<DeclarationPlaneCommit, SessionError> {
-        self.commit_declarations_in(scope, decl_texts, &SourceImports::new(), settlement)
-    }
-
-    /// Own declaration validation, capture retention, and value-name replacement
-    /// as one commit. Neither frontend entry point can omit a lifetime step.
-    fn commit_declarations_in(
-        &mut self,
-        scope: ScopeId,
-        decl_texts: &[&str],
-        external: &SourceImports,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<DeclarationPlaneCommit, SessionError> {
-        self.admit_source_work_in(scope)?;
-
-        if !self.bindings.is_live(scope) {
-            return Err(SessionError::DeadScope(scope));
-        }
-        #[allow(clippy::expect_used, reason = "decl plane present")]
-        let lib = self.lib.as_ref().expect("decl plane present");
-        let Some(receipt) = lib.declaration_receipt(decl_texts, settlement)? else {
-            let generation = lib.scope_tip(scope);
-            return Ok(DeclarationPlaneCommit {
-                generation,
-                module: SessionModule::lib(generation),
-                items: Vec::new(),
-                evicted_values: Vec::new(),
-            });
-        };
-        self.commit_declaration_receipt_in(scope, &receipt, external, settlement)
-    }
-
-    /// Consume compiler-owned source facts through the same capture and
-    /// value-replacement boundary as ordinary definitions.
-    pub fn commit_declaration_receipt_in(
-        &mut self,
-        scope: ScopeId,
-        receipt: &super::DeclarationReceipt,
-        external: &SourceImports,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<DeclarationPlaneCommit, SessionError> {
-        self.admit_source_work_in(scope)?;
-        if !self.bindings.is_live(scope) {
-            return Err(SessionError::DeadScope(scope));
-        }
-        if self.lib().durable_graph.is_some() {
-            let staged = self.stage_declarations_in(scope, receipt, external, &[], settlement)?;
-            return self.adopt_staged_declaration_in(staged);
-        }
-        let next_epoch = self.prepare_public_visibility_advance(scope)?;
-        let persistent_imports = self.declaration_imports_in(scope, external);
-        let replaced_names = receipt.replaced_value_names();
-        let visible_values = self.declaration_values_in(scope);
-        let bindings = DeclarationBindings::new(&visible_values, &replaced_names);
-        let import_modules = bindings.import_specs();
-        let evicted_values = bindings.replaced;
-        let inject_modules = self.live_val_modules();
-        // Reserve the same binding transition used by staged declarations.
-        // A failed definition drops the reservation without changing any frame.
-        let changes = self
-            .bindings
-            .prepare_declaration_binding_changes_in(scope, &replaced_names)
-            .map_err(SessionError::InvalidPublicBindingPromotion)?;
-        let reservation = self
-            .bindings
-            .reserve_declaration(None, changes)
-            .map_err(SessionError::InvalidPublicBindingPromotion)?;
-        #[allow(clippy::expect_used, reason = "decl plane present")]
-        let generation = self
-            .lib
-            .as_mut()
-            .expect("decl plane present")
-            .define_batch_with_receipt_and_vals_in(
-                scope,
-                &persistent_imports,
-                receipt,
-                &import_modules,
-                &inject_modules,
-                settlement,
-            )?;
-        reservation.commit();
-        self.live_scopes
-            .get_mut()
-            .insert(scope, LiveScope::Unobserved(next_epoch));
-        Ok(DeclarationPlaneCommit {
-            generation,
-            module: SessionModule::lib(generation),
-            items: receipt.items.clone(),
-            evicted_values,
-        })
-    }
-
-    /// Root-scope [`Self::define_replacing_values_in`].
-    pub fn define_replacing_values(
-        &mut self,
-        decl_texts: &[&str],
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<DeclarationPlaneCommit, SessionError> {
-        self.define_replacing_values_in(ScopeId::ROOT, decl_texts, settlement)
-    }
-
-    /// Resolve `name` as seen FROM `scope`: local frame first, then each
-    /// ancestor up to its lexical root.
+    /// Look up the winner in this scope's current lexical snapshot.
     pub fn resolve_in(&self, scope: ScopeId, name: &str) -> Option<&BindingEntry> {
         self.bindings.resolve_in(scope, name)
     }
@@ -5730,7 +5038,8 @@ pub(super) mod checkpoint_scope_tests {
         let bound = session.scope_version(scope).unwrap();
         assert!(bound != initial);
         assert_eq!(session.lib().scope_tip(scope), tip);
-        let child = session.fork_scope(scope).unwrap();
+        let child_lease = session.retain_lexical_scope(scope).unwrap();
+        let child = child_lease.scope();
         let inherited = session.scope_version(child).unwrap();
         let settled = session
             .with_source_compiler_transaction(
@@ -5784,12 +5093,18 @@ pub(super) mod checkpoint_scope_tests {
         settled.into_outcome().action.unwrap();
         assert!(session.scope_version(scope).as_ref() == Some(&shadowed));
         let sibling_key = session.scope_version(sibling).unwrap();
-        for generation in [1010, 1011, 1012].map(Generation) {
-            assert!(matches!(
-                session.fresh_stub_module(generation),
-                Err(SessionError::HostModuleCollision { module }) if module == SessionModule::val(generation)
-            ));
-        }
+        let view = session.compile_view_in(child).unwrap();
+        let modules =
+            [1010, 1011, 1012].map(|generation| SessionModule::val(Generation(generation)));
+        assert_eq!(view.injected_values(), modules);
+        assert_eq!(
+            session.live_val_modules(),
+            modules.map(|module| module.module_name())
+        );
+        assert_eq!(
+            view.with_scoped_injection().injected_values(),
+            &modules[..1]
+        );
         assert_eq!(session.scope_version(child), Some(inherited));
         assert_eq!(session.scope_version(scope).as_ref(), Some(&shadowed));
         let epoch = session.prepare_public_visibility_advance(scope).unwrap();
@@ -5930,65 +5245,6 @@ pub(super) mod checkpoint_scope_tests {
     }
 
     #[test]
-    fn scoped_view_rebuilds_for_owned_binding_declaration_and_library_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
-        let mut session = publication_session(&recovery, dir.path(), 412);
-        let scope = session.mint_isolated_scope();
-        let source = session.adopt_initial_notebook_scope(scope).unwrap();
-        source_action(&mut session, &source, |session| {
-            let entry =
-                super::super::prepared::tests::rooted_publication_fixture(session, "value", 412);
-            session.bind_in(scope, entry).unwrap();
-        });
-        let before = session.scoped_compile_view_in(scope).unwrap();
-        source_action(&mut session, &source, |session| {
-            let replacement =
-                super::super::prepared::tests::rooted_publication_fixture(session, "value", 414);
-            session.bind_in(scope, replacement).unwrap();
-        });
-        let rebound = session.scoped_compile_view_in(scope).unwrap();
-        assert!(!Arc::ptr_eq(&before, &rebound));
-        assert_ne!(before.digest(), rebound.digest());
-        let turn = super::super::render::DeclTurn {
-            normalized: Default::default(),
-            external_imports: SourceImports::new(),
-            sources: Vec::new(),
-            workbench_imports: SourceImports::from_specs(["qualified Data.Set as Set"]),
-            items: Vec::new(),
-            value_types: BTreeMap::new(),
-            retracts: Vec::new(),
-            parent: None,
-        };
-        let generation = session.lib_mut().log.push(turn);
-        session.lib_mut().set_scope_tip_in(scope, generation);
-        let declared = session.scoped_compile_view_in(scope).unwrap();
-        assert_ne!(declared.digest(), rebound.digest());
-        // Same session/path/tip counters cannot reuse another library's cache.
-        let mut replacement = SessionLib::open(
-            session.lib().session_id(),
-            session.lib().include_dir(),
-            super::super::ModuleEnv::standalone_default(),
-        )
-        .unwrap();
-        let generation = replacement.log.push(super::super::render::DeclTurn {
-            normalized: Default::default(),
-            external_imports: SourceImports::new(),
-            sources: Vec::new(),
-            workbench_imports: SourceImports::from_specs(["qualified Data.Map as Map"]),
-            items: Vec::new(),
-            value_types: BTreeMap::new(),
-            retracts: Vec::new(),
-            parent: None,
-        });
-        replacement.set_scope_tip_in(scope, generation);
-        *session.lib_mut() = replacement;
-        let replaced = session.scoped_compile_view_in(scope).unwrap();
-        assert!(!Arc::ptr_eq(&declared, &replaced));
-        assert_ne!(declared.digest(), replaced.digest());
-    }
-
-    #[test]
     fn immutable_binding_reinsertion_preserves_index_and_native_owner() {
         let mut session = PersistentSession::new(None, 1024);
         let source = session.mint_isolated_scope_with_lease().unwrap();
@@ -6024,93 +5280,6 @@ pub(super) mod checkpoint_scope_tests {
         assert_eq!(session.persistent_roots_count(), roots - 1);
     }
 
-    #[test]
-    fn late_binding_identity_conflict_refuses_entire_materialization_set() {
-        let dir = tempfile::tempdir().unwrap();
-        let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
-        let mut session = publication_session(&recovery, dir.path(), 402);
-        let existing = super::super::prepared::tests::rooted_publication_fixture(
-            &mut session,
-            "existing",
-            402,
-        );
-        let id = existing.id;
-        let existing_handle = existing.value.handle;
-        session.bind(existing).unwrap();
-        let before = session
-            .public_visibility_snapshot_in(ScopeId::ROOT)
-            .unwrap();
-        let generation = session.lib().generation();
-        let revision = session.bindings.mutation_revision();
-        let first =
-            super::super::prepared::tests::rooted_publication_fixture(&mut session, "first", 403);
-        let first_id = first.id;
-        let first_handle = first.value.handle;
-        let mut conflict = super::super::prepared::tests::rooted_publication_fixture(
-            &mut session,
-            "conflict",
-            404,
-        );
-        let conflict_handle = conflict.value.handle;
-        conflict.id = id;
-        let roots = session.persistent_roots_count();
-        let durable_before = crate::session::recovery_test_fixture::domain_state(session.lib());
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session.bind_replacing_decls(vec![first, conflict], settlement)),
-            Err(SessionError::InvalidBindingIdentity(error)) if error.id == id
-        ));
-        assert_eq!(
-            session
-                .public_visibility_snapshot_in(ScopeId::ROOT)
-                .unwrap(),
-            before
-        );
-        assert_eq!(session.lib().generation(), generation);
-        assert_eq!(session.bindings.mutation_revision(), revision);
-        assert!(session.bindings.get(first_id).is_none());
-        assert_eq!(session.persistent_roots_count(), roots - 2);
-        let machine = session.prepared().unwrap();
-        assert_eq!(
-            machine.prepared_handle_of(existing_handle.raw()),
-            Some(existing_handle)
-        );
-        assert!(machine.prepared_handle_of(first_handle.raw()).is_none());
-        assert!(machine.prepared_handle_of(conflict_handle.raw()).is_none());
-        assert_eq!(
-            crate::session::recovery_test_fixture::domain_state(session.lib()),
-            durable_before
-        );
-    }
-
-    #[test]
-    fn duplicate_binding_ids_release_new_roots_without_partial_visibility() {
-        let mut session = PersistentSession::new(None, 1024);
-        let first =
-            super::super::prepared::tests::rooted_publication_fixture(&mut session, "first", 405);
-        let id = first.id;
-        let mut second =
-            super::super::prepared::tests::rooted_publication_fixture(&mut session, "second", 406);
-        second.id = id;
-        let handles = [first.value.handle, second.value.handle];
-        let roots = session.persistent_roots_count();
-        let revision = session.bindings.mutation_revision();
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| session.bind_replacing_decls(vec![first, second], settlement)),
-            Err(SessionError::InvalidBindingIdentity(error)) if error.id == id
-        ));
-        assert_eq!(session.bindings.mutation_revision(), revision);
-        assert!(session.bindings.get(id).is_none());
-        assert!(session.live_val_modules().is_empty());
-        assert_eq!(session.persistent_roots_count(), roots - 2);
-        for handle in handles {
-            assert!(session
-                .prepared()
-                .unwrap()
-                .prepared_handle_of(handle.raw())
-                .is_none());
-        }
-    }
-
     fn public_owner(path: &str) -> RecoveryPublicOwner {
         RecoveryPublicOwner::new(&tidepool_repr::ActorPath::parse(path).unwrap(), 1).unwrap()
     }
@@ -6123,7 +5292,6 @@ pub(super) mod checkpoint_scope_tests {
         let mut lib = SessionLib::open(
             tidepool_repr::SessionId(id),
             root.join(format!("session-{id}")),
-            super::super::ModuleEnv::standalone_default(),
         )
         .unwrap();
         tidepool_testing::with_settlement(|settlement| {
@@ -6147,12 +5315,7 @@ pub(super) mod checkpoint_scope_tests {
         Arc<super::super::RuntimeLexicalScopeLease>,
         RecoveryPublicOwner,
     ) {
-        let mut lib = SessionLib::open(
-            tidepool_repr::SessionId(id),
-            root.join("session"),
-            super::super::ModuleEnv::standalone_default(),
-        )
-        .unwrap();
+        let mut lib = SessionLib::open(tidepool_repr::SessionId(id), root.join("session")).unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root);
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
@@ -6187,12 +5350,8 @@ pub(super) mod checkpoint_scope_tests {
     #[test]
     fn durable_bootstrap_reserves_lazy_machine_before_first_installation() {
         let root = tempfile::tempdir().unwrap();
-        let mut lib = SessionLib::open(
-            tidepool_repr::SessionId(929),
-            root.path().join("session"),
-            super::super::ModuleEnv::standalone_default(),
-        )
-        .unwrap();
+        let mut lib =
+            SessionLib::open(tidepool_repr::SessionId(929), root.path().join("session")).unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
@@ -6397,7 +5556,7 @@ pub(super) mod checkpoint_scope_tests {
             .begin_durable_public_bootstrap(owner.clone(), public)
             .unwrap();
         let original = crate::session::recovery_test_fixture::domain_state(session.lib());
-        session.lib_mut().set_scope_tip_in(public, Generation(99));
+        session.lib_mut().tips.entry(public).or_default().tip = Generation(99);
         assert!(matches!(
             session.publish_durable_public_bootstrap(seal),
             Err(SessionError::WrongPublicManifestTicket)
@@ -8147,12 +7306,8 @@ pub(super) mod checkpoint_scope_tests {
     #[test]
     fn durable_public_owners_require_live_minted_scopes() {
         let dir = tempfile::tempdir().unwrap();
-        let mut lib = SessionLib::open(
-            tidepool_repr::SessionId(72),
-            dir.path().join("session"),
-            super::super::ModuleEnv::standalone_default(),
-        )
-        .unwrap();
+        let mut lib =
+            SessionLib::open(tidepool_repr::SessionId(72), dir.path().join("session")).unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
@@ -8189,12 +7344,7 @@ pub(super) mod checkpoint_scope_tests {
     #[test]
     fn frozen_binding_survives_two_successive_issuer_retirements() {
         let dir = tempfile::tempdir().unwrap();
-        let lib = SessionLib::open(
-            tidepool_repr::SessionId(73),
-            dir.path(),
-            super::super::ModuleEnv::standalone_default(),
-        )
-        .unwrap();
+        let lib = SessionLib::open(tidepool_repr::SessionId(73), dir.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let lease = session.mint_isolated_scope_with_lease().unwrap();
         let issuer = lease.scope();
@@ -8670,7 +7820,6 @@ pub(super) mod checkpoint_scope_tests {
             let mut lib = SessionLib::open(
                 tidepool_repr::SessionId(964),
                 root.join("generation-session"),
-                super::super::ModuleEnv::standalone_default(),
             )
             .unwrap();
             tidepool_testing::with_settlement(|settlement| {
@@ -8794,12 +7943,8 @@ pub(super) mod checkpoint_scope_tests {
         let right_root = tempfile::tempdir().unwrap();
         fn empty_session(root: &Path) -> (PersistentSession, ScopeId, RecoveryPublicOwner) {
             let fixture = crate::session::recovery_test_fixture::RecoveryFixture::create(root);
-            let mut lib = SessionLib::open(
-                tidepool_repr::SessionId(971),
-                root.join("session"),
-                super::super::ModuleEnv::standalone_default(),
-            )
-            .unwrap();
+            let mut lib =
+                SessionLib::open(tidepool_repr::SessionId(971), root.join("session")).unwrap();
             tidepool_testing::with_settlement(|settlement| {
                 fixture.attach_root(&mut lib, settlement)
             })
@@ -8868,12 +8013,8 @@ pub(super) mod checkpoint_scope_tests {
     #[test]
     fn isolated_notebook_owns_an_empty_declaration_tip_until_retirement() {
         let dir = tempfile::tempdir().unwrap();
-        let lib = SessionLib::open(
-            tidepool_repr::SessionId(72),
-            dir.path().join("session"),
-            super::super::ModuleEnv::standalone_default(),
-        )
-        .unwrap();
+        let lib =
+            SessionLib::open(tidepool_repr::SessionId(72), dir.path().join("session")).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024);
         let lease = session.mint_notebook_scope_with_lease(None).unwrap();
         let scope = lease.scope();

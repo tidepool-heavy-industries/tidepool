@@ -9,14 +9,14 @@ use crate::{
 use std::time::Duration;
 use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::SessionId;
-use tidepool_runtime::session::{ModuleEnv, SessionLib};
+use tidepool_runtime::session::SessionLib;
 
 #[tokio::test(start_paused = true)]
 async fn nonempty_checkpoint_shutdown_retains_uncertainty_and_retry_authority() {
     let mut owner = invocation_work::tests::Fixture::start().await;
     let root = tempfile::tempdir().unwrap();
     let id = SessionId(0xE205);
-    let library = SessionLib::open(id, root.path(), ModuleEnv::standalone_default()).unwrap();
+    let library = SessionLib::open(id, root.path()).unwrap();
     let mut session = ResidentSession::unbootstrapped(
         frunk::HNil,
         tidepool_mcp::CapturedOutput::new(),

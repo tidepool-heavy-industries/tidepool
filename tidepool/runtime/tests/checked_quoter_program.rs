@@ -11,8 +11,7 @@ use tidepool_runtime::session::turn::{
     finish_cell_program_admitted, prepare_cell_program_admitted,
 };
 use tidepool_runtime::session::{
-    resident_cell_check_template, ModuleEnv, ResidentSession, SessionLib, SessionRunContext,
-    SourceImports,
+    resident_cell_check_template, ResidentSession, SessionLib, SessionRunContext, SourceImports,
 };
 use tidepool_testing::effect_surface::TestEffectSurface;
 use tidepool_toolchain::CompileError;
@@ -31,13 +30,9 @@ fn fresh_checked_program_retains_reexported_quoter_across_slots_cold_and_warm(
     )
     .unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
-    let lib = SessionLib::open(
-        SessionId(1088),
-        root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
+    let lib = SessionLib::open(SessionId(1088), root.path())
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
     let mut session = ResidentSession::unbootstrapped(
         frunk::HNil,
         tidepool_mcp::CapturedOutput::new(),

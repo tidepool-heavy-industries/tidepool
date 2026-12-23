@@ -9,8 +9,8 @@ use tidepool_effect::error::EffectError;
 use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
 use tidepool_mcp::CapturedOutput;
 use tidepool_runtime::session::{
-    fresh_session_id, ModuleEnv, ParsedBlock, PublicManifestCommit, PublicationDecision,
-    PublicationPhase, RecoveryPublicOwner, ResidentSession, SessionLib,
+    fresh_session_id, ParsedBlock, PublicManifestCommit, PublicationDecision, PublicationPhase,
+    RecoveryPublicOwner, ResidentSession, SessionLib,
 };
 use tidepool_testing::effect_surface::TestEffectSurface;
 
@@ -188,13 +188,9 @@ async fn counted_publication_history(preparation: crate::CompilerPreparationClie
     let root = tempfile::tempdir().unwrap();
     let recovery = crate::recovery::recovery_test_fixture::RecoveryFixture::create(root.path());
     let session_id = fresh_session_id();
-    let mut lib = SessionLib::open(
-        session_id,
-        root.path().join("machine"),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(surface.include_paths().to_vec());
+    let mut lib = SessionLib::open(session_id, root.path().join("machine"))
+        .unwrap()
+        .with_validation_include(surface.include_paths().to_vec());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement));
     let count = Arc::new(AtomicUsize::new(0));
     let mut session = ResidentSession::unbootstrapped(

@@ -730,7 +730,6 @@ enum ActivationBindingPredecessor {
 pub(super) struct RuntimeBindingInterfaceReservation {
     owner: Arc<RuntimeAdmissionOwner>,
     owner_epoch: u64,
-    pub(super) session_root: PathBuf,
     visibility: PublicVisibilitySnapshot,
     view_digest: [u8; 32],
     pub(super) request: Arc<HostBindingInterfaceRequest>,
@@ -936,7 +935,6 @@ impl PersistentSession {
         Ok(Arc::new(RuntimeBindingInterfaceReservation {
             owner: self.admission_owner().clone(),
             owner_epoch,
-            session_root: view.projection().root.clone(),
             visibility,
             view_digest,
             request,
@@ -3225,7 +3223,6 @@ impl RuntimeCheckedItemAdmission {
 pub struct RuntimeCheckedPrefixSnapshot {
     world: Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
     key: super::persistent::ScopeVersion,
-    session_root: PathBuf,
     visibility: PublicVisibilitySnapshot,
     scoped_inputs: ScopedResolvedInputs,
     compiler_prefix: tidepool_toolchain::checked_cell::ExactCompiledPrefix,
@@ -3234,9 +3231,6 @@ pub struct RuntimeCheckedPrefixSnapshot {
 impl RuntimeCheckedPrefixSnapshot {
     pub fn world(&self) -> &Arc<tidepool_toolchain::compiler_world::CompilerWorld> {
         &self.world
-    }
-    pub fn session_root(&self) -> &std::path::Path {
-        &self.session_root
     }
     fn is_current(&self, session: &PersistentSession, scope: ScopeId) -> bool {
         session.public_visibility_snapshot_in(scope).as_ref() == Some(&self.visibility)
@@ -4292,35 +4286,33 @@ impl CheckedTurnCompletion {
         Ok(installed.associate_checked(session, &association))
     }
 
-    pub(crate) fn validates_private_overlay(
+    /// Binding results are private until their checked item settles. The
+    /// running ticket supplies both the execution and the only valid prefix.
+    pub(crate) fn binding_capture_ticket<'a>(
         &self,
         session: &PersistentSession,
         scope: ScopeId,
-        binders: &[&super::BoundBinder],
-    ) -> Result<bool, SessionError> {
-        let Some(private) = self.prefix.admission.private_execution() else {
-            return Ok(false);
-        };
-        if !self.prefix.admission.belongs_to(session)
+        generation: Generation,
+        binders: impl Iterator<Item = &'a super::BoundBinder>,
+    ) -> Result<CheckedCaptureTicket, SessionError> {
+        let admission = &self.prefix.admission;
+        let private = admission
+            .private_execution()
+            .ok_or(SessionError::WorldCellRequiresServicePreparation)?;
+        if !admission.belongs_to(session)
             || private.private_scope != scope
-            || self.prefix.admission.scope != scope
-            || self
-                .prefix
-                .state
-                .lock()
-                .running()
-                .map(|ticket| &ticket.execution)
-                .is_none_or(|execution| !Arc::ptr_eq(execution, &self.running.execution))
+            || admission.scope != scope
+            || self.running.execution.generation() != Some(generation.0)
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        self.running.execution.validate_bound_binders(
+        let ticket = self.capture_ticket()?;
+        ticket.execution().validate_bound_binders(
             &binders
-                .iter()
                 .map(|binder| super::turn::encode_bound_binder_authority(binder))
                 .collect::<Vec<_>>(),
         )?;
-        Ok(true)
+        Ok(ticket)
     }
 
     fn settle_captured(
@@ -4610,7 +4602,6 @@ impl PreparedCheckedSnapshot {
             Arc::new(RuntimeCheckedPrefixSnapshot {
                 world: successor.world().clone(),
                 key,
-                session_root: state.snapshot().session_root.clone(),
                 visibility,
                 compiler_prefix: self.compiler_prefix,
                 scoped_inputs: self.scoped_inputs,
@@ -4762,7 +4753,6 @@ impl RuntimeCellAdmission {
                 generation,
                 evidence.clone(),
                 &[],
-                &[],
                 &self.declarations.root,
                 settlement,
             )?;
@@ -4880,9 +4870,7 @@ impl PersistentSession {
                     tidepool_toolchain::timing::HostWorkCounter::ReachableValueVisit,
                     1,
                 );
-                self.retained_checked_value_artifact(*module)
-                    .cloned()
-                    .ok_or(SessionError::MissingRetainedValueInterface(*module))
+                self.require_checked_value_artifact(*module)
             })
             .collect()
     }
@@ -5364,31 +5352,17 @@ impl PersistentSession {
             {
                 return Err(SessionError::StaleStagedDeclaration);
             }
-            let receipt = super::DeclarationReceipt {
-                source: super::DeclarationSource {
-                    prologue: checked.prologue,
-                    body: observation.source.clone(),
-                },
-                binders: observation.verdict.binders.clone(),
-                items: observation.verdict.items.clone(),
-            };
             timing.advance("stage_declaration");
-            let external_imports = self.lib().workbench_imports_in(scope);
-            let visible_values = self.declaration_values_in(scope);
-            let base_tip = self.lib().scope_tip(scope);
             let turn = super::render::DeclTurn {
-                normalized: receipt.source.clone(),
-                sources: vec![receipt.source.replay_source(&external_imports)],
-                external_imports,
-                workbench_imports: receipt.source.prologue.workbench_imports(),
-                items: receipt.items.clone(),
-                value_types: std::collections::BTreeMap::new(),
-                retracts: Vec::new(),
-                parent: (base_tip.0 > 0).then_some(base_tip),
+                workbench_imports: checked.prologue.workbench_imports(),
+                items: observation.verdict.items.clone(),
+                parent: (prepared.parent.0 > 0).then_some(prepared.parent),
             };
-            let staged = super::StagedDeclaration {
-                generation,
-                reserved: true,
+            let declaration = super::CheckedDeclaration {
+                scope,
+                prepared: prepared.clone(),
+                source: original_source,
+                turn,
                 persistence: if prefix
                     .admission
                     .private_execution()
@@ -5398,23 +5372,6 @@ impl PersistentSession {
                 } else {
                     super::DeclarationPersistence::Ephemeral
                 },
-                module,
-                receipt,
-                exact_context: self.lib().current_exact_context_in(scope),
-                session_id: self.lib().id,
-                root: self.lib().root.clone(),
-                scope,
-                base_generation: generation,
-                base_tip,
-                turn,
-                visible_values,
-                rendered: super::render::RenderedModule {
-                    module,
-                    source: original_source.to_owned(),
-                    body_line: 0,
-                    hoisted_lines: false,
-                },
-                certified_authored: Some(prepared.clone()),
             };
             timing.advance("extend_compiler_prefix");
             let compiler_prefix = state
@@ -5448,7 +5405,7 @@ impl PersistentSession {
                     return Err(SessionError::StaleStagedDeclaration);
                 }
                 let mut imports = self.lib().workbench_imports_in(scope);
-                imports.extend(&staged.turn.workbench_imports);
+                imports.extend(&declaration.turn.workbench_imports);
                 let import_lines = imports.source_lines();
                 let prior = state.snapshot().clone();
                 let scoped_inputs = prior.scoped_inputs.clone();
@@ -5462,8 +5419,8 @@ impl PersistentSession {
                     self.validate_selected_stage_input(input)?;
                 }
                 timing.advance("prepare_and_install");
-                self.adopt_staged_declaration_with_world_activation(
-                staged,
+                self.install_checked_declaration_with_world(
+                declaration,
                 &prior.visibility,
                 |key, visibility, delta| {
                     let successor = prefix.program.declaration_item_successor(
@@ -5503,7 +5460,6 @@ impl PersistentSession {
                     let next = Arc::new(RuntimeCheckedPrefixSnapshot {
                         world: Arc::clone(successor.world()),
                         key,
-                        session_root: prior.session_root.clone(),
                         visibility,
                         compiler_prefix,
                         scoped_inputs,
@@ -6287,7 +6243,6 @@ impl PersistentSession {
         let snapshot = Arc::new(RuntimeCheckedPrefixSnapshot {
             world: reservation.plan().world_owned().clone(),
             key: association.base.key.clone(),
-            session_root: self.lib().root.clone(),
             visibility,
             compiler_prefix: first_item.initial_prefix()?,
             scoped_inputs,
@@ -7608,7 +7563,7 @@ pub(super) fn native_source_action<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{ModuleEnv, SessionId, SessionLib};
+    use crate::session::{SessionId, SessionLib};
 
     #[test]
     fn source_traversal_metrics_count_shared_diamond_and_repeated_roots() {
@@ -7707,8 +7662,7 @@ mod tests {
     #[test]
     fn original_source_survives_lexical_resource_release_without_retaining_native_roots() {
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(984), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(984), root.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let lease = session.mint_isolated_scope_with_lease().unwrap();
         let scope = lease.scope();
@@ -7803,8 +7757,7 @@ mod tests {
     #[test]
     fn failed_lexical_capture_releases_only_the_fresh_fork() {
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(993), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(993), root.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let parent = session.mint_isolated_scope_with_lease().unwrap();
         let (id, _) = bind_uncertified_value(&mut session, &parent, "held", 924);
@@ -7979,8 +7932,7 @@ mod tests {
     #[test]
     fn world_private_admission_requires_the_actual_transaction_original() {
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(984), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(984), root.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let scope_a = session.mint_isolated_scope();
         let source_a = session.adopt_initial_notebook_scope(scope_a).unwrap();
@@ -8120,8 +8072,7 @@ mod tests {
     #[test]
     fn raw_interface_owner_follows_frozen_binding_without_checked_admission() {
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(988), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(988), root.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let owner = session.mint_isolated_scope_with_lease().unwrap();
         let public = owner.scope();
@@ -8168,8 +8119,7 @@ mod tests {
         assert!(session.bindings().get(id).is_none());
         assert!(session.retained_value_interface(module).is_none());
         assert!(weak.upgrade().is_none());
-        let lib =
-            SessionLib::open(SessionId(989), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(989), root.path()).unwrap();
         let restarted = PersistentSession::new(Some(lib), 1024 * 1024);
         let view = restarted.compile_view_in(ScopeId::ROOT).unwrap();
         assert!(restarted
@@ -8198,8 +8148,7 @@ mod tests {
     #[test]
     fn checked_admission_refuses_disk_only_interface_for_live_value() {
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(987), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(987), root.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let placement = session.mint_isolated_scope_with_lease().unwrap();
         let (_, module) = bind_uncertified_value(&mut session, &placement, "unregistered", 912);
@@ -8212,41 +8161,16 @@ mod tests {
     }
 
     #[test]
-    fn inspection_capture_refuses_uncertified_retained_and_legacy_inputs() {
+    fn inspection_capture_refuses_uncertified_retained_bytes() {
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(985), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(985), root.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let raw = session.mint_isolated_scope_with_lease().unwrap();
-        let legacy = session.mint_isolated_scope_with_lease().unwrap();
-        let (_, raw_module) = bind_uncertified_value(&mut session, &raw, "untrusted", 915);
-        session.retain_fixture_value_interface(raw_module, Arc::from([1, 2, 3]));
-        let (_, legacy_module) = bind_uncertified_value(&mut session, &legacy, "legacy", 916);
-        session.mark_legacy_value_interface(legacy_module);
-        assert!(session.retained_value_interface(raw_module).is_some());
-        assert!(session.retained_value_interface(legacy_module).is_none());
-        for (placement, module) in [(&raw, raw_module), (&legacy, legacy_module)] {
-            let view = session.compile_view_in(placement.scope()).unwrap();
-            assert_eq!(view.reachable_values(), &[module]);
-            assert!(matches!(session.capture_value_interfaces(&view),
-                Err(SessionError::MissingRetainedValueInterface(owner)) if owner == module));
-        }
-    }
-
-    #[test]
-    fn checked_admission_refuses_explicit_legacy_disk_origin() {
-        let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(986), root.path(), ModuleEnv::standalone_default()).unwrap();
-        let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let placement = session.mint_isolated_scope_with_lease().unwrap();
-        let (_, module) = bind_uncertified_value(&mut session, &placement, "ordinary", 914);
-        session.mark_legacy_value_interface(module);
-        let path = root.path().join(module.relative_hi_path());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, [9, 8, 7]).unwrap();
-        assert!(session.retained_checked_value_artifact(module).is_none());
-        let view = session.compile_view_in(placement.scope()).unwrap();
+        let (_, module) = bind_uncertified_value(&mut session, &raw, "untrusted", 915);
+        session.retain_fixture_value_interface(module, Arc::from([1, 2, 3]));
+        assert!(session.retained_value_interface(module).is_some());
+        let view = session.compile_view_in(raw.scope()).unwrap();
+        assert_eq!(view.reachable_values(), &[module]);
         assert!(matches!(session.capture_value_interfaces(&view),
             Err(SessionError::MissingRetainedValueInterface(owner)) if owner == module));
     }
@@ -8254,8 +8178,7 @@ mod tests {
     #[test]
     fn inspection_injection_keeps_exact_scope_without_sibling_inventory() {
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(994), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(994), root.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let public = session.mint_isolated_scope_with_lease().unwrap();
         let private_scope = session.fork_scope(public.scope()).unwrap();
@@ -8282,8 +8205,7 @@ mod tests {
     #[test]
     fn cell_admission_reserves_the_lazy_machine_identity_once() {
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(986), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(986), root.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let first = session.mint_isolated_scope_with_lease().unwrap();
         let second = session.mint_isolated_scope_with_lease().unwrap();
@@ -8352,12 +8274,7 @@ mod tests {
         );
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
-        let mut lib = SessionLib::open(
-            SessionId(987),
-            root.path().join("compiler"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap();
+        let mut lib = SessionLib::open(SessionId(987), root.path().join("compiler")).unwrap();
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
@@ -8526,9 +8443,7 @@ mod tests {
     fn latest_snapshot_lease_keeps_shadowed_native_roots_without_accumulating_scopes() {
         for count in [1, 10, 100] {
             let root = tempfile::tempdir().unwrap();
-            let lib =
-                SessionLib::open(SessionId(989), root.path(), ModuleEnv::standalone_default())
-                    .unwrap();
+            let lib = SessionLib::open(SessionId(989), root.path()).unwrap();
             let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
             let source = session.mint_isolated_scope_with_lease().unwrap();
             let mut latest = None;
@@ -8581,8 +8496,7 @@ mod tests {
     #[test]
     fn lexical_scope_lease_survives_owner_retirement_and_releases_after_child() {
         let root = tempfile::tempdir().unwrap();
-        let lib =
-            SessionLib::open(SessionId(988), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let lib = SessionLib::open(SessionId(988), root.path()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let source = session.mint_isolated_scope_with_lease().unwrap();
         let (id, _) = bind_uncertified_value(&mut session, &source, "capturedRoot", 702);
@@ -8611,10 +8525,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let make_session = || {
             PersistentSession::new(
-                Some(
-                    SessionLib::open(SessionId(997), root.path(), ModuleEnv::standalone_default())
-                        .unwrap(),
-                ),
+                Some(SessionLib::open(SessionId(997), root.path()).unwrap()),
                 1024 * 1024,
             )
         };
@@ -8675,10 +8586,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let make_session = || {
             PersistentSession::new(
-                Some(
-                    SessionLib::open(SessionId(983), root.path(), ModuleEnv::standalone_default())
-                        .unwrap(),
-                ),
+                Some(SessionLib::open(SessionId(983), root.path()).unwrap()),
                 1024 * 1024,
             )
         };

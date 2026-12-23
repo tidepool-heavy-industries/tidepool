@@ -504,12 +504,6 @@ impl FrozenWorkspace {
         })
     }
 
-    pub(crate) fn imports(&self) -> Vec<String> {
-        self.import_modules()
-            .map(|module| format!("import {module}"))
-            .collect()
-    }
-
     pub(crate) fn import_modules(&self) -> impl Iterator<Item = &str> {
         std::iter::once("Exomonad.Workspace").chain(self.modules.iter().map(String::as_str))
     }

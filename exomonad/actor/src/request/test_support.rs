@@ -10,12 +10,12 @@ use std::{
 use tidepool_bridge::{FromHaskell, HaskellValue};
 use tidepool_codegen::{scope::ScopeId, suspension::RealmId};
 use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
-use tidepool_repr::{Generation, SessionId};
+use tidepool_repr::SessionId;
 use tidepool_runtime::session::{
     insert_preamble_imports, resident_workbench_templates,
-    turn::{run_turn, BoundBinder, CompiledTurn, TurnRequest, TurnResult},
-    ModuleEnv, OutputSink, PersistentSession, ResidentHole, ResidentOutcome, ResidentSession,
-    RuntimeResultPublication, SessionLib,
+    turn::{run_turn, CompiledTurn, TurnRequest, TurnResult},
+    OutputSink, PersistentSession, ResidentHole, ResidentOutcome, ResidentSession,
+    RuntimeLexicalScopeLease, RuntimeResultPublication, SessionLib,
 };
 use tidepool_testing::effect_surface::TestEffectSurface;
 
@@ -23,6 +23,7 @@ use super::{RequestId, RequestRegistry, RequestReplyClaim, WatchNotification};
 use crate::{
     owned_result::{OwnedResultSnapshot, RequestResultDestination},
     request_effect::RepliesReq,
+    resident_workbench::request_tests::{install_fixture_world, publish_fixture_binding},
     ActorRef,
 };
 
@@ -39,15 +40,19 @@ impl OutputSink for NoOutput {
 
 type Machine = ResidentSession<frunk::HNil, NoOutput>;
 const FIXTURE_SESSION: SessionId = SessionId(0xCA71);
+const FIXTURE_BINDINGS: [&str; 4] = [
+    "resultRegistryPeerScalar",
+    "resultRegistryReceiver",
+    "resultRegistryScalar",
+    "resultRegistryVerifier",
+];
 
 struct Fixture {
     _compile_root: tempfile::TempDir,
     _machine_root: tempfile::TempDir,
     resident: Machine,
+    seed: Arc<RuntimeLexicalScopeLease>,
     context: crate::ActorSessionContext,
-    receiver: CompiledTurn,
-    bound: Vec<BoundBinder>,
-    include: Vec<PathBuf>,
     producer: Arc<CompiledTurn>,
 }
 
@@ -99,93 +104,58 @@ impl Fixture {
         ] {
             preamble = insert_preamble_imports(&preamble, import);
         }
-        let library = SessionLib::open(
-            FIXTURE_SESSION,
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(include.clone());
+        let library = SessionLib::open(FIXTURE_SESSION, root.path())
+            .unwrap()
+            .with_validation_include(include.clone());
         let view = PersistentSession::new(Some(library), tidepool_runtime::DEFAULT_NURSERY_SIZE)
             .compile_view_in(ScopeId::ROOT)
             .unwrap();
         let imports = view.turn_imports(&Default::default());
         let templates = resident_workbench_templates(&preamble, "'[Replies]", &imports);
-        let include = view.include_paths(&include);
-        let paths = include.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-        let compile = |source: &str, gen| {
-            tidepool_testing::with_settlement(|settlement| {
-                run_turn(
-                    TurnRequest {
-                        exact_context: None,
-                        session_id: None,
-                        turn_text: source,
-                        templates: &templates,
-                        include: &paths,
-                        session_root: view.session_root(),
-                        inject_modules: &[],
-                        gen,
-                        verdict: None,
-                        retained_imports: &[],
-                    },
-                    settlement,
-                )
-            })
-            .expect("compile immutable result fixture through original native issuer")
-        };
-        let TurnResult::Bind {
-            compiled: receiver,
-            bound,
-            ..
-        } = compile(include_str!("fixtures/result-receiver.hs"), 1)
-        else {
-            panic!("receiver fixture must supply native bindings")
-        };
-        assert_eq!(
-            bound
-                .iter()
-                .map(|binder| binder.name.as_str())
-                .collect::<std::collections::BTreeSet<_>>(),
-            [
-                "resultRegistryPeerScalar",
-                "resultRegistryReceiver",
-                "resultRegistryScalar",
-                "resultRegistryVerifier"
-            ]
-            .into_iter()
-            .collect()
-        );
-        let producer = match compile(source, 2) {
+        let paths = view.include_paths(&include);
+        let paths = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+        let result = tidepool_testing::with_settlement(|settlement| {
+            run_turn(
+                TurnRequest {
+                    exact_context: None,
+                    session_id: None,
+                    turn_text: source,
+                    templates: &templates,
+                    include: &paths,
+                    session_root: view.session_root(),
+                    inject_modules: &[],
+                    gen: 2,
+                    verdict: None,
+                    retained_imports: &[],
+                },
+                settlement,
+            )
+        })
+        .expect("compile immutable request program through original native issuer");
+        let producer = match result {
             TurnResult::Bind { compiled, .. } | TurnResult::Expr { compiled, .. } => compiled,
             TurnResult::Decl(_) => panic!("request fixture must execute"),
         };
-        let (machine_root, resident, context) = Self::machine(&receiver, &bound, &include, actor);
+        let (machine_root, resident, context) = Self::machine(&preamble, &include, actor);
         Self {
             _compile_root: root,
             _machine_root: machine_root,
             resident,
+            seed: context.source_dependency().source_lease().unwrap(),
             context,
-            receiver,
-            bound,
-            include,
             producer: Arc::new(producer),
         }
     }
 
     fn machine(
-        receiver: &CompiledTurn,
-        bound: &[BoundBinder],
+        preamble: &str,
         include: &[PathBuf],
         actor: ActorRef,
     ) -> (tempfile::TempDir, Machine, crate::ActorSessionContext) {
         let root = tempfile::tempdir().unwrap();
-        let library = SessionLib::open(
-            FIXTURE_SESSION,
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(include.to_vec());
+        let library = SessionLib::open(FIXTURE_SESSION, root.path())
+            .unwrap()
+            .with_validation_include(include.to_vec());
         let mut resident = Machine::unbootstrapped(
             frunk::HNil,
             NoOutput,
@@ -193,6 +163,26 @@ impl Fixture {
             Some(library),
         );
         let scope = resident.mint_isolated_scope();
+        let context = Self::adopt_scope(&mut resident, actor, scope);
+        let source = context.source_dependency().source_lease().unwrap();
+        install_fixture_world(&mut resident, &source, include);
+        let mut names = publish_fixture_binding(
+            &mut resident,
+            &source,
+            preamble,
+            "'[Replies]",
+            include_str!("fixtures/result-receiver.hs"),
+        );
+        names.sort();
+        assert_eq!(names, FIXTURE_BINDINGS);
+        (root, resident, context)
+    }
+
+    fn adopt_scope(
+        resident: &mut Machine,
+        actor: ActorRef,
+        scope: ScopeId,
+    ) -> crate::ActorSessionContext {
         let mut context = crate::ActorDescriptor::new(
             "request-result-fixture",
             crate::ActorPlacement {
@@ -207,7 +197,7 @@ impl Fixture {
         context.live_payload = LivePayloadPolicy::HASKELL_EFFECT_VALUE;
         context
             .source_dependency()
-            .adopt_final_scope(&mut resident, scope)
+            .adopt_final_scope(resident, scope)
             .unwrap();
         resident
             .set_actor_execution(
@@ -216,48 +206,10 @@ impl Fixture {
                 context.live_payload,
             )
             .unwrap();
-        let source = context.source_dependency().source_lease().unwrap();
-        let installed = resident
-            .with_source_compiler_transaction(
-                source.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                tidepool_runtime::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |resident, settlement| {
-                    resident.run_projected_bind_with_sites(
-                        "result-fixture-native-bindings",
-                        receiver.code(),
-                        bound,
-                        Generation(1),
-                        settlement,
-                    )
-                },
-            )
-            .unwrap();
-        assert!(
-            matches!(
-                installed.close(),
-                tidepool_runtime::CompilerTransactionClose::Clean
-                    | tidepool_runtime::CompilerTransactionClose::NotStarted
-            ),
-            "initial binding close: {:?}",
-            installed.close()
-        );
-        assert!(matches!(
-            installed.into_outcome().action.unwrap(),
-            ResidentOutcome::CompletedWithoutResult { .. }
-        ));
-        (root, resident, context)
+        context
     }
 
-    fn run<T>(
-        &mut self,
-        action: impl FnOnce(
-            &mut Machine,
-            &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
-        ) -> T,
-    ) -> T {
+    fn run<T>(&mut self, action: impl FnOnce(&mut Machine) -> T) -> T {
         let source = self.context.source_dependency().source_lease().unwrap();
         let settled = self
             .resident
@@ -267,7 +219,7 @@ impl Fixture {
                 tidepool_runtime::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                action,
+                |session, _| action(session),
             )
             .unwrap();
         assert!(
@@ -288,31 +240,50 @@ impl Fixture {
             0,
             "a completed generated history must release all native custody"
         );
-        let (root, resident, context) = Self::machine(
-            &self.receiver,
-            &self.bound,
-            &self.include,
-            self.context.actor,
+        assert_eq!(
+            self.resident.parked_count(),
+            0,
+            "a history left a parked request"
         );
-        self.resident = resident;
-        self.context = context;
-        self._machine_root = root;
+        // Generated histories vary the request registry, never the checked seed.
+        // Fork the seed itself on every replay, including shrinking a failure.
+        let seed = self.seed.scope();
+        let previous = self.context.placement.lexical_scope;
+        let next = self.resident.fork_scope_from_lease(&self.seed).unwrap();
+        assert_ne!(next, previous);
+        self.context = Self::adopt_scope(&mut self.resident, self.context.actor, next);
+        assert_eq!(
+            self.context
+                .source_dependency()
+                .source_lease()
+                .unwrap()
+                .scope(),
+            next
+        );
+        if previous != seed {
+            self.resident.retire_scope(previous);
+            assert!(self.resident.compile_view_in(previous).is_none());
+        }
+        for name in FIXTURE_BINDINGS {
+            assert_eq!(
+                self.resident.current_binding_in(next, name).unwrap().0,
+                self.resident.current_binding_in(seed, name).unwrap().0,
+                "replay must inherit the exact original {name}"
+            );
+        }
     }
 
     fn submission(&mut self, request: RequestId) -> (ResidentHole, HaskellValue, u64) {
         let producer = self.producer.clone();
         let (reservation, _) = suspended(
-            self.run(|resident, settlement| {
-                resident.run_with_sites("result-fixture-request", producer.code(), settlement)
-            })
-            .unwrap(),
+            self.run(|resident| resident.run_with_sites("result-fixture-request", producer.code()))
+                .unwrap(),
         );
         let (submission, payload) = suspended(
-            self.run(|resident, settlement| {
+            self.run(|resident| {
                 resident.resume(
                     reservation,
                     Ok::<i64, ()>(i64::try_from(request.0).unwrap()),
-                    settlement,
                 )
             })
             .unwrap(),
@@ -363,14 +334,13 @@ impl Fixture {
             .unwrap()
             .unwrap();
         let (activation, _) = suspended(
-            self.run(|resident, settlement| {
+            self.run(|resident| {
                 resident.run_rooted_application(
                     "result-fixture-receiver",
                     &receiver,
                     &payload,
                     RealmId::ROOT,
                     None,
-                    settlement,
                 )
             })
             .unwrap(),
@@ -383,7 +353,7 @@ impl Fixture {
             .unwrap()
             .unwrap();
         let (publication, _) = suspended(
-            self.run(|resident, settlement| resident.resume_handle(activation, reply, settlement))
+            self.run(|resident| resident.resume_handle(activation, reply))
                 .unwrap(),
         );
         let captured = self
@@ -391,7 +361,7 @@ impl Fixture {
             .capture_result_publication(&publication, site, RealmId::ROOT)
             .unwrap();
         assert!(matches!(
-            self.run(|resident, settlement| resident.resume(publication, (), settlement))
+            self.run(|resident| resident.resume(publication, ()))
                 .unwrap(),
             ResidentOutcome::Completed { .. }
         ));
@@ -418,14 +388,13 @@ impl Fixture {
             .unwrap()
             .unwrap();
         let ResidentOutcome::Completed { result, .. } = self
-            .run(|resident, settlement| {
+            .run(|resident| {
                 resident.run_rooted_application(
                     "force-retained-result",
                     &verifier,
                     snapshot.value(),
                     RealmId::ROOT,
                     None,
-                    settlement,
                 )
             })
             .unwrap()
@@ -462,12 +431,12 @@ pub(crate) fn request_signature_sites() -> Vec<tidepool_runtime::YieldSite> {
         .clone();
     let (reservation, _) = suspended(
         fixture
-            .run(|resident, settlement| resident.resume(submission, Ok::<(), ()>(()), settlement))
+            .run(|resident| resident.resume(submission, Ok::<(), ()>(())))
             .unwrap(),
     );
     let (submission, payload) = suspended(
         fixture
-            .run(|resident, settlement| resident.resume(reservation, Ok::<i64, ()>(52), settlement))
+            .run(|resident| resident.resume(reservation, Ok::<i64, ()>(52)))
             .unwrap(),
     );
     let RepliesReq::SubmitRequestWith(_, site, _, _, _) =
@@ -491,8 +460,8 @@ pub(crate) fn request_signature_sites() -> Vec<tidepool_runtime::YieldSite> {
     vec![first, second]
 }
 
-/// Reuse authentic immutable compiler products with a fresh mutable machine
-/// and session library for each generated history and shrink replay.
+/// Fork the published fixture after checking that the preceding history
+/// released its continuations and external roots.
 pub(crate) fn fresh_history() {
     fixture().lock().reset();
 }
@@ -552,19 +521,13 @@ fn capture_reply_tool_request(
     let producer = fixture.producer.clone();
     let (reservation, _) = suspended(
         fixture
-            .run(|resident, settlement| {
-                resident.run_with_sites("reply-tool-request", producer.code(), settlement)
-            })
+            .run(|resident| resident.run_with_sites("reply-tool-request", producer.code()))
             .unwrap(),
     );
     let (registration, payload) = suspended(
         fixture
-            .run(|resident, settlement| {
-                resident.resume(
-                    reservation,
-                    Ok::<i64, ()>(request.0.try_into().unwrap()),
-                    settlement,
-                )
+            .run(|resident| {
+                resident.resume(reservation, Ok::<i64, ()>(request.0.try_into().unwrap()))
             })
             .unwrap(),
     );
@@ -584,14 +547,13 @@ fn capture_reply_tool_request(
     // an opaque payload that the recipient cannot subsequently invoke.
     let (installation, payload) = suspended(
         fixture
-            .run(|resident, settlement| {
+            .run(|resident| {
                 resident.run_rooted_entry_borrowed(
                     "request_reply_installer",
                     &installer,
                     0,
                     RealmId::ROOT,
                     None,
-                    settlement,
                 )
             })
             .expect("request reply installer must implement the borrowed-entry function ABI"),
@@ -630,7 +592,7 @@ fn capture_reply_tool_request(
         .unwrap();
     let (submission, payload) = suspended(
         fixture
-            .run(|resident, settlement| resident.resume(registration, Ok::<(), ()>(()), settlement))
+            .run(|resident| resident.resume(registration, Ok::<(), ()>(())))
             .unwrap(),
     );
     let RepliesReq::SubmitRequestWith(_, site, _, _, _) =

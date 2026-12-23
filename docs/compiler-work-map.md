@@ -667,15 +667,10 @@ implementations are inspected through the completed target's
   entry. Ordinary native products retain their separate receipt/source witness
   and may legitimately lack a notebook entry. Tests cannot manufacture checked
   authority by calling the deleted finite issuer.
-- **Remaining production binding/retraction route:**
-  `resident.rs::bind_prepared`, reached by nonchecked completion and
-  `mount_host_handle_prepared`, can call
-  `persistent.rs::bind_replacing_decls_in` → `retract_value_heads_in` →
-  `SessionLib::prepare_retraction_in`. An attached generation candidate then
-  reaches declaration validation and `run_inspections_strict` in
-  [session/mod.rs](../tidepool/runtime/src/session/mod.rs). This is a concrete
-  remaining finite mechanism. Direct `run_admitted_inspections` callers are
-  tests; their presence does not establish a second ordinary query route.
+- **Binding publication** follows the checked item's ordered binder identities.
+  The private overlay and lexical retraction commit together. Host inputs
+  mount under their own visibility and lifetime rules and carry no authority
+  to retract an authored declaration.
 
 ## Receiving G2 work
 
