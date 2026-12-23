@@ -1,5 +1,5 @@
 {-# LANGUAGE DataKinds, TypeApplications #-}
-module SiteComponentFixture (answerA, answerB) where
+module SiteComponentFixture (answerA, answerB, throughPrivate, throughPublic) where
 
 import Control.Monad.Freer (Eff)
 import Tidepool.Actor (receive)
@@ -27,3 +27,15 @@ answerB = runScope (privateB 7 :: Either Chain Shared)
 privateB :: Int -> Either Chain Shared
 privateB n | n <= 0 = Left End
            | otherwise = privateB (n - 1)
+
+{-# OPAQUE throughPrivate #-}
+throughPrivate :: Maybe Int
+throughPrivate = hiddenReceive 1
+
+{-# NOINLINE hiddenReceive #-}
+hiddenReceive :: Int -> Maybe Int
+hiddenReceive n = if n == 1 then receive @Int "private" else receive @Int "other"
+
+{-# OPAQUE throughPublic #-}
+throughPublic :: Maybe (Either Shared Chain)
+throughPublic = answerA

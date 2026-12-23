@@ -8,28 +8,34 @@ import Control.Exception (AsyncException(ThreadKilled), bracket, fromException)
 import Data.Either (isLeft)
 import Data.IntMap.Strict qualified as IntMap
 import Data.List (sortOn)
+import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import GHC
-import GHC.Core (Bind(Rec))
+import GHC.Core (Bind(Rec), bindersOfBinds)
 import GHC.Driver.Env (hsc_HPT)
+import GHC.Driver.Main (hscSimplify, hscTidy)
 import GHC.Driver.Session (gopt_set, gopt_unset, updOptLevel)
 import GHC.Types.Name (isExternalName, nameModule_maybe, nameOccName, nameUnique)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.Unique (getKey)
 import GHC.Types.Var (varName)
 import GHC.Unit.Home.ModInfo (lookupHpt)
+import GHC.Unit.Module.ModGuts (cg_binds)
 import System.Directory (copyFile, createDirectoryIfMissing)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
 import System.Process (readProcess)
 import System.Timeout (timeout)
 import Tidepool.CompilerExecution (compilerExecutionGrant, withCompilerExecutor, runCompilerTasks)
-import Tidepool.EffectSchema (ysSite)
+import Tidepool.EffectSchema (ysSite, ysOrigin, ysOrdinal)
 import Tidepool.ExecutionProjection qualified as Projection
 import Tidepool.ExecutionSchema qualified as Wire
 import Tidepool.FatIface
+import Tidepool.FinalizedCore (captureFinalizedCore, decodeFinalizedCore)
+import Tidepool.FinalizedModule (FinalizedModule, newFinalizedModule, finalizedHomeModInfo, finalizedTidyGuts)
+import Tidepool.Identity (nameSymbolIdentity)
 import Tidepool.PreparedStg
 import Tidepool.RequestCompletion (finishCompletion)
 
@@ -70,23 +76,33 @@ verifySiteComponentHistories directory = do
     environment <- reload
     info <- getModuleInfo =<< findModule (mkModuleName "SiteComponentFixture") Nothing
     names <- maybe (fail "site fixture has no module info") (pure . modInfoExports) info
-    let root occurrence = case filter ((== occurrence) . occNameString . nameOccName) names of
+    otherInfo <- getModuleInfo =<< findModule (mkModuleName "SiteComponentUse") Nothing
+    otherNames <- maybe (fail "site usage has no exports") (pure . modInfoExports) otherInfo
+    let root = exported names
+        exported candidates occurrence = case filter ((== occurrence) . occNameString . nameOccName) candidates of
           [name] -> name
           _ -> error ("missing genuine site root " ++ occurrence)
         rootA = root "answerA"
         rootB = root "answerB"
+    summary <- getModSummary (mkModuleName "SiteComponentFixture")
+    sourceCore <- parseModule summary >>= typecheckModule >>= desugarModule
+    home <- maybe (fail "loaded fixture has no defining HOME module") pure
+      (lookupHpt (hsc_HPT environment) (ms_mod_name summary))
+    original <- liftIO $ do
+      (tidy, _) <- hscSimplify environment [] (coreModule sourceCore) >>= hscTidy environment
+      newFinalizedModule environment home tidy
     (fat, owners, bodies, selectionA, selectionAB, first, grown) <- liftIO $ do
       fat <- newFatIfaceCache
       owners <- newOwnerInterfaceCache
       bodies <- newPreparedBodyCache
-      let selectFrom cache roots = lookupFatIfaceComponents environment cache
-            (maybe (error "site root has no defining owner") id (nameModule_maybe rootA)) roots >>= \case
+      let selectFrom cache (name :| rest) = lookupFatIfaceComponents environment cache
+            (maybe (error "site root has no defining owner") id (nameModule_maybe name)) (name:rest) >>= \case
               FatIfaceComponents selected -> pure selected
               other -> fail ("genuine site component selection failed: " ++ describe other)
           select = selectFrom fat
-      selectionA <- select [rootA]
-      selectionB <- select [rootB]
-      selectionAB <- select [rootA,rootB]
+      selectionA <- select (rootA :| [])
+      selectionB <- select (rootB :| [])
+      selectionAB <- select (rootA :| [rootB])
       assert (length (fatSelectionComponents selectionA) == 1
           && length (fatSelectionComponents selectionB) == 1
           && fatSelectionVersion selectionB == fatSelectionVersion selectionAB
@@ -164,7 +180,7 @@ verifySiteComponentHistories directory = do
       -- Re-decode the defining interface. Reusing the same Core Ids would
       -- let process-local identity leak into the comparison undetected.
       coldCache <- newFatIfaceCache
-      jointSelection <- selectFrom coldCache [rootB,rootA,rootB]
+      jointSelection <- selectFrom coldCache (rootB :| [rootA,rootB])
       cold <- independent
       joint <- cold Nothing jointSelection >>= requireRight >>= finish
       full <- roster jointSelection joint
@@ -192,21 +208,30 @@ verifySiteComponentHistories directory = do
       assert (not (Map.null later) && Map.isSubmapOf later full && not (Map.isSubmapOf renumbered full))
         "roster comparison missed renumbering after filtering"
       let projected = fmap concat . mapM (Projection.projectPreparedModuleGroups context)
-          preparedGraph views =
-            let names = Projection.preparedTopIdentityBindings views
-                byUnique = Map.mapKeys (getKey . nameUnique) names
-                private = Set.fromList [symbol | (name,symbol) <- Map.toList names, not (isExternalName name)]
-                local = Map.fromList
-                  [ (names Map.! varName binder,[target | ref <- refs, Just target <- [Map.lookup (getKey ref) byUnique]])
-                  | view <- views, (binder,refs) <- Projection.preparedModuleReachFacts context view ]
-            in (private,local)
       eagerGroups <- requireRight (projected [eager])
       jointGroups <- requireRight (projected (preparedComponentModules joint))
-      let jointGraph = preparedGraph (preparedComponentModules joint)
-          equivalent = sameGroups (preparedGraph [eager]) jointGraph eagerGroups
+      let jointGraph = preparedGraph context (preparedComponentModules joint)
+          equivalent = sameGroups (preparedGraph context [eager]) jointGraph eagerGroups
       assert (length eagerGroups == Map.size full)
         ("HOME group count mismatch " ++ show (length eagerGroups,Map.size full))
       either fail pure (equivalent jointGroups)
+
+      private <- verifyHomePreparation context environment summary original root eager eagerGroups
+      let recoverPrivate name = do
+            selected <- select (name :| [])
+            task <- acquire Nothing selected >>= requireRight
+            completed <- finish task
+            let found = concatMap pmYieldSites (preparedComponentModules completed)
+            assert (map ysOrdinal found == [0,1])
+              ("missing private pair in " ++ show (occNameString (nameOccName name), map ysOrigin found))
+            pure [(ysOrigin s,ysSite s) | s <- found]
+      observed <- recoverPrivate (root "throughPrivate")
+      other <- recoverPrivate (exported otherNames "localAnswer")
+      assert (map (\s -> (ysOrigin s,ysSite s)) (pmYieldSites private) == observed
+          && Set.size (Set.fromList (map fst (observed ++ other))) == 2
+          && Set.size (Set.fromList (map snd (observed ++ other))) == 4)
+        ("site identity or owner changed between preparations " ++ show (observed,other))
+
       let privateEdges = Set.toList (fst jointGraph)
           redirect before after group =
             let body = Wire.projectedBody group
@@ -307,8 +332,6 @@ verifySiteComponentHistories directory = do
       _ <- lookupFatIfaceComponents changedA fat (fatOriginalOwner (fatSelectionVersion selectionA)) [rootA]
       pure ()
   where
-    requireRight :: Show failure => Either failure value -> IO value
-    requireRight = either (fail . show) pure
     -- Resolve GHC uniques against the entire prepared roster before comparing runs.
     roster selection completed = do
       validatePreparedComponents completed
@@ -382,10 +405,111 @@ verifySiteComponentHistories directory = do
         , Projection.projectionJsonAuthority = Nothing
         , Projection.projectionTextUnit = Nothing }
 
+requireRight :: Show failure => Either failure value -> IO value
+requireRight = either (fail . show) pure
+
+verifyHomePreparation :: Projection.ProjectionContext -> HscEnv -> ModSummary -> FinalizedModule
+  -> (String -> Name) -> PreparedModule -> [Wire.ProjectedGroup] -> IO PreparedModule
+verifyHomePreparation context environment summary original root eager eagerGroups = do
+  -- Prepare the same roots through the HOME issuer. A cold request
+  -- decodes the retained Core and visits the two units in reverse.
+  captured <- captureFinalizedCore original >>= requireRight
+  decoded <- decodeFinalizedCore environment (finalizedHomeModInfo original) (ms_location summary) captured >>= requireRight
+  sitesEnvironment <- resolvePreparedSiteEnvironment environment
+  let projected = fmap concat . mapM (Projection.projectPreparedModuleGroups context)
+      rootA = root "answerA"
+      rootB = root "answerB"
+      plan = homePlan original
+      restored = homePlan decoded
+      required = maybe (fail "missing home unit") pure
+      run unit = acquireHomeUnit sitesEnvironment environment (ms_location summary) Map.empty unit
+        >>= runPreparedModuleTask
+      unitFor outline name = do
+        symbol <- maybe (fail "missing public symbol") pure (nameSymbolIdentity "value" name)
+        selected <- required (homeUnitFor outline symbol)
+        assert (Just (homeUnitKey selected) == (homeUnitKey <$> homeUnitForName outline name))
+          "symbol and compiler Name selected different HOME components"
+        pure selected
+      prepare outline name = unitFor outline name >>= run
+      workersFor outline = required (homeConstructorWorkers outline) >>= run
+  firstA <- prepare plan rootA
+  worker <- workersFor plan
+  afterA <- prepare plan rootB
+  coldB <- prepare restored rootB
+  afterB <- prepare restored rootA
+  coldWorker <- workersFor restored
+  let ordered = [firstA, worker, afterA]
+      reversed = [coldB, afterB, coldWorker]
+      ascending = sortOn Wire.projectedOriginalOrdinal
+      coordinates = map Wire.projectedOriginalOrdinal
+      width = fromIntegral (homePlanGroupCount plan + 1)
+      slots body = map fst (preparedBindingsWithOrdinals body)
+      valid firstUnit others = validateHomeUnits (firstUnit :| others)
+  assert (valid firstA [worker,afterA] && valid coldB [afterB,coldWorker]
+      && not (valid firstA [worker,coldB])
+      && not (valid firstA [firstA]) && not (valid firstA [eager])
+      && not (valid (filterPreparedBindings (const True) firstA) []))
+    "HOME selection mixed distinct issuers, duplicate, package or filtered units"
+  forM_ ordered $ \body -> do
+    offset <- case pmHomeUnit body of
+      Just ConstructorWorkers -> pure 0
+      Just (OriginalComponent anchor) -> pure (fromIntegral anchor + 1)
+      Nothing -> fail "selected unit lost its HOME issuer"
+    assert (slots body == zipWith (\i _ -> offset + i * width) [0..] (pmBindings body))
+      "HOME STG positions depend on selection rank"
+    forM_ (preparedBindingGroups body) $ \(slot,view) ->
+      assert (slots view == [slot] && not (pmHasOriginalRoster view))
+        "binding view lost its assigned slot or acquired a complete roster"
+  let sourceNames = Set.fromList (map varName (bindersOfBinds (cg_binds (finalizedTidyGuts original))))
+      localNames = Map.unions (map pmStableTopSpellings ordered)
+  assert (not (Set.null (Set.intersection (Map.keysSet localNames) sourceNames))
+      && not (Map.null (Map.withoutKeys localNames sourceNames)))
+    "HOME fixture lost private anchors or floated STG helpers"
+  forM_ ordered $ \body -> forM_ (Map.keys (pmStableTopSpellings body)) $ \name ->
+    assert (if Set.member name sourceNames
+      then (homeUnitKey <$> homeUnitForName plan name) == pmHomeUnit body
+      else not (isJust (homeUnitForName plan name)))
+      "generated STG helper and original private Core identities were confused"
+  freshGroups <- requireRight (projected ordered)
+  replayed <- requireRight (projected reversed)
+  assert (length freshGroups == Set.size (Set.fromList (coordinates freshGroups))
+      && ascending freshGroups == ascending replayed)
+    "reversing demand through retained Core changed global coordinates or emitted bodies"
+  either fail pure (sameGroups (preparedGraph context [eager]) (preparedGraph context ordered) eagerGroups freshGroups)
+  privateBefore <- prepare plan (root "throughPrivate")
+  privateAfter <- prepare restored (root "throughPrivate")
+  let ids = map (\s -> (ysOrigin s, ysSite s)) . pmYieldSites
+  assert (map ysOrdinal (pmYieldSites privateBefore) == [0,1] && ids privateBefore == ids privateAfter)
+    ("cold decode changed a private helper's site identity " ++ show (ids privateBefore,ids privateAfter))
+
+  whole <- prepareModuleWithSiteEnvironment sitesEnvironment environment (ms_location summary) Map.empty original
+  assert (all (\site -> elem site (ids whole)) (ids privateBefore))
+    "complete and selected preparation disagreed about a private site"
+
+  -- Projection must discover the public edge before requesting its target.
+  viaPublic <- prepare plan (root "throughPublic")
+  forward <- requireRight (projected [viaPublic])
+  let references = map Wire.globalIdentity (concatMap (Wire.projectedGlobals . Wire.projectedBody) forward)
+  assert (pmHomeUnit viaPublic /= pmHomeUnit firstA && null (ids viaPublic)
+      && elem (Projection.projectionEntry context) references
+      && notElem (Projection.projectionEntry context) (concatMap Wire.projectedBinders forward))
+    "a same-owner public reference disappeared or silently supplied its definition"
+  pure privateBefore
+
 -- Resolve private names by following actual ordered STG references from
 -- public binders, including uses that disappear from projected slots.
 -- Compare the complete projected bodies under the resulting bijection.
 type PreparedGraph = (Set.Set Wire.SymbolIdentity,Map.Map Wire.SymbolIdentity [Wire.SymbolIdentity])
+
+preparedGraph :: Projection.ProjectionContext -> [PreparedModule] -> PreparedGraph
+preparedGraph context views =
+  let names = Projection.preparedTopIdentityBindings views
+      byUnique = Map.mapKeys (getKey . nameUnique) names
+      private = Set.fromList [symbol | (name,symbol) <- Map.toList names, not (isExternalName name)]
+      local = Map.fromList
+        [ (names Map.! varName binder,[target | ref <- refs, Just target <- [Map.lookup (getKey ref) byUnique]])
+        | view <- views, (binder,refs) <- Projection.preparedModuleReachFacts context view ]
+  in (private,local)
 
 sameGroups :: PreparedGraph -> PreparedGraph
   -> [Wire.ProjectedGroup] -> [Wire.ProjectedGroup] -> Either String ()

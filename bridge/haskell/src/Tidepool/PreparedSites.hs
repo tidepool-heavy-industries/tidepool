@@ -48,7 +48,7 @@ import GHC.Core.TyCo.Subst (substTyWith)
 import GHC.Core.Coercion
   ( Role(Nominal, Representational), mkSymCo, mkUnbranchedAxInstCo )
 import GHC.Core.Utils (mkCast)
-import GHC.Data.FastString (LexicalFastString(..), fsLit, mkFastString)
+import GHC.Data.FastString (LexicalFastString(..), fsLit, mkFastString, unpackFS)
 import GHC.Types.Unique.Supply (UniqSupply, initUs, mkSplitUniqSupply, takeUniqFromSupply)
 import GHC.Core.Type
   ( mkTyConApp, splitTyConApp_maybe
@@ -64,7 +64,7 @@ import GHC.Types.TyThing (TyThing (..))
 import GHC.Iface.Type (ShowForAllFlag (..), ShowHowMuch (..), ShowSub (..))
 import GHC.Types.Literal (LitNumType (..), Literal (..))
 import GHC.Types.Name (Name, isSystemName, nameModule_maybe, nameOccName, nameUnique)
-import GHC.Types.Name.Occurrence (OccName, mkTcOcc, mkVarOcc, occNameFS, occNameString)
+import GHC.Types.Name.Occurrence (OccName, fieldOcc_maybe, mkTcOcc, mkVarOcc, occNameFS, occNameString)
 import GHC.Types.Id (Id, idName, mkSysLocal)
 import GHC.Types.Var (varType)
 import GHC.Utils.Fingerprint (Fingerprint)
@@ -90,7 +90,9 @@ import Tidepool.CheckedCell (captureCheckedTypeWitness, captureRequestTypeSignat
 import Tidepool.ConstructorIdentity (IdentityResolver)
 import Tidepool.SiteClassifier
 import Tidepool.EffectSchema
-import Tidepool.Identity (binderQualName)
+import Tidepool.ExecutionEncode (encodeSymbol)
+import Tidepool.ExecutionSchema (SymbolIdentity(..))
+import Tidepool.Identity (binderQualName, nameSymbolIdentity, nameSymbolWithFallback)
 import Tidepool.TypeSyntaxIdentity (encodeTypeSyntaxIdentity, TypeSyntaxIdentityError)
 import Tidepool.TypePolicy
   ( TypeGraph, TypeGraphBuilder, TypeNodeId, emptyTypeGraphBuilder
@@ -599,7 +601,7 @@ data PreparedSite = PreparedSite
 
 data ElaborationState = ElaborationState
   { esUniques :: UniqSupply
-  , esCounters :: !(Map T.Text Word64)
+  , esNextOrdinal :: !Word64
   , esPendingSites :: ![PendingSite]
   , esTypeGraph :: !TypeGraphBuilder
   , esRejections :: ![SiteRejection]
@@ -639,14 +641,34 @@ data SiteRejection = SiteRejection
 -- caller cannot supply a dependency census or replace the resolved authority.
 -- Acquired Core is private until one immutable resolver completes every site.
 -- Placeholder Ids are fresh compiler locals, never numeric site identities.
-data PendingSite = PendingSite Id Id VerbSpec T.Text Word64
+data PendingSite = PendingSite Id SiteBinder VerbSpec Word64
   (Word64 -> YieldSite) TypeNodeId [TypeNodeId]
 data PreparedSiteAcquisition = PreparedSiteAcquisition
   [CoreBind] [PendingSite] TypeGraph [SiteRejection] PreparedSiteDependencies
 
+-- GHC's tidyTopName assigns unique occurrences even to private tops. Fat Core
+-- preserves that occurrence and field namespace, but mints a fresh GHC Unique
+-- on every decode. Neither that allocation nor a filtered group index belongs
+-- in site identity. Keep declared and private symbols in separate domains.
+data SiteBinder
+  = DeclaredBinder { siteTop :: !Id, siteSymbol :: !SymbolIdentity }
+  | PrivateBinder { siteTop :: !Id, siteSymbol :: !SymbolIdentity }
+
+siteBinder :: Module -> Id -> SiteBinder
+siteBinder owner binder = case nameSymbolIdentity "value" name of
+  Just symbol -> DeclaredBinder binder symbol
+  Nothing -> PrivateBinder binder ((nameSymbolWithFallback (Just owner) "value" name)
+    { symbolRecordParent = T.pack . unpackFS <$> fieldOcc_maybe (nameOccName name) })
+  where name = idName binder
+
+siteLabel :: SiteBinder -> T.Text
+siteLabel (DeclaredBinder binder _) = binderQualName binder
+siteLabel (PrivateBinder _ symbol) = symbolUnit symbol <> ":" <> symbolModule symbol
+  <> "." <> symbolOccurrence symbol <> maybe "" ("@" <>) (symbolRecordParent symbol) <> " (local)"
+
 acquirePreparedSitesWithDependencies :: PreparedSiteEnvironment
-  -> Map String Id -> Map String Id -> [CoreBind] -> IO PreparedSiteAcquisition
-acquirePreparedSitesWithDependencies environment owned imported bindings = do
+  -> Module -> Map String Id -> Map String Id -> [CoreBind] -> IO PreparedSiteAcquisition
+acquirePreparedSitesWithDependencies environment owner owned imported bindings = do
   let IntrinsicCensus _ _ surfaces = censusPreparedIntrinsics [] bindings
       recovered = Map.fromList
         [(verbKey spec, sibling)
@@ -658,7 +680,7 @@ acquirePreparedSitesWithDependencies environment owned imported bindings = do
       siblings = Map.unions [owned, imported, environmentInterfaceSiblings environment, recovered]
   (rewritten, pending, graph, failures, queries) <-
     acquirePreparedSitesTracked (environmentSignatureContext environment)
-      (environmentAuthority environment) siblings bindings
+      (environmentAuthority environment) owner siblings bindings
   -- Seal every consumed decision, including nested membership observations,
   -- while the request still owns the signature environment. Leave the GHC
   -- declarations themselves lazy.
@@ -668,11 +690,11 @@ acquirePreparedSitesWithDependencies environment owned imported bindings = do
 completePreparedSites :: IdentityResolver -> PreparedSiteAcquisition
   -> IO ([CoreBind], [YieldSite], [PreparedSite], TypeGraph, [SiteRejection], PreparedSiteDependencies)
 completePreparedSites resolver (PreparedSiteAcquisition bindings pending graph failures dependencies) = do
-  issued <- forM pending $ \(PendingSite placeholder owner spec origin ordinal metadata wire inputs) -> do
+  issued <- forM pending $ \(PendingSite placeholder origin spec ordinal metadata wire inputs) -> do
     identity <- either throwIO pure (siteIdentity resolver graph spec origin ordinal wire inputs)
     let site = metadata identity
         literal = mkCoreConApps intDataCon [Lit (LitNumber LitNumInt (fromIntegral identity))]
-    pure (placeholder, literal, site, PreparedSite owner site (vsDelivery spec) wire inputs)
+    pure (placeholder, literal, site, PreparedSite (siteTop origin) site (vsDelivery spec) wire inputs)
   let free = unionVarSets [exprFreeVars rhs | binding <- bindings, rhs <- case binding of
         NonRec _ body -> [body]; Rec pairs -> map snd pairs]
       substitution = foldl' (\current (placeholder, literal, _, _) -> extendIdSubst current placeholder literal)
@@ -682,12 +704,12 @@ completePreparedSites resolver (PreparedSiteAcquisition bindings pending graph f
   pure (map complete bindings, [site | (_, _, site, _) <- issued],
     [site | (_, _, _, site) <- issued], graph, failures, dependencies)
 
-acquirePreparedSitesTracked :: HscEnv -> SiteAuthority -> Map String Id -> [CoreBind]
+acquirePreparedSitesTracked :: HscEnv -> SiteAuthority -> Module -> Map String Id -> [CoreBind]
   -> IO ([CoreBind], [PendingSite], TypeGraph, [SiteRejection], Set.Set DependencyQuery)
-acquirePreparedSitesTracked env authority siblings bindings = do
+acquirePreparedSitesTracked env authority owner siblings bindings = do
   uniques <- mkSplitUniqSupply 's'
   (bindings', final) <- runStateT (traverse rewriteBind bindings)
-        (ElaborationState uniques mempty [] emptyTypeGraphBuilder []
+        (ElaborationState uniques 0 [] emptyTypeGraphBuilder []
           (Set.singleton (NominalQuery RequestCarrier)))
   graph <- either throwIO pure (finishTypeGraph (esTypeGraph final))
   pure ( bindings'
@@ -703,21 +725,23 @@ acquirePreparedSitesTracked env authority siblings bindings = do
       ResponseResultEvidence -> recordQuery (NominalQuery ResponseWrapper)
       ProgressStateEvidence -> recordQuery (NominalQuery ProgressWrapper)
       _ -> pure ()
-    rewriteBind (NonRec binder rhs) =
-      NonRec binder <$> rewriteExpr (binder, binderQualName binder) rhs
+    rewriteBind (NonRec binder rhs) = NonRec binder <$> rewriteTop binder rhs
     rewriteBind (Rec pairs) = Rec <$> traverse (\(binder, rhs) ->
-      (binder,) <$> rewriteExpr (binder, binderQualName binder) rhs) pairs
+      (binder,) <$> rewriteTop binder rhs) pairs
+    rewriteTop binder rhs = do
+      modify' (\current -> current { esNextOrdinal = 0 })
+      rewriteExpr (siteBinder owner binder) rhs
 
     rewriteExpr origin expression = case expression of
       Var surface | Just _ <- lookupPreparedVerb surface -> rewriteApplication origin expression
       Var identifier -> do
         when (mayBeProtectedName (idName identifier)) (recordQuery (ProtectedQuery (idName identifier)))
         when (getKey (nameUnique (idName identifier)) `Set.member` protectedProgressIds authority) $ do
-          recordQuery (TrustedQuery (idName (fst origin)))
-          unless (getKey (nameUnique (idName (fst origin))) `Set.member` trustedProgressOwners authority) $
+          recordQuery (TrustedQuery (idName (siteTop origin)))
+          unless (getKey (nameUnique (idName (siteTop origin))) `Set.member` trustedProgressOwners authority) $
             modify' (\current -> current
-              { esRejections = SiteRejection (fst origin)
-                  ("raw or site-aware result, exit or progress operations require compiler-issued typed helper evidence: " ++ T.unpack (snd origin))
+              { esRejections = SiteRejection (siteTop origin)
+                  ("raw or site-aware result, exit or progress operations require compiler-issued typed helper evidence: " ++ T.unpack (siteLabel origin))
                   : esRejections current })
         pure expression
       Lit{} -> pure expression
@@ -744,7 +768,8 @@ acquirePreparedSitesTracked env authority siblings bindings = do
       case headExpr of
         Var surface | Just spec <- lookupPreparedVerb surface -> do
           recordQuery (SiblingQuery (idName surface))
-          let (topBinder, originName) = origin
+          let topBinder = siteTop origin
+              originName = siteLabel origin
           case classifySiteOccurrence siblings spec surface rewrittenArguments of
             Left failure -> do
               modify' (\current -> current
@@ -812,7 +837,7 @@ acquirePreparedSitesTracked env authority siblings bindings = do
                   pure (mkApps headExpr rewrittenArguments)
                 Right (wireType, siteInputs, requestTypes, carrierTyCon, carrierReply) -> do
                   missing <- traverse freshEvidence (spMissingEvidence plan)
-                  ordinal <- nextOrdinal originName
+                  ordinal <- nextOrdinal
                   when (not (null siteInputs) || maybe False (const True) requestTypes)
                     (recordQuery SignatureOwnerQuery)
                   witnesses <- liftIO (traverse (captureCheckedTypeWitness env) siteInputs)
@@ -834,7 +859,7 @@ acquirePreparedSitesTracked env authority siblings bindings = do
                     (runStateT (internType wireType) (esTypeGraph current))
                   (inputNodes, graph2) <- either (liftIO . throwIO) pure
                     (runStateT (traverse internType siteInputs) graph1)
-                  let pending = PendingSite placeholder topBinder spec originName ordinal metadata wireNode inputNodes
+                  let pending = PendingSite placeholder origin spec ordinal metadata wireNode inputNodes
                   put current
                     { esPendingSites = pending : esPendingSites current
                     , esTypeGraph = graph2
@@ -857,10 +882,10 @@ acquirePreparedSitesTracked env authority siblings bindings = do
       put current {esUniques = rest}
       pure (mkSysLocal (fsLit "siteEvidence") unique mult ty)
 
-    nextOrdinal origin = do
+    nextOrdinal = do
       current <- get
-      let ordinal = Map.findWithDefault 0 origin (esCounters current)
-      put current {esCounters = Map.insert origin (ordinal + 1) (esCounters current)}
+      let ordinal = esNextOrdinal current
+      put current {esNextOrdinal = ordinal + 1}
       pure ordinal
 
 siteWireType :: SiteAuthority -> VerbSpec -> Type -> Either String Type
@@ -1026,18 +1051,22 @@ buildYieldSite identity spec origin ordinal answer inputs =
   in YieldSite identity origin ordinal answerSite inputSites (replicate (length inputSites) Nothing)
       (replyDeclaration answer) Nothing
 
-siteIdentity :: IdentityResolver -> TypeGraph -> VerbSpec -> T.Text -> Word64
+siteIdentity :: IdentityResolver -> TypeGraph -> VerbSpec -> SiteBinder -> Word64
   -> TypeNodeId -> [TypeNodeId] -> Either TypeSyntaxIdentityError Word64
 siteIdentity resolver graph spec origin ordinal wire inputs = do
   syntax <- encodeTypeSyntaxIdentity resolver graph (wire : inputs)
   let array fields = CBOR.encodeListLen (fromIntegral (length fields)) <> fold fields
+      domain = case origin of
+        DeclaredBinder{} -> 0
+        PrivateBinder{} -> 1
+      binder = array [CBOR.encodeWord domain, encodeSymbol (siteSymbol origin)]
       delivery = case vsDelivery spec of
         DeliverHostAnswer -> 0
         DeliverLiveReentry -> 1
         DeliverExitCellFill -> 2
         DeliverTerminalCapture -> 3
       payload = toStrictByteString (array
-        [ CBOR.encodeString "tidepool-typed-site/v2", CBOR.encodeString origin
+        [ CBOR.encodeString "tidepool-typed-site/v3", binder
         , CBOR.encodeWord64 ordinal, CBOR.encodeString (T.pack (verbKey spec))
         , CBOR.encodeWord delivery, CBOR.encodeBytes syntax ])
       hashed = BS.foldl' (\acc byte -> (acc `shiftL` 8) .|. fromIntegral byte) 0

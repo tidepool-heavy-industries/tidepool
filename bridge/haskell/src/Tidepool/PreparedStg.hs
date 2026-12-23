@@ -568,7 +568,7 @@ acquireTypedBindings entries workers defining selected coverage env owner locati
     environment <- maybe (timePhase timing "prepared_site_authority" (resolvePreparedSiteEnvironment env))
       pure selected
     task <- timePhase timing "prepared_site_acquire"
-      (acquirePreparedSitesWithDependencies environment ownedSiblings imported bindings)
+      (acquirePreparedSitesWithDependencies environment owner ownedSiblings imported bindings)
     pure (Just (environment, task))
   -- Acquisition has demanded the complete selected typed graphs, including
   -- lazy package declarations. Freeze once before issuing any numeric site;
