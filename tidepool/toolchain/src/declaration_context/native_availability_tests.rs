@@ -3103,21 +3103,30 @@ fn dependency_support_keeps_consumed_historical_group_instead_of_parent_root() {
         },
     );
     assert!(current.binding_dependencies().contains(&expected_edge));
+    let roles = CompilerInputProjection::from_issued_entries(&entries).unwrap();
+    let issuer = fixture_compiler_support(roles.clone(), current.clone(), &mut offer_validation)
+        .retain_custody(&historical)
+        .unwrap();
     let current = current.merge_fixture_selections(&historical).unwrap();
+    // The union is valid physical custody, but cannot choose between two
+    // issuing scopes for the same direct ordinal.
+    assert!(matches!(
+        issue_fixture_compiler_support(roles, current.clone(), &mut offer_validation),
+        Err(CompileError::ArtifactInventory(error))
+            if matches!(error.failure,
+                crate::artifact_inventory::ArtifactInventoryFailure::BindingAmbiguity { artifact }
+                if artifact == a_id)
+    ));
     let proof = NativeOriginalRequirement::from_selected_view(a_id, &current)
         .unwrap()
         .unwrap();
-    let offer = fixture_compiler_support(
-        CompilerInputProjection::from_issued_entries(&entries).unwrap(),
-        ArtifactView::clone(&current),
-        &mut offer_validation,
-    )
-    .issue_native_offer(
-        &entries[0].descriptor.owner,
-        Some(proof),
-        &mut offer_validation,
-    )
-    .unwrap();
+    let offer = issuer
+        .issue_native_offer(
+            &entries[0].descriptor.owner,
+            Some(proof),
+            &mut offer_validation,
+        )
+        .unwrap();
     assert!(
         !offer.is_full(),
         "competing same-carrier groups cannot issue Full"
