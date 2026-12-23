@@ -38478,7 +38478,7 @@ let execution = Arc::new(execution);
             .expect("a second genuine alias shadows the first");
         assert_ne!(binding, current_binding);
         let borrowed_binding = if shadowed { binding } else { current_binding };
-        let (before, public_before) = workbench
+        let (before, public_before, custody_before_cell) = workbench
             .access
             .with_machine(context.clone(), move |session, _, _| {
                 assert_eq!(
@@ -38493,6 +38493,7 @@ let execution = Arc::new(execution);
                     session
                         .public_visibility_snapshot_in(original_scope)
                         .unwrap(),
+                    session.outstanding_custody(),
                 ))
             })
             .await
@@ -38510,7 +38511,10 @@ let execution = Arc::new(execution);
             .prepare_cell(context.clone(), cell.clone())
             .await
             .unwrap();
-        let PreparedCell { mut items, .. } = prepared;
+        let PreparedCell {
+            mut items,
+            dependencies,
+        } = prepared;
         let step = workbench
             .begin_prepared_cell_item(
                 context.clone(),
@@ -38614,13 +38618,28 @@ let execution = Arc::new(execution);
             )
             .await
             .unwrap();
+        // The checked prefix leases each produced binding. The response
+        // itself must add no custody of the borrowed input.
+        let produced = dependencies
+            ._checked_prefix
+            .as_ref()
+            .expect("the private cell owns a checked prefix")
+            .snapshot()
+            .settled_native_bindings()
+            .map(|(name, _, _, id)| (name.to_owned(), id))
+            .collect::<Vec<_>>();
         workbench
             .access
-            .with_machine(context.clone(), move |session, _, _| {
+            .with_machine(context.clone(), move |session, context, _| {
+                let binding = session
+                    .current_binding_in(context.placement.lexical_scope, "requestScope")
+                    .unwrap()
+                    .0;
+                assert_eq!(produced, [("requestScope".to_owned(), binding.raw())]);
                 assert_eq!(
                     session.outstanding_custody(),
-                    custody_before_resume,
-                    "borrowed response adds no external custody or binding lease"
+                    custody_before_resume + produced.len(),
+                    "the only new lease backs the checked output"
                 );
                 Ok(())
             })
@@ -38630,6 +38649,7 @@ let execution = Arc::new(execution);
             .settle_item(context.clone(), *fragment, outcome)
             .await
             .unwrap();
+        drop(dependencies);
         workbench
             .access
             .with_machine(context, move |session, context, _| {
@@ -38679,7 +38699,11 @@ let execution = Arc::new(execution);
                     session.public_visibility_snapshot_in(original_scope),
                     Some(public_before)
                 );
-                assert_eq!(session.outstanding_custody(), custody_before_resume);
+                assert_eq!(
+                    session.outstanding_custody(),
+                    custody_before_cell,
+                    "releasing the cell leaves no input or output lease"
+                );
                 // Installed programs retain machine roots independently of the
                 // private scope's owned value and native source-instance handles.
                 let private_roots = handles_before_resume + 1 - before;
