@@ -133,7 +133,7 @@ pub fn projected_group(
         execution_abi_version: wire.envelope.execution_abi_version,
         target: wire.envelope.target.clone(),
     };
-    let binders = wire
+    let binders: Vec<_> = wire
         .bindings
         .iter()
         .flat_map(|group| match group {
@@ -158,6 +158,12 @@ pub fn projected_group(
     super::validation::validate_group(&definitions, &requirements, DecodeLimits::default())?;
     Ok(ProjectedGroup {
         original_ordinal,
+        fragment_sha256: super::encoding::canonical_group_sha256(
+            original_ordinal,
+            &binders,
+            super::DefinitionsView::from(&definitions),
+            None,
+        )?,
         binders: super::SharedContent::new(binders),
         definitions: super::SharedContent::new(definitions),
     })

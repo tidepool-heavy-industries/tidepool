@@ -149,36 +149,57 @@ pub fn encode_module_products(products: &[RawModuleProduct]) -> Vec<u8> {
 
 /// Encode an entry-free group without issuing compiler provenance.
 pub fn encode_projected_group(group: &ProjectedGroup) -> Vec<u8> {
-    bytes(|out| projected_group(group, out))
+    bytes(|out| {
+        projected_group(
+            group.original_ordinal(),
+            group.binders(),
+            group.definitions(),
+            out,
+        )
+    })
 }
 
-/// Hash exact prepared-group bytes without copying definitions or materializing
-/// encoded data. Charge before each digest write; refusal stops traversal and
-/// never yields a partial commitment.
-pub fn hash_projected_group(
-    group: &ProjectedGroup,
+/// Package identity excludes its selection ordinal. Stream the normalized
+/// encoding without mutating or copying the admitted projection.
+pub(crate) fn hash_package_group(
+    code: &PackageGroupCode,
     operation: &InventoryOperation,
 ) -> Result<[u8; 32], ParseError> {
-    let mut hash = Sha256::new();
     operation.with_budget(|budget| {
-        projected_group(
-            group,
-            &mut Encoder::from(Sink {
-                destination: Destination::Digest(&mut hash),
-                budget: Some(budget),
-            }),
-        )
-    })?;
+        canonical_group_sha256(0, code.binders(), code.definitions(), Some(budget))
+    })
+}
+
+pub(super) fn canonical_group_sha256(
+    ordinal: u32,
+    binders: &[SymbolIdentity],
+    content: DefinitionsView<'_>,
+    budget: Option<&mut OperationBudget>,
+) -> Result<[u8; 32], ParseError> {
+    let mut hash = Sha256::new();
+    projected_group(
+        ordinal,
+        binders,
+        content,
+        &mut Encoder::from(Sink {
+            destination: Destination::Digest(&mut hash),
+            budget,
+        }),
+    )?;
     Ok(hash.finalize().into())
 }
 
-fn projected_group(group: &ProjectedGroup, out: &mut Encoder<'_>) -> Result<(), ParseError> {
-    let content = group.definitions();
+fn projected_group(
+    ordinal: u32,
+    binders: &[SymbolIdentity],
+    content: DefinitionsView<'_>,
+    out: &mut Encoder<'_>,
+) -> Result<(), ParseError> {
     out.push(Header::Array(Some(19)))?;
     s("TPGRP", out)?;
     n(2_u64, out)?;
-    n(group.original_ordinal(), out)?;
-    list(group.binders(), symbol, out)?;
+    n(ordinal, out)?;
+    list(binders, symbol, out)?;
     definitions(
         content.envelope(),
         content.signatures(),
