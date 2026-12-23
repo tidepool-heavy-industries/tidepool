@@ -134,7 +134,7 @@ import Tidepool.ExactScope
   , newExactInputOwner, newWorldInputReader, worldIfaceDecoder, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces, reuseWorldDependencyEncoding
   , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention, emptyWorldPayloads, publishModuleRowDonor, moduleRowRetention
   , acquireWorldPackageRelation
-  , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration, worldDeclarationInterface
+  , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration, worldLexicalUnavailableValues, worldDeclarationInterface
   , WorldObservationProfile(..), worldLexicalObservation, worldObservationProfile
   , worldObservationFragment, worldObservationImports, worldObservationRequestTypes, worldObservationInputType
   , worldInputsSources, worldSourceDomainSha256
@@ -1969,6 +1969,29 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
       (packet 6 receipt root pairs (map snd (Map.elems firstPrimary)) [] acquisition emptyBinding)
   putStrLn "primary delta DATA history: 7 steps, 6 mutations, same-size swap, binding replacement, base-only refusal, moved/repeated subtree refusals"
 
+  let unavailablePacket names = do
+        let body = encode (TList [TString "TPCWLEX5",TList (map text orderedImports),TNull,TNull
+              ,TList [],TList [],TList (map text names)])
+        root <- worldFixtureCID body
+        pairs <- reachable [primary,emptyBinding,root] ((root,body):blockPairs)
+        let receipt = restorationWithLexical 6 context primary emptyBinding root
+        pure (packet 6 receipt primary pairs base [] acquisition emptyBinding,successor receipt [(root,body)])
+  (lostPacket,lostDelta) <- unavailablePacket ["answer","id"]
+  lostCold <- readPacket "unavailable-values" lostPacket
+  lostStep <- worldSuccessorFacts <$> readSuccessor "unavailable-values" imported lostDelta
+  unless (worldInputsIdentityBytes lostCold == worldInputsIdentityBytes lostStep
+      && worldInputsCompilerIdentity lostCold == worldInputsCompilerIdentity lostStep
+      && worldInputsCompilerIdentity imported /= worldInputsCompilerIdentity lostStep
+      && worldInputsRetainedCharge lostCold == worldInputsRetainedCharge lostStep
+      && worldLexicalUnavailableValues (worldInputsLexicalSurface lostStep) == Set.fromList ["answer","id"]
+      && Set.null (worldLexicalUnavailableValues (worldInputsLexicalSurface imported)))
+    (fail "unavailable value names differ on cold and successor World admission or mutated the previous owner")
+  forM_ [("empty",[],"empty unavailable World value selection")
+        ,("duplicate",["a","a"],"unordered or repeated unavailable World values")
+        ,("unordered",["b","a"],"unordered or repeated unavailable World values")
+        ] $ \(label,names,reason) -> do
+    (invalid,_) <- unavailablePacket names
+    requireCorrupt (Just reason) ("world-unavailable-" ++ label) invalid
   next <- readSuccessor "lexical-delta" original (successor importedProduct [(importsRoot,importsBody)])
   unless (worldInputsIdentityBytes (worldSuccessorFacts next) == worldInputsIdentityBytes imported
       && worldInputsCompilerIdentity (worldSuccessorFacts next) == worldInputsCompilerIdentity imported

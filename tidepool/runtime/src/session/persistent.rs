@@ -13,12 +13,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 
 use tidepool_codegen::binding_table::{
-    BindingEntry, BindingRetention, BindingRetirement, BindingScopeWitness, BindingTable,
-    BindingTipId, SourceLeaseKey, SourceLeaseKeys,
+    BindingEntry, BindingRetention, BindingRetirement, BindingScopeSnapshot, BindingScopeWitness,
+    BindingTable, BindingTipId, SourceLeaseKey, SourceLeaseKeys,
 };
 use tidepool_codegen::machine::{CancelHandle, MachineDisposition};
 #[cfg(test)]
@@ -48,7 +48,7 @@ use super::{
 mod package_runtime_tests;
 
 pub(super) struct PrivateHostBindingCommit {
-    pub(super) snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
+    pub(super) snapshot: Arc<BindingScopeSnapshot>,
     pub(super) rollback: PrivateHostBindingRollback,
 }
 
@@ -71,7 +71,7 @@ enum NativeWorldRollback {
     /// The checked install must be visible to queries during evaluation.
     Checked {
         installed: Arc<super::inspection::InspectionWorldAssociation>,
-        before: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
+        before: Arc<BindingScopeSnapshot>,
     },
     /// A private carrier publishes its association only with the binding.
     /// Until then the original association must still occupy the slot.
@@ -115,12 +115,100 @@ impl NativeTurnRegistration {
     }
 }
 
+/// Exact lexical visibility captured under one resident checkout. The binding
+/// owner issues names, placement, exact dependencies and native sources together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicVisibilitySnapshot {
+    epoch: u64,
+    declaration_tip: Generation,
+    machine_incarnation: Option<tidepool_repr::SessionId>,
+    projection: Arc<PublicBindings>,
+}
+
+#[derive(Debug)]
+struct PublicBindings {
+    issued: Arc<BindingScopeSnapshot>,
+    ordered: OnceLock<Vec<(String, SessionVarId)>>,
+}
+
+impl PartialEq for PublicBindings {
+    fn eq(&self, other: &Self) -> bool {
+        self.issued == other.issued
+    }
+}
+
+impl Eq for PublicBindings {}
+
+impl PublicVisibilitySnapshot {
+    fn new(
+        epoch: u64,
+        declaration_tip: Generation,
+        machine_incarnation: Option<tidepool_repr::SessionId>,
+        issued: Arc<BindingScopeSnapshot>,
+    ) -> Self {
+        Self {
+            epoch,
+            declaration_tip,
+            machine_incarnation,
+            projection: Arc::new(PublicBindings {
+                issued,
+                ordered: OnceLock::new(),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn scope(&self) -> ScopeId {
+        self.binding_snapshot().scope()
+    }
+
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[must_use]
+    pub fn declaration_tip(&self) -> Generation {
+        self.declaration_tip
+    }
+
+    #[must_use]
+    pub fn machine_incarnation(&self) -> Option<tidepool_repr::SessionId> {
+        self.machine_incarnation
+    }
+
+    #[must_use]
+    pub fn binding_snapshot(&self) -> &Arc<BindingScopeSnapshot> {
+        &self.projection.issued
+    }
+
+    /// Canonical lexical rows for durable surfaces and prefix commitments.
+    /// Presentation filtering is separate and cannot alter binding identity.
+    #[must_use]
+    pub fn bindings(&self) -> &[(String, SessionVarId)] {
+        self.projection.ordered.get_or_init(|| {
+            let mut rows: Vec<_> = self
+                .binding_snapshot()
+                .visible_bindings()
+                .map(|(name, id)| (name.0.clone(), id))
+                .collect();
+            rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            rows
+        })
+    }
+
+    /// Physical custody in canonical order, independent of native selection.
+    #[must_use]
+    pub fn source_instances(&self) -> &SourceLeaseKeys {
+        self.binding_snapshot().available_sources()
+    }
+}
+
 /// One successful native installation and its exact source contribution.
 pub(crate) struct InstalledCertifiedTurn {
     program: ProgramId,
     registration: NativeTurnRegistration,
     native_sources: NativeSourceCustody,
-    binding_snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
 }
 
 impl InstalledCertifiedTurn {
@@ -129,7 +217,8 @@ impl InstalledCertifiedTurn {
         session: &mut PersistentSession,
         before: &Arc<super::inspection::InspectionWorldAssociation>,
     ) -> Self {
-        let updated = session.update_native_world(before, self.binding_snapshot.clone());
+        let updated = session
+            .update_native_world(before, self.registration.sources.binding_snapshot().clone());
         if !self.registration.is_empty() {
             self.registration.world = updated.map(|installed| NativeWorldRollback::Checked {
                 installed,
@@ -155,7 +244,7 @@ pub(crate) struct ResolvedNativeTurn {
     instantiation: super::prepared::NativeInstantiation,
     sources: super::prepared::NativeInstallationSources,
     inputs: ResolvedNativeInputs,
-    snapshot: tidepool_codegen::binding_table::BindingScopeSnapshot,
+    snapshot: BindingScopeSnapshot,
 }
 
 enum ResolvedNativeInputs {
@@ -316,7 +405,7 @@ pub struct DurablePublicBootstrap {
     admission_epoch: u64,
     session: super::SessionId,
     owner: RecoveryPublicOwner,
-    initial: super::PublicVisibilitySnapshot,
+    initial: PublicVisibilitySnapshot,
     surface: super::RecoveryPublicOwnerState,
     context: Option<Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
 }
@@ -710,10 +799,6 @@ struct RecoveryInitialization {
 pub struct DeclarationPlaneCommit {
     pub generation: Generation,
     pub module: SessionModule,
-    /// The value/type/class exports GHC reported for the committed source.
-    pub items: Vec<super::ExportItem>,
-    /// Same-scope materialized values actually evicted by those exports.
-    pub evicted_values: Vec<String>,
 }
 
 impl Drop for PersistentSession {
@@ -1282,7 +1367,6 @@ impl PersistentSession {
             .expect("staged machine remains installed");
         let native_sources = staged.native_sources().clone();
         let (target, keys) = engine.commit_certified_turn(&mut self.bindings, scope, staged)?;
-        let binding_snapshot = Arc::clone(keys.binding_snapshot());
         self.session_table = admitted_metadata;
         if let Some(engine) = bootstrap {
             self.machine = Some(engine);
@@ -1298,7 +1382,6 @@ impl PersistentSession {
                 world: None,
             },
             native_sources,
-            binding_snapshot,
         })
     }
 
@@ -1308,7 +1391,7 @@ impl PersistentSession {
     fn update_native_world(
         &mut self,
         current: &Arc<super::inspection::InspectionWorldAssociation>,
-        snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
+        snapshot: Arc<BindingScopeSnapshot>,
     ) -> Option<Arc<super::inspection::InspectionWorldAssociation>> {
         let scope = current.base.scope;
         let key = self.scope_version(scope);
@@ -1450,7 +1533,7 @@ impl PersistentSession {
         &mut self,
         scope: ScopeId,
         id: SessionVarId,
-    ) -> Result<Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>, SessionError> {
+    ) -> Result<Arc<BindingScopeSnapshot>, SessionError> {
         let next_epoch = self.prepare_public_visibility_advance(scope)?;
         let (retired, snapshot) = self
             .bindings
@@ -2081,14 +2164,26 @@ impl PersistentSession {
                 }
                 None
             };
-        Ok(CompilerWorldLexicalSurface::from_scope_imports(
+        let lexical = CompilerWorldLexicalSurface::from_scope_imports(
             self.lib().workbench_imports_in(scope).source_lines(),
             declaration,
             self.lib()
                 .initial_facades_in(scope)
                 .map(|selected| selected.shared_references())
                 .unwrap_or_default(),
-        )?)
+        )?;
+        let unavailable = self.lib().unavailable_bindings_in(scope);
+        if unavailable.is_empty() {
+            return Ok(lexical);
+        }
+        // A temporary host input can overlay a lost winner without publishing
+        // it. Only a compiler-visible input takes precedence in this World.
+        let names = unavailable.names().filter(|name| {
+            self.bindings
+                .resolve_in(scope, name)
+                .is_none_or(|entry| self.is_hidden_host_binding(entry.id))
+        });
+        Ok(lexical.with_unavailable_values(names.cloned())?)
     }
 
     pub(super) fn inspection_world_base_is_current(
@@ -2424,7 +2519,7 @@ impl PersistentSession {
         prior: &super::PublicVisibilitySnapshot,
         prepare: impl FnOnce(
             ScopeVersion,
-            super::PublicVisibilitySnapshot,
+            PublicVisibilitySnapshot,
             Vec<(String, Option<WorldDeclarationVisibleBinding>)>,
         ) -> Result<A, SessionError>,
     ) -> Result<DeclarationPlaneCommit, SessionError> {
@@ -2439,14 +2534,15 @@ impl PersistentSession {
             if !self.bindings.is_live(scope) {
                 return Err(SessionError::DeadScope(scope));
             }
-            if prior.scope != scope
+            if prior.scope() != scope
                 || self.public_visibility_snapshot_in(scope).as_ref() != Some(prior)
             {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             let next_epoch = self.prepare_public_visibility_advance(scope)?;
             let replaced_names = declaration.replaced_value_names();
-            let items = declaration.turn.items.clone();
+            let mut unavailable = self.lib().unavailable_bindings_in(scope);
+            unavailable.replace(replaced_names.iter().map(String::as_str));
             let mut source_origin = self
                 .bindings
                 .prepare_source_owner_origin_in(
@@ -2504,37 +2600,18 @@ impl PersistentSession {
                     Ok((name.0.clone(), binding))
                 })
                 .collect::<Result<Vec<_>, SessionError>>()?;
-            let mut visibility = prior.clone();
-            visibility.epoch = next_epoch;
-            visibility.declaration_tip = generation;
-            let mut evicted_values = Vec::new();
-            for (name, entry) in &delta {
-                match (
-                    visibility
-                        .bindings
-                        .binary_search_by(|(existing, _)| existing.cmp(name)),
-                    entry,
-                ) {
-                    (Ok(index), Some(binding)) => visibility.bindings[index].1 = binding.id,
-                    (Err(index), Some(binding)) => visibility
-                        .bindings
-                        .insert(index, (name.clone(), binding.id)),
-                    (Ok(index), None) => {
-                        let (removed, id) = visibility.bindings.remove(index);
-                        if !self.is_hidden_host_binding(id) {
-                            evicted_values.push(removed);
-                        }
-                    }
-                    (Err(_), None) => {}
-                }
-            }
             let (bindings, snapshot) = projected
                 .into_scope_facts()
                 .map_err(SessionError::InvalidPublicBindingPromotion)?;
             let key = self
                 .projected_version(generation, bindings, next_epoch)
                 .ok_or(SessionError::DeadScope(scope))?;
-            visibility.source_selection = Arc::new(snapshot);
+            let visibility = PublicVisibilitySnapshot::new(
+                next_epoch,
+                generation,
+                prior.machine_incarnation(),
+                Arc::new(snapshot),
+            );
             let activate = prepare(key.clone(), visibility, delta)?;
             timing.advance("admit_declaration");
             let reservation = self
@@ -2550,12 +2627,14 @@ impl PersistentSession {
                     let bindings = reservation.commit();
                     Self::settle_native_domain_retirements(bindings, machine.as_mut());
                     versions.insert(scope, LiveScope::issued(key));
+                    lib.tips
+                        .get_mut(&scope)
+                        .expect("committed declaration scope")
+                        .unavailable_bindings = unavailable;
                     activate(lib);
                     DeclarationPlaneCommit {
                         generation,
                         module: SessionModule::lib(generation),
-                        items,
-                        evicted_values,
                     }
                 })
         })();
@@ -2577,7 +2656,7 @@ impl PersistentSession {
     pub(super) fn fork_world_execution_scope(
         &mut self,
         parent: ScopeId,
-        admitted: &tidepool_codegen::binding_table::BindingScopeSnapshot,
+        admitted: &BindingScopeSnapshot,
     ) -> Result<ScopeId, SessionError> {
         let scope = self.bindings.fork_world_execution_scope(parent, admitted)?;
         self.inherit_fork_context(parent, scope);
@@ -2785,34 +2864,38 @@ impl PersistentSession {
     pub fn public_visibility_snapshot_in(
         &self,
         scope: ScopeId,
-    ) -> Option<super::PublicVisibilitySnapshot> {
-        if !self.bindings.is_live(scope) {
-            return None;
-        }
+    ) -> Option<PublicVisibilitySnapshot> {
         let lib = self.lib.as_ref()?;
-        let source_selection = self.bindings.scope_snapshot(scope).ok()?;
-        let bindings = self
-            .bindings
-            .iter_current_in(scope)
-            .into_iter()
-            .map(|(name, entry)| (name.0.clone(), entry.id))
-            .collect();
-        let source_instances = self.bindings.source_instance_keys_in(scope);
+        let issued = Arc::new(self.bindings.scope_snapshot(scope).ok()?);
         #[cfg(test)]
         VISIBILITY_SNAPSHOTS.set(VISIBILITY_SNAPSHOTS.get() + 1);
-        Some(super::PublicVisibilitySnapshot {
-            scope,
-            epoch: self
-                .live_scopes
+        Some(self.visibility_from_bindings(lib, issued))
+    }
+
+    fn visibility_from_bindings(
+        &self,
+        lib: &SessionLib,
+        issued: Arc<BindingScopeSnapshot>,
+    ) -> PublicVisibilitySnapshot {
+        let scope = issued.scope();
+        PublicVisibilitySnapshot::new(
+            self.live_scopes
                 .lock()
                 .get(&scope)
                 .map_or(0, LiveScope::epoch),
-            declaration_tip: lib.scope_tip(scope),
-            machine_incarnation: self.machine_incarnation,
-            bindings,
-            source_instances,
-            source_selection: Arc::new(source_selection),
-        })
+            lib.scope_tip(scope),
+            self.machine_incarnation,
+            issued,
+        )
+    }
+
+    /// Reuse the compiler association's proof. Admission still compares the
+    /// completed prefix against the live scope under its source guards.
+    pub(super) fn visibility_for_checked_prefix(
+        &self,
+        base: &super::inspection::InspectionWorldBase,
+    ) -> PublicVisibilitySnapshot {
+        self.visibility_from_bindings(self.lib(), base.binding_snapshot.clone())
     }
 
     /// Merge the two sorted custody sets against the resident facts. Only
@@ -2927,32 +3010,19 @@ impl PersistentSession {
         }
         let surface = state
             .graph
-            .public_surfaces()
-            .find(|surface| &surface.owner == owner)
+            .surface(owner)
+            .map_err(|error| super::recovery::graph_error(&state.path, error))?
             .ok_or_else(|| SessionError::RecoveryManifest {
                 path: state.path.clone(),
                 detail: "persisted public owner path or incarnation does not match".into(),
             })?;
-        let generation = surface.declaration_root.unwrap_or(Generation(0));
         let epoch = surface.epoch;
-        let recovered_context = lib.recovered_public_compiler_context(owner)?;
-        let initial_facades = surface
-            .initial_facades
-            .clone()
-            .map(|references| {
-                super::lexical_projection::InitialDeclarationFacades::recover(
-                    recovered_context.as_ref().map(|context| context.exact()),
-                    references,
-                )
-            })
-            .transpose()?;
-        let published_sources = recovered_context
-            .as_ref()
-            .map(|context| context.exact().published_source_original_selections())
-            .transpose()?
-            .unwrap_or_default();
-        if generation != Generation(0)
-            && (recovered_context.is_none() || lib.log.recovered_at(generation).is_none())
+        let recovered = super::ScopeDeclarationState::recovered(
+            &surface,
+            lib.recovered_public_compiler_context(owner)?,
+        )?;
+        if recovered.tip != Generation(0)
+            && (recovered.exact_context.is_none() || lib.log.recovered_at(recovered.tip).is_none())
         {
             return Err(SessionError::RecoveryManifest {
                 path: state.path.clone(),
@@ -2962,17 +3032,7 @@ impl PersistentSession {
         }
         let scope = self.mint_isolated_scope();
         let lib = self.lib.as_mut().expect("declaration library checked");
-        lib.tips.insert(
-            scope,
-            super::ScopeDeclarationState {
-                tip: generation,
-                exact_context: recovered_context,
-                published_sources,
-                native_sources: Default::default(),
-                inspection_world: Default::default(),
-                initial_facades,
-            },
-        );
+        lib.tips.insert(scope, recovered);
         if let Err(error) = lib.bind_durable_public_scope(owner.clone(), scope) {
             self.retire_scope(scope);
             return Err(error);
@@ -3043,19 +3103,19 @@ impl PersistentSession {
 
     fn validate_fresh_recovery_scope(
         &self,
-        snapshot: &super::PublicVisibilitySnapshot,
+        snapshot: &PublicVisibilitySnapshot,
     ) -> Result<(), SessionError> {
         use super::RecoveryInitializationFailure as Failure;
         let retained_values = self
             .bindings
-            .scope_reachable_binding_ids(snapshot.scope)
+            .scope_reachable_binding_ids(snapshot.scope())
             .len();
-        let reason = if snapshot.scope == ScopeId::ROOT {
+        let reason = if snapshot.scope() == ScopeId::ROOT {
             Some(Failure::RootScope)
-        } else if snapshot.declaration_tip != Generation(0) {
-            Some(Failure::DeclarationTip(snapshot.declaration_tip))
-        } else if !snapshot.bindings.is_empty() {
-            Some(Failure::ValueBindings(snapshot.bindings.len()))
+        } else if snapshot.declaration_tip() != Generation(0) {
+            Some(Failure::DeclarationTip(snapshot.declaration_tip()))
+        } else if !snapshot.bindings().is_empty() {
+            Some(Failure::ValueBindings(snapshot.bindings().len()))
         } else if retained_values != 0 {
             Some(Failure::RetainedValueBindings(retained_values))
         } else {
@@ -3063,7 +3123,7 @@ impl PersistentSession {
         };
         match reason {
             Some(reason) => Err(SessionError::InvalidRecoveryInitialization {
-                scope: snapshot.scope,
+                scope: snapshot.scope(),
                 reason,
             }),
             None => Ok(()),
@@ -3093,15 +3153,15 @@ impl PersistentSession {
 
     fn validate_recovery_initialization(
         &self,
-        snapshot: &super::PublicVisibilitySnapshot,
+        snapshot: &PublicVisibilitySnapshot,
     ) -> Result<(), SessionError> {
         use super::RecoveryInitializationFailure as Failure;
         let fail = |reason| SessionError::InvalidRecoveryInitialization {
-            scope: snapshot.scope,
+            scope: snapshot.scope(),
             reason,
         };
         let Some(initialization) = &self.recovery_initialization else {
-            return if snapshot.source_instances.is_empty() {
+            return if snapshot.source_instances().is_empty() {
                 Ok(())
             } else {
                 Err(fail(Failure::MissingSeal))
@@ -3114,13 +3174,13 @@ impl PersistentSession {
                 .as_ref()
                 .and_then(|graph| graph.owner.as_ref())
                 .is_none_or(|owner| !Arc::ptr_eq(owner, &initialization.manifest_owner))
-            || initialization.scope != snapshot.scope
+            || initialization.scope != snapshot.scope()
             || initialization.owner_epoch != self.admission_owner().epoch()
             || initialization.machine_incarnation != self.machine_incarnation
         {
             return Err(fail(Failure::ForeignSeal));
         }
-        let sources = self.bindings.source_instances_in(snapshot.scope);
+        let sources = self.bindings.source_instances_in(snapshot.scope());
         if sources.len() != initialization.sources.len()
             || sources
                 .iter()
@@ -3136,7 +3196,7 @@ impl PersistentSession {
         {
             return Err(fail(Failure::ChangedNativeDependencies));
         }
-        self.validate_recovery_native_dependencies(snapshot.scope, &initialization.sources)
+        self.validate_recovery_native_dependencies(snapshot.scope(), &initialization.sources)
     }
 
     /// Publish an exact captured public surface before admitting execution.
@@ -3176,15 +3236,15 @@ impl PersistentSession {
             .map_err(|e| SessionError::RecoveryStore(Box::new(e)))?;
         let placement = lib.durable_scope_binding(&owner, target);
         if placement == DurableScopeBinding::Conflict
-            || snapshot.declaration_tip.0 > 0
+            || snapshot.declaration_tip().0 > 0
                 && (state
                     .graph
-                    .node(snapshot.declaration_tip)
+                    .node(snapshot.declaration_tip())
                     .map_err(|e| super::recovery::graph_error(&state.path, e))?
                     .is_none()
                     || lib
                         .log
-                        .joined_context_at(snapshot.declaration_tip)
+                        .joined_context_at(snapshot.declaration_tip())
                         .is_none())
         {
             return Err(SessionError::WrongPublicManifestTicket);
@@ -3205,14 +3265,14 @@ impl PersistentSession {
             .as_ref()
             .map(|context| super::recovery::ScopedCompilerContext::new(context.exact().clone()));
         let sources =
-            self.recovery_source_instances(previous.as_deref(), &snapshot.source_instances, &[])?;
-        let mut surface = previous
-            .as_ref()
-            .map(|s| (**s).clone())
-            .unwrap_or_else(|| super::recovery::RecoveryPublicSurface::empty(owner.clone()));
-        surface.set_live_visibility(lib.id, &snapshot.bindings, &[], sources);
+            self.recovery_source_instances(previous.as_deref(), snapshot.source_instances(), &[])?;
+        let mut surface = previous.as_ref().map(|s| (**s).clone()).unwrap_or_else(|| {
+            lib.unavailable_bindings_in(target)
+                .captured_surface(owner.clone())
+        });
+        surface.set_live_visibility(lib.id, snapshot.bindings(), &[], sources);
         surface.declaration_root =
-            (snapshot.declaration_tip.0 > 0).then_some(snapshot.declaration_tip);
+            (snapshot.declaration_tip().0 > 0).then_some(snapshot.declaration_tip());
         surface.context_root = context_root;
         surface.initial_facades = lib
             .initial_facades_in(target)
@@ -3220,7 +3280,7 @@ impl PersistentSession {
         if let Some(previous) = previous {
             if placement != DurableScopeBinding::Bound
                 || surface.declaration_root != previous.declaration_root
-                || snapshot.epoch != previous.epoch
+                || snapshot.epoch() != previous.epoch
                 || surface.bindings != previous.bindings
                 || surface.source_instances != previous.source_instances
                 || surface.context_root != previous.context_root
@@ -3237,7 +3297,7 @@ impl PersistentSession {
             ));
         }
         surface.epoch = snapshot
-            .epoch
+            .epoch()
             .checked_add(1)
             .ok_or(SessionError::WrongPublicManifestTicket)?;
         let next_epoch = surface.epoch;
@@ -3254,25 +3314,13 @@ impl PersistentSession {
         let mut public_scopes = lib.durable_public_scopes.clone();
         public_scopes.insert(owner, target);
         let mut tips = lib.tips.clone();
-        tips.insert(
-            target,
-            super::ScopeDeclarationState {
-                tip: snapshot.declaration_tip,
-                exact_context: installing_context,
-                published_sources: lib.published_source_selections_in(target).to_vec(),
-                native_sources: lib
-                    .tips
-                    .get(&target)
-                    .map(|tip| tip.native_sources.clone())
-                    .unwrap_or_default(),
-                inspection_world: lib
-                    .tips
-                    .get(&target)
-                    .map(|tip| tip.inspection_world.evicted())
-                    .unwrap_or_default(),
-                initial_facades: lib.initial_facades_in(target).cloned(),
-            },
-        );
+        let mut captured = lib
+            .tips
+            .get(&target)
+            .map(super::ScopeDeclarationState::fork)
+            .unwrap_or_default();
+        captured.exact_context = installing_context;
+        tips.insert(target, captured);
         self.live_scopes
             .get_mut()
             .try_reserve(1)
@@ -3377,24 +3425,13 @@ impl PersistentSession {
             .public_owner_state(predecessor)
             .cloned()
             .ok_or(SessionError::WrongPublicManifestTicket)?;
-        let generation = surface.declaration_root.unwrap_or(Generation(0));
-        let context = lib.recovered_public_compiler_context(predecessor)?;
-        let initial_facades = surface
-            .initial_facades
-            .clone()
-            .map(|references| {
-                super::lexical_projection::InitialDeclarationFacades::recover(
-                    context.as_ref().map(|context| context.exact()),
-                    references,
-                )
-            })
-            .transpose()?;
-        let published_sources = context
-            .as_ref()
-            .map(|context| context.exact().published_source_original_selections())
-            .transpose()?
-            .unwrap_or_default();
-        if generation.0 > 0 && (context.is_none() || lib.log.recovered_at(generation).is_none()) {
+        let recovered = super::ScopeDeclarationState::recovered(
+            &surface,
+            lib.recovered_public_compiler_context(predecessor)?,
+        )?;
+        if recovered.tip != Generation(0)
+            && (recovered.exact_context.is_none() || lib.log.recovered_at(recovered.tip).is_none())
+        {
             return Err(SessionError::WrongPublicManifestTicket);
         }
         let run_root = state
@@ -3416,17 +3453,7 @@ impl PersistentSession {
             .prepare_owner_transfer(predecessor, successor.clone(), epoch)
             .map_err(|e| super::recovery::graph_error(&state.path, e))?;
         let mut tips = lib.tips.clone();
-        tips.insert(
-            target,
-            super::ScopeDeclarationState {
-                tip: generation,
-                exact_context: context,
-                published_sources,
-                native_sources: Default::default(),
-                inspection_world: Default::default(),
-                initial_facades,
-            },
-        );
+        tips.insert(target, recovered);
         let mut public_scopes = lib.durable_public_scopes.clone();
         public_scopes.insert(successor.clone(), target);
         self.live_scopes
@@ -3502,8 +3529,8 @@ impl PersistentSession {
     pub(super) fn validate_durable_public_bootstrap(
         &self,
         bootstrap: &DurablePublicBootstrap,
-    ) -> Result<super::PublicVisibilitySnapshot, SessionError> {
-        let scope = bootstrap.initial.scope;
+    ) -> Result<PublicVisibilitySnapshot, SessionError> {
+        let scope = bootstrap.initial.scope();
         let current = self
             .public_visibility_snapshot_in(scope)
             .ok_or(SessionError::DeadScope(scope))?;
@@ -3511,7 +3538,7 @@ impl PersistentSession {
         if !Arc::ptr_eq(&bootstrap.admission_owner, self.admission_owner())
             || bootstrap.admission_epoch != self.admission_owner().epoch()
             || bootstrap.session != lib.id
-            || current.machine_incarnation != bootstrap.initial.machine_incarnation
+            || current.machine_incarnation() != bootstrap.initial.machine_incarnation()
         {
             return Err(SessionError::WrongPublicManifestTicket);
         }
@@ -3530,7 +3557,7 @@ impl PersistentSession {
             .surface(&bootstrap.owner)
             .map_err(|e| super::recovery::graph_error(&state.path, e))?
             .ok_or(SessionError::WrongPublicManifestTicket)?;
-        let tip = (current.declaration_tip.0 > 0).then_some(current.declaration_tip);
+        let tip = (current.declaration_tip().0 > 0).then_some(current.declaration_tip());
         if surface.declaration_root != tip {
             return Err(SessionError::WrongPublicManifestTicket);
         }
@@ -3545,7 +3572,7 @@ impl PersistentSession {
         bootstrap: DurablePublicBootstrap,
         installed: super::InstalledSourcePublication,
     ) -> Result<PublicManifestCommit, SessionError> {
-        let scope = self.validate_durable_public_bootstrap(&bootstrap)?.scope;
+        let scope = self.validate_durable_public_bootstrap(&bootstrap)?.scope();
         let target = self.source_lease_in(scope)?;
         if !Arc::ptr_eq(target.original_source(), &installed.origin) {
             return Err(super::SourceAdmissionError::DifferentOriginalSource.into());
@@ -3584,7 +3611,7 @@ impl PersistentSession {
         bootstrap: DurablePublicBootstrap,
     ) -> Result<PublicManifestCommit, SessionError> {
         let current = self.validate_durable_public_bootstrap(&bootstrap)?;
-        let scope = current.scope;
+        let scope = current.scope();
         let lib = self.lib();
         let state = lib
             .durable_graph
@@ -3605,7 +3632,7 @@ impl PersistentSession {
             return Ok(PublicManifestCommit::Durable);
         }
         let next_epoch = current
-            .epoch
+            .epoch()
             .checked_add(1)
             .ok_or(SessionError::WrongPublicManifestTicket)?;
         let scoped_context = lib.current_scoped_compiler_context_in(scope);
@@ -3628,9 +3655,9 @@ impl PersistentSession {
             .map(|selected| selected.references().to_vec());
         replacement.set_live_visibility(
             lib.id,
-            &current.bindings,
+            current.bindings(),
             &[],
-            self.recovery_source_instances(Some(&surface), &current.source_instances, &[])?,
+            self.recovery_source_instances(Some(&surface), current.source_instances(), &[])?,
         );
         let mut candidate = graph.candidate();
         candidate
@@ -3694,19 +3721,7 @@ impl PersistentSession {
         &self,
         CurrentWorldExecution(intent): CurrentWorldExecution<'_>,
     ) -> Result<PublicManifestBase, SessionError> {
-        use tidepool_codegen::binding_table::BindingPromotionError;
-
         let public_scope = intent.admitted_scope();
-        let write_ids = intent.native_write_ids();
-        let source_keys = &intent.private_snapshot().source_instances;
-        self.bindings
-            .validate_exact_publication_in(
-                intent.private_scope(),
-                public_scope,
-                write_ids,
-                source_keys,
-            )
-            .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let expected_public = self
             .public_visibility_snapshot_in(public_scope)
             .ok_or(SessionError::MissingDeclarationLibrary)?;
@@ -3738,24 +3753,13 @@ impl PersistentSession {
                 .and_then(|state| state.graph.resident_surface(owner));
             let final_source_instances = self.recovery_source_instances(
                 previous.as_deref(),
-                &expected_public.source_instances,
-                source_keys,
+                expected_public.source_instances(),
+                intent.private_snapshot().source_instances(),
             )?;
-            let mut binding_writes = Vec::with_capacity(write_ids.len());
-            for &id in write_ids {
-                let entry =
-                    self.bindings
-                        .get(id)
-                        .ok_or(SessionError::InvalidPublicBindingPromotion(
-                            BindingPromotionError::MissingOrForeignBinding,
-                        ))?;
-                binding_writes.push((entry.name.0.clone(), id));
-            }
             lib.snapshot_public_manifest(
                 intent.clone(),
                 expected_public,
                 public_view,
-                binding_writes,
                 final_source_instances,
             )
         } else {
@@ -3920,8 +3924,10 @@ impl PersistentSession {
         }
         let lib = self.lib();
         let public_scope = ticket.intent.admitted_scope();
-        let activation_input =
-            ticket.intent.binding_policy == super::BindingPublicationPolicy::ActivationInput;
+        let activation_input = matches!(
+            ticket.intent.binding_policy,
+            super::BindingPublicationPolicy::ActivationInput(_)
+        );
         if activation_input
             && lib
                 .current_decl_heads_in(public_scope)
@@ -3987,38 +3993,20 @@ impl PersistentSession {
         };
         let intent = &ticket.intent;
         let next_epoch = self.prepare_public_visibility_advance(public_scope)?;
-        let prepared = if let Some(declaration) = &publication {
-            self.bindings.prepare_authored_source_publication_in(
-                intent.private_scope(),
-                public_scope,
-                intent.native_write_ids(),
-                &intent.private_snapshot().source_instances,
-                &declaration.source_domain_owners,
-            )
-        } else {
-            self.bindings.prepare_exact_publication_in(
-                intent.private_scope(),
-                public_scope,
-                intent.native_write_ids(),
-                &intent.private_snapshot().source_instances,
-            )
-        }
-        .map_err(SessionError::InvalidPublicBindingPromotion)?;
-        let prepared = self
-            .bindings
-            .prepare_world_execution_selection(
-                intent.private_scope(),
-                public_scope,
-                &intent.world().selection,
-                prepared,
-            )
-            .map_err(SessionError::InvalidPublicBindingPromotion)?;
+        use tidepool_codegen::binding_table::WorldDeclarationChanges;
         let declared_names = publication
             .as_ref()
             .map_or(&[][..], |declaration| declaration.declared_names.as_slice());
+        let changes = match &publication {
+            Some(declaration) => WorldDeclarationChanges::Joined {
+                owners: &declaration.source_domain_owners,
+                replaced: declared_names,
+            },
+            None => WorldDeclarationChanges::Unchanged,
+        };
         let prepared = self
             .bindings
-            .prepare_binding_publication_removals(prepared, declared_names)
+            .prepare_world_publication(&intent.world().bindings, changes)
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         // One projection witnesses both runtime binding retirement and the
         // compiler World's visible-name delta. It is taken after removals and
@@ -4042,6 +4030,16 @@ impl PersistentSession {
         }
         if projection.target_scope() != public_scope {
             return Err(SessionError::WorldCellPublicationBaseStale);
+        }
+        let mut unavailable = self.lib().unavailable_bindings_in(public_scope);
+        if !unavailable.is_empty() {
+            unavailable.replace(
+                declared_names.iter().map(String::as_str).chain(
+                    projection
+                        .visible_changes()
+                        .filter_map(|(name, entry)| entry.map(|_| name.0.as_str())),
+                ),
+            );
         }
         let (predecessor_world, promoted_world) = {
             let world = intent.world();
@@ -4070,6 +4068,7 @@ impl PersistentSession {
                         .prepare_declaration_publication(
                             declaration.joined.evidence.composition(),
                             imports.source_lines(),
+                            declared_names,
                         )
                         .map_err(SessionError::from)
                 })
@@ -4185,11 +4184,12 @@ impl PersistentSession {
                     public_scope,
                     LiveScope::issued(promoted_world.base.key.clone()),
                 );
-                lib.tips
+                let scope = lib
+                    .tips
                     .get_mut(&public_scope)
-                    .expect("the prepared public World association exists")
-                    .inspection_world
-                    .install(promoted_world);
+                    .expect("the prepared public World association exists");
+                scope.unavailable_bindings = unavailable;
+                scope.inspection_world.install(promoted_world);
             });
         match &outcome {
             PublicManifestCommit::Durable | PublicManifestCommit::Ephemeral => {
@@ -4217,11 +4217,11 @@ impl PersistentSession {
 
     pub(super) fn publication_views_are_current(
         &self,
-        public: &super::PublicVisibilitySnapshot,
-        private: &super::PublicVisibilitySnapshot,
+        public: &PublicVisibilitySnapshot,
+        private: &PublicVisibilitySnapshot,
     ) -> bool {
-        self.public_visibility_snapshot_in(public.scope).as_ref() == Some(public)
-            && self.public_visibility_snapshot_in(private.scope).as_ref() == Some(private)
+        self.public_visibility_snapshot_in(public.scope()).as_ref() == Some(public)
+            && self.public_visibility_snapshot_in(private.scope()).as_ref() == Some(private)
     }
 
     #[cfg(test)]
@@ -4361,6 +4361,10 @@ impl PersistentSession {
             epoch,
             provenance,
         } = prepared;
+        if let Some(tip) = self.lib.as_mut().and_then(|lib| lib.tips.get_mut(&scope)) {
+            tip.unavailable_bindings
+                .replace(entries.iter().map(|entry| entry.name.0.as_str()));
+        }
         for entry in entries {
             let record = BindRecord::of(&entry);
             let id = entry.id.raw();
@@ -5119,6 +5123,55 @@ pub(super) mod checkpoint_scope_tests {
     use super::super::admission::native_source_action as source_action;
 
     #[test]
+    fn public_visibility_defers_ordering_and_keeps_hidden_host_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = SessionLib::open(tidepool_repr::SessionId(74), dir.path()).unwrap();
+        let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let scope = source.scope();
+        let (visible, hidden) = source_action(&mut session, &source, |session| {
+            let visible =
+                super::super::prepared::tests::rooted_publication_fixture(session, "zeta", 409);
+            let hidden =
+                super::super::prepared::tests::rooted_publication_fixture(session, "alpha", 410);
+            let ids = (visible.id, hidden.id);
+            session.bind_in(scope, visible).unwrap();
+            session
+                .bind_with_visibility_in(scope, hidden, HostInputVisibility::Hidden)
+                .unwrap();
+            ids
+        });
+
+        let first = session.public_visibility_snapshot_in(scope).unwrap();
+        let second = session.public_visibility_snapshot_in(scope).unwrap();
+        let shared = first.clone();
+        assert_eq!(first, second);
+        assert_eq!(first.scope(), scope);
+        assert_eq!(
+            first
+                .binding_snapshot()
+                .winner(&BindingName("alpha".into())),
+            Some(hidden)
+        );
+        assert!(first.projection.ordered.get().is_none());
+        assert!(second.projection.ordered.get().is_none());
+        assert_eq!(
+            first.bindings(),
+            &[("alpha".to_owned(), hidden), ("zeta".to_owned(), visible)]
+        );
+        assert!(std::ptr::eq(first.bindings(), shared.bindings()));
+        assert_eq!(first, second);
+        assert!(second.projection.ordered.get().is_none());
+        assert_eq!(
+            session
+                .compiler_visible_bindings_in(scope)
+                .map(|(_, entry)| entry.id)
+                .collect::<Vec<_>>(),
+            vec![visible],
+        );
+    }
+
+    #[test]
     fn scoped_view_commitment_reuses_unchanged_binding_owner_witness() {
         use std::sync::atomic::Ordering;
         for count in [1, 10, 100] {
@@ -5369,7 +5422,7 @@ pub(super) mod checkpoint_scope_tests {
             session
                 .public_visibility_snapshot_in(public)
                 .unwrap()
-                .machine_incarnation,
+                .machine_incarnation(),
             None
         );
         assert!(session
@@ -5379,7 +5432,7 @@ pub(super) mod checkpoint_scope_tests {
             session
                 .public_visibility_snapshot_in(public)
                 .unwrap()
-                .machine_incarnation,
+                .machine_incarnation(),
             None,
             "refused owners cannot reserve this runtime's machine identity"
         );
@@ -5390,9 +5443,9 @@ pub(super) mod checkpoint_scope_tests {
         let second = session
             .begin_durable_public_bootstrap(owner, public)
             .unwrap();
-        let incarnation = first.initial.machine_incarnation;
+        let incarnation = first.initial.machine_incarnation();
         assert!(incarnation.is_some());
-        assert_eq!(second.initial.machine_incarnation, incarnation);
+        assert_eq!(second.initial.machine_incarnation(), incarnation);
         assert!(session.prepared_mut().is_none());
 
         let installed = session
@@ -5422,7 +5475,7 @@ pub(super) mod checkpoint_scope_tests {
             session
                 .public_visibility_snapshot_in(public)
                 .unwrap()
-                .machine_incarnation,
+                .machine_incarnation(),
             incarnation
         );
         assert!(matches!(
@@ -5431,7 +5484,7 @@ pub(super) mod checkpoint_scope_tests {
         ));
         let published = session.public_visibility_snapshot_in(public).unwrap();
         assert_eq!(
-            published.bindings,
+            published.bindings(),
             vec![("firstInstallation".into(), SessionVarId::from_extract(929))]
         );
         assert!(matches!(
@@ -5484,8 +5537,8 @@ pub(super) mod checkpoint_scope_tests {
             PublicManifestCommit::Durable
         ));
         let after = session.public_visibility_snapshot_in(public).unwrap();
-        assert_eq!(after.bindings, before.bindings);
-        assert_eq!(after.source_instances, before.source_instances);
+        assert_eq!(after.bindings(), before.bindings());
+        assert_eq!(after.source_instances(), before.source_instances());
         assert_eq!(after.declaration_tip, before.declaration_tip);
         assert_eq!(after.epoch, 3);
         let initial = session
@@ -5726,8 +5779,8 @@ pub(super) mod checkpoint_scope_tests {
             assert!(session.retain_scope_dependencies(scope, public));
             let current = session.public_visibility_snapshot_in(scope).unwrap();
             assert!(std::ptr::eq(
-                &*frozen.source_instances,
-                &*current.source_instances
+                &frozen.source_instances()[..],
+                &current.source_instances()[..]
             ));
         }
         let world = DurableBindingWorld::install(
@@ -5740,10 +5793,10 @@ pub(super) mod checkpoint_scope_tests {
         let private = publication.intent.private_scope();
         assert!(selected_sources(&session, private).is_empty());
         let observed = session.public_visibility_snapshot_in(private).unwrap();
-        assert_eq!(observed.source_instances.len(), combined);
+        assert_eq!(observed.source_instances().len(), combined);
         assert!(std::ptr::eq(
-            &*observed.source_instances,
-            &*publication.intent.private_snapshot().source_instances
+            observed.source_instances(),
+            publication.intent.private_snapshot().source_instances()
         ));
         assert!(matches!(
             session
@@ -5767,18 +5820,18 @@ pub(super) mod checkpoint_scope_tests {
         let unchanged = world.empty_base(&mut session);
         let private = unchanged.intent.private_scope();
         assert_eq!(
-            unchanged.intent.private_snapshot().source_instances,
-            unchanged.expected_public.source_instances
+            unchanged.intent.private_snapshot().source_instances(),
+            unchanged.expected_public.source_instances()
         );
         let before = session.public_visibility_snapshot_in(public).unwrap();
         assert!(std::ptr::eq(
-            &*before.source_instances,
-            &*unchanged.expected_public.source_instances,
+            &before.source_instances()[..],
+            &unchanged.expected_public.source_instances()[..],
         ));
         let crate::session::PublicPublicationBaseline::Durable(overlay) = &unchanged.target else {
             panic!("expected a durable source update")
         };
-        assert!(overlay.binding_writes.is_empty());
+        assert!(unchanged.intent.native_writes().is_empty());
         assert!(
             prior
                 .source_instances
@@ -5812,7 +5865,8 @@ pub(super) mod checkpoint_scope_tests {
         let live = session
             .public_visibility_snapshot_in(public)
             .unwrap()
-            .source_instances;
+            .source_instances()
+            .clone();
         let repaired = session
             .recovery_source_instances(Some(&stale), &live, &[])
             .unwrap();
@@ -5892,7 +5946,8 @@ pub(super) mod checkpoint_scope_tests {
         let authored_custody = session
             .public_visibility_snapshot_in(authored)
             .unwrap()
-            .source_instances;
+            .source_instances()
+            .clone();
         assert!(!keys_a.is_empty());
         assert_eq!(authored_custody.len(), keys_a.len() + keys_b.len());
         assert_eq!(selected_sources(&session, authored).len(), keys_a.len());
@@ -6455,7 +6510,7 @@ pub(super) mod checkpoint_scope_tests {
                         .install_native_turn_in(scope, &targets.artifacts.table, resolved)
                         .unwrap();
                     assert_eq!(
-                        installed.binding_snapshot.as_ref(),
+                        installed.registration.sources.binding_snapshot().as_ref(),
                         &session.bindings().scope_snapshot(scope).unwrap(),
                         "actual native registration agrees with its projected owner proof",
                     );
@@ -6523,9 +6578,9 @@ pub(super) mod checkpoint_scope_tests {
                         .expect("actual producer selects a HOME group");
                     mint_fixture_origin(&mut session, scope, owner);
                     let after = session.public_visibility_snapshot_in(scope).unwrap();
-                    assert_eq!(before.source_instances, after.source_instances);
-                    assert_eq!(before.bindings, after.bindings);
-                    assert_ne!(before.source_selection, after.source_selection);
+                    assert_eq!(before.source_instances(), after.source_instances());
+                    assert_eq!(before.bindings(), after.bindings());
+                    assert_ne!(before.binding_snapshot(), after.binding_snapshot());
                     assert!(matches!(
                         session.install_native_turn_in(scope, &metadata, resolved),
                         Err(PreparedRuntimeError::SourceScopeAdmission)
@@ -9016,9 +9071,9 @@ impl PersistentSession {
                     .ok_or(SessionError::DeadScope(scope))?;
                 if self.lib().durable_scope_binding(&owner, scope) != DurableScopeBinding::Vacant
                     || self.binding_tip_id(scope).is_some()
-                    || snapshot.declaration_tip.0 != 0
-                    || !snapshot.bindings.is_empty()
-                    || !snapshot.source_instances.is_empty()
+                    || snapshot.declaration_tip().0 != 0
+                    || !snapshot.bindings().is_empty()
+                    || !snapshot.source_instances().is_empty()
                     || self.lib().current_exact_context_in(scope).is_some()
                 {
                     return Err(SessionError::WrongPublicManifestTicket);
@@ -9053,7 +9108,7 @@ impl PersistentSession {
             let mut surface = super::recovery::RecoveryPublicSurface::empty(owner.clone());
             surface.context_root = source_root;
             surface.epoch = snapshot
-                .epoch
+                .epoch()
                 .checked_add(1)
                 .ok_or(SessionError::WrongPublicManifestTicket)?;
             let epoch = surface.epoch;
@@ -9117,7 +9172,7 @@ impl PersistentSession {
                 base: super::inspection::InspectionWorldBase {
                     scope: prepared.scope,
                     key: prepared.transition.successor.clone(),
-                    binding_snapshot: prepared.snapshot.source_selection.clone(),
+                    binding_snapshot: prepared.snapshot.binding_snapshot().clone(),
                     owner: self.admission_owner().clone(),
                     epoch: self.admission_owner().epoch(),
                     source: Arc::new(prepared.next.references.source.clone()),
@@ -9144,7 +9199,7 @@ impl PersistentSession {
             residency,
         )?;
         admitted.base.key = prepared.transition.successor.clone();
-        admitted.base.binding_snapshot = prepared.snapshot.source_selection.clone();
+        admitted.base.binding_snapshot = prepared.snapshot.binding_snapshot().clone();
         Ok(admitted)
     }
 
@@ -9327,12 +9382,8 @@ impl PersistentSession {
         let tip = tips
             .entry(scope)
             .or_insert_with(|| super::ScopeDeclarationState {
-                tip: snapshot.declaration_tip,
-                exact_context: None,
-                published_sources: Vec::new(),
-                native_sources: Default::default(),
-                inspection_world: Default::default(),
-                initial_facades: None,
+                tip: snapshot.declaration_tip(),
+                ..Default::default()
             });
         if let Some(source) = &source {
             tip.exact_context = Some(source.context.clone());

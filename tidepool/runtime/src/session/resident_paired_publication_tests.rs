@@ -219,8 +219,9 @@ fn binding_id(resident: &PublicationSession, scope: ScopeId, name: &str) -> Sess
     resident
         .public_visibility_snapshot_in(scope)
         .unwrap()
-        .bindings
-        .into_iter()
+        .bindings()
+        .iter()
+        .cloned()
         .find_map(|(found, id)| (found == name).then_some(id))
         .unwrap()
 }
@@ -573,10 +574,10 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         PublicManifestCommit::Durable
     ));
     let after = resident.public_visibility_snapshot_in(scope).unwrap();
-    assert_eq!(after.epoch, before.epoch + 1);
-    assert_eq!(after.declaration_tip, Generation(0));
-    assert_eq!(after.bindings, before.bindings);
-    assert_eq!(after.source_instances, before.source_instances);
+    assert_eq!(after.epoch(), before.epoch() + 1);
+    assert_eq!(after.declaration_tip(), Generation(0));
+    assert_eq!(after.bindings(), before.bindings());
+    assert_eq!(after.source_instances(), before.source_instances());
     assert!(Arc::ptr_eq(
         &resident.state.lib().tips[&scope]
             .inspection_world
@@ -1002,19 +1003,19 @@ fn initial_family_publication(start: FamilyPublicationStart) {
     // Semantic acceptance above is independent of the optimization decision.
     match start {
         FamilyPublicationStart::Cold => {
-            assert!(before_execution.machine_incarnation.is_none());
-            assert!(before.machine_incarnation.is_some());
-            let mut same_lifetime = before_execution;
-            same_lifetime.machine_incarnation = before.machine_incarnation;
+            assert!(before_execution.machine_incarnation().is_none());
+            assert!(before.machine_incarnation().is_some());
+            assert_eq!(before_execution.epoch(), before.epoch());
+            assert_eq!(before_execution.declaration_tip(), before.declaration_tip());
             assert_eq!(
-                same_lifetime, before,
-                "cold bootstrap changed only native lifetime"
+                before_execution.binding_snapshot(),
+                before.binding_snapshot()
             );
             assert!(!reuse);
             assert_eq!(reason, Some(crate::session::paired_publication::ProjectionRecompileReason::PublicVisibilityChanged));
         }
         FamilyPublicationStart::Bootstrapped => {
-            assert!(before_execution.machine_incarnation.is_some());
+            assert!(before_execution.machine_incarnation().is_some());
             assert_eq!(before_execution, before);
             assert!(
                 reuse,
@@ -1229,8 +1230,8 @@ fn changed_public_source_family_history(fresh_private: bool) {
         PublicManifestCommit::Durable
     ));
     let committed = resident.public_visibility_snapshot_in(public).unwrap();
-    assert_eq!(committed.declaration_tip, old_public.declaration_tip);
-    assert_eq!(committed.epoch, old_public.epoch + 1);
+    assert_eq!(committed.declaration_tip(), old_public.declaration_tip());
+    assert_eq!(committed.epoch(), old_public.epoch() + 1);
     // The losing proposal can expose its completed World before settlement.
     // Its predicted epoch has now arrived, under a different primary context.
     assert!(!resident.install_compiler_world_if_current(
@@ -1661,10 +1662,10 @@ fn paired_independent_authored_rebase_preserves_originals_and_current_winners() 
         .state
         .public_visibility_snapshot_in(public)
         .unwrap();
-    assert_eq!(published.declaration_tip, generation);
-    assert_eq!(published.epoch, first_public.epoch + 1);
-    assert!(published.bindings.contains(&("fromA".into(), value_a_id)));
-    assert!(published.bindings.contains(&("fromB".into(), value_b_id)));
+    assert_eq!(published.declaration_tip(), generation);
+    assert_eq!(published.epoch(), first_public.epoch() + 1);
+    assert!(published.bindings().contains(&("fromA".into(), value_a_id)));
+    assert!(published.bindings().contains(&("fromB".into(), value_b_id)));
     let turn = &resident.state.lib().log.joined_at(generation).unwrap().turn;
     assert_eq!(turn.items.len(), 4);
     // A late result observed on the old public scope cannot supply the
@@ -1867,7 +1868,7 @@ fn paired_first_authored_publication_preserves_atomic_visibility() {
     let metadata_intent = resident
         .freeze_private_execution(&metadata_execution)
         .unwrap();
-    assert!(metadata_intent.native_write_ids().is_empty());
+    assert!(metadata_intent.native_writes().is_empty());
     let execution = begin_execution(&mut resident, &public_source, &owner);
     let private = execution.private_scope();
     let original = execute_cell(
@@ -1895,7 +1896,7 @@ fn paired_first_authored_publication_preserves_atomic_visibility() {
     let incarnation = resident
         .public_visibility_snapshot_in(public)
         .unwrap()
-        .machine_incarnation;
+        .machine_incarnation();
 
     let first = certify_declarations(&mut resident, &public_source, owner.clone(), intent.clone());
     reused_projection(&first);
@@ -1980,7 +1981,7 @@ fn paired_first_authored_publication_preserves_atomic_visibility() {
         .state
         .public_visibility_snapshot_in(public)
         .unwrap()
-        .epoch;
+        .epoch();
     assert!(matches!(
         resident
             .attempt_public_manifest(ticket, &decision)
@@ -1993,12 +1994,15 @@ fn paired_first_authored_publication_preserves_atomic_visibility() {
         .state
         .public_visibility_snapshot_in(public)
         .unwrap();
-    assert_eq!(published.epoch, before_epoch + 1);
-    assert_eq!(published.declaration_tip, generation);
-    assert_eq!(published.machine_incarnation, incarnation);
-    assert!(!published.bindings.iter().any(|(name, _)| name == "answer"));
+    assert_eq!(published.epoch(), before_epoch + 1);
+    assert_eq!(published.declaration_tip(), generation);
+    assert_eq!(published.machine_incarnation(), incarnation);
+    assert!(!published
+        .bindings()
+        .iter()
+        .any(|(name, _)| name == "answer"));
     assert!(published
-        .bindings
+        .bindings()
         .iter()
         .any(|(name, id)| name == "other" && *id == other_id));
     let compiled_against = resident.state.compile_view_in(public).unwrap();
@@ -2150,7 +2154,10 @@ fn paired_rich_fixed_suffix_rebases_nonempty_base_and_final_value_winners() {
 
     let a = begin_execution(&mut resident, &public_source, &owner);
     let b = begin_execution(&mut resident, &public_source, &owner);
-    assert_ne!(a.admitted_public().unwrap().declaration_tip, Generation(0));
+    assert_ne!(
+        a.admitted_public().unwrap().declaration_tip(),
+        Generation(0)
+    );
     let (a_first, mut a_writes, _) = execute_fixture_cell_for(
         &mut resident,
         &public_source,
@@ -2182,7 +2189,10 @@ fn paired_rich_fixed_suffix_rebases_nonempty_base_and_final_value_winners() {
     let repeated = resident.freeze_private_execution(&a).unwrap();
     assert!(Arc::ptr_eq(&intent, &repeated));
     assert_eq!(resident.state.lib().log.generation(), high_water);
-    assert_eq!(intent.native_write_ids(), [value_id]);
+    assert_eq!(
+        intent.native_writes(),
+        [("retractValue".to_owned(), value_id)]
+    );
     let old_a = certify_declarations(&mut resident, &public_source, owner.clone(), intent.clone());
     let original_attempt = old_a.reserved_generation();
     let old_a = old_a.stage().unwrap();
@@ -2316,7 +2326,7 @@ fn paired_rich_fixed_suffix_rebases_nonempty_base_and_final_value_winners() {
         .state
         .public_visibility_snapshot_in(public)
         .unwrap()
-        .bindings
+        .bindings()
         .iter()
         .any(|(name, id)| name == "retractValue" && *id == value_id));
     let graph = crate::session::recovery_test_fixture::graph(resident.state.lib());
@@ -2334,7 +2344,10 @@ fn paired_rich_fixed_suffix_rebases_nonempty_base_and_final_value_winners() {
         )
     );
     assert_original_writes(&intent, resident.state.lib(), &a_writes);
-    assert_eq!(intent.native_write_ids(), [value_id]);
+    assert_eq!(
+        intent.native_writes(),
+        [("retractValue".to_owned(), value_id)]
+    );
     let cold = recovery::load_domain_graph(
         Arc::new(crate::session::RunRecoveryStore::open(recovery.store.path()).unwrap()),
         crate::session::RecoveryDomainId::Root,
@@ -2578,7 +2591,7 @@ fn paired_reused_projection_keeps_nominal_owner_and_atomic_arbitration() {
                 resident
                     .public_visibility_snapshot_in(public)
                     .unwrap()
-                    .epoch
+                    .epoch()
             );
             let graph = crate::session::recovery_test_fixture::graph(resident.state.lib());
             let summary = graph.node(published_generation).unwrap().unwrap();
@@ -3175,7 +3188,7 @@ fn paired_ephemeral_ticket_keeps_attached_manifest_and_admission_mode() {
     assert!(!resident
         .public_visibility_snapshot_in(public)
         .unwrap()
-        .bindings
+        .bindings()
         .iter()
         .any(|(name, _)| name == "local"));
 
@@ -3525,7 +3538,7 @@ fn paired_materialized_value_retracts_only_admitted_value_namespace() {
     assert!(resident
         .public_visibility_snapshot_in(public)
         .unwrap()
-        .bindings
+        .bindings()
         .contains(&("%%".into(), value_id)));
 }
 
@@ -3652,7 +3665,7 @@ fn paired_binding_only_intent_removes_later_value_head_and_preserves_type_namesp
     assert!(resident
         .public_visibility_snapshot_in(public)
         .unwrap()
-        .bindings
+        .bindings()
         .contains(&("%%".into(), value_id)));
     resident.retire_scope(a.private_scope());
     assert!(resident.state.bindings().get(value_id).is_some());
@@ -3677,17 +3690,17 @@ fn paired_binding_only_intent_removes_later_value_head_and_preserves_type_namesp
     let after_declared = publication_captures();
     assert!(base
         .expected_public
-        .bindings
+        .bindings()
         .contains(&("%%".into(), value_id)));
-    let crate::session::PublicPublicationBaseline::Durable(overlay) = &base.target else {
+    let crate::session::PublicPublicationBaseline::Durable(_) = &base.target else {
         panic!("expected a durable publication")
     };
     assert_eq!(
-        overlay.binding_writes.len(),
+        base.intent.native_writes().len(),
         1,
         "one private write above an existing public winner"
     );
-    assert_eq!(overlay.binding_writes[0].0, "ordinary");
+    assert_eq!(base.intent.native_writes()[0].0, "ordinary");
     assert!(matches!(
         resident
             .attempt_public_manifest(base.stage().unwrap(), &PublicationDecision::new())
@@ -4002,12 +4015,7 @@ fn expressions_allocate_no_bindings_across_publication_and_recovery() {
             execute_fixture_cell_for(&mut resident, &source, &recipe, &execution, cell);
         let private = execution.private_scope();
         let private_lease = Arc::downgrade(&execution.retained_lexical_scope());
-        let actual_names = execution
-            .completed_values
-            .lock()
-            .values()
-            .map(|value| value.name().to_owned())
-            .collect::<Vec<_>>();
+        let actual_names = execution.completed_write_names();
         assert!(
             actual_names
                 .iter()
@@ -4018,13 +4026,10 @@ fn expressions_allocate_no_bindings_across_publication_and_recovery() {
         let private_ids = resident
             .public_visibility_snapshot_in(private)
             .unwrap()
-            .bindings;
+            .bindings()
+            .to_vec();
         let intent = resident.freeze_private_execution(&execution).unwrap();
-        let writes = intent
-            .native_write_ids()
-            .iter()
-            .map(|id| resident.state.bindings().get(*id).unwrap().name.0.as_str())
-            .collect::<Vec<_>>();
+        let writes = intent.native_binding_names();
         assert_eq!(writes, expected_writes);
         let ExecutionPublication::Bindings(base) =
             restage_execution(&mut resident, &source, owner.clone(), intent.clone())
@@ -4041,8 +4046,9 @@ fn expressions_allocate_no_bindings_across_publication_and_recovery() {
         let public_names = resident
             .public_visibility_snapshot_in(public)
             .unwrap()
-            .bindings
-            .into_iter()
+            .bindings()
+            .iter()
+            .cloned()
             .map(|(name, _)| name)
             .collect::<Vec<_>>();
         assert_eq!(public_names, expected);

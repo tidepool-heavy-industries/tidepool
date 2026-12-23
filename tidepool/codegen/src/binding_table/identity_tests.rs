@@ -612,33 +612,25 @@ fn private_selection_refuses_name_drift_at_both_freeze_and_publication() {
     let private = table.fork_world_execution_scope(public, &admitted).unwrap();
     let before = table.scope_snapshot(private).unwrap();
     let stale = table
-        .prepare_world_execution_selection_delta(private, &before)
+        .freeze_world_bindings(&admitted, &before, &[])
         .unwrap();
     table.remove_current_in(private, "x");
     assert_eq!(table.scope_reachable_binding_ids(private), vec![id]);
     assert!(matches!(
-        table.prepare_world_execution_selection_delta(private, &before),
+        table.freeze_world_bindings(&admitted, &before, &[]),
         Err(BindingPromotionError::ConflictingSourceOrigin)
     ));
-    let fresh_plan = table
-        .prepare_exact_publication_in(private, public, &[], &[])
-        .unwrap();
     assert!(matches!(
-        table.prepare_world_execution_selection(private, public, &stale, fresh_plan),
+        table.prepare_world_publication(&stale, WorldDeclarationChanges::Unchanged),
         Err(BindingPromotionError::ConflictingSourceOrigin)
     ));
     assert_eq!(table.scope_snapshot(public).unwrap(), admitted);
 
     // An accepted private native suffix alone cannot publish a private mask.
     let after = table.scope_snapshot(private).unwrap();
-    let current = table
-        .prepare_world_execution_selection_delta(private, &after)
-        .unwrap();
-    let plan = table
-        .prepare_exact_publication_in(private, public, &[], &[])
-        .unwrap();
+    let current = table.freeze_world_bindings(&admitted, &after, &[]).unwrap();
     let prepared = table
-        .prepare_world_execution_selection(private, public, &current, plan)
+        .prepare_world_publication(&current, WorldDeclarationChanges::Unchanged)
         .unwrap();
     table.reserve_promotion(prepared).unwrap().commit();
     assert_eq!(table.scope_snapshot(public).unwrap(), admitted);
@@ -983,4 +975,61 @@ fn only_issued_scopes_can_bind_prepare_or_publish_even_when_empty() {
     assert!(table.retire_scope(fresh).unwrap().bindings.is_empty());
     assert_eq!(table.scope_count(), 1);
     assert_eq!(table.lease_count(value), 0);
+}
+
+#[test]
+fn frozen_winners_follow_the_issuing_fork_across_public_rebase() {
+    let mut table = BindingTable::new();
+    let public = table.mint_isolated();
+    let inherited = table.bind_in(public, entry("original", 1)).unwrap();
+    let admitted = table.scope_snapshot(public).unwrap();
+    let private = table.fork_world_execution_scope(public, &admitted).unwrap();
+    let old = table.bind_in(private, entry("z", 2)).unwrap();
+    let a = table.bind_in(private, entry("a", 3)).unwrap();
+    let z = table.bind_in(private, entry("z", 4)).unwrap();
+    let completed = table.scope_snapshot(private).unwrap();
+    for (ids, expected) in [
+        (
+            vec![a, inherited],
+            BindingPromotionError::MissingOrForeignBinding,
+        ),
+        (vec![a, old], BindingPromotionError::NotCurrentInSource),
+        (vec![a, a], BindingPromotionError::DuplicateName),
+    ] {
+        assert_eq!(
+            table
+                .freeze_world_bindings(&admitted, &completed, &ids)
+                .unwrap_err(),
+            expected
+        );
+    }
+    let sibling = table.fork_scope(public).unwrap();
+    let other = table.scope_snapshot(sibling).unwrap();
+    assert!(matches!(
+        table.freeze_world_bindings(&other, &completed, &[z, a]),
+        Err(BindingPromotionError::ConflictingSourceOrigin)
+    ));
+    let frozen = table
+        .freeze_world_bindings(&admitted, &completed, &[z, a])
+        .unwrap();
+    assert_eq!(frozen.winners(), [("a".to_owned(), a), ("z".to_owned(), z)]);
+    let intervening = table.bind_in(public, entry("intervening", 5)).unwrap();
+    let prepared = table
+        .prepare_world_publication(&frozen, WorldDeclarationChanges::Unchanged)
+        .unwrap();
+    table.reserve_promotion(prepared).unwrap().commit();
+    for (name, id) in frozen.winners() {
+        assert_eq!(table.resolve_in(public, name).unwrap().id, *id);
+        assert!(table.resolve_in(sibling, name).is_none());
+    }
+    assert_eq!(
+        table.resolve_in(public, "intervening").unwrap().id,
+        intervening
+    );
+    table.retire_scope(private).unwrap();
+    assert!(
+        matches!(table.prepare_world_publication(&frozen, WorldDeclarationChanges::Unchanged),
+        Err(BindingPromotionError::DeadScope(scope)) if scope == private)
+    );
+    assert_indexes(&table);
 }

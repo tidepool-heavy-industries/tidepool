@@ -804,7 +804,8 @@ fn public_package_expression_cell(
     let before_bindings = resident
         .public_visibility_snapshot_in(public.lexical_scope)
         .unwrap()
-        .bindings;
+        .bindings()
+        .to_vec();
     let before_roles = resident
         .state
         .lib()
@@ -877,7 +878,7 @@ fn public_package_expression_cell(
             resident
                 .public_visibility_snapshot_in(public.lexical_scope)
                 .unwrap()
-                .bindings,
+                .bindings(),
             before_bindings,
             "private expression completion must not change the public bindings",
         );
@@ -886,7 +887,7 @@ fn public_package_expression_cell(
     let published = resident
         .public_visibility_snapshot_in(public.lexical_scope)
         .unwrap();
-    assert_eq!(published.bindings, before_bindings);
+    assert_eq!(published.bindings(), before_bindings);
     assert_eq!(resident.val_gen(), before_generation);
     assert_eq!(
         resident

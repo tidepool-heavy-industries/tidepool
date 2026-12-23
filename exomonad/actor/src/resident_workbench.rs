@@ -5793,118 +5793,59 @@ pub type ChildSessionFactory<H, O> = Arc<
         + Sync,
 >;
 
-#[derive(Clone)]
-struct PrivateHostInputCustody {
-    execution: Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
+struct HostInputCustody {
+    retire_private: Box<
+        dyn Fn()
+                -> futures_util::future::BoxFuture<'static, Result<(), ResidentActorWorkbenchError>>
+            + Send,
+    >,
     lease: Arc<Mutex<tidepool_runtime::session::resident::PrivateHostBindingLease>>,
 }
 
-impl PrivateHostInputCustody {
-    fn new(
-        execution: Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
-        lease: tidepool_runtime::session::resident::PrivateHostBindingLease,
-    ) -> Self {
-        Self {
-            execution,
-            lease: Arc::new(Mutex::new(lease)),
-        }
-    }
-}
-
-/// The custody issued by a successful native mount, before binding cleanup callbacks.
-enum HostInputMount {
-    Public(tidepool_runtime::session::PendingHostValueWrite),
-    Private(PrivateHostInputCustody),
-}
-
-enum HostInputCustody {
-    Public {
-        write: Option<tidepool_runtime::session::PendingHostValueWrite>,
-        // Taken during Drop; the write still drops after the common binding lease.
-        background_retire: Option<Box<dyn FnOnce() + Send>>,
-    },
-    Private {
-        retire_private: Box<
-            dyn Fn() -> futures_util::future::BoxFuture<
-                    'static,
-                    Result<(), ResidentActorWorkbenchError>,
-                > + Send,
-        >,
-        lease: PrivateHostInputCustody,
-    },
-    Disarmed,
-}
-
-/// Keeps an original host binding leased until its consumer accepts or abandons it.
-/// Private abandonment transfers the original receipt to resident cleanup.
+/// Drop the common binding lease before queuing the private write for
+/// abandonment. A failed acceptance or retirement leaves custody armed.
 struct HostInputRetirement {
     input: BoundBinder,
     _lease: tidepool_runtime::session::resident::BindingLease,
-    custody: HostInputCustody,
+    custody: Option<HostInputCustody>,
 }
 
 impl HostInputRetirement {
     fn new<H, O>(
         access: &ResidentMachineAccess<H, O>,
-        context: crate::ActorSessionContext,
         input: BoundBinder,
-        lease: tidepool_runtime::session::resident::BindingLease,
-        mount: HostInputMount,
+        binding: tidepool_runtime::session::resident::BindingLease,
+        execution: Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
+        mount: tidepool_runtime::session::resident::PrivateHostBindingLease,
     ) -> Self
     where
         H: DispatchEffect<O> + Send + 'static,
         O: OutputSink + Sync + 'static,
     {
-        let custody = match mount {
-            HostInputMount::Public(write) => {
-                let machines = Arc::clone(&access.machines);
-                let source = access.source.clone();
-                let context = context.clone();
-                let binding = tidepool_repr::SessionVarId::from_extract(input.var_id);
-                HostInputCustody::Public {
-                    write: Some(write),
-                    background_retire: Some(Box::new(move || {
-                        tokio::spawn(async move {
-                            let access = ResidentMachineAccess::new(machines, source);
-                            if let Err(error) = access
-                                .with_machine(context, move |session, _, _| {
-                                    session.retire_binding_owner(binding);
-                                    Ok(())
-                                })
-                                .await
-                            {
-                                tracing::warn!(%error, "failed to retire an abandoned host binding");
-                            }
-                        });
-                    })),
-                }
-            }
-            HostInputMount::Private(lease) => {
-                let access = access.sharing();
-                let session_id = lease.execution.session();
-                let stamp = lease.lease.lock().owner_stamp().clone();
-                let retirement_lease = lease.clone();
-                let retire_private = Box::new(move || -> futures_util::future::BoxFuture<'static, Result<(), ResidentActorWorkbenchError>> {
-                    let access = access.sharing();
-                    let stamp = stamp.clone();
-                    let lease = retirement_lease.clone();
-                    Box::pin(async move {
-                        access.with_cleanup_owner(session_id, stamp, move |cleanup| {
-                            cleanup.retire_private_host_binding_lease(&lease.execution, &mut lease.lease.lock())
-                                .map_err(ResidentActorWorkbenchError::Resident)
-                        }).await
-                    })
-                });
-                HostInputCustody::Private {
-                    retire_private,
-                    lease,
-                }
-            }
-        };
+        let access = access.sharing();
+        let session_id = execution.session();
+        let stamp = mount.owner_stamp().clone();
+        let lease = Arc::new(Mutex::new(mount));
+        let retirement_lease = lease.clone();
+        let retire_private = Box::new(move || -> futures_util::future::BoxFuture<'static, Result<(), ResidentActorWorkbenchError>> {
+            let access = access.sharing();
+            let stamp = stamp.clone();
+            let execution = execution.clone();
+            let lease = retirement_lease.clone();
+            Box::pin(async move {
+                access.with_cleanup_owner(session_id, stamp, move |cleanup| {
+                    cleanup.retire_private_host_binding_lease(&execution, &mut lease.lock())
+                        .map_err(ResidentActorWorkbenchError::Resident)
+                }).await
+            })
+        });
         Self {
             input,
-            _lease: lease,
-            custody,
+            _lease: binding,
+            custody: Some(HostInputCustody {
+                retire_private,
+                lease,
+            }),
         }
     }
 
@@ -5913,55 +5854,40 @@ impl HostInputRetirement {
         body: impl FnOnce(Option<&tidepool_runtime::session::PendingHostValueWrite>) -> R,
     ) -> R {
         match &self.custody {
-            HostInputCustody::Public { write, .. } => body(write.as_ref()),
-            HostInputCustody::Private { lease, .. } => body(lease.lease.lock().write()),
-            HostInputCustody::Disarmed => body(None),
+            Some(custody) => body(custody.lease.lock().write()),
+            None => body(None),
         }
     }
 
     #[cfg(test)]
     fn keep_binding(&mut self) -> Result<(), ResidentActorWorkbenchError> {
-        if let HostInputCustody::Private { lease, .. } = &self.custody {
-            lease
+        if let Some(custody) = &self.custody {
+            custody
                 .lease
                 .lock()
                 .accept()
                 .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
         }
-        self.custody = HostInputCustody::Disarmed;
+        self.custody = None;
         Ok(())
     }
 
     async fn retire_for_publication(&mut self) -> Result<(), ResidentActorWorkbenchError> {
         let retirement = match &self.custody {
-            HostInputCustody::Private { retire_private, .. } => retire_private(),
-            HostInputCustody::Public { .. } | HostInputCustody::Disarmed => {
+            Some(custody) => (custody.retire_private)(),
+            None => {
                 return Err(ResidentActorWorkbenchError::ActorProtocol(
                     "host input lacks its original private retirement owner".into(),
-                ));
+                ))
             }
         };
         retirement.await?;
-        self.custody = HostInputCustody::Disarmed;
+        self.custody = None;
         Ok(())
     }
 
     fn mounted_input(&self) -> &BoundBinder {
         &self.input
-    }
-}
-
-impl Drop for HostInputRetirement {
-    fn drop(&mut self) {
-        // Private custody queues synchronously after the common binding lease drops.
-        if let HostInputCustody::Public {
-            background_retire, ..
-        } = &mut self.custody
-        {
-            if let Some(background) = background_retire.take() {
-                background();
-            }
-        }
     }
 }
 
@@ -11411,35 +11337,34 @@ where
         visibility: HostInputVisibility,
     ) -> Result<HostInputRetirement, ResidentActorWorkbenchError> {
         let mount_access = self.access.sharing();
-        let guard_context = context.clone();
-        let private = self
+        let execution = self
             .private_execution
             .as_ref()
-            .map(|scope| scope.admission.clone());
+            .ok_or_else(|| {
+                ResidentActorWorkbenchError::ActorProtocol(
+                    "a host payload requires its private execution".into(),
+                )
+            })?
+            .admission
+            .clone();
         self.access
-            .with_compiler_machine(context.clone(), move |session, _, _| {
+            .with_compiler_machine(context, move |session, _, _| {
                 let binder = carrier.binding().clone();
-                let host_payload = HostPayload::Json(&payload);
-                let mount = match private.as_ref() {
-                    Some(execution) => HostInputMount::Private(PrivateHostInputCustody::new(
-                        execution.clone(),
-                        session
-                            .mount_private_host_input(visibility, execution, &carrier, host_payload)
-                            .map_err(ResidentActorWorkbenchError::Resident)?,
-                    )),
-                    None => HostInputMount::Public(
-                        session
-                            .mount_checked_host_input(visibility, &carrier, host_payload)
-                            .map_err(ResidentActorWorkbenchError::Resident)?,
-                    ),
-                };
+                let mount = session
+                    .mount_private_host_input(
+                        visibility,
+                        &execution,
+                        &carrier,
+                        HostPayload::Json(&payload),
+                    )
+                    .map_err(ResidentActorWorkbenchError::Resident)?;
                 let lease =
                     session.lease_binding(tidepool_repr::SessionVarId::from_extract(binder.var_id));
                 Ok(HostInputRetirement::new(
                     &mount_access,
-                    guard_context,
                     binder,
                     lease,
+                    execution,
                     mount,
                 ))
             })
@@ -11482,57 +11407,46 @@ where
             .private_execution
             .as_ref()
             .map(|execution| execution.admission.clone());
-        let (residency, plan) =
-            self.access
-                .with_compiler_machine(context.clone(), move |session, context, _| {
-                    let residency = session.acquire_session_residency();
-                    let prototype = match request {
-                        JsonCarrierRequest::Observed(prototype) => Some(prototype),
-                        JsonCarrierRequest::Discover(_) => session
-                            .host_binding_prototype(HostBindingType::JSON_VALUE, authority_digest),
-                    };
-                    let private_carrier = private_execution
-                        .map(|execution| {
-                            session.prepare_private_host_carrier(
-                                execution,
-                                authority_digest,
-                                prototype.clone(),
-                            )
-                        })
-                        .transpose()
-                        .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
-                    let Some(prototype) = prototype else {
-                        let plan =
-                            match private_carrier {
-                                Some(carrier) => CheckedHostTarget::Private(
-                                    session.prepare_private_host_cell(carrier).map_err(
-                                        |error| ResidentActorWorkbenchError::Resident(error.into()),
-                                    )?,
-                                ),
-                                None => CheckedHostTarget::Published,
-                            };
-                        return Ok((residency, JsonCarrierPlan::Check(plan)));
-                    };
-                    let admission = match private_carrier {
-                        Some(preparation) => {
-                            session.admit_private_host_binding_interface(preparation, reuse_binding)
-                        }
-                        None => session.admit_host_binding_interface(
-                            context.placement.lexical_scope,
-                            reuse_binding,
-                            prototype.clone(),
-                        ),
+        let (residency, plan) = self
+            .access
+            .with_compiler_machine(context.clone(), move |session, _, _| {
+                let residency = session.acquire_session_residency();
+                let Some(execution) = private_execution else {
+                    if matches!(request, JsonCarrierRequest::Observed(_)) {
+                        return Err(ResidentActorWorkbenchError::ActorProtocol(
+                            "an observed host input requires its private execution".into(),
+                        ));
                     }
-                    .map_err(ResidentActorWorkbenchError::Resident)?;
-                    Ok((
+                    return Ok((
                         residency,
-                        JsonCarrierPlan::Reuse {
-                            admission,
-                            prototype,
-                        },
-                    ))
-                })
-                .await?;
+                        JsonCarrierPlan::Check(CheckedHostTarget::Published),
+                    ));
+                };
+                let prototype = match request {
+                    JsonCarrierRequest::Observed(prototype) => Some(prototype),
+                    JsonCarrierRequest::Discover(_) => session
+                        .host_binding_prototype(HostBindingType::JSON_VALUE, authority_digest),
+                };
+                let preparation = session
+                    .prepare_private_host_carrier(execution, authority_digest, prototype.clone())
+                    .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
+                let plan = if let Some(prototype) = prototype {
+                    let admission = session
+                        .admit_private_host_binding_interface(preparation, reuse_binding)
+                        .map_err(ResidentActorWorkbenchError::Resident)?;
+                    JsonCarrierPlan::Reuse {
+                        admission,
+                        prototype,
+                    }
+                } else {
+                    let prepared = session
+                        .prepare_private_host_cell(preparation)
+                        .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
+                    JsonCarrierPlan::Check(CheckedHostTarget::Private(prepared))
+                };
+                Ok((residency, plan))
+            })
+            .await?;
         let checked_target = match plan {
             JsonCarrierPlan::Reuse {
                 admission,
@@ -18936,82 +18850,57 @@ pub(crate) mod request_tests {
     }
 
     #[tokio::test]
-    async fn public_host_input_acceptance_and_abandonment_preserve_owned_bindings() {
+    async fn published_host_discovery_supplies_the_exact_private_input_type_without_a_mount() {
         with_test_compiler_owner(|client| async move {
             let fixture = RootedWorldInputTest::new(client, 0).await;
-            let layers: crate::ActorSourceLayerResolver = fixture.source_owner.clone();
-            let (context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
-                fixture.public.clone(),
-                fixture.captured.clone(),
-                None,
-                Some(&layers),
-            )
-            .expect("the original source owner admits the actual public context");
-            let workbench = fixture
-                .workbench
-                .shared_view()
-                .with_compilation_authority(authority);
-            assert!(workbench.private_execution().is_none());
-            let mut accepted = workbench
-                .bind_json_for_test(
+            let (public, context, _) = residency_frontend(&fixture, false).await;
+            let PreparedJsonInput {
+                carrier,
+                prototype,
+                dependencies,
+            } = public
+                .prepare_json_input(
                     context.clone(),
-                    Some("acceptedPublicHost".into()),
-                    serde_json::json!("retained text"),
+                    JsonCarrierRequest::Discover(Some("discoverInput".into())),
                 )
                 .await
-                .expect("the production public mount issues its original custody");
-            let mounted = &mut accepted;
-            assert!(matches!(
-                &mounted.custody,
-                HostInputCustody::Public {
-                    write: Some(_),
-                    background_retire: Some(_),
-                }
-            ));
+                .unwrap();
+            assert!(carrier.checked_binding().is_ok());
+            let images = prepare_native_images(carrier.image_request())
+                .await
+                .unwrap()
+                .unwrap();
             assert!(
                 matches!(
-                    mounted.retire_for_publication().await,
-                    Err(ResidentActorWorkbenchError::ActorProtocol(_))
+                    carrier.with_images(images),
+                    Err(ResidentError::UnsupportedCheckedTurn)
                 ),
-                "public custody cannot retire through a private owner"
+                "published discovery cannot issue a payload destination"
             );
-            assert!(
-                mounted.with_write(|write| write.is_some()),
-                "private-retirement refusal retains the public write"
-            );
-            mounted.keep_binding().unwrap();
-            assert!(mounted.with_write(|write| write.is_none()));
-            let accepted_name = accepted
-                .keep_named_binding_for_test()
-                .expect("repeated keep after disarm remains harmless");
-            let accepted_identity = workbench
-                .host_binding_identity_for_test(context.clone(), &accepted_name)
-                .await;
-
-            let abandoned = workbench
-                .bind_json_for_test(
-                    context.clone(),
-                    Some("abandonedPublicHost".into()),
-                    serde_json::json!("unused text"),
-                )
+            drop(dependencies);
+            public
+                .access
+                .with_machine(context, |session, context, _| {
+                    assert!(session
+                        .current_binding_in(context.placement.lexical_scope, "discoverInput")
+                        .is_none());
+                    Ok(())
+                })
                 .await
-                .expect("a second public mount retains independent abandonment custody");
-            assert!(matches!(
-                &abandoned.custody,
-                HostInputCustody::Public { .. }
+                .unwrap();
+
+            let (private, context, _guard) = fixture.private().await;
+            let execution = private.private_execution.as_ref().unwrap();
+            assert!(Arc::ptr_eq(
+                execution.json_prototype.as_ref().unwrap(),
+                &prototype
             ));
-            let abandoned_name = abandoned.mounted_input().name.clone();
-            drop(abandoned);
-            workbench
-                .wait_for_host_input_retirement_for_test(context.clone(), abandoned_name)
-                .await;
-            assert_eq!(
-                workbench
-                    .host_binding_identity_for_test(context, &accepted_name)
-                    .await,
-                accepted_identity,
-                "public abandonment cannot retire the accepted binding"
-            );
+            let mut input = private.lease_cell_input(&context).await.unwrap().unwrap();
+            assert_eq!(execution.admission.pending_host_count(), 1);
+            input.retire_for_publication().await.unwrap();
+            assert_eq!(execution.admission.pending_host_count(), 0);
+            assert!(input.with_write(|write| write.is_none()));
+            fixture.assert_public_unchanged().await;
         })
         .await;
     }
@@ -19706,16 +19595,33 @@ pub(crate) mod request_tests {
             .config
             .preamble
             .contains("import qualified Tidepool.Effects.Core"));
-        let first = workbench
-            .bind_json_for_test(
+        let PreparedJsonInput {
+            carrier,
+            dependencies,
+            ..
+        } = workbench
+            .prepare_json_input(
                 dispatcher_context.clone(),
-                None,
+                JsonCarrierRequest::Discover(None),
+            )
+            .await
+            .unwrap();
+        assert!(carrier.checked_binding().is_ok());
+        let carrier = workbench
+            .refuse_host_payload_for_test(dispatcher_context.clone(), carrier)
+            .await;
+        let first = workbench
+            .mount_json_payload(
+                dispatcher_context.clone(),
+                carrier,
                 serde_json::json!("job one"),
+                HostInputVisibility::Visible,
             )
             .await
             .expect("first checked JSON binding")
             .keep_named_binding_for_test()
             .unwrap();
+        drop(dependencies);
         let original = workbench
             .host_binding_identity_for_test(context.clone(), &first)
             .await;
@@ -19864,10 +19770,7 @@ pub(crate) mod request_tests {
             .await
             .unwrap();
         let unaccepted_name = unaccepted.mounted_input().name.clone();
-        let unaccepted_lease = match &unaccepted.custody {
-            HostInputCustody::Private { lease, .. } => lease.lease.clone(),
-            _ => panic!("private mount owns its original acceptance lease"),
-        };
+        let unaccepted_lease = unaccepted.custody.as_ref().unwrap().lease.clone();
         let original = workbench
             .access
             .with_machine(private.clone(), {
@@ -20623,7 +20526,7 @@ pub(crate) mod request_tests {
             .await
             .unwrap();
         assert!(
-            !latest_b.source_instances.is_empty(),
+            !latest_b.source_instances().is_empty(),
             "B must issue real selected native source instances before the race"
         );
         a.publish_completed_cell_for_test(private_a)
@@ -20641,18 +20544,20 @@ pub(crate) mod request_tests {
         if private_edit {
             assert!(
                 latest_b
-                    .source_instances
+                    .source_instances()
                     .iter()
-                    .all(|key| after_a.source_instances.contains(key)),
+                    .all(|key| after_a.source_instances().contains(key)),
                 "A's disjoint private change retains B's exact source custody"
             );
         } else {
             assert_eq!(
-                after_a.source_instances, latest_b.source_instances,
+                after_a.source_instances(),
+                latest_b.source_instances(),
                 "unchanged A retains the exact latest B source instances"
             );
             assert_eq!(
-                after_a.source_selection, latest_b.source_selection,
+                after_a.binding_snapshot(),
+                latest_b.binding_snapshot(),
                 "unchanged A cannot replace or union B's selected source state"
             );
         }
@@ -22099,10 +22004,7 @@ pub(crate) mod request_tests {
                 input.with_write(|write| write.is_some()),
                 "acceptance refusal preserves the original pending write"
             );
-            let lease = match &input.custody {
-                HostInputCustody::Private { lease, .. } => lease.lease.clone(),
-                _ => panic!("the actual private mount retains private custody"),
-            };
+            let lease = input.custody.as_ref().unwrap().lease.clone();
             let (foreign, _, _foreign_cleanup) = fixture.private().await;
             let foreign_execution = foreign
                 .private_execution
@@ -22114,9 +22016,7 @@ pub(crate) mod request_tests {
             let session_id = context.placement.session;
             let stamp = lease.lock().owner_stamp().clone();
             let failed_lease = lease.clone();
-            let HostInputCustody::Private { retire_private, .. } = &mut input.custody else {
-                panic!("acceptance refusal must retain private cleanup");
-            };
+            let retire_private = &mut input.custody.as_mut().unwrap().retire_private;
             let original_retirement = std::mem::replace(
                 retire_private,
                 Box::new(move || {
@@ -22148,15 +22048,12 @@ pub(crate) mod request_tests {
                 lease.lock().write().is_some(),
                 "crossed-owner refusal retains the exact receipt"
             );
-            let HostInputCustody::Private {
-                lease: retained,
-                retire_private,
-            } = &mut input.custody
-            else {
-                panic!("retirement refusal must retain private cleanup");
-            };
+            let retained = input
+                .custody
+                .as_mut()
+                .expect("retirement refusal must retain private cleanup");
             assert!(Arc::ptr_eq(&retained.lease, &lease));
-            *retire_private = original_retirement;
+            retained.retire_private = original_retirement;
             input
                 .retire_for_publication()
                 .await
@@ -22294,10 +22191,14 @@ pub(crate) mod request_tests {
                 )
                 .await
                 .unwrap();
-            let stamp = match &queued.custody {
-                HostInputCustody::Private { lease, .. } => lease.lease.lock().owner_stamp().clone(),
-                _ => panic!("the actual queued private mount retains private custody"),
-            };
+            let stamp = queued
+                .custody
+                .as_ref()
+                .unwrap()
+                .lease
+                .lock()
+                .owner_stamp()
+                .clone();
             let source = execution.original_source().unwrap();
             let _proof = source
                 .source_admission()
@@ -24950,9 +24851,15 @@ pub(crate) mod request_tests {
                 .unwrap()
                 .unwrap();
             let carrier = Self::prepare_host_images(carrier).await.unwrap();
+            let execution = self.private_execution.as_ref().unwrap().admission.clone();
             self.access
                 .with_compiler_machine(context, move |session, context, _| {
                     let binder = carrier.binding();
+                    let scope = context.placement.lexical_scope;
+                    assert_eq!(execution.private_scope(), scope);
+                    let before = session.public_visibility_snapshot_in(scope).unwrap();
+                    let pending = execution.pending_host_count();
+                    let residency = session.residency();
                     let wrong_json = serde_json::Value::Null;
                     let (expected, wrong) = match binder.host_authority.unwrap() {
                         HostBindingAuthority::JsonValue => (
@@ -24963,7 +24870,6 @@ pub(crate) mod request_tests {
                             (HostBindingType::TEXT, HostPayload::Json(&wrong_json))
                         }
                     };
-                    let residency = session.residency();
                     let checked = if let Ok((reservation, _)) = carrier.checked_binding() {
                         let before = reservation.prefix().snapshot();
                         let original = carrier.code();
@@ -25000,13 +24906,17 @@ pub(crate) mod request_tests {
                         None
                     };
                     assert!(matches!(
-                        session.mount_checked_host_input(
+                        session.mount_private_host_input(
                             HostInputVisibility::Visible,
+                            &execution,
                             &carrier,
                             wrong,
                         ),
                         Err(ResidentError::UnsupportedCheckedTurn)
                     ));
+                    assert_eq!(session.public_visibility_snapshot_in(scope), Some(before));
+                    assert_eq!(execution.pending_host_count(), pending);
+                    assert_eq!(session.residency(), residency);
                     // Supply an actual source transaction so a missing transaction
                     // cannot masquerade as refusal to run a host placeholder.
                     let attempted = session.run_checked_item_with_images(
@@ -29842,7 +29752,7 @@ pub(crate) mod request_tests {
                         let view = session.compile_view_in(scope).unwrap();
                         let visibility = session.public_visibility_snapshot_in(scope).unwrap();
                         assert!(
-                            !visibility.bindings.is_empty(),
+                            !visibility.bindings().is_empty(),
                             "valid ordinary work after refused imports establishes binding winners"
                         );
                         let bootstrap = session
@@ -30845,7 +30755,7 @@ pub(crate) mod request_tests {
             })
             .await
             .expect("public baseline after machine registry admission");
-        assert!(before.machine_incarnation.is_none());
+        assert!(before.machine_incarnation().is_none());
         let manifest_before = recovery.public_owner(&owner).unwrap();
         let recovery_store = Arc::clone(&recovery.store);
         let tools = workbench
@@ -30867,10 +30777,10 @@ pub(crate) mod request_tests {
                 // The first prepared install creates the machine identity.
                 // Every declaration, binding, source and visibility fence
                 // still belongs to the unchanged durable public surface.
-                assert!(after.machine_incarnation.is_some());
-                let mut expected = before;
-                expected.machine_incarnation = after.machine_incarnation;
-                assert_eq!(after, expected);
+                assert!(after.machine_incarnation().is_some());
+                assert_eq!(before.epoch(), after.epoch());
+                assert_eq!(before.declaration_tip(), after.declaration_tip());
+                assert_eq!(before.binding_snapshot(), after.binding_snapshot());
                 assert_eq!(
                     recovery_store
                         .read_public_owner(
@@ -34307,26 +34217,18 @@ pub(crate) mod request_tests {
     }
 
     #[tokio::test]
-    async fn reconstructed_public_host_cleanup_observes_existing_child_teardown() {
+    async fn published_host_preparation_defers_child_teardown_only_until_reservation_drops() {
         with_test_compiler_owner(|client| async move {
             let fixture = provisioned_rooted_registry_fixture(client).await;
-            let (workbench, context, _workbench_cleanup) =
-                residency_frontend(&fixture, false).await;
+            let (workbench, context, _) = residency_frontend(&fixture, false).await;
             let runner = workbench_runner_for_test(&workbench);
             let id = context.placement.session;
-            let first = workbench
-                .bind_json_for_test(
-                    context.clone(),
-                    Some("beforeRetirement".into()),
-                    serde_json::json!("first"),
-                )
+            let prepared = workbench
+                .prepare_json_input(context.clone(), JsonCarrierRequest::Discover(None))
                 .await
                 .unwrap();
-            let first_name = first.mounted_input().name.clone();
-            drop(first);
-            workbench
-                .wait_for_host_input_retirement_for_test(context.clone(), first_name)
-                .await;
+            let prototype = prepared.prototype.clone();
+            assert!(observed_external_work(&fixture, &context) > 0);
             assert!(runner
                 .access
                 .machines
@@ -34334,26 +34236,13 @@ pub(crate) mod request_tests {
                 .lock()
                 .unwrap()
                 .contains(&id));
-            assert!(
-                runner
-                    .access
-                    .machines
-                    .pending_child_teardown
-                    .lock()
-                    .unwrap()
-                    .is_empty(),
-                "public abandonment does not enroll child teardown"
-            );
-
-            let input = workbench
-                .bind_json_for_test(
-                    context.clone(),
-                    Some("duringRetirement".into()),
-                    serde_json::json!("second"),
-                )
-                .await
-                .unwrap();
-            assert!(matches!(&input.custody, HostInputCustody::Public { .. }));
+            assert!(runner
+                .access
+                .machines
+                .pending_child_teardown
+                .lock()
+                .unwrap()
+                .is_empty());
             runner.retire_child_session(id, false).await.unwrap();
             let owner = runner
                 .access
@@ -34362,24 +34251,15 @@ pub(crate) mod request_tests {
                 .lock()
                 .unwrap()
                 .get(&id)
-                .unwrap()
+                .expect("held preparation must defer teardown")
                 .clone();
-            assert!(
-                runner.access.machines.kind(id).is_some(),
-                "the mounted input retains actual custody"
-            );
-            workbench
-                .access
-                .with_machine(context, |session, _, _| {
-                    // Isolate reconstructed callback settlement from the existing
-                    // worker's competing wake. No checkout drives cleanup after Drop.
-                    session.set_custody_cleanup_notifier(Arc::new(|| {}));
-                    Ok(())
-                })
-                .await
-                .unwrap();
-            drop(input);
+            assert!(runner.access.machines.kind(id).is_some());
+
+            // No follow-up checkout drives cleanup. The retained constructor
+            // can outlive its machine without keeping a reservation alive.
+            drop(prepared);
             assert_child_cleanup_finished(&runner, id, &owner).await;
+            drop(prototype);
         })
         .await;
     }
@@ -39622,7 +39502,7 @@ pub(crate) mod request_tests {
                     let visible = session.public_visibility_snapshot_in(scope).unwrap();
                     for (name, expected) in [("x", "41"), ("observedY", "42")] {
                         let id = visible
-                            .bindings
+                            .bindings()
                             .iter()
                             .find_map(|(binding, id)| (binding == name).then_some(*id))
                             .expect("executed binding");
@@ -39768,14 +39648,14 @@ pub(crate) mod request_tests {
             .public_visibility_snapshot(context.clone())
             .await
             .expect("bound public view");
-        assert!(bound.epoch > before.epoch);
-        assert_eq!(bound.declaration_tip, before.declaration_tip);
+        assert!(bound.epoch() > before.epoch());
+        assert_eq!(bound.declaration_tip(), before.declaration_tip());
         assert!(before
-            .bindings
+            .bindings()
             .iter()
             .all(|(name, _)| name != "snapshotValue"));
         assert!(bound
-            .bindings
+            .bindings()
             .iter()
             .any(|(name, _)| name == "snapshotValue"));
 
@@ -39787,9 +39667,9 @@ pub(crate) mod request_tests {
             .public_visibility_snapshot(context)
             .await
             .expect("declaration public view");
-        assert!(declared.epoch > bound.epoch);
-        assert!(declared.declaration_tip.0 > bound.declaration_tip.0);
-        assert_eq!(declared.bindings, bound.bindings);
+        assert!(declared.epoch() > bound.epoch());
+        assert!(declared.declaration_tip().0 > bound.declaration_tip().0);
+        assert_eq!(declared.bindings(), bound.bindings());
     }
 
     #[tokio::test]
@@ -39948,13 +39828,13 @@ pub(crate) mod request_tests {
                 let b = session
                     .public_visibility_snapshot_in(retained_scope)
                     .unwrap();
-                assert_eq!(a.declaration_tip, b.declaration_tip);
-                assert_eq!(a.bindings, b.bindings);
-                assert_eq!(a.source_instances, b.source_instances);
+                assert_eq!(a.declaration_tip(), b.declaration_tip());
+                assert_eq!(a.bindings(), b.bindings());
+                assert_eq!(a.source_instances(), b.source_instances());
                 // Independent captures fork their BindingTipId/domain namespace.
                 // Declaration, binding and exact physical source selections stay
                 // equal; use below exercises the forked environment semantically.
-                assert_ne!(a.scope, b.scope);
+                assert_ne!(a.scope(), b.scope());
                 assert!(session
                     .binding_names_in(captured_scope)
                     .contains(&"capturedValue".into()));

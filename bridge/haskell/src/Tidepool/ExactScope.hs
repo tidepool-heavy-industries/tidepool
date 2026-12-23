@@ -54,7 +54,7 @@ module Tidepool.ExactScope
   , WorldLexicalSurface, WorldDeclarationSurface, worldInputsLexicalSurface
   , WorldObservationProfile(..), WorldObservationScaffold, worldLexicalObservation
   , worldObservationProfile, worldObservationFragment, worldObservationImports, worldObservationRequestTypes, worldObservationInputType
-  , worldLexicalImportLines, worldLexicalDeclaration, worldDeclarationInterface
+  , worldLexicalImportLines, worldLexicalDeclaration, worldLexicalUnavailableValues, worldDeclarationInterface
   , worldSourceRoots, worldSourceDomainSha256, worldSourceOrigin, worldSourceFiles
   , readWorldInputsWithOwner, readWorldSuccessorWithOwner, WorldSuccessorInputs
   , worldSuccessorFacts, worldSuccessorChangedAliases, decodeWorldSources, readWorldStringMap
@@ -2957,8 +2957,16 @@ worldFrontierBodies (VerifiedWorldFrontier blocks _ _ _ _) = blocks
 
 -- The active notebook declaration and the actor’s protected facade imports
 -- carry their separate selections. Both belong to the logical product.
-data WorldLexicalSurface = WorldLexicalSurface [String] (Maybe WorldDeclarationSurface)
-  [WorldDeclarationSurface] (Maybe WorldObservationScaffold) (Integer,Int)
+-- A lost checked value shadows inherited unqualified names in this scope.
+-- The selected declaration interfaces retain their complete original exports.
+data WorldLexicalSurface = WorldLexicalSurface
+  { ownedLexicalImportLines :: [String]
+  , ownedLexicalDeclaration :: Maybe WorldDeclarationSurface
+  , worldLexicalProjections :: [WorldDeclarationSurface]
+  , ownedLexicalObservation :: Maybe WorldObservationScaffold
+  , ownedLexicalUnavailableValues :: !(Set.Set String)
+  , worldLexicalCharge :: (Integer,Int)
+  }
 
 data WorldObservationProfile = WorldWorkbenchObservation | WorldHostCarrierObservation
   deriving (Eq,Show)
@@ -2967,9 +2975,6 @@ data WorldObservationProfile = WorldWorkbenchObservation | WorldHostCarrierObser
 -- Its generated bodies are never runtime values or native execution inputs.
 data WorldObservationScaffold = WorldObservationScaffold WorldObservationProfile String [String]
   (Maybe (RequestHelperRecipe,RequestTypeSignatures)) (Maybe CheckedSignature)
-
-worldLexicalObservation :: WorldLexicalSurface -> Maybe WorldObservationScaffold
-worldLexicalObservation (WorldLexicalSurface _ _ _ observation _) = observation
 
 worldObservationProfile :: WorldObservationScaffold -> WorldObservationProfile
 worldObservationProfile (WorldObservationScaffold profile _ _ _ _) = profile
@@ -2993,21 +2998,23 @@ data WorldDeclarationSurface = WorldDeclarationSurface ScopeInterfaceInput (Mayb
 worldInputsLexicalSurface :: WorldInputFacts -> WorldLexicalSurface
 worldInputsLexicalSurface = ownedWorldInputsLexicalSurface . worldInputsPayload
 
--- Complete source statements, already rendered by the publication owner.
--- Template specifications without the import keyword are a distinct syntax.
+-- Complete import statements rendered by the publication owner.
 worldLexicalImportLines :: WorldLexicalSurface -> [String]
-worldLexicalImportLines (WorldLexicalSurface imports _ _ _ _) = imports
+worldLexicalImportLines = ownedLexicalImportLines
 
 worldLexicalDeclaration :: WorldLexicalSurface -> Maybe WorldDeclarationSurface
-worldLexicalDeclaration (WorldLexicalSurface _ declaration _ _ _) = declaration
+worldLexicalDeclaration = ownedLexicalDeclaration
+
+worldLexicalObservation :: WorldLexicalSurface -> Maybe WorldObservationScaffold
+worldLexicalObservation = ownedLexicalObservation
+
+worldLexicalUnavailableValues :: WorldLexicalSurface -> Set.Set String
+worldLexicalUnavailableValues = ownedLexicalUnavailableValues
 
 -- Import refinement gives the last declaration group precedence. A published
 -- notebook declaration keeps the same shadowing it had in its authored cell.
 worldLexicalDeclarations :: WorldLexicalSurface -> [WorldDeclarationSurface]
-worldLexicalDeclarations (WorldLexicalSurface _ current projections _ _) = projections ++ maybeToList current
-
-worldLexicalCharge :: WorldLexicalSurface -> (Integer,Int)
-worldLexicalCharge (WorldLexicalSurface _ _ _ _ charge) = charge
+worldLexicalDeclarations surface = worldLexicalProjections surface ++ maybeToList (worldLexicalDeclaration surface)
 
 worldDeclarationInterface :: WorldDeclarationSurface -> ExactIfaceArtifact
 worldDeclarationInterface (WorldDeclarationSurface (ScopeInterfaceInput (artifact,_,_) _) _) = artifact
@@ -3610,7 +3617,7 @@ readWorldInputsWithOwner (ExactInputOwner _ state) path = acquire `catch` classi
             (toInteger (BS.length sourceBytes),fromInteger sourceEntries) rowCharge bindingRows
             (Map.fromListWith (+) [(semantic,n) | (_,semantic,_,n) <- Map.elems bindingRows])
             bindingScope bindings bindingCharge primaryFacts lexical
-      validateWorldRetainedCharge facts
+      validateWorldInputFacts facts
       pure facts
 
 -- Row admission captures only the row parts. Transport descriptors and source
@@ -3812,8 +3819,10 @@ checkedWorldCharge (bytes,entries) (more,count) = do
     (worldCorrupt "compiler world retained charge exceeds host range")
   pure (bytes + more,fromInteger next)
 
-validateWorldRetainedCharge :: WorldInputFacts -> IO ()
-validateWorldRetainedCharge facts = do
+validateWorldInputFacts :: WorldInputFacts -> IO ()
+validateWorldInputFacts facts = do
+  when (any (`Map.member` worldInputsBindings facts) (worldLexicalUnavailableValues (worldInputsLexicalSurface facts)))
+    (worldCorrupt "World value is both visible and unavailable")
   let payload = worldInputsPayload facts
       custody = worldInputsCustody payload
       VerifiedWorldFrontier _ _ _ _ frontier = worldInputsFrontier payload
@@ -3916,7 +3925,7 @@ readWorldSuccessorWithOwner (ExactInputOwner _ state) previous path = acquire `c
             scope nextBindings bindingCharge primaryFacts lexical)
       let identity = SHA.hash restoration
           facts = WorldInputFacts (hexBytes identity) identity payload
-      validateWorldRetainedCharge facts
+      validateWorldInputFacts facts
       timing <- readTimingEnabled
       emitCount timing "world.successor.changed_aliases" (toInteger (Map.size aliasChanges))
       emitCount timing "world.successor.changed_rows" (toInteger (length removed + length added))
@@ -4432,7 +4441,7 @@ readWorldLexicalSurface :: Map.Map BS.ByteString BS.ByteString -> BS.ByteString
   -> WorldPrimaryFacts -> IO WorldLexicalSurface
 readWorldLexicalSurface frontier root primary = do
   body <- maybe (worldCorrupt "compiler world lexical surface is absent") pure (Map.lookup root frontier)
-  (imports,selected,offeredProjections,installed,observation) <- decodeWorldBytes (decodeSurface body) body
+  (imports,selected,offeredProjections,installed,observation,unavailable) <- decodeWorldBytes (decodeSurface body) body
   declaration <- traverse (admitOffered False) selected
   observed <- traverse (admitOffered True) offeredProjections
   installedRows <- traverse admitInstalled installed
@@ -4441,11 +4450,16 @@ readWorldLexicalSurface frontier root primary = do
       projections = observed ++ [row | ((key,_,_),row) <- zip installed installedRows, Set.notMember key offeredOwners]
       exports = concat [values | value <- offered, Just values <- [worldDeclarationExports value]]
       entries = 1 + toInteger (length projections) + toInteger (length imports) + toInteger (length exports)
+        + toInteger (Set.size unavailable)
         + sum [toInteger (length (exportChildren value)) | value <- exports]
         + maybe 0 (\value -> 1 + toInteger (length (worldObservationImports value))) observation
   when (entries > toInteger (maxBound :: Int))
     (worldCorrupt "compiler world lexical retention count exceeds host range")
-  pure (WorldLexicalSurface imports declaration projections observation (toInteger (BS.length body),fromInteger entries))
+  pure WorldLexicalSurface
+    { ownedLexicalImportLines = imports, ownedLexicalDeclaration = declaration
+    , worldLexicalProjections = projections, ownedLexicalObservation = observation
+    , ownedLexicalUnavailableValues = unavailable, worldLexicalCharge = (toInteger (BS.length body),fromInteger entries)
+    }
   where
     admitOffered protected (owner,interface,encodedExports) = do
       association <- lookupAssociation owner
@@ -4470,7 +4484,7 @@ readWorldLexicalSurface frontier root primary = do
     decodeSurface body = do
       count <- decodeListLenCanonical
       magic <- decodeStringCanonical
-      unless ((count,magic) `elem` [(4,"TPCWLEX2"),(5,"TPCWLEX3"),(6,"TPCWLEX4")])
+      unless ((count,magic) `elem` [(4,"TPCWLEX2"),(5,"TPCWLEX3"),(6,"TPCWLEX4"),(7,"TPCWLEX5")])
         (fail "unsupported compiler world lexical surface")
       imports <- importSpecs body
       unless (all completeImport imports) (fail "published compiler imports require complete import lines")
@@ -4497,20 +4511,26 @@ readWorldLexicalSurface frontier root primary = do
         pure rows
       installed <- if count < 6 then pure [] else do
         rows <- worldFactList (BS.length body) (decodeDeclaration rawWorldDigestCanonical)
-        when (null rows) (fail "empty installed declaration projection")
+        when (count == 6 && null rows) (fail "empty installed declaration projection")
         worldStrictlyOrdered "unordered or repeated installed declaration owners" [owner | (owner,_,_) <- rows]
         let sourceImports = Set.fromList imports
         unless (all (\((_,name),_,_) -> Set.member ("import " ++ name) sourceImports) rows)
           (fail "installed declaration facade lacks its published source import")
         pure rows
+      unavailable <- if count < 7 then pure [] else do
+        names <- worldFactList (BS.length body) (T.unpack <$> worldBindingText)
+        when (null names) (fail "empty unavailable World value selection")
+        worldStrictlyOrdered "unordered or repeated unavailable World values" names
+        pure names
       let encodeRows rows = E.encodeListLen (fromIntegral (length rows)) <> foldMap encodeDeclaration rows
           canonical = toStrictByteString (E.encodeListLen (fromIntegral count) <> E.encodeString magic
-            <> encodeImports imports <> maybe E.encodeNull encodeDeclaration selected
+            <> encodeNames imports <> maybe E.encodeNull encodeDeclaration selected
             <> maybe E.encodeNull encodeObservation observation
             <> (if count == 4 then mempty else encodeRows offeredProjections)
-            <> (if count < 6 then mempty else encodeRows installed))
+            <> (if count < 6 then mempty else encodeRows installed)
+            <> (if count < 7 then mempty else encodeNames unavailable))
       unless (canonical == body) (fail "world lexical surface must be canonical CBOR")
-      pure (imports,selected,offeredProjections,installed,observation)
+      pure (imports,selected,offeredProjections,installed,observation,Set.fromDistinctAscList unavailable)
     decodeDeclaration lastField = do
       worldArray 4
       unit <- T.unpack <$> worldBindingText
@@ -4540,11 +4560,11 @@ readWorldLexicalSurface frontier root primary = do
         "actor-reply" -> pure ActorReplyHelpers
         _ -> fail "unsupported world observation request helper recipe"
       (,) recipe <$> decodeRequestTypeSignatures
-    encodeImports imports = E.encodeListLen (fromIntegral (length imports))
+    encodeNames imports = E.encodeListLen (fromIntegral (length imports))
       <> foldMap (E.encodeString . T.pack) imports
     encodeObservation (WorldObservationScaffold profile fragment imports request input) =
       E.encodeListLen 4 <> E.encodeWord (case profile of WorldWorkbenchObservation -> 0; WorldHostCarrierObservation -> 1)
-        <> E.encodeString (T.pack fragment) <> encodeImports imports
+        <> E.encodeString (T.pack fragment) <> encodeNames imports
         <> (if isNothing request && isNothing input then E.encodeNull else E.encodeListLen 2
           <> maybe E.encodeNull (\(recipe,types) -> E.encodeListLen 2
             <> E.encodeString (case recipe of NoRequestHelpers -> "none"; ActorReplyHelpers -> "actor-reply")

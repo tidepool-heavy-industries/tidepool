@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tidepool_codegen::binding_table::PreparedWorldExecutionSelection;
+use tidepool_codegen::binding_table::FrozenWorldBindings;
 use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::{Generation, SessionModule, SessionVarId};
 use tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress;
@@ -58,9 +58,6 @@ pub struct FrozenWorldExecution {
     private: PublicVisibilitySnapshot,
     private_base: Option<ExactModuleIdentity>,
     declarations: FrozenDeclarations,
-    write_ids: Vec<SessionVarId>,
-    /// Exact winning value heads. Their names shadow values, never types or constructors.
-    binding_names: BTreeSet<String>,
     _completed_values: Vec<super::admission::CertifiedPrivateValueProof>,
     world: WorldExecutionIntent,
     pub(super) binding_policy: super::BindingPublicationPolicy,
@@ -130,9 +127,8 @@ enum ProjectionReuseDecision {
 }
 
 /// The exact published World association and admitted source facts a final
-/// publication must revalidate before installing anything. Cloning shares the
-/// same association, source and lease Arcs; it issues no compiler authority.
-#[derive(Clone)]
+/// publication must revalidate before installing anything. Retries share
+/// the frozen execution, including this original receipt.
 pub(super) struct WorldExecutionIntent {
     pub(super) association: Arc<super::inspection::InspectionWorldAssociation>,
     pub(super) source: Arc<super::GenerationArtifactReference>,
@@ -143,10 +139,9 @@ pub(super) struct WorldExecutionIntent {
     /// An installed no-cell invocation is `Unchanged`; a completed cell is
     /// `Checked`; started, refused or uncertain work cannot issue this evidence.
     pub(super) progress: CompletedPrivateCompilerProgress,
-    /// The exact private source-selection suffix, issued from the private
-    /// execution's actual admissions. Publication composes it over the latest
-    /// public selection without treating the frozen public base as current.
-    pub(super) selection: PreparedWorldExecutionSelection,
+    /// One binding-table receipt supplies the names, values and source
+    /// selection used by the compiler, durable graph and native promotion.
+    pub(super) bindings: FrozenWorldBindings,
 }
 
 /// Captured causal facts before selecting whether this attempt needs a join.
@@ -400,11 +395,11 @@ fn issued_tip(
 
 fn snapshot_digest(snapshot: &PublicVisibilitySnapshot) -> serde_json::Value {
     serde_json::json!({
-        "scope": snapshot.scope.0, "epoch": snapshot.epoch,
-        "declaration_tip": snapshot.declaration_tip.0,
-        "machine_incarnation": snapshot.machine_incarnation.map(|id| id.0),
-        "bindings": snapshot.bindings.iter().map(|(name, id)| (name, id.raw())).collect::<Vec<_>>(),
-        "source_instances": snapshot.source_instances.iter().map(|key| {
+        "scope": snapshot.scope().0, "epoch": snapshot.epoch(),
+        "declaration_tip": snapshot.declaration_tip().0,
+        "machine_incarnation": snapshot.machine_incarnation().map(|id| id.0),
+        "bindings": snapshot.bindings().iter().map(|(name, id)| (name, id.raw())).collect::<Vec<_>>(),
+        "source_instances": snapshot.source_instances().iter().map(|key| {
             serde_json::json!({"instance": key.instance.raw(), "value": key.value.0})
         }).collect::<Vec<_>>(),
     })
@@ -524,10 +519,10 @@ impl FrozenWorldExecution {
         lib: &SessionLib,
         snapshot: &PublicVisibilitySnapshot,
     ) -> Result<bool, SessionError> {
-        let context = lib.current_exact_context_in(snapshot.scope);
-        if let Some(tip) = issued_tip(lib, snapshot.declaration_tip)? {
+        let context = lib.current_exact_context_in(snapshot.scope());
+        if let Some(tip) = issued_tip(lib, snapshot.declaration_tip())? {
             context.ok_or(SessionError::StaleStagedDeclaration)?;
-            return Ok(!self.binding_names.is_empty()
+            return Ok(!self.native_writes().is_empty()
                 && tip
                     .exports
                     .iter()
@@ -535,7 +530,7 @@ impl FrozenWorldExecution {
         }
         // Initial facades retain their exact interface authority. They supply
         // no authored declarations to merge, so no lexical graph is needed.
-        if let Some(initial) = lib.initial_facades_in(snapshot.scope) {
+        if let Some(initial) = lib.initial_facades_in(snapshot.scope()) {
             for facade in initial.references() {
                 facade.validate_in(
                     context
@@ -549,29 +544,32 @@ impl FrozenWorldExecution {
 
     /// Names observed from the exact native identities selected for publication.
     pub fn native_binding_names(&self) -> Vec<String> {
-        self.binding_names.iter().cloned().collect()
+        self.native_writes()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     fn replaces_head(&self, head: &ExportIdentity) -> bool {
-        head.namespace == ExportNamespace::Value && self.binding_names.contains(&head.occurrence)
+        head.namespace == ExportNamespace::Value && self.world.bindings.replaces(&head.occurrence)
     }
 
     pub(super) fn durable_owner(&self) -> Option<&RecoveryPublicOwner> {
         self.durable_owner.as_ref()
     }
 
-    pub(super) fn native_write_ids(&self) -> &[SessionVarId] {
-        &self.write_ids
+    pub(super) fn native_writes(&self) -> &[(String, SessionVarId)] {
+        self.world.bindings.winners()
     }
 
     pub fn admitted_public(&self) -> &PublicVisibilitySnapshot {
         &self.admitted
     }
     pub fn private_scope(&self) -> ScopeId {
-        self.private.scope
+        self.private.scope()
     }
     pub(super) fn admitted_scope(&self) -> ScopeId {
-        self.admitted.scope
+        self.admitted.scope()
     }
     pub(super) fn admitted_context(&self) -> Option<&Arc<ExactDeclarationContext>> {
         self.admitted_context.as_ref()
@@ -583,7 +581,7 @@ impl FrozenWorldExecution {
         &self.private_view
     }
     pub(super) fn private_view_is_current(&self, session: &PersistentSession) -> bool {
-        self.private_view.is_current(session, self.private.scope)
+        self.private_view.is_current(session, self.private.scope())
     }
     pub(super) fn library(&self) -> uuid::Uuid {
         self.library
@@ -656,10 +654,8 @@ impl PersistentSession {
                 )
             },
         )?;
-        if result.is_ok() {
-            if let Some(transition) = transition {
-                transition.commit();
-            }
+        if let (Ok(intent), Some(transition)) = (&result, transition) {
+            transition.commit(Arc::clone(intent));
         }
         result
     }
@@ -698,58 +694,63 @@ impl PersistentSession {
         let private_visibility = self
             .public_visibility_snapshot_in(private_scope)
             .ok_or(super::SessionTransitionReason::ScopeRevoked)?;
-        let completed_values = admission.completed_values.lock();
-        let (mut write_ids, binding_policy) = match selection {
-            FrozenBindingSelection::Completed => {
-                let mut writes = Vec::new();
-                for (_, id) in &private_visibility.bindings {
-                    let entry = self
-                        .bindings()
-                        .get(*id)
-                        .ok_or(super::SessionTransitionReason::RetainedValueUnavailable)?;
-                    if entry.scope != private_scope {
-                        continue;
-                    }
-                    if let Some(proof) = completed_values.get(id) {
-                        if !proof.matches(entry) {
-                            return Err(super::SessionTransitionReason::PreparedValueChanged.into());
-                        }
-                        writes.push(*id);
-                    }
-                }
-                (writes, super::BindingPublicationPolicy::ExactPromotion)
-            }
+        use super::BindingPublicationPolicy::{ActivationInput, ExactPromotion};
+        let binding_policy = match selection {
+            FrozenBindingSelection::Completed => ExactPromotion,
             FrozenBindingSelection::ActivationInput(input) => {
                 if input.mounted_scope() != private_scope
                     || !self.bindings().is_live(input.source_lease().scope())
                 {
                     return Err(super::SessionTransitionReason::ScopeRevoked.into());
                 }
-                (
-                    vec![input.binding()],
-                    super::BindingPublicationPolicy::ActivationInput,
-                )
+                ActivationInput(input.binding())
             }
         };
-        write_ids.sort_by_key(|id| id.raw());
-        write_ids.dedup();
-        if let Some(intent) = admission.frozen_intent() {
+        if let Some(intent) = completed.retained() {
             if intent.private != private_visibility
                 || !intent.private_view_is_current(self)
                 || !Arc::ptr_eq(&intent.world.private, &private_world)
                 || intent.binding_policy != binding_policy
-                || intent.write_ids != write_ids
             {
                 return Err(super::SessionTransitionReason::WrongPhase.into());
             }
             return Ok(intent.clone());
         }
-        let world_selection = self
+        let completed_values = completed.values();
+        let mut write_ids = Vec::new();
+        let snapshot = private_visibility.binding_snapshot();
+        match binding_policy {
+            ExactPromotion => {
+                // Only completed writes can be published. A later declaration
+                // or value may already have displaced one of them.
+                for (&id, proof) in completed_values {
+                    if snapshot.winner(proof.binding_name()) != Some(id) {
+                        continue;
+                    }
+                    let entry = self
+                        .bindings()
+                        .get(id)
+                        .ok_or(super::SessionTransitionReason::PreparedValueChanged)?;
+                    if !proof.matches(entry) {
+                        return Err(super::SessionTransitionReason::PreparedValueChanged.into());
+                    }
+                    write_ids.push(id);
+                }
+            }
+            ActivationInput(id) => {
+                let entry = self.bindings().get(id)
+                    .filter(|entry| entry.scope == private_scope)
+                    .ok_or(SessionError::InvalidPublicBindingPromotion(
+                        tidepool_codegen::binding_table::BindingPromotionError::MissingOrForeignBinding,
+                    ))?;
+                if snapshot.winner(&entry.name) == Some(id) {
+                    write_ids.push(id);
+                }
+            }
+        }
+        let bindings = self
             .bindings()
-            .prepare_world_execution_selection_delta(
-                private_scope,
-                &private_visibility.source_selection,
-            )
+            .freeze_world_bindings(facts.admitted.binding_snapshot(), snapshot, &write_ids)
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let world = WorldExecutionIntent {
             association: facts.published,
@@ -758,26 +759,26 @@ impl PersistentSession {
             target: facts.public_target,
             private: private_world,
             progress: completed.publication(),
-            selection: world_selection,
+            bindings,
         };
         let admitted = &facts.admitted;
         let admitted_context = facts.admitted_context;
         let durable_owner = admission.durable_owner.clone();
-        if private_scope == admitted.scope || !self.bindings().is_live(private_scope) {
+        if private_scope == admitted.scope() || !self.bindings().is_live(private_scope) {
             return Err(SessionError::DeadScope(private_scope));
         }
         let private = private_visibility;
         let lib = self.lib();
         let suffix = lib
             .log
-            .suffix_after(admitted.declaration_tip, private.declaration_tip)?
+            .suffix_after(admitted.declaration_tip(), private.declaration_tip())?
             .ok_or_else(|| {
                 invalid_at(
                     &lib.root,
                     "private declaration suffix does not descend from its admitted base",
                 )
             })?;
-        let private_base = issued_tip(lib, admitted.declaration_tip)?;
+        let private_base = issued_tip(lib, admitted.declaration_tip())?;
         let mut writes = Vec::with_capacity(suffix.len());
         for generation in suffix {
             let evidence = lib
@@ -807,27 +808,11 @@ impl PersistentSession {
                 native_source,
             });
         }
-        for id in &write_ids {
-            if self
-                .bindings()
-                .get(*id)
-                .is_none_or(|entry| entry.scope != private_scope)
-            {
-                return Err(SessionError::InvalidPublicBindingPromotion(
-                    tidepool_codegen::binding_table::BindingPromotionError::MissingOrForeignBinding,
-                ));
-            }
-        }
-        // Completed values came directly from this exact visibility snapshot.
-        // Only the independently mounted input can have ceased to be visible.
-        if binding_policy == super::BindingPublicationPolicy::ActivationInput {
-            write_ids.retain(|id| private.bindings.iter().any(|(_, current)| current == id));
-        }
         let authored = if writes.is_empty() {
             None
         } else {
             Some(
-                issued_tip(lib, private.declaration_tip)?
+                issued_tip(lib, private.declaration_tip())?
                     .ok_or(SessionError::StaleStagedDeclaration)?,
             )
         };
@@ -853,30 +838,11 @@ impl PersistentSession {
                 "a final value write overlaps a retained declaration without certified private Value ownership",
             ));
         }
-        let binding_names = write_ids
-            .iter()
-            .map(|id| {
-                self.bindings()
-                    .get(*id)
-                    .expect("final binding was validated")
-                    .name
-                    .0
-                    .clone()
-            })
-            .collect();
-        self.bindings()
-            .validate_exact_publication_in(
-                private_scope,
-                admitted.scope,
-                &write_ids,
-                &private.source_instances,
-            )
-            .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let declarations = if let Some(authored) = authored {
-            let projection = match lib.log.projection_at(private.declaration_tip) {
+            let projection = match lib.log.projection_at(private.declaration_tip()) {
                 None => FrozenDeclarationProjection::NeedsCertification {
                     reason: ProjectionRecompileReason::PrivateProjectionMissing {
-                        generation: private.declaration_tip,
+                        generation: private.declaration_tip(),
                     },
                 },
                 Some(projection) => match lib.current_exact_context_in(private_scope) {
@@ -924,17 +890,14 @@ impl PersistentSession {
                     .values()
                     .map(|value| value.proof.clone())
                     .collect(),
-                super::BindingPublicationPolicy::ActivationInput => write_ids
+                ActivationInput(_) => write_ids
                     .iter()
                     .filter_map(|id| completed_values.get(id).map(|value| value.proof.clone()))
                     .collect(),
             },
-            write_ids,
-            binding_names,
             world,
             binding_policy,
         });
-        admission.retain_frozen_intent(intent.clone());
         Ok(intent)
     }
 
@@ -1020,7 +983,7 @@ impl PersistentSession {
             basis,
             surface,
         } = captured;
-        self.admit_source_work_in(public.expected_public.scope)?;
+        self.admit_source_work_in(public.expected_public.scope())?;
         let reserved = self.lib_mut().reserve_join_for_publication(&mut public)?;
         let expected_public_version = paired_version(&public);
         // World joins resolve only their owned interfaces and declared packages.
@@ -1170,10 +1133,10 @@ impl DeclarationPublicationBase {
         let Some(final_write) = self.public.intent.writes().last() else {
             return recompile(Reason::NoAuthoredDeclarations);
         };
-        if final_write.generation != self.public.intent.private.declaration_tip {
+        if final_write.generation != self.public.intent.private.declaration_tip() {
             return recompile(Reason::FinalDeclarationChanged {
                 projected: final_write.generation,
-                current: self.public.intent.private.declaration_tip,
+                current: self.public.intent.private.declaration_tip(),
             });
         }
         if selection.exports != canonical_exports(receipt.exports()) {
@@ -1452,7 +1415,7 @@ impl AcceptedDeclarationPublication {
                 .ok_or(SessionError::WrongPublicManifestTicket)?;
             surface.set_live_visibility(
                 public.session,
-                write_base.binding_updates(&public.expected_public),
+                public.binding_updates(),
                 &declaration.declared_names,
                 write_base.final_source_instances.clone(),
             );
@@ -1521,8 +1484,9 @@ impl AcceptedDeclarationPublication {
                     && !base
                         .public
                         .intent
-                        .binding_names
-                        .contains(&identity.occurrence)
+                        .world
+                        .bindings
+                        .replaces(&identity.occurrence)
             })
             .map(|identity| identity.occurrence.clone())
             .collect::<Vec<_>>();
@@ -1571,7 +1535,7 @@ impl SessionLib {
         self.log.is_reserved(declaration.generation)
             && declaration.joined.turn.parent.is_none()
             && self.scope_tip(ticket.intent.admitted_scope())
-                == ticket.expected_public.declaration_tip
+                == ticket.expected_public.declaration_tip()
             && self.tips.contains_key(&ticket.intent.admitted_scope())
             && self.source_selections_preserved(
                 ticket.intent.admitted_scope(),

@@ -1325,52 +1325,6 @@ impl HostBindingReservation<'_> {
 struct HostBindingInstall<'a> {
     reservation: HostBindingReservation<'a>,
     interface: super::persistent::StagedCheckedValueInterface,
-    target: HostBindingTarget<'a>,
-}
-
-#[derive(Clone, Copy)]
-enum HostBindingTarget<'a> {
-    Public(HostInputVisibility),
-    Private(PrivateHostBinding<'a>),
-}
-
-#[derive(Clone, Copy)]
-enum PrivateHostBinding<'a> {
-    Carrier {
-        execution: &'a Arc<super::PrivateExecutionAdmission>,
-        before: &'a Arc<super::inspection::InspectionWorldAssociation>,
-        kind: HostInputVisibility,
-    },
-    Activation(&'a Arc<super::PrivateExecutionAdmission>),
-}
-
-impl<'a> PrivateHostBinding<'a> {
-    fn admission(self) -> &'a Arc<super::PrivateExecutionAdmission> {
-        match self {
-            Self::Carrier { execution, .. } | Self::Activation(execution) => execution,
-        }
-    }
-
-    fn visibility(self) -> HostInputVisibility {
-        match self {
-            Self::Carrier { kind, .. } => kind,
-            Self::Activation(_) => HostInputVisibility::Visible,
-        }
-    }
-}
-
-enum HostBindingCapture {
-    Public,
-    Private(super::persistent::PrivateHostBindingCommit),
-}
-
-impl HostBindingCapture {
-    fn require_public(self) -> Result<(), ResidentError> {
-        match self {
-            Self::Public => Ok(()),
-            Self::Private(_) => Err(ResidentError::UnsupportedCheckedTurn),
-        }
-    }
 }
 
 fn checked_binding_entry(
@@ -1427,9 +1381,10 @@ pub struct HostCarrier {
     origin: HostCarrierOrigin,
 }
 
-/// An original carrier paired with the images for its exact installation
-/// mode. It still needs its live reservation, source scope and payload checks.
+/// Payloads are installed only in the private execution that issued the
+/// reservation. Discovery on a published World supplies a prototype only.
 pub struct PreparedHostCarrier {
+    execution: Arc<super::PrivateExecutionAdmission>,
     carrier: HostCarrier,
     images: CheckedItemImages,
 }
@@ -1456,8 +1411,17 @@ impl HostCarrier {
         self,
         images: CheckedItemImages,
     ) -> Result<PreparedHostCarrier, ResidentError> {
+        let execution = match &self.origin {
+            HostCarrierOrigin::Checked { admission, .. } => {
+                admission.prefix().admission().private_host_execution()
+            }
+            HostCarrierOrigin::Interface { admission, .. } => admission.private_host_execution(),
+        }
+        .cloned()
+        .ok_or(ResidentError::UnsupportedCheckedTurn)?;
         images.0.native_plan(&self.code())?;
         Ok(PreparedHostCarrier {
+            execution,
             carrier: self,
             images,
         })
@@ -6956,7 +6920,7 @@ where
         let reservation = &owner.reservation;
         let scope = reservation.scope();
         let generation = reservation.request.generation();
-        let private = reservation.activation_snapshot();
+        let private = reservation.activation_snapshot()?;
         let invalid = |reason| ResidentError::InvalidActivationInput {
             site: owner.input.site,
             reason,
@@ -7045,22 +7009,19 @@ where
                     .consume_binding_interface(reservation, &interface)
             })
             .map_err(SessionError::SourceAdmission)??;
-        let binding_capture = self
-            .mount_activation_binding_prepared(&binder, consumed, owner.input.custody, staged)
+        let mounted = self
+            .mount_activation_binding_prepared(
+                &binder,
+                consumed,
+                owner.input.custody,
+                staged,
+                pending,
+            )
             .map_err(|source| ResidentError::ActivationInputConsumed {
                 binding,
                 source: Box::new(source),
             })?;
-        if let Some(pending) = pending {
-            let prepared_write = pending.mounted();
-            let HostBindingCapture::Private(binding_commit) = binding_capture else {
-                self.retire_binding_owner_settled(binding);
-                prepared_write.abandon()?;
-                return Err(ResidentError::ActivationInputConsumed {
-                    binding,
-                    source: Box::new(ResidentError::UnsupportedCheckedTurn),
-                });
-            };
+        if let Some((prepared_write, binding_commit)) = mounted {
             let before = prepared_write.before();
             let binding_snapshot = binding_commit.snapshot;
             let key = self
@@ -7113,7 +7074,7 @@ where
         })
     }
 
-    /// Retain a prototype only from this machine's original checked host mount.
+    /// Retain a prototype only from this machine's original checked host constructor.
     pub fn retain_host_binding_prototype(
         &mut self,
         carrier: &HostCarrier,
@@ -7156,27 +7117,6 @@ where
             .cloned()
     }
 
-    pub fn admit_host_binding_interface(
-        &mut self,
-        scope: ScopeId,
-        binding: String,
-        prototype: Arc<HostBindingPrototype>,
-    ) -> Result<Arc<super::RuntimeHostBindingAdmission>, ResidentError> {
-        self.settle_dropped_custody();
-        if self.run_context.lexical_scope != scope
-            || !prototype.receipt.belongs_to(&self.state)
-            || !self
-                .host_binding_prototypes
-                .iter()
-                .any(|original| Arc::ptr_eq(original, &prototype))
-        {
-            return Err(ResidentError::UnsupportedCheckedTurn);
-        }
-        self.state
-            .admit_host_binding_interface(scope, binding, prototype)
-            .map_err(ResidentError::Session)
-    }
-
     pub fn admit_private_host_binding_interface(
         &mut self,
         preparation: Arc<super::PrivateHostCarrierPreparation>,
@@ -7191,105 +7131,32 @@ where
             .map_err(ResidentError::Session)
     }
 
-    fn mount_host_interface_input(
-        &mut self,
-        carrier: &PreparedHostCarrier,
-        payload: HostPayload<'_>,
-        target: HostBindingTarget<'_>,
-    ) -> Result<(super::PendingHostValueWrite, HostBindingCapture), ResidentError> {
-        let HostCarrierOrigin::Interface {
-            admission,
-            binder,
-            proof,
-        } = &carrier.origin
-        else {
-            return Err(ResidentError::UnsupportedCheckedTurn);
-        };
-        let reservation = &admission.reservation;
-        if !carrier.representation.matches_payload(&payload)
-            || self.run_context.lexical_scope != reservation.scope()
-        {
-            return Err(ResidentError::UnsupportedCheckedTurn);
-        }
-        self.validate_host_mount_geometry(
-            reservation.scope(),
-            binder,
-            reservation.request.generation(),
-        )?;
-        let staged = self
-            .state
-            .stage_checked_value_interface(proof.value_interface_certificate())?;
-        self.state.validate_staged_value_interface(&staged)?;
-        if self.state.mount_cancelled(self.run_context.resource_scope) {
-            return Err(PreparedRuntimeError::Cancelled.into());
-        }
-        let consumed = self.state.consume_binding_interface(reservation, proof)?;
-        let binding_capture = self.mount_prepared_host_value(
-            carrier,
-            payload,
-            HostBindingInstall {
-                reservation: HostBindingReservation::Interface(consumed),
-                interface: staged,
-                target,
-            },
-        )?;
-        match super::PendingHostValueWrite::mounted_host_interface(
-            &self.state,
-            reservation.scope(),
-            binder,
-            proof.clone(),
-        ) {
-            Ok(write) => Ok((write, binding_capture)),
-            Err(error) => {
-                self.retire_failed_host_capture(
-                    reservation.scope(),
-                    SessionVarId::from_extract(binder.var_id),
-                    binding_capture,
-                )?;
-                Err(error.into())
-            }
-        }
-    }
-
-    /// Mount a checked host value through its original native/interface owner.
-    pub fn mount_checked_host_input(
-        &mut self,
-        visibility: HostInputVisibility,
-        carrier: &PreparedHostCarrier,
-        payload: HostPayload<'_>,
-    ) -> Result<super::PendingHostValueWrite, ResidentError> {
-        self.settle_dropped_custody();
-        let (write, capture) = self.mount_checked_host_input_settled(
-            carrier,
-            payload,
-            HostBindingTarget::Public(visibility),
-        )?;
-        capture.require_public()?;
-        Ok(write)
-    }
-
     /// Mount a pending value and its source visibility in one checkout.
-    /// The returned lease owns the exact private write through retirement.
+    /// The caller witnesses the expected owner, the reservation supplies it.
+    /// The returned lease owns the exact write through retirement.
     pub fn mount_private_host_input(
         &mut self,
         visibility: HostInputVisibility,
-        execution: &Arc<super::PrivateExecutionAdmission>,
+        expected: &Arc<super::PrivateExecutionAdmission>,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
     ) -> Result<PrivateHostBindingLease, ResidentError> {
-        let write = self.install_private_host_input(execution, carrier, payload, visibility)?;
+        self.settle_dropped_custody();
+        if !Arc::ptr_eq(expected, &carrier.execution) {
+            return Err(SessionError::StaleStagedDeclaration.into());
+        }
+        let write = self.install_private_host_input(carrier, payload, visibility)?;
         Ok(self.retain_private_host_binding(write))
     }
 
     fn install_private_host_input(
         &mut self,
-        execution: &Arc<super::PrivateExecutionAdmission>,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         kind: HostInputVisibility,
     ) -> Result<super::PendingHostValueWrite, ResidentError> {
         let hidden = kind == HostInputVisibility::Hidden;
-        self.settle_dropped_custody();
+        let execution = &carrier.execution;
         execution.ensure_open()?;
         if !self.state.has_lib() {
             return Err(SessionError::MissingDeclarationLibrary.into());
@@ -7316,8 +7183,6 @@ where
             Some("session")
         } else if execution.library != self.state.lib().compile_view_identity {
             Some("compile view")
-        } else if execution.frozen_intent().is_some() {
-            Some("final intent")
         } else if self.run_context.lexical_scope != scope {
             Some("lexical scope")
         } else if self.state.bindings().get(id).is_some() {
@@ -7359,33 +7224,21 @@ where
             .original_source
             .with_open_target(&target, || execution.register_pending_host(id, kind))
             .map_err(SessionError::SourceAdmission)??;
-        let (write, binding_capture) = match self.mount_checked_host_input_settled(
-            carrier,
-            payload,
-            HostBindingTarget::Private(PrivateHostBinding::Carrier {
-                execution,
-                before: &before,
-                kind,
-            }),
-        ) {
-            Ok(write) => write,
-            Err(error) => {
-                tracing::debug!(
-                    target: "tidepool::session::private_host_mount",
-                    hidden,
-                    binding = %binder.name,
-                    %error,
-                    "private host mount carrier refused"
-                );
-                execution.settle_pending_host(id, kind)?;
-                return Err(error);
-            }
-        };
-        let HostBindingCapture::Private(binding_commit) = binding_capture else {
-            self.retire_binding_owner_settled(id);
-            execution.settle_pending_host(id, kind)?;
-            return Err(ResidentError::UnsupportedCheckedTurn);
-        };
+        let (write, binding_commit) =
+            match self.mount_checked_host_input_settled(carrier, payload, &before, kind) {
+                Ok(write) => write,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "tidepool::session::private_host_mount",
+                        hidden,
+                        binding = %binder.name,
+                        %error,
+                        "private host mount carrier refused"
+                    );
+                    execution.settle_pending_host(id, kind)?;
+                    return Err(error);
+                }
+            };
         let rollback = binding_commit.rollback;
         let binding_snapshot = binding_commit.snapshot;
         let result = (|| {
@@ -7441,11 +7294,8 @@ where
                 .expect("validated private association")
                 .inspection_world
                 .install(after.clone());
-            let retained = if hidden {
-                write.retain_private_hidden_mount(&self.state, execution.clone(), before, after)
-            } else {
-                write.retain_private_visible_mount(&self.state, execution.clone(), before, after)
-            };
+            let retained =
+                write.retain_private_mount(&self.state, execution.clone(), before, after, kind);
             if let Err(error) = &retained {
                 tracing::debug!(
                     target: "tidepool::session::private_host_mount",
@@ -7472,60 +7322,87 @@ where
         &mut self,
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
-        target: HostBindingTarget<'_>,
-    ) -> Result<(super::PendingHostValueWrite, HostBindingCapture), ResidentError> {
-        if matches!(&carrier.origin, HostCarrierOrigin::Interface { .. }) {
-            return self.mount_host_interface_input(carrier, payload, target);
-        }
-        let (admission, binder) = carrier.checked_binding()?;
+        before: &Arc<super::inspection::InspectionWorldAssociation>,
+        kind: HostInputVisibility,
+    ) -> Result<
+        (
+            super::PendingHostValueWrite,
+            super::persistent::PrivateHostBindingCommit,
+        ),
+        ResidentError,
+    > {
+        use super::admission::CertifiedPrivateValueProof;
+        let binder = carrier.binding();
+        let scope = carrier.execution.private_scope();
         if !carrier.representation.matches_payload(&payload) {
             return Err(ResidentError::UnsupportedCheckedTurn);
         }
-        let scope = admission.prefix().admission().lexical_scope();
-        let generation = admission.value_generation()?;
-        if self.run_context.lexical_scope != scope {
-            return Err(ResidentError::UnsupportedCheckedTurn);
-        }
-        self.validate_host_mount_geometry(scope, binder, generation)?;
-        let code = carrier.code();
-        let execution = code
-            .certification
-            .as_ref()
-            .as_ref()
-            .and_then(|certification| certification.checked_execution())
-            .ok_or(ResidentError::UnsupportedCheckedTurn)?;
-        let interface = execution
-            .value_interface_certificate()
-            .ok_or(ResidentError::UnsupportedCheckedTurn)?;
-        let staged = self.state.stage_checked_value_interface(interface)?;
-        self.state.validate_staged_value_interface(&staged)?;
-        if self.state.mount_cancelled(self.run_context.resource_scope) {
-            return Err(PreparedRuntimeError::Cancelled.into());
-        }
-        self.state.consume_host_carrier_reservation(
-            admission,
-            execution,
-            &binder.name,
-            carrier.representation.host_type(),
-        )?;
-        let execution = execution.clone();
-        let binding_capture = self.mount_prepared_host_value(
+        let (reservation, interface, proof) = match &carrier.origin {
+            HostCarrierOrigin::Interface {
+                admission, proof, ..
+            } => {
+                let reservation = &admission.reservation;
+                let staged = self.stage_host_interface(
+                    reservation.scope(),
+                    binder,
+                    reservation.request.generation(),
+                    proof.value_interface_certificate(),
+                )?;
+                let consumed = self.state.consume_binding_interface(reservation, proof)?;
+                (
+                    HostBindingReservation::Interface(consumed),
+                    staged,
+                    CertifiedPrivateValueProof::HostInterface(proof.clone()),
+                )
+            }
+            HostCarrierOrigin::Checked { admission, .. } => {
+                let code = carrier.code();
+                let execution = code
+                    .certification
+                    .as_ref()
+                    .as_ref()
+                    .and_then(|certification| certification.checked_execution())
+                    .ok_or(ResidentError::UnsupportedCheckedTurn)?;
+                let staged = self.stage_host_interface(
+                    admission.prefix().admission().lexical_scope(),
+                    binder,
+                    admission.value_generation()?,
+                    execution
+                        .value_interface_certificate()
+                        .ok_or(ResidentError::UnsupportedCheckedTurn)?,
+                )?;
+                self.state.consume_host_carrier_reservation(
+                    admission,
+                    execution,
+                    &binder.name,
+                    carrier.representation.host_type(),
+                )?;
+                (
+                    HostBindingReservation::Carrier(admission),
+                    staged,
+                    CertifiedPrivateValueProof::Execution(execution.clone()),
+                )
+            }
+        };
+        let commit = self.mount_prepared_host_value(
             carrier,
             payload,
             HostBindingInstall {
-                reservation: HostBindingReservation::Carrier(admission),
-                interface: staged,
-                target,
+                reservation,
+                interface,
             },
+            before,
+            kind,
         )?;
-        match super::PendingHostValueWrite::mounted(&self.state, scope, binder, execution) {
-            Ok(write) => Ok((write, binding_capture)),
+        match super::PendingHostValueWrite::mounted(&self.state, scope, binder, proof) {
+            Ok(write) => Ok((write, commit)),
             Err(error) => {
-                self.retire_failed_host_capture(
-                    scope,
-                    SessionVarId::from_extract(binder.var_id),
-                    binding_capture,
-                )?;
+                if commit.rollback.scope != scope
+                    || commit.rollback.binding != SessionVarId::from_extract(binder.var_id)
+                {
+                    return Err(ResidentError::ForeignCustody);
+                }
+                self.retire_failed_private_host_binding(commit.rollback)?;
                 Err(error.into())
             }
         }
@@ -7595,8 +7472,6 @@ where
                         let scope = execution.private_scope();
                         if self.state.is_hidden_host_binding(id)
                             != (kind == HostInputVisibility::Hidden)
-                            || (kind == HostInputVisibility::Visible
-                                && execution.completed_values.lock().contains_key(&id))
                             || self.state.bindings().get(id).is_none_or(|entry| {
                                 entry.scope != scope || entry.name.0 != binder.name
                             })
@@ -7658,32 +7533,8 @@ where
     /// Retire an exact binding owner while preserving existing dependency leases.
     pub fn retire_binding_owner(&mut self, id: SessionVarId) {
         self.settle_dropped_custody();
-        self.retire_binding_owner_settled(id);
-    }
-
-    fn retire_binding_owner_settled(&mut self, id: SessionVarId) {
         if let Some(scope) = self.state.retire_binding_owner(id) {
             self.advance_public_visibility(scope);
-        }
-    }
-
-    fn retire_failed_host_capture(
-        &mut self,
-        scope: ScopeId,
-        binding: SessionVarId,
-        capture: HostBindingCapture,
-    ) -> Result<(), ResidentError> {
-        match capture {
-            HostBindingCapture::Public => {
-                self.retire_binding_owner_settled(binding);
-                Ok(())
-            }
-            HostBindingCapture::Private(commit) => {
-                if commit.rollback.scope != scope || commit.rollback.binding != binding {
-                    return Err(ResidentError::ForeignCustody);
-                }
-                self.retire_failed_private_host_binding(commit.rollback)
-            }
         }
     }
 
@@ -7714,12 +7565,16 @@ where
         Ok(())
     }
 
-    fn validate_host_mount_geometry(
-        &self,
+    fn stage_host_interface(
+        &mut self,
         scope: ScopeId,
         binder: &BoundBinder,
         generation: Generation,
-    ) -> Result<(), ResidentError> {
+        interface: Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
+    ) -> Result<super::persistent::StagedCheckedValueInterface, ResidentError> {
+        if self.run_context.lexical_scope != scope {
+            return Err(ResidentError::UnsupportedCheckedTurn);
+        }
         if !self.state.bindings().is_live(scope) {
             return Err(SessionError::DeadScope(scope).into());
         }
@@ -7732,7 +7587,12 @@ where
                 "host binder differs from its mount generation",
             ));
         }
-        Ok(())
+        let staged = self.state.stage_checked_value_interface(interface)?;
+        self.state.validate_staged_value_interface(&staged)?;
+        if self.state.mount_cancelled(self.run_context.resource_scope) {
+            return Err(PreparedRuntimeError::Cancelled.into());
+        }
+        Ok(staged)
     }
 
     fn mount_prepared_host_value(
@@ -7740,11 +7600,11 @@ where
         carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         install: HostBindingInstall<'_>,
-    ) -> Result<HostBindingCapture, ResidentError> {
+        before: &Arc<super::inspection::InspectionWorldAssociation>,
+        kind: HostInputVisibility,
+    ) -> Result<super::persistent::PrivateHostBindingCommit, ResidentError> {
         let scope = install.reservation.scope();
-        if matches!(install.target, HostBindingTarget::Private(_)) {
-            self.state.ensure_public_visibility_capacity(scope, 2)?;
-        }
+        self.state.ensure_public_visibility_capacity(scope, 2)?;
         let _source_claim = self
             .state
             .admit_source_work_in(scope)
@@ -7764,11 +7624,7 @@ where
             None,
         )?;
         let mut source_keys = installed.source_keys;
-        if let (
-            HostBindingTarget::Private(PrivateHostBinding::Carrier { before, .. }),
-            Some(registration),
-        ) = (install.target, source_keys.as_mut())
-        {
+        if let Some(registration) = source_keys.as_mut() {
             registration.stage_private_host(&self.state, before);
         }
         let realm = self.run_context.resource_scope;
@@ -7778,7 +7634,13 @@ where
                     .representation
                     .build(self.state.require_prepared()?, realm, payload)?;
             // A host representation has no authored callbacks of its own.
-            self.bind_host(carrier.binding(), handle, install, Arc::default())
+            self.bind_host(
+                carrier.binding(),
+                handle,
+                install,
+                Arc::default(),
+                |session, entry| session.bind_private_host(entry, &carrier.execution, kind),
+            )
         })();
         if let Some(engine) = self.state.prepared_mut() {
             engine.unpin(installed.program);
@@ -7789,15 +7651,36 @@ where
         mounted
     }
 
+    fn bind_private_host(
+        &mut self,
+        entry: BindingEntry,
+        execution: &Arc<super::PrivateExecutionAdmission>,
+        visibility: HostInputVisibility,
+    ) -> Result<super::persistent::PrivateHostBindingCommit, SessionError> {
+        if execution.private_scope() != entry.scope
+            || !Arc::ptr_eq(&execution.owner, self.state.admission_owner())
+            || execution.owner_epoch != self.state.admission_owner().epoch()
+        {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        self.state.bind_in_with_scope_snapshot(
+            entry.scope,
+            entry,
+            &execution.owner_stamp(),
+            visibility,
+        )
+    }
+
     /// A host installation consumes exactly one root. It has no authored
     /// declaration effects and cannot be used to settle a checked cell.
-    fn bind_host(
+    fn bind_host<T>(
         &mut self,
         binder: &BoundBinder,
         handle: PreparedHandle,
         install: HostBindingInstall<'_>,
         provenance: Arc<ProgramProvenance>,
-    ) -> Result<HostBindingCapture, ResidentError> {
+        bind: impl FnOnce(&mut Self, BindingEntry) -> Result<T, SessionError>,
+    ) -> Result<T, ResidentError> {
         let binding = (|| -> Result<_, ResidentError> {
             let scope = install.reservation.scope();
             let generation = install
@@ -7821,29 +7704,7 @@ where
                 )
                 .into());
             }
-            let capture = match install.target {
-                HostBindingTarget::Private(input) => {
-                    let execution = input.admission();
-                    if execution.private_scope() != scope
-                        || !Arc::ptr_eq(&execution.owner, self.state.admission_owner())
-                        || execution.owner_epoch != self.state.admission_owner().epoch()
-                    {
-                        return Err(SessionError::StaleStagedDeclaration.into());
-                    }
-                    HostBindingCapture::Private(self.state.bind_in_with_scope_snapshot(
-                        scope,
-                        entry,
-                        &execution.owner_stamp(),
-                        input.visibility(),
-                    )?)
-                }
-                HostBindingTarget::Public(visibility) => {
-                    self.state
-                        .bind_with_visibility_in(scope, entry, visibility)?;
-                    self.advance_public_visibility(scope);
-                    HostBindingCapture::Public
-                }
-            };
+            let capture = bind(self, entry)?;
             self.state.commit_staged_value_interface(install.interface);
             self.state
                 .record_binding_provenance(binder.var_id, provenance);
@@ -7865,7 +7726,14 @@ where
         consumed: super::admission::ConsumedBindingInterface<'_>,
         custody: RootCustody,
         staged_interface: super::persistent::StagedCheckedValueInterface,
-    ) -> Result<HostBindingCapture, ResidentError> {
+        pending: Option<super::admission::PendingActivationMount>,
+    ) -> Result<
+        Option<(
+            super::admission::PreparedActivationMountWrite,
+            super::persistent::PrivateHostBindingCommit,
+        )>,
+        ResidentError,
+    > {
         custody.checked_handle(&self.custody_cleanup)?;
         let transfer = custody.into_transfer();
         let provenance = Arc::clone(&transfer.provenance);
@@ -7879,23 +7747,33 @@ where
         };
         // `bind_host` owns the handle from here, releasing it on failure.
         transfer.commit();
-        let reservation = consumed.reserved();
         self.bind_host(
             binder,
             handle,
             HostBindingInstall {
                 reservation: HostBindingReservation::Interface(consumed),
                 interface: staged_interface,
-                target: reservation.activation_snapshot().map_or(
-                    HostBindingTarget::Public(HostInputVisibility::Visible),
-                    |snapshot| {
-                        HostBindingTarget::Private(PrivateHostBinding::Activation(
-                            snapshot.execution(),
-                        ))
-                    },
-                ),
             },
             provenance,
+            |session, entry| {
+                if let Some(pending) = pending {
+                    let commit = session.bind_private_host(
+                        entry,
+                        pending.execution(),
+                        HostInputVisibility::Visible,
+                    )?;
+                    Ok(Some((pending.mounted(), commit)))
+                } else {
+                    let scope = entry.scope;
+                    session.state.bind_with_visibility_in(
+                        scope,
+                        entry,
+                        HostInputVisibility::Visible,
+                    )?;
+                    session.advance_public_visibility(scope);
+                    Ok(None)
+                }
+            },
         )
     }
 
@@ -9035,7 +8913,7 @@ where
         Ok(PreparedStartupEntry {
             installation: Some(StartupInstallation {
                 program,
-                scope: admitted.scope,
+                scope: admitted.scope(),
                 source_keys,
             }),
             provenance,
@@ -9099,11 +8977,9 @@ where
             .public_visibility_snapshot_in(scope)
             .ok_or(ResidentError::StaleStartupEntry)?;
         if entry.realm != self.run_context.resource_scope
-            || current.scope != entry.admitted.scope
-            || current.machine_incarnation != entry.admitted.machine_incarnation
-            || current.bindings != entry.admitted.bindings
-            || current.source_instances != entry.admitted.source_instances
-            || current.source_selection != entry.admitted.source_selection
+            || current.scope() != entry.admitted.scope()
+            || current.machine_incarnation() != entry.admitted.machine_incarnation()
+            || current.binding_snapshot() != entry.admitted.binding_snapshot()
         {
             return Err(ResidentError::StaleStartupEntry);
         }
@@ -11509,7 +11385,7 @@ mod authored_publication_tests {
             .resident
             .freeze_private_execution(&fixture.execution)
             .unwrap();
-        assert_eq!(frozen.native_write_ids(), [id]);
+        assert_eq!(frozen.native_writes(), [(binder.name.clone(), id)]);
     }
 
     #[test]
@@ -12288,7 +12164,7 @@ mod authored_publication_tests {
             .resident
             .freeze_private_execution(&own.execution)
             .unwrap();
-        assert!(frozen.native_write_ids().is_empty());
+        assert!(frozen.native_writes().is_empty());
         foreign
             .resident
             .abort_continuation(foreign_hole.cont_id())
@@ -13388,7 +13264,7 @@ mod authored_publication_tests {
             producer
                 .public_visibility_snapshot_in(public)
                 .unwrap()
-                .epoch
+                .epoch()
         };
         let mut original = TestSession::unbootstrapped(
             frunk::HNil,
@@ -13528,7 +13404,7 @@ mod authored_publication_tests {
             let transferred = original
                 .public_visibility_snapshot_in(source.scope())
                 .unwrap();
-            assert_eq!(transferred.epoch, predecessor_epoch + 1);
+            assert_eq!(transferred.epoch(), predecessor_epoch + 1);
             assert!(original.state.bindings().is_live(source.scope()));
             assert!(matches!(
                 source.validate_lexical_issuer(),
@@ -13799,7 +13675,7 @@ mod authored_publication_tests {
             .resident
             .public_visibility_snapshot_in(producer.source.scope())
             .unwrap();
-        assert_ne!(published.declaration_tip, Generation(0));
+        assert_ne!(published.declaration_tip(), Generation(0));
         drop(producer);
 
         {
@@ -13832,8 +13708,8 @@ mod authored_publication_tests {
             .unwrap();
             let program = entry.installation.as_ref().unwrap().program;
             let original = session.public_visibility_snapshot_in(scope).unwrap();
-            assert_eq!(original.declaration_tip, Generation(0));
-            assert!(!original.source_instances.is_empty());
+            assert_eq!(original.declaration_tip(), Generation(0));
+            assert!(!original.source_instances().is_empty());
             session.seal_recovery_initialization_scope(scope).unwrap();
             let compiled = session.state.prepared().unwrap().codegen_totals();
             let commit = session
@@ -13852,16 +13728,16 @@ mod authored_publication_tests {
                 .unwrap();
             assert!(matches!(commit, PublicManifestCommit::Durable));
             let transferred = session.public_visibility_snapshot_in(scope).unwrap();
-            assert_eq!(transferred.declaration_tip, published.declaration_tip);
-            assert_eq!(transferred.epoch, published.epoch + 1);
-            assert_eq!(transferred.scope, original.scope);
+            assert_eq!(transferred.declaration_tip(), published.declaration_tip());
+            assert_eq!(transferred.epoch(), published.epoch() + 1);
+            assert_eq!(transferred.scope(), original.scope());
             assert_eq!(
-                transferred.machine_incarnation,
-                original.machine_incarnation
+                transferred.machine_incarnation(),
+                original.machine_incarnation()
             );
-            assert_eq!(transferred.bindings, original.bindings);
-            assert_eq!(transferred.source_instances, original.source_instances);
-            assert_eq!(transferred.source_selection, original.source_selection);
+            assert_eq!(transferred.bindings(), original.bindings());
+            assert_eq!(transferred.source_instances(), original.source_instances());
+            assert_eq!(transferred.binding_snapshot(), original.binding_snapshot());
             assert_eq!(session.state.prepared().unwrap().codegen_totals(), compiled);
             assert_eq!(entry.installation.as_ref().unwrap().program, program);
             let committed = recovery.state();
@@ -14060,8 +13936,8 @@ mod authored_publication_tests {
                 prepared::tests::install_source_publication_fixture(&mut session, target);
             assert!(!keys.is_empty());
             let snapshot = session.public_visibility_snapshot_in(target).unwrap();
-            assert_eq!(snapshot.declaration_tip, Generation(0));
-            assert!(snapshot.bindings.is_empty());
+            assert_eq!(snapshot.declaration_tip(), Generation(0));
+            assert!(snapshot.bindings().is_empty());
             let before = domain_state(session.lib());
             let transfer = |session: &mut PersistentSession, scope| {
                 session.transfer_recovered_public_owner(
@@ -14097,13 +13973,13 @@ mod authored_publication_tests {
             let outcome = transfer(&mut session, target).unwrap();
             assert!(matches!(outcome, PublicManifestCommit::Durable));
             let transferred = session.public_visibility_snapshot_in(target).unwrap();
-            assert_eq!(transferred.source_instances, snapshot.source_instances);
+            assert_eq!(transferred.source_instances(), snapshot.source_instances());
             assert_eq!(
-                transferred.machine_incarnation,
-                snapshot.machine_incarnation
+                transferred.machine_incarnation(),
+                snapshot.machine_incarnation()
             );
-            assert!(transferred.bindings.is_empty());
-            assert_eq!(transferred.epoch, 2);
+            assert!(transferred.bindings().is_empty());
+            assert_eq!(transferred.epoch(), 2);
             let persisted = graph(session.lib());
             assert!(persisted
                 .surface(&owner(2))
@@ -14144,7 +14020,10 @@ mod authored_publication_tests {
             let (_, keys, _placement) =
                 prepared::tests::install_source_publication_fixture(&mut session, target);
             assert_eq!(
-                session.public_visibility_snapshot_in(target).unwrap().epoch,
+                session
+                    .public_visibility_snapshot_in(target)
+                    .unwrap()
+                    .epoch(),
                 1
             );
             // A legitimate failed install can remove a strict subset of a
@@ -14307,8 +14186,8 @@ mod authored_publication_tests {
         let after = session
             .public_visibility_snapshot_in(ScopeId::ROOT)
             .unwrap();
-        assert_eq!(after.source_instances, before.source_instances);
-        assert_eq!(after.source_selection, before.source_selection);
+        assert_eq!(after.source_instances(), before.source_instances());
+        assert_eq!(after.binding_snapshot(), before.binding_snapshot());
         assert!(session.parked_holes().is_empty());
         let engine = session.state.require_prepared().unwrap();
         assert!(
@@ -15933,12 +15812,11 @@ mod authored_publication_tests {
             committed.generation,
             Generation(stored.allocation_ceiling.0 + 1)
         );
-        assert_eq!(committed.evicted_values, ["answer"]);
         assert!(session.current_binding_in(private, "answer").is_none());
         let after = session.public_visibility_snapshot_in(private).unwrap();
-        assert_eq!(after.epoch, before.epoch + 1);
-        assert_eq!(after.declaration_tip, committed.generation);
-        assert!(after.bindings.is_empty());
+        assert_eq!(after.epoch(), before.epoch() + 1);
+        assert_eq!(after.declaration_tip(), committed.generation);
+        assert!(after.bindings().is_empty());
         assert!(session
             .state
             .lib()

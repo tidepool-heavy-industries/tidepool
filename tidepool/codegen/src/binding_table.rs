@@ -101,6 +101,18 @@ pub struct BindingScopeSnapshot {
 }
 
 impl BindingScopeSnapshot {
+    /// The scope whose roots this table issued.
+    #[must_use]
+    pub fn scope(&self) -> ScopeId {
+        self.origin.scope
+    }
+
+    /// Read an exact lexical winner without enumerating unrelated names.
+    #[must_use]
+    pub fn winner(&self, name: &BindingName) -> Option<SessionVarId> {
+        self.names.get(name).map(|placement| placement.binding)
+    }
+
     /// Effective names and their exact winners. Consumers that persist these
     /// rows choose the order required by their format.
     pub fn visible_bindings(&self) -> impl Iterator<Item = (&BindingName, SessionVarId)> + '_ {
@@ -179,9 +191,41 @@ pub struct PreparedBindingPromotion {
 /// scope so publication can apply only the private changes to the latest public
 /// selection. The snapshots are deliberately not public authority.
 #[derive(Clone, Debug)]
-pub struct PreparedWorldExecutionSelection {
+pub(crate) struct PreparedWorldExecutionSelection {
     admitted: BindingScopeSnapshot,
     completed: BindingScopeSnapshot,
+}
+
+/// The exact writes and native selection of one completed private execution.
+/// Both endpoint scopes come from the fork. A retry chooses a new predecessor
+/// in that same public scope, never a different source or set of writes.
+#[derive(Debug)]
+pub struct FrozenWorldBindings {
+    selection: PreparedWorldExecutionSelection,
+    winners: Vec<(String, SessionVarId)>,
+}
+
+impl FrozenWorldBindings {
+    /// Canonical lexical order for both durable publication and inspection.
+    pub fn winners(&self) -> &[(String, SessionVarId)] {
+        &self.winners
+    }
+
+    pub fn replaces(&self, name: &str) -> bool {
+        self.winners
+            .binary_search_by(|(head, _)| head.as_str().cmp(name))
+            .is_ok()
+    }
+}
+
+/// An accepted declaration join also publishes its private native domains.
+/// A binding-only publication cannot supply removals independently.
+pub enum WorldDeclarationChanges<'a> {
+    Unchanged,
+    Joined {
+        owners: &'a [tidepool_repr::execution_schema::HomeCodeOwner],
+        replaced: &'a [String],
+    },
 }
 
 struct PreparedBindingCustody {
@@ -2674,11 +2718,64 @@ impl BindingTable {
         Ok(selection)
     }
 
+    /// Select only completed values still winning in the private frame.
+    /// The fork determines which public scope can receive this execution.
+    pub fn freeze_world_bindings(
+        &self,
+        admitted: &BindingScopeSnapshot,
+        completed: &BindingScopeSnapshot,
+        ids: &[SessionVarId],
+    ) -> Result<FrozenWorldBindings, BindingPromotionError> {
+        let source = completed.scope();
+        let selection = self.prepare_world_execution_selection_delta(source, completed)?;
+        if &selection.admitted != admitted {
+            return Err(BindingPromotionError::ConflictingSourceOrigin);
+        }
+        self.require_live(admitted.scope())?;
+        let mut winners = Vec::with_capacity(ids.len());
+        self.check_binding_writes(source, ids, |name, id| winners.push((name.0.clone(), id)))?;
+        winners.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Ok(FrozenWorldBindings { selection, winners })
+    }
+
+    /// Rebase the same frozen winners on the current public frame. Private
+    /// custody and selection come from the exact snapshot that issued them.
+    pub fn prepare_world_publication(
+        &mut self,
+        frozen: &FrozenWorldBindings,
+        declarations: WorldDeclarationChanges<'_>,
+    ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
+        let private = &frozen.selection;
+        let source = private.completed.scope();
+        let target = private.admitted.scope();
+        self.require_live(source)?;
+        self.require_live(target)?;
+        let writes = frozen
+            .winners
+            .iter()
+            .map(|(name, id)| (BindingName(name.clone()), *id))
+            .collect();
+        let plan = self.publication_plan(
+            source,
+            target,
+            writes,
+            private.completed.available_sources(),
+        );
+        let (prepared, replaced) = match declarations {
+            WorldDeclarationChanges::Unchanged => (self.prepare_promotion_install(plan)?, &[][..]),
+            WorldDeclarationChanges::Joined { owners, replaced } => {
+                (self.prepare_authored_promotion(plan, owners)?, replaced)
+            }
+        };
+        let prepared = self.prepare_world_execution_selection(source, target, private, prepared)?;
+        self.prepare_binding_publication_removals(prepared, replaced)
+    }
+
     /// Freeze the exact private source-selection suffix before the public base
     /// can advance. `completed` must be the binding owner's current snapshot of
     /// the live private scope; a foreign or stale snapshot cannot become a
     /// publication witness.
-    pub fn prepare_world_execution_selection_delta(
+    pub(crate) fn prepare_world_execution_selection_delta(
         &self,
         source: ScopeId,
         completed: &BindingScopeSnapshot,
@@ -2702,7 +2799,7 @@ impl BindingTable {
 
     /// Continue only the exact native environment of an admitted World
     /// execution. Custody-only publication does not select its retained inputs.
-    pub fn prepare_world_execution_selection(
+    pub(crate) fn prepare_world_execution_selection(
         &mut self,
         source: ScopeId,
         target: ScopeId,
@@ -3078,6 +3175,16 @@ impl BindingTable {
         self.check_publication_inputs(source, target, ids, instances, |name, id| {
             writes.push((name.clone(), id))
         })?;
+        Ok(self.publication_plan(source, target, writes, instances))
+    }
+
+    fn publication_plan(
+        &self,
+        source: ScopeId,
+        target: ScopeId,
+        writes: Vec<(BindingName, SessionVarId)>,
+        instances: &[SourceLeaseKey],
+    ) -> BindingPromotionPlan {
         let mut prepared = self.binding_promotion_plan(source, target, writes);
         if !instances.is_empty() {
             let custody = self.source_membership_in(target);
@@ -3085,7 +3192,7 @@ impl BindingTable {
                 .source_instances
                 .extend(custody.missing(instances).cloned());
         }
-        Ok(prepared)
+        prepared
     }
 
     /// Authored declaration publication preserves the originating private
@@ -3100,7 +3207,17 @@ impl BindingTable {
         instances: &[SourceLeaseKey],
         accepted_owners: &[tidepool_repr::execution_schema::HomeCodeOwner],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
-        let mut prepared = self.exact_publication_plan(source, target, ids, instances)?;
+        let plan = self.exact_publication_plan(source, target, ids, instances)?;
+        self.prepare_authored_promotion(plan, accepted_owners)
+    }
+
+    fn prepare_authored_promotion(
+        &mut self,
+        mut prepared: BindingPromotionPlan,
+        accepted_owners: &[tidepool_repr::execution_schema::HomeCodeOwner],
+    ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
+        let source = prepared.source;
+        let target = prepared.target;
         let reachable = self.scoped_ids(source);
         let source_view = self
             .source_selection

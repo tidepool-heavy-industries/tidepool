@@ -238,12 +238,12 @@ fn actual_binding_publication_keeps_winner(persistence: Persistence, first: Firs
                 .state
                 .public_visibility_snapshot_in(public)
                 .unwrap();
-            assert_eq!(published.epoch, before.epoch + 1);
-            assert!(published.bindings.contains(&("winner".into(), new_id)));
+            assert_eq!(published.epoch(), before.epoch() + 1);
+            assert!(published.bindings().contains(&("winner".into(), new_id)));
             assert!(published
-                .bindings
+                .bindings()
                 .contains(&("addition".into(), addition_id)));
-            assert!(published.bindings.contains(&("kept".into(), kept_id)));
+            assert!(published.bindings().contains(&("kept".into(), kept_id)));
             let domain_published = stored();
             match persistence {
                 Persistence::Durable => {

@@ -158,7 +158,7 @@ fn retired_source_discards_completed_value_without_publishing() {
         roots_before - resident.state.persistent_roots_count(),
         retirement.roots_released
     );
-    assert!(execution.completed_values.lock().is_empty());
+    assert!(execution.completed_write_names().is_empty());
     assert_eq!(
         resident.public_visibility_snapshot_in(resident.public_scope()),
         before
@@ -582,7 +582,7 @@ fn retired_source_discards_failed_and_cancelled_suffixes_without_losing_prior_wr
             PrivateCheckedItemProgress::Started
         );
         assert_eq!(retirement.scopes_retired, 1);
-        assert!(execution.completed_values.lock().is_empty());
+        assert!(execution.completed_write_names().is_empty());
         assert_eq!(
             resident.public_visibility_snapshot_in(resident.public_scope()),
             before
@@ -626,7 +626,7 @@ fn complete_pure_observation(
     assert_eq!(resident.state.persistent_roots_count(), roots);
     assert!(resident.parked_holes().is_empty());
     let execution = checked.prefix.admission().private_execution().unwrap();
-    assert!(execution.completed_values.lock().is_empty());
+    assert!(execution.completed_write_names().is_empty());
     assert!(matches!(
         execution.capture_checked_return_owner(&resident.state),
         Err(SessionError::TransitionRefused(
@@ -697,7 +697,7 @@ fn retired_checked_returns_preserve_results_and_discard_unpublished_captures() {
         assert!(
             matches!(result.value(), HaskellValue::Con(tag, fields) if *tag == tidepool_codegen::observation::CLOSURE_SENTINEL && fields.is_empty())
         );
-        assert_eq!(execution.completed_values.lock().len(), 1);
+        assert_eq!(execution.completed_write_names().len(), 1);
         assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
         result
     };
@@ -756,7 +756,7 @@ fn retired_checked_returns_preserve_results_and_discard_unpublished_captures() {
             execution.checked_progress(),
             PrivateCheckedItemProgress::Started
         );
-        assert!(execution.completed_values.lock().is_empty());
+        assert!(execution.completed_write_names().is_empty());
         assert!(resident.parked_holes().is_empty());
         assert_eq!(resident.stowed_roots_count(), 0);
         assert!(resident.custody_cleanup.abandoned.lock().is_empty());
@@ -834,7 +834,7 @@ fn completed_observations_without_authored_writes() {
         complete_pure_observation(&mut resident, &checked, index);
     }
     assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 2);
-    assert!(execution.completed_values.lock().is_empty());
+    assert!(execution.completed_write_names().is_empty());
     assert_eq!(
         execution.checked_progress(),
         PrivateCheckedItemProgress::Completed
@@ -852,7 +852,7 @@ fn completed_observations_without_authored_writes() {
         execution.checked_progress(),
         PrivateCheckedItemProgress::Completed
     );
-    assert!(execution.completed_values.lock().is_empty());
+    assert!(execution.completed_write_names().is_empty());
     assert!(!resident.state.bindings().is_live(execution.private_scope()));
     assert_eq!(
         resident.public_visibility_snapshot_in(resident.public_scope()),
@@ -894,7 +894,7 @@ fn completed_prefix_before_retired_return(unrun_tail: bool, capture_prior: bool)
     }
     assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
     assert_eq!(
-        execution.completed_values.lock().len(),
+        execution.completed_write_names().len(),
         usize::from(capture_prior)
     );
     let hole = suspended(run_return_item(&mut resident, &checked, 1));
@@ -956,7 +956,7 @@ fn completed_prefix_before_retired_return(unrun_tail: bool, capture_prior: bool)
             "prior binding root was retained"
         );
     }
-    assert!(execution.completed_values.lock().is_empty());
+    assert!(execution.completed_write_names().is_empty());
     assert!(!resident.state.bindings().is_live(execution.private_scope()));
     assert_eq!(
         resident.public_visibility_snapshot_in(resident.public_scope()),
@@ -1548,8 +1548,17 @@ fn stale_scope_callback_refuses_before_body_and_disposes_custody() {
 
 #[test]
 fn green_child_runs_in_completed_parent_window_but_cannot_capture_reload() {
-    for trailing in [false, true] {
-        let (_root, recipe, mut resident) = child_session(1942 + u64::from(trailing));
+    enum Next {
+        Idle,
+        ReservedItem,
+        EmptyCell,
+    }
+    for (ordinal, next) in [Next::Idle, Next::ReservedItem, Next::EmptyCell]
+        .into_iter()
+        .enumerate()
+    {
+        let (_root, recipe, mut resident) = child_session(1942 + ordinal as u64);
+        let trailing = matches!(next, Next::ReservedItem);
         let execution = begin_fixture_execution(&mut resident);
         let source = format!(
             "{}{}",
@@ -1607,12 +1616,42 @@ fn green_child_runs_in_completed_parent_window_but_cannot_capture_reload() {
             .is_err());
         let outcome = resident.resume_classified(first.clone(), ()).unwrap();
         let second = child_hole(&resident, outcome, "SleepWith");
-        if trailing {
-            let next = checked.checked.checked_item(1).unwrap();
-            source_action(&mut resident, |resident, _| {
-                resident.admit_checked_item(checked.prefix.clone(), next)
-            })
-            .unwrap();
+        match next {
+            Next::Idle => {}
+            Next::ReservedItem => {
+                let next = checked.checked.checked_item(1).unwrap();
+                source_action(&mut resident, |resident, _| {
+                    resident.admit_checked_item(checked.prefix.clone(), next)
+                })
+                .unwrap();
+            }
+            Next::EmptyCell => {
+                let before = source_action(&mut resident, |resident, _| {
+                    resident.prepare_private_execution_snapshot(execution.clone())
+                })
+                .unwrap();
+                let admission = plan_fixture_cell(&mut resident, &recipe, "", execution.clone());
+                let (empty, program) =
+                    turn::compile_cell_program_admitted(admission, &mut |_| {}).unwrap();
+                assert!(empty.items.is_empty());
+                assert!(resident.begin_cell_program(program).unwrap().is_none());
+                let after = source_action(&mut resident, |resident, _| {
+                    resident.prepare_private_execution_snapshot(execution.clone())
+                })
+                .unwrap();
+                assert!(Arc::ptr_eq(before.world(), after.world()));
+                assert!(matches!(
+                    before.ensure_current(),
+                    Err(SessionError::StaleStagedDeclaration)
+                ));
+                after.ensure_current().unwrap();
+                assert_eq!(
+                    execution.checked_progress(),
+                    PrivateCheckedItemProgress::Completed
+                );
+            }
+        }
+        if !matches!(next, Next::Idle) {
             let before = resident.state.parked_ids();
             assert!(matches!(
                 resident.resume_classified(second.clone(), ()),
@@ -2111,7 +2150,7 @@ fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
             checked_text_host_carrier(&mut resident, &recipe, &execution, "epochBudgetInput");
         let binding = SessionVarId::from_extract(carrier.binding().var_id);
         let before = resident.public_visibility_snapshot_in(scope).unwrap();
-        assert_eq!(before.epoch, u64::MAX - remaining);
+        assert_eq!(before.epoch(), u64::MAX - remaining);
         let selected = |resident: &TestSession| {
             resident
                 .state
@@ -2145,15 +2184,15 @@ fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
             );
             let after = resident.public_visibility_snapshot_in(scope).unwrap();
             assert_eq!(
-                after.epoch,
+                after.epoch(),
                 if remaining == 1 {
-                    before.epoch
+                    before.epoch()
                 } else {
                     u64::MAX
                 }
             );
-            assert_eq!(after.source_instances, before.source_instances);
-            assert_eq!(after.source_selection, before.source_selection);
+            assert_eq!(after.source_instances(), before.source_instances());
+            assert_eq!(after.binding_snapshot(), before.binding_snapshot());
             let world = resident.state.lib().tips[&scope]
                 .inspection_world
                 .live()
@@ -2166,7 +2205,7 @@ fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
                 ),
                 "remaining {remaining} lost the retained private compiler association"
             );
-            assert_eq!(world.base.binding_snapshot, after.source_selection);
+            assert_eq!(&world.base.binding_snapshot, after.binding_snapshot());
             assert_eq!(selected(&resident), selected_before);
             assert!(resident.state.bindings().get(binding).is_none());
             assert_eq!(execution.pending_host_count(), 0);
@@ -2174,8 +2213,8 @@ fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
         } else {
             let mut lease = result.unwrap();
             let installed = resident.public_visibility_snapshot_in(scope).unwrap();
-            assert_eq!(installed.epoch, u64::MAX - 1);
-            assert_ne!(installed.source_instances, before.source_instances);
+            assert_eq!(installed.epoch(), u64::MAX - 1);
+            assert_ne!(installed.source_instances(), before.source_instances());
             assert_ne!(selected(&resident), selected_before);
             assert!(resident.state.bindings().get(binding).is_some());
             assert_eq!(execution.pending_host_count(), 1);
@@ -2195,8 +2234,8 @@ fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
             assert!(resident.state.bindings().get(binding).is_some());
             assert_eq!(execution.pending_host_count(), 0);
             let retired = resident.public_visibility_snapshot_in(scope).unwrap();
-            assert_eq!(retired.epoch, u64::MAX);
-            assert_eq!(retired.source_instances, installed.source_instances);
+            assert_eq!(retired.epoch(), u64::MAX);
+            assert_eq!(retired.source_instances(), installed.source_instances());
             assert_eq!(selected(&resident), selected_installed);
             assert_eq!(resident.value_handle_count(), mounted_handles);
             drop(retained);

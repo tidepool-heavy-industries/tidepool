@@ -417,10 +417,10 @@ checkImports checkFile importedEnv importedInventory staleInventory = do
     parsed <- parseModule summary
     native <- liftIO (parsedNativeModule parsed)
     transformed <- liftIO (refineProgramDeclarationImports
-      [plannedDeclarationImportInventory importedInventory] importedEnv native)
+      (ProgramDeclarationImports [] mempty [plannedDeclarationImportInventory importedInventory]) importedEnv native)
     forM_ staleInventory $ \stale -> do
       absent <- liftIO (try (refineProgramDeclarationImports
-        [plannedDeclarationImportInventory stale] importedEnv native) :: IO (Either IOException NativeParsedModule))
+        (ProgramDeclarationImports [] mempty [plannedDeclarationImportInventory stale]) importedEnv native) :: IO (Either IOException NativeParsedModule))
       unless (case absent of Left _ -> True; Right _ -> False) $
         fail "stale original inventory admitted changed interface"
     typed <- typecheckNativeModule transformed

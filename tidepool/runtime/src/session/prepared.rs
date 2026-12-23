@@ -6190,9 +6190,9 @@ pub(super) mod tests {
         let execution = world.execute(&mut session, "let publishedNode = Home.first");
         let private = execution.private_scope();
         let snapshot = session.public_visibility_snapshot_in(private).unwrap();
-        let keys = snapshot.source_instances;
+        let keys = snapshot.source_instances();
         assert!(!keys.is_empty());
-        let incarnation = snapshot.machine_incarnation.unwrap();
+        let incarnation = snapshot.machine_incarnation().unwrap();
 
         // A different private scope cannot supply these leases. This is a
         // binding-table input check, before World publication can issue them.
@@ -6200,13 +6200,13 @@ pub(super) mod tests {
         assert!(matches!(
             session
                 .bindings()
-                .validate_exact_publication_in(foreign, public, &[], &keys),
+                .validate_exact_publication_in(foreign, public, &[], keys),
             Err(BindingPromotionError::MissingOrForeignSourceInstance)
         ));
         session.retire_scope(foreign);
 
         let base = world.binding_base(&mut session, &execution);
-        assert_eq!(base.intent.private_snapshot().source_instances, keys);
+        assert_eq!(base.intent.private_snapshot().source_instances(), keys);
         let before = crate::session::recovery_test_fixture::domain_state(session.lib());
         let cancel_stage = base.clone().stage().unwrap();
         let cancelled = PublicationDecision::new();
@@ -6221,7 +6221,7 @@ pub(super) mod tests {
         assert!(session
             .public_visibility_snapshot_in(public)
             .unwrap()
-            .source_instances
+            .source_instances()
             .is_empty());
         assert_eq!(
             crate::session::recovery_test_fixture::domain_state(session.lib()),
@@ -6240,9 +6240,9 @@ pub(super) mod tests {
         ));
         assert_eq!(decision.phase(), PublicationPhase::Published);
         let published = session.public_visibility_snapshot_in(public).unwrap();
-        assert_eq!(published.epoch, 2);
-        assert_eq!(published.machine_incarnation, Some(incarnation));
-        assert_eq!(published.source_instances, keys);
+        assert_eq!(published.epoch(), 2);
+        assert_eq!(published.machine_incarnation(), Some(incarnation));
+        assert_eq!(published.source_instances(), keys);
         let graph = crate::session::recovery_test_fixture::graph(session.lib());
         let surface = graph
             .public_surfaces()
@@ -6309,11 +6309,11 @@ pub(super) mod tests {
 
         assert_eq!(session.retire_scope(private).roots_released, 0);
         assert_eq!(
-            &*session
+            session
                 .public_visibility_snapshot_in(public)
                 .unwrap()
-                .source_instances,
-            &*keys
+                .source_instances(),
+            keys
         );
         let retired = session.retire_scope(public);
         assert_eq!(retired.bindings_retired, 1);

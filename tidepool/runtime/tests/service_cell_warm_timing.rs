@@ -9,7 +9,7 @@
 //! ```text
 //! just test-target tidepool-runtime session \
 //!   --exact service_cell_warm_timing::two_ordinary_cells_report_checked_world_reuse \
-//!   --expected-count 1 --retain-artifacts --trace-profile full
+//!   --expected-count 1 --output-dir "$(mktemp -d)" --retain-artifacts --trace-profile full
 //! ```
 //!
 //! Schema 2 records one JSONL row per cell and one summary in
@@ -272,7 +272,7 @@ impl Reuse {
         json!({
             "cross_cell_reuse_count": hits.len(),
             "cross_cell_reuse_units": hits,
-            "cross_cell_owner_reuse_count": owner_hits.len(),
+            "cross_cell_owner_reuse_count": owner_hits.iter().map(|row| row.owner()).collect::<BTreeSet<_>>().len(),
             "cross_cell_owner_reuse_units": owner_hits,
             "cross_cell_recompiled_count": repeated.len(),
             "cross_cell_recompiled_units": repeated,

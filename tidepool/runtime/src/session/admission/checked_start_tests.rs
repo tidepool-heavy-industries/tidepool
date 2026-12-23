@@ -133,7 +133,7 @@ fn assert_failed(
         matches!(&prefix.state.lock().phase, CellPhase::Failed(snapshot) if Arc::ptr_eq(snapshot, before))
     );
     assert!(matches!(
-        execution.state.lock().authored,
+        &execution.state.lock().open().unwrap().authored,
         PrivateAuthoredProgram::Failed
     ));
 }
@@ -241,7 +241,7 @@ fn callback_error_and_unwind_fail_only_the_original_reserved_item() {
             assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
             assert!(matches!(
                 retained.state.lock().phase,
-                CellPhase::Complete(_)
+                CellPhase::Complete { .. }
             ));
         }
     }
@@ -286,7 +286,7 @@ fn cancelled_native_start_fails_reserved_and_next_cell_remains_usable() {
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
     assert!(matches!(
         retained.state.lock().phase,
-        CellPhase::Complete(_)
+        CellPhase::Complete { .. }
     ));
 }
 
@@ -387,7 +387,8 @@ fn post_commit_completion_error_preserves_new_prefix_and_authored_progress() {
     assert!(!Arc::ptr_eq(state.snapshot(), &before));
     let private = execution.state.lock();
     assert!(
-        matches!(&private.authored, PrivateAuthoredProgram::Active { prefix, predecessor, .. } if prefix.ptr_eq(&Arc::downgrade(&sibling)) && Arc::ptr_eq(predecessor, state.snapshot().world()))
+        matches!(&private.open().unwrap().authored, PrivateAuthoredProgram::Active { prefix, step, .. }
+            if prefix.ptr_eq(&Arc::downgrade(&sibling)) && Arc::ptr_eq(step, state.snapshot()))
     );
     drop(private);
     drop(state);
@@ -414,14 +415,17 @@ fn post_commit_completion_error_preserves_new_prefix_and_authored_progress() {
         matches!(&sibling.state.lock().phase, CellPhase::Reserved(current) if Arc::ptr_eq(current, &newer.ticket))
     );
     assert!(matches!(
-        execution.state.lock().authored,
+        &execution.state.lock().open().unwrap().authored,
         PrivateAuthoredProgram::Active { .. }
     ));
     let outcome = fixture.action(|session| run_value(session, newer)).unwrap();
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
-    assert!(matches!(sibling.state.lock().phase, CellPhase::Complete(_)));
     assert!(matches!(
-        execution.state.lock().authored,
+        sibling.state.lock().phase,
+        CellPhase::Complete { .. }
+    ));
+    assert!(matches!(
+        &execution.state.lock().open().unwrap().authored,
         PrivateAuthoredProgram::Ready(_)
     ));
 }
@@ -475,7 +479,7 @@ fn assert_running_owner_handoff() {
         drop(owner);
         assert!(matches!(prefix.state.lock().phase, CellPhase::Running(_)));
         assert!(matches!(
-            execution.state.lock().authored,
+            &execution.state.lock().open().unwrap().authored,
             PrivateAuthoredProgram::Active { .. }
         ));
         running
@@ -506,9 +510,12 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
             })
             .unwrap()
             .unwrap();
-        assert!(matches!(sibling.state.lock().phase, CellPhase::Complete(_)));
         assert!(matches!(
-            execution.state.lock().authored,
+            sibling.state.lock().phase,
+            CellPhase::Complete { .. }
+        ));
+        assert!(matches!(
+            &execution.state.lock().open().unwrap().authored,
             PrivateAuthoredProgram::Ready(_)
         ));
     }
@@ -532,10 +539,13 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
             )
         })
         .unwrap();
-    assert!(execution.completed_values.lock().is_empty());
-    assert!(matches!(sibling.state.lock().phase, CellPhase::Complete(_)));
+    assert!(execution.completed_write_names().is_empty());
     assert!(matches!(
-        execution.state.lock().authored,
+        sibling.state.lock().phase,
+        CellPhase::Complete { .. }
+    ));
+    assert!(matches!(
+        &execution.state.lock().open().unwrap().authored,
         PrivateAuthoredProgram::Ready(_)
     ));
 
@@ -567,14 +577,17 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
     };
     assert!(matches!(sibling.state.lock().phase, CellPhase::Parked(_)));
     assert!(matches!(
-        execution.state.lock().authored,
+        &execution.state.lock().open().unwrap().authored,
         PrivateAuthoredProgram::Active { .. }
     ));
     let outcome = fixture.action(|session| session.resume(hole, ())).unwrap();
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
-    assert!(matches!(sibling.state.lock().phase, CellPhase::Complete(_)));
     assert!(matches!(
-        execution.state.lock().authored,
+        sibling.state.lock().phase,
+        CellPhase::Complete { .. }
+    ));
+    assert!(matches!(
+        &execution.state.lock().open().unwrap().authored,
         PrivateAuthoredProgram::Ready(_)
     ));
 }

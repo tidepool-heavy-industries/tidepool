@@ -186,8 +186,8 @@ async fn interrupt_during_preview_with_compiler_owner(
     let initialized_public = registered_public_visibility(&machines, &context);
     assert_visibility_payload_unchanged(&initialized_public, &original_public);
     assert_eq!(
-        initialized_public.epoch,
-        original_public.epoch + u64::from(durable)
+        initialized_public.epoch(),
+        original_public.epoch() + u64::from(durable)
     );
     let original_public = initialized_public;
     let original_manifest = durable_owner
@@ -881,8 +881,8 @@ async fn native_operation_sequence_with_compiler_owner(
     let initialized_public = registered_public_visibility(&machines, &context);
     assert_visibility_payload_unchanged(&initialized_public, &original_public);
     assert_eq!(
-        initialized_public.epoch,
-        original_public.epoch + u64::from(durable)
+        initialized_public.epoch(),
+        original_public.epoch() + u64::from(durable)
     );
     let original_public = initialized_public;
     let original_manifest = durable_owner
@@ -1244,39 +1244,31 @@ fn assert_visibility_payload_unchanged(
     actual: &tidepool_runtime::session::PublicVisibilitySnapshot,
     expected: &tidepool_runtime::session::PublicVisibilitySnapshot,
 ) {
-    // This exhaustive shape makes added visibility facts require an explicit oracle.
-    let tidepool_runtime::session::PublicVisibilitySnapshot {
-        scope: _,
-        epoch: _,
-        declaration_tip: _,
-        machine_incarnation: _,
-        bindings: _,
-        source_instances: _,
-        source_selection: _,
-    } = actual;
-    assert_eq!(actual.scope, expected.scope, "public scope changed");
+    assert_eq!(actual.scope(), expected.scope(), "public scope changed");
     assert_eq!(
-        actual.declaration_tip, expected.declaration_tip,
+        actual.declaration_tip(),
+        expected.declaration_tip(),
         "public declaration tip changed"
     );
     assert_eq!(
-        actual.machine_incarnation, expected.machine_incarnation,
+        actual.machine_incarnation(),
+        expected.machine_incarnation(),
         "public machine changed"
     );
     assert!(
-        actual.bindings == expected.bindings,
+        actual.bindings() == expected.bindings(),
         "public bindings changed (actual {}, expected {})",
-        actual.bindings.len(),
-        expected.bindings.len()
+        actual.bindings().len(),
+        expected.bindings().len()
     );
     assert!(
-        actual.source_instances == expected.source_instances,
+        actual.source_instances() == expected.source_instances(),
         "public source instances changed (actual {}, expected {})",
-        actual.source_instances.len(),
-        expected.source_instances.len()
+        actual.source_instances().len(),
+        expected.source_instances().len()
     );
     assert!(
-        actual.source_selection == expected.source_selection,
+        actual.binding_snapshot() == expected.binding_snapshot(),
         "exact public source selection changed"
     );
 }
@@ -1286,7 +1278,8 @@ fn assert_visibility_unchanged(
     expected: &tidepool_runtime::session::PublicVisibilitySnapshot,
 ) {
     assert_eq!(
-        actual.epoch, expected.epoch,
+        actual.epoch(),
+        expected.epoch(),
         "public visibility epoch changed"
     );
     assert_visibility_payload_unchanged(actual, expected);

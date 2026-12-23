@@ -93,7 +93,7 @@ import Tidepool.ImportSyntax (capturedParsedSource)
 import Tidepool.FinalizedModuleArtifacts
   ( FinalizedModuleArtifacts, captureFinalizedModuleArtifacts, materializeFinalizedModuleArtifacts, finalizedLocalAdmissions, localFinalizedRequirements, finalizedInterfaceSeals, finalizedValueInterfaceSeals, encodeFinalizedModuleArtifacts )
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
-import Tidepool.CheckedPrefixImports (refineProgramDeclarationImports, refineParsedDeclarationImports, selectedImportNames)
+import Tidepool.CheckedPrefixImports (ProgramDeclarationImports(..), refineProgramDeclarationImports, refineParsedDeclarationImports, selectedImportNames)
 import Tidepool.DeclarationJoin (interfaceExports, DeclarationExport(..))
 import Tidepool.ImportSyntax
   ( captureImportSyntax, matchDriverImports, beginImportRefinement
@@ -748,9 +748,10 @@ programOriginalImportsCompilation = bracket temporary removeDirectoryRecursive $
         driver <- either (liftIO . fail . show) pure (matchDriverImports captured parsed)
         narrowed <- liftIO (refineParsedDeclarationImports environment
           (unannotatedModule (beginImportRefinement driver)))
-        composed <- liftIO (refineProgramDeclarationImports inventories environment narrowed)
+        let inherited = ProgramDeclarationImports inventories Set.empty []
+        composed <- liftIO (refineProgramDeclarationImports inherited environment narrowed)
         locallyRepeated <- liftIO (refineParsedDeclarationImports environment composed)
-        repeated <- liftIO (refineProgramDeclarationImports inventories environment locallyRepeated)
+        repeated <- liftIO (refineProgramDeclarationImports inherited environment locallyRepeated)
         let observations native = [(importOccurrenceId occurrence,importOccurrenceDescriptor occurrence)
               | occurrence <- refinedImportOccurrences (nativeImportSyntax native)]
         unless (observations composed == observations locallyRepeated
@@ -827,7 +828,7 @@ programOriginalImportsCompilation = bracket temporary removeDirectoryRecursive $
             baseline = ["import Tidepool.Session.Lib.G0", "import Tidepool.Session.Lib.G3"]
             refuse label expected selected imports = do
               native <- parseImports imports
-              refused <- liftIO (try (refineProgramDeclarationImports selected environment native)
+              refused <- liftIO (try (refineProgramDeclarationImports inherited {inheritedDeclarations = selected} environment native)
                 :: IO (Either SomeException NativeParsedModule))
               case refused of
                 Left failure | expected `isInfixOf` displayException failure -> pure ()
@@ -836,7 +837,26 @@ programOriginalImportsCompilation = bracket temporary removeDirectoryRecursive $
         -- Every refusal uses the same actual installed owners as this valid
         -- control. Only the captured import premise or owner input changes.
         control <- parseImports baseline
-        _ <- liftIO (refineProgramDeclarationImports inventories environment control)
+        _ <- liftIO (refineProgramDeclarationImports inherited environment control)
+        -- The same prefix redeclares a. The inherited facade, a direct alias
+        -- and implicit Prelude must still expose b and id only when qualified.
+        lostControl <- parseImports (baseline ++
+          [ "import Tidepool.Session.Lib.G2 as Legacy (b)"
+          , "probe :: (Bool,Int,Int)"
+          , "probe = (a, Prelude.id Legacy.b, Tidepool.Session.Lib.G0.b)"
+          ])
+        let shadowed = ProgramDeclarationImports
+              { inheritedDeclarations = take 1 inventories
+              , unavailableValueNames = Set.fromList ["a","b","id"]
+              , prefixDeclarations = drop 1 inventories
+              }
+        restored <- liftIO (refineProgramDeclarationImports shadowed environment lostControl)
+        restoredTypecheck <- typecheckNativeModule restored
+        let (restoredScope,_) = tm_internals_ restoredTypecheck
+            names = concatMap greRdrNames (globalRdrEnvElts (tcg_rdr_env restoredScope))
+            visible name = mkRdrUnqual (mkVarOcc name) `elem` names
+        unless (visible "a" && not (visible "b" || visible "id"))
+          (fail "recovered value shadows must precede same-cell declarations and preserve qualified history")
         forM_
           [ ("explicit", "import Tidepool.Session.Lib.G3 (a)", "wildcard")
           , ("hiding", "import Tidepool.Session.Lib.G3 hiding (a)", "wildcard")

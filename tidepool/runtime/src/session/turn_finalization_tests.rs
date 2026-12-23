@@ -85,7 +85,7 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
         let initial = resident
             .public_visibility_snapshot_in(private_scope)
             .unwrap();
-        assert_eq!(initial.epoch, u64::MAX - budget);
+        assert_eq!(initial.epoch(), u64::MAX - budget);
         let public_before = resident
             .public_visibility_snapshot_in(public.scope())
             .unwrap();
@@ -140,18 +140,21 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
         let public_after = resident
             .public_visibility_snapshot_in(public.scope())
             .unwrap();
-        assert_eq!(public_after.bindings, public_before.bindings);
+        assert_eq!(public_after.bindings(), public_before.bindings());
         assert_eq!(
-            public_after.source_selection,
-            public_before.source_selection
+            public_after.binding_snapshot(),
+            public_before.binding_snapshot()
         );
         assert_eq!(
-            public_after.source_instances,
-            public_before.source_instances
+            public_after.source_instances(),
+            public_before.source_instances()
         );
-        assert_eq!(public_after.declaration_tip, public_before.declaration_tip);
-        assert_eq!(public_after.epoch, public_before.epoch);
-        assert!(public_after.machine_incarnation.is_some());
+        assert_eq!(
+            public_after.declaration_tip(),
+            public_before.declaration_tip()
+        );
+        assert_eq!(public_after.epoch(), public_before.epoch());
+        assert!(public_after.machine_incarnation().is_some());
         if refused {
             let mut error = outcome.expect_err("capture requires its final visibility advance");
             assert!(
@@ -175,8 +178,8 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
                 resident
                     .public_visibility_snapshot_in(private_scope)
                     .unwrap()
-                    .bindings,
-                initial.bindings
+                    .bindings(),
+                initial.bindings()
             );
             assert!(resident
                 .state
@@ -195,8 +198,8 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
             let consumed = resident
                 .public_visibility_snapshot_in(private_scope)
                 .unwrap()
-                .epoch
-                - initial.epoch;
+                .epoch()
+                - initial.epoch();
             assert!(consumed > 0 && consumed <= budget);
             budget = consumed - 1;
         }

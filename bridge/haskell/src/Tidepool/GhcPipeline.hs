@@ -283,9 +283,8 @@ import Tidepool.HomeProducts
 import Tidepool.CompileInputPolicy (pluginInputIssues)
 import Tidepool.PlannedDeclaration
   ( PlannedDeclaration, plannedModule, plannedSource, plannedSourceImports, plannedSourceLineOffset, plannedCheckPlan, certifyPlannedDeclaration, plannedOriginalOwner, preparePlannedDeclaration, installPlannedDeclaration, originalDeclarationWrapper, replaceTemplateModuleHeader, PlannedDeclarationInventory, plannedDeclarationImportInventory )
-import Tidepool.DeclarationJoin (DeclarationExport)
 import Tidepool.CheckedPrefixImports
-  ( refineParsedDeclarationImports, refineProgramDeclarationImports, selectedImportNames
+  ( ProgramDeclarationImports(..), refineParsedDeclarationImports, refineProgramDeclarationImports, selectedImportNames
   , CompletedValueAliases, completedValueAliasIds, hydrateCompletedValueAliases, transformCompletedValueAliases )
 import Tidepool.FamilyConsistency (validateCompilationFamilies, validateEnvironmentFamilies)
 import Tidepool.HostBindingAuthority (hostBindingOriginsRequired)
@@ -404,7 +403,7 @@ import Tidepool.ExactScope
   , WorldPayloads, emptyWorldPayloads, retainWorldPayload, releaseWorldPayload
   , WorldInputFacts, WorldBinding, CapturedWorldSources, readWorldInputsWithOwner, readWorldSuccessorWithOwner, WorldSuccessorInputs, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsIdentity, worldInputsIdentityBytes, worldInputsProducer, worldInputsProfile
   , worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsSources, worldSourceRoots, worldSourceFiles, worldSourceDomainSha256, worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputCharges, WorldInputCharges(..), worldInputsBindings, worldInputsBindingScope
-  , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration, worldDeclarationInterface
+  , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration, worldLexicalUnavailableValues, worldDeclarationInterface
   , worldLexicalObservation, WorldObservationScaffold, worldObservationRequestTypes, worldObservationInputType
   , worldObservationFragment, worldObservationImports
   , worldBindingSymbol, worldBindingSessionVar, worldBindingScope, worldBindingGeneration, worldBindingRow, worldBindingRowFactCID
@@ -4239,12 +4238,11 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
       [entry] -> pure (worldTypeEntryInterface entry)
       _ -> throwIO WorldCellCorrupt
     pure (mi_module iface,mi_iface_hash (mi_final_exts iface),verifiedWorldDeclarationExports declaration)
-  let declarationImports = previousImports ++ map plannedDeclarationImportInventory inventories
-      refineDeclarationImports environment parsed = do
-        local <- case originalPurpose purpose of
-          OriginalDeclarationCompile -> refineOriginalDeclaration purpose environment parsed
-          _ -> pure parsed
-        refineProgramDeclarationImports declarationImports environment local
+  let declarationImports = ProgramDeclarationImports
+        { inheritedDeclarations = previousImports
+        , unavailableValueNames = worldLexicalUnavailableValues (worldInputsLexicalSurface facts)
+        , prefixDeclarations = map plannedDeclarationImportInventory inventories
+        }
   accumulated <- liftIO (newIORef privateInputs)
   traceStage "declaration-inputs-propagated" []
   capturedRequests <- either (liftIO . fail) pure
@@ -4331,7 +4329,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                     >>= pvTransformParsed variant (pvWorldSources variant) admitted target environment summary
                 resolved <- requireResolved
                 annotated <- annotateNativeModule (worldResolvedAnnotations resolved) transformed
-                declared <- refineDeclarationImports environment annotated
+                declared <- refineWorldDeclarationImports purpose declarationImports environment annotated
                 aliased <- transformCompletedValueAliases (worldResolvedAliases resolved) environment declared
                 (quoteAdmissions,quoteCaptures) <- quoteInputs admitted
                 lowerModuleBashQuotes (CapturedSources namespace) quoteAdmissions quoteCaptures environment parsedDemand aliased
@@ -5638,6 +5636,16 @@ nativeParsedModuleFor parsed = do
   driver <- either (fail . show) pure (matchDriverImports syntax parsed)
   pure (unannotatedModule (beginImportRefinement driver))
 
+-- Demand renaming and the final driver must see the same lexical winners,
+-- including on observation requests that have no current cell prefix.
+refineWorldDeclarationImports
+  :: CompilePurpose -> ProgramDeclarationImports -> HscEnv -> NativeParsedModule -> IO NativeParsedModule
+refineWorldDeclarationImports purpose imports env parsed = do
+  local <- case originalPurpose purpose of
+    OriginalDeclarationCompile -> refineOriginalDeclaration purpose env parsed
+    _ -> pure parsed
+  refineProgramDeclarationImports imports env local
+
 refineOriginalDeclaration :: CompilePurpose -> HscEnv -> NativeParsedModule -> IO NativeParsedModule
 refineOriginalDeclaration purpose env parsed = do
   original <- case worldPlannedDeclaration purpose of
@@ -5757,7 +5765,7 @@ data WorldPhasePlan result = WorldPhasePlan
   , wmpPath :: FilePath
   , wmpOffset :: Int
   , wmpPurpose :: CompilePurpose
-  , wmpDeclarationImports :: [(Module,Fingerprint,[DeclarationExport])]
+  , wmpDeclarationImports :: ProgramDeclarationImports
   , wmpParsedDemand :: ParsedModuleDemand
   , wmpResolved :: IORef (Maybe WorldCellResolvedInputs)
   , wmpAnnotations :: NativeAnnotations
@@ -6104,7 +6112,7 @@ resolveWorldModuleInputs plan authority support admitted = do
       annotatedDemand <- annotateModuleDemand annotations parsedDemand
       refinedDemand <- case matched of
         MatchedImportDriver (ScopedImportAdmission (GeneratedImportCapture whole) _ _) driver _ _ -> do
-          declared <- refineDeclarationImports available
+          declared <- refineWorldDeclarationImports (wmpPurpose plan) (wmpDeclarationImports plan) available
             (unannotatedModule (beginImportRefinement driver))
           projectRefinedDemandImports whole driver (nativeImportSyntax declared) annotatedDemand
         _ -> throwIO WorldCellCorrupt
@@ -6138,11 +6146,6 @@ resolveWorldModuleInputs plan authority support admitted = do
     sourceOwners = wmpSourceOwners plan
     matched = wmpMatched plan
     quoteInputs = worldModuleQuoteInputs operation parsedDemand (wmpImportBasis plan) accumulated
-    refineDeclarationImports env parsed = do
-      local <- case originalPurpose (wmpPurpose plan) of
-        OriginalDeclarationCompile -> refineOriginalDeclaration (wmpPurpose plan) env parsed
-        _ -> pure parsed
-      refineProgramDeclarationImports (wmpDeclarationImports plan) env local
 
 worldModuleQuoteInputs :: WorldSourceOperation result -> ParsedModuleDemand -> WorldImportBasis -> IORef HydratedInterfaceClosure
   -> Map.Map (String,String) CanonicalInterfaceAdmission

@@ -1534,7 +1534,7 @@ pub(crate) mod tests {
             let after = grandchild
                 .public_visibility_snapshot_in(probe.scope())
                 .unwrap();
-            assert_eq!(after.epoch, before.epoch + 1);
+            assert_eq!(after.epoch(), before.epoch() + 1);
             assert!(grandchild
                 .compile_view_in(probe.scope())
                 .unwrap()

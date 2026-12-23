@@ -3,7 +3,7 @@
 -- | Refine declaration imports and install typed aliases from the current
 -- World's captured value interfaces.
 module Tidepool.CheckedPrefixImports
-  ( refineProgramDeclarationImports
+  ( ProgramDeclarationImports(..), refineProgramDeclarationImports
   , refineParsedDeclarationImports
   , selectedImportNames, parsedDeclarationOccurrences
   , CompletedValueAliases, completedValueAliasIds, hydrateCompletedValueAliases, transformCompletedValueAliases
@@ -11,7 +11,7 @@ module Tidepool.CheckedPrefixImports
 
 import Control.Exception (evaluate)
 import Control.Monad (filterM, forM, forM_, unless)
-import Data.List (nub, sort)
+import Data.List (mapAccumR, nub, sort)
 import Data.Maybe (isJust)
 import qualified Data.IntMap.Strict as IntMap
 import qualified Data.Map.Strict as Map
@@ -180,40 +180,59 @@ mapPrefixImports transform (NativeParsedModule parsed uses) = do
   next <- transform parsed
   pure (NativeParsedModule next uses)
 
+-- The unavailable winners belong to the inherited scope. A later declaration
+-- in the same cell can introduce the name again before the World advances.
+type DeclarationImport = (Module,Fingerprint,[DeclarationExport])
+data ProgramDeclarationImports = ProgramDeclarationImports
+  { inheritedDeclarations :: [DeclarationImport]
+  , unavailableValueNames :: Set.Set String
+  , prefixDeclarations :: [DeclarationImport]
+  }
+
+-- Each certified import carries just the occurrences shadowing it.
+data SelectedDeclarationImport = SelectedDeclarationImport RefinementOwner (Set.Set OccName)
+
 -- Select the source-ordered declaration winners while keeping every original
 -- owner available through its qualified import. World value aliases are applied
 -- separately after this declaration refinement.
 refineProgramDeclarationImports
-  :: [(Module,Fingerprint,[DeclarationExport])] -> HscEnv -> NativeParsedModule -> IO NativeParsedModule
-refineProgramDeclarationImports [] _ = pure
-refineProgramDeclarationImports originals env = mapPrefixImports $ \parsed -> do
+  :: ProgramDeclarationImports -> HscEnv -> NativeParsedModule -> IO NativeParsedModule
+refineProgramDeclarationImports (ProgramDeclarationImports [] lost []) _ | Set.null lost = pure
+refineProgramDeclarationImports scope env = mapPrefixImports $ \parsed -> do
+  let originals = inheritedDeclarations scope ++ prefixDeclarations scope
+      verify (owner,fingerprint,groups) = originalRefinement env owner fingerprint
+        (concatMap (\group -> exportHead group : exportChildren group) groups)
   unless (length originals == Set.size (Set.fromList [owner | (owner,_,_) <- originals]))
     (fail "program declaration owner is duplicated")
-  owners <- mapM (\(owner,fingerprint,groups) -> originalRefinement env owner fingerprint
-    (concatMap (\group -> exportHead group : exportChildren group) groups)) originals
-  bindings <- bindCapturedImports owners parsed
-  let shadowOccurrences = Set.fromList (concatMap refinementOccurrences owners)
-      headWinners = Map.fromList [(lexicalKey (exportHead group),owner)
+  inherited <- mapM verify (inheritedDeclarations scope)
+  prefix <- mapM verify (prefixDeclarations scope)
+  -- Walk newest to oldest once. The recovered names shadow every inherited
+  -- import, including ordinary imports, but never a later prefix declaration.
+  let selectOwner later owner = (Set.union (Set.fromList (refinementOccurrences owner)) later,
+        SelectedDeclarationImport owner later)
+      (prefixNames,latest) = mapAccumR selectOwner Set.empty prefix
+      unavailable = Set.map mkVarOcc (unavailableValueNames scope)
+      (shadowOccurrences,earlier) = mapAccumR selectOwner (Set.union unavailable prefixNames) inherited
+  bindings <- bindCapturedImports (earlier ++ latest) parsed
+  let headWinners = Map.fromList [(lexicalKey (exportHead group),owner)
         | (owner,_,groups) <- originals, group <- groups]
       originalWinners = [(lexicalKey name,owner)
         | (owner,_,groups) <- originals, group <- groups
         , Map.lookup (lexicalKey (exportHead group)) headWinners == Just owner
         , name <- exportHead group : exportChildren group]
       winners = Map.fromList originalWinners
-      bound occurrence = [owner | (root,owner) <- bindings
+      bound occurrence = [selection | (root,selection) <- bindings
         , root == importOccurrenceRoot (importOccurrenceId occurrence)]
   verified <- refineUnqualifiedImports (\occurrence _ -> not (null (bound occurrence)))
     (unshadowedImportedName env shadowOccurrences) env parsed
-  let select occurrence located = case [owner | owner <- bound occurrence
+  let select occurrence located = case [selection | selection <- bound occurrence
           , ideclQualified (unLoc located) == NotQualified] of
         [] -> pure KeepImport
-        [owner] -> do
+        [SelectedDeclarationImport owner laterOccurrences] -> do
           original <- currentOwner env (refinementOwner owner) (refinementFingerprint owner)
           selected <- either fail pure (selectedImportNames (mi_exports (hm_iface original))
             (ideclImportList (unLoc located)))
-          let later = drop 1 (dropWhile ((/= refinementOwner owner) . refinementOwner) owners)
-              laterOccurrences = Set.fromList (concatMap refinementOccurrences later)
-              exactWinners = [name | name <- selected
+          let exactWinners = [name | name <- selected
                 , Map.lookup (lexicalKey (exportIdentity name)) winners == Just (refinementOwner owner)]
           retained <- filterM (unshadowedImportedName env laterOccurrences) exactWinners
           pure $ if retained == selected then KeepImport else NarrowUnqualified (map importName retained)
@@ -319,8 +338,8 @@ directRefinementImport owner imported = let declaration = unLoc imported in
 -- may narrow only its one unqualified descendant; another same-module import
 -- cannot replace that occurrence.
 bindCapturedImports
-  :: [RefinementOwner] -> RefinedImportSyntax -> IO [(ImportOccurrenceRoot,RefinementOwner)]
-bindCapturedImports owners parsed = forM owners $ \owner -> do
+  :: [SelectedDeclarationImport] -> RefinedImportSyntax -> IO [(ImportOccurrenceRoot,SelectedDeclarationImport)]
+bindCapturedImports selections parsed = forM selections $ \selection@(SelectedDeclarationImport owner _) -> do
   let captured = refinedCapturedSyntax parsed
       capturedImports = zip (capturedImportOccurrences captured)
         (hsmodImports (unLoc (capturedParsedSource captured)))
@@ -335,7 +354,7 @@ bindCapturedImports owners parsed = forM owners $ \owner -> do
   case [imported | (live,imported) <- liveImports
       , importOccurrenceRoot (importOccurrenceId live) == root
       , ideclQualified (unLoc imported) == NotQualified] of
-    [imported] | directRefinementImport owner imported -> pure (root,owner)
+    [imported] | directRefinementImport owner imported -> pure (root,selection)
     _ -> fail "checked import refinement lost its direct original occurrence"
 
 -- Narrow only the unqualified view. The qualified clone keeps the submitted

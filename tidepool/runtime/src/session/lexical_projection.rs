@@ -8,11 +8,61 @@ use tidepool_repr::Generation;
 use tidepool_toolchain::declaration_join::{
     certify_publication_join, AcceptedJoin, CertifiedAuthoredDeclaration, CertifiedPublicationJoin,
     DeclarationExport, DeclarationJoinSpec, ExactDeclarationContext, ExactModuleIdentity,
-    ExportIdentity, InstanceInventory, ModuleSnapshot, PublicationComposition, ReservedJoin,
+    ExportIdentity, ExportNamespace, InstanceInventory, ModuleSnapshot, PublicationComposition,
+    ReservedJoin,
 };
 
+use super::recovery::{RecoveryBindingId, RecoveryPublicOwner, RecoveryPublicSurface};
 use super::render::AdmittedDeclarationSurface;
 use super::{SessionError, SessionLib};
+
+/// A prior machine's value winners still shadow inherited unqualified names.
+/// A scope can share its entire declaration tip with an unshadowed sibling.
+/// Keep the original identities so that a fresh capture can publish them again.
+#[derive(Clone, Default)]
+pub(super) struct UnavailableBindings(Option<imbl::OrdMap<String, RecoveryBindingId>>);
+
+impl UnavailableBindings {
+    pub(super) fn restored(surface: &RecoveryPublicSurface) -> Self {
+        Self((!surface.bindings.is_empty()).then(|| surface.bindings.clone()))
+    }
+
+    pub(super) fn captured_surface(&self, owner: RecoveryPublicOwner) -> RecoveryPublicSurface {
+        let mut surface = RecoveryPublicSurface::empty(owner);
+        if let Some(bindings) = &self.0 {
+            surface.bindings = bindings.clone();
+        }
+        surface
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(super) fn names(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().flat_map(|bindings| bindings.keys())
+    }
+
+    pub(super) fn permits_head(&self, namespace: ExportNamespace, name: &str) -> bool {
+        namespace != ExportNamespace::Value
+            || !self
+                .0
+                .as_ref()
+                .is_some_and(|bindings| bindings.contains_key(name))
+    }
+
+    pub(super) fn replace<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        let Some(bindings) = &mut self.0 else { return };
+        for name in names {
+            if bindings.contains_key(name) {
+                bindings.remove(name);
+            }
+        }
+        if bindings.is_empty() {
+            self.0 = None;
+        }
+    }
+}
 
 /// A compiler-certified lexical interface together with the exact original
 /// implementation closure. Clones retain the same issued interface and bytes.
@@ -192,7 +242,20 @@ impl CapturedDeclarationBasis {
         lib: &SessionLib,
         snapshot: &super::PublicVisibilitySnapshot,
     ) -> Result<Self, SessionError> {
-        Self::capture(lib, snapshot.scope, snapshot.declaration_tip)
+        let scope = snapshot.scope();
+        let mut basis = Self::capture(lib, scope, snapshot.declaration_tip())?;
+        // A public join starts a complete new selection. A private authored
+        // projection still certifies its full ancestry and carries the scope's
+        // unavailable winners separately, even if captured before publication.
+        if let CapturedDeclarationBasisKind::Declared(declared) = &mut basis.kind {
+            let unavailable = lib.unavailable_bindings_in(scope);
+            if !unavailable.is_empty() {
+                declared.tip.exports.retain(|export| {
+                    unavailable.permits_head(export.head.namespace, &export.head.occurrence)
+                });
+            }
+        }
+        Ok(basis)
     }
 
     fn capture(

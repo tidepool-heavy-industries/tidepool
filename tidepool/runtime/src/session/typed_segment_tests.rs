@@ -293,7 +293,7 @@ impl SemanticSession {
         eprintln!(
             "typed-segment-history-compiler-census before_effect={index} total={} post_effect={following:?} published_generation={}",
             requests.len(),
-            published.declaration_tip.0,
+            published.declaration_tip().0,
         );
         assert!(
             following.len() <= 1,
@@ -301,7 +301,7 @@ impl SemanticSession {
         );
         if let [join] = following {
             assert!(
-                join.is_publication_join(published.declaration_tip.0),
+                join.is_publication_join(published.declaration_tip().0),
                 "post-effect work must certify the exact published interface: {join:?}"
             );
         }
@@ -1602,7 +1602,7 @@ fn produced_capture_types_cross_a_declaration_barrier_without_replaying_effects(
         .unwrap();
     assert_eq!(
         declaration_surface.source_module(),
-        tidepool_repr::SessionModule::lib(published.declaration_tip)
+        tidepool_repr::SessionModule::lib(published.declaration_tip())
     );
     let [declaration] = declaration_surface.declarations() else {
         panic!("published barrier must retain exactly one certified declaration export");
@@ -2882,8 +2882,8 @@ fn compiler_issued_binding_survives_capture_and_releases_interface_and_root() {
         .resident
         .public_visibility_snapshot_in(consumer)
         .unwrap();
-    assert_eq!(published.bindings.len(), 1);
-    assert!(published.bindings.iter().any(|(_, id)| *id == original.0));
+    assert_eq!(published.bindings().len(), 1);
+    assert!(published.bindings().iter().any(|(_, id)| *id == original.0));
     // Native installs also own package/CAF roots. Retirement must release the
     // binding root from this immediate ledger, rather than return to a cold
     // machine's total before those native artifacts were installed.
@@ -3358,7 +3358,7 @@ fn zero_capture_bang_let_preserves_forcing_and_prior_effects() {
         .resident
         .public_visibility_snapshot_in(session.public)
         .unwrap();
-    assert_eq!(before.machine_incarnation, None);
+    assert_eq!(before.machine_incarnation(), None);
     let error = session.execute("zero_bang_let", "{-# LANGUAGE BangPatterns #-}\nsegmentRecord 1\nlet !_ = (error \"strict discarded let\" :: Int)\nsegmentRecord 2", 1).unwrap_err();
     assert!(
         is_raised_exception(&error),
@@ -3371,11 +3371,11 @@ fn zero_capture_bang_let_preserves_forcing_and_prior_effects() {
         .public_visibility_snapshot_in(session.public)
         .unwrap();
     let incarnation = failed
-        .machine_incarnation
+        .machine_incarnation()
         .expect("first native execution establishes a machine even when its cell fails");
-    let mut initialized = before;
-    initialized.machine_incarnation = Some(incarnation);
-    assert_eq!(failed, initialized);
+    assert_eq!(failed.epoch(), before.epoch());
+    assert_eq!(failed.declaration_tip(), before.declaration_tip());
+    assert_eq!(failed.binding_snapshot(), before.binding_snapshot());
     session
         .execute("zero_bang_retry", "segmentRecord (3 :: Int)", 0)
         .unwrap();
@@ -3385,7 +3385,7 @@ fn zero_capture_bang_let_preserves_forcing_and_prior_effects() {
             .resident
             .public_visibility_snapshot_in(session.public)
             .unwrap()
-            .machine_incarnation,
+            .machine_incarnation(),
         Some(incarnation)
     );
 }
@@ -3493,7 +3493,7 @@ fn strict_let_group_forces_before_retaining_its_closure_capture() {
         .resident
         .public_visibility_snapshot_in(session.public)
         .unwrap();
-    assert!(before.machine_incarnation.is_some());
+    assert!(before.machine_incarnation().is_some());
     let error = session
         .execute(
             "strict_closure_let",

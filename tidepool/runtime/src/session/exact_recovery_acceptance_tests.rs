@@ -249,10 +249,49 @@ fn library(id: u64, recovery: &RecoveryFixture, include: &[PathBuf]) -> SessionL
     lib
 }
 
+fn reopen_recovery_world(
+    lib: SessionLib,
+    effects: &TestEffectSurface,
+    owner: &RecoveryPublicOwner,
+) -> RecoveryWorld {
+    let mut persistent = PersistentSession::new(Some(lib), 1024 * 1024);
+    let scope = persistent.recover_public_scope(owner).unwrap();
+    assert!(persistent
+        .public_visibility_snapshot_in(scope)
+        .unwrap()
+        .bindings()
+        .is_empty());
+    let mut resident =
+        ResidentSession::from_persistent_for_test(frunk::HNil, EmptyOutput, persistent);
+    let source = resident
+        .adopt_initial_notebook_scope_with_source(scope, None)
+        .unwrap();
+    let recipe = super::world_cell_test_support::InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: scope,
+            ..SessionRunContext::ROOT
+        })
+        .unwrap();
+    super::world_cell_test_support::bootstrap_public_world_for(
+        &mut resident,
+        &recipe,
+        &source,
+        Some(owner),
+    );
+    RecoveryWorld {
+        resident,
+        source,
+        recipe,
+    }
+}
+
 #[test]
 fn recovered_binding_losses_follow_subsequent_public_winners() {
-    use super::world_cell_test_support::bootstrap_public_world_for;
-
     tidepool_testing::eval_harness::require_extract();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let durable = tempfile::tempdir().unwrap();
@@ -286,45 +325,20 @@ fn recovered_binding_losses_follow_subsequent_public_winners() {
     drop(execution);
     drop(original);
     let reopened = RecoveryFixture::reopen(recovery.owner.clone());
-    let mut persistent = PersistentSession::new(
-        Some(library(4432, &reopened, effects.include_paths())),
-        1024 * 1024,
+    let mut successor = reopen_recovery_world(
+        library(4432, &reopened, effects.include_paths()),
+        &effects,
+        &owner,
     );
-    let scope = persistent.recover_public_scope(&owner).unwrap();
-    assert!(persistent
-        .public_visibility_snapshot_in(scope)
-        .unwrap()
-        .bindings
-        .is_empty());
-    let mut resident =
-        ResidentSession::from_persistent_for_test(frunk::HNil, EmptyOutput, persistent);
-    let source = resident
-        .adopt_initial_notebook_scope_with_source(scope, None)
-        .unwrap();
-    let recipe = super::world_cell_test_support::InputRecipe::capture(
-        effects.preamble().to_owned(),
-        effects.row().to_owned(),
-        effects.include_paths().to_vec(),
-    );
-    resident
-        .set_run_context(SessionRunContext {
-            lexical_scope: scope,
-            ..SessionRunContext::ROOT
-        })
-        .unwrap();
-    bootstrap_public_world_for(&mut resident, &recipe, &source, Some(&owner));
+    let scope = successor.source.scope();
     assert_eq!(
-        resident
+        successor
+            .resident
             .declaration_recovery_report()
             .unwrap()
             .unavailable_bindings,
         [replaced_decl, replaced_value, still_lost.clone()]
     );
-    let mut successor = RecoveryWorld {
-        resident,
-        source,
-        recipe,
-    };
     let execution = begin_recovery_execution(&mut successor);
     complete_recovery_cell(
         &mut successor,
@@ -468,7 +482,8 @@ fn recovered_public_owner_rejects_foreign_admission_and_incarnation_without_effe
     ));
     let published = first.public_visibility_snapshot_in(public).unwrap();
     assert_eq!(
-        published.epoch, 2,
+        published.epoch(),
+        2,
         "initialization plus one completed publication"
     );
     let before = recovery.state();
@@ -484,14 +499,14 @@ fn recovered_public_owner_rejects_foreign_admission_and_incarnation_without_effe
         "equal numeric scope IDs do not transfer the runtime owner"
     );
     let snapshot = second.public_visibility_snapshot_in(recovered).unwrap();
-    assert_eq!(snapshot.scope, published.scope);
-    assert_eq!(snapshot.epoch, published.epoch);
-    assert_eq!(snapshot.declaration_tip, published.declaration_tip);
-    assert!(published.machine_incarnation.is_some());
-    assert!(!published.source_instances.is_empty());
-    assert_eq!(snapshot.machine_incarnation, None);
-    assert!(snapshot.bindings.is_empty());
-    assert!(snapshot.source_instances.is_empty());
+    assert_eq!(snapshot.scope(), published.scope());
+    assert_eq!(snapshot.epoch(), published.epoch());
+    assert_eq!(snapshot.declaration_tip(), published.declaration_tip());
+    assert!(published.machine_incarnation().is_some());
+    assert!(!published.source_instances().is_empty());
+    assert_eq!(snapshot.machine_incarnation(), None);
+    assert!(snapshot.bindings().is_empty());
+    assert!(snapshot.source_instances().is_empty());
     assert!(matches!(
         second.freeze_private_execution(&admission),
         Err(SessionError::TransitionRefused(
@@ -510,6 +525,272 @@ fn recovered_public_owner_rejects_foreign_admission_and_incarnation_without_effe
         Some(snapshot)
     );
     assert_eq!(recovery.state(), before);
+}
+
+#[test]
+fn captured_value_shadow_cannot_reveal_a_retired_declaration_on_recovery() {
+    use super::world_cell_test_support::{
+        assert_world_expression, bootstrap_world_for, observation_scaffold, observe_world_question,
+        plan_fixture_cell_for,
+    };
+    use tidepool_toolchain::compiler_world::WorldObservationQuestion;
+    use tidepool_toolchain::inspection::{
+        NameNamespace, NameQuery, NameScope, QueryError, ScopedReply,
+    };
+
+    tidepool_testing::eval_harness::require_extract();
+    let effects = TestEffectSurface::minimal(&[]).unwrap();
+    let durable = tempfile::tempdir().unwrap();
+    let recovery = RecoveryFixture::create(durable.path());
+    let joined = owner(1);
+    let before = owner(2);
+    let captured = owner(3);
+    let mut world = recovery_world(
+        library(4441, &recovery, effects.include_paths()),
+        &effects,
+        Some(joined.clone()),
+    );
+    let execution = begin_recovery_execution(&mut world);
+    let private = execution.private_scope();
+    complete_recovery_cell(
+        &mut world,
+        &execution,
+        include_str!("fixtures/recovery-original.hs"),
+    );
+    capture_earned_context(&mut world.resident.state, private, before.clone());
+
+    complete_recovery_cell(&mut world, &execution, "let answer = (42 :: Int)");
+    let winner = world
+        .resident
+        .current_binding_in(private, "answer")
+        .unwrap()
+        .0;
+    let child = world.resident.state.fork_scope(private).unwrap();
+    assert_eq!(
+        world
+            .resident
+            .current_binding_in(child, "answer")
+            .unwrap()
+            .0,
+        winner
+    );
+    assert!(matches!(
+        world
+            .resident
+            .initialize_durable_public_scope(captured.clone(), child)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    publish_recovery_world(&mut world, &execution, joined.clone());
+    assert_eq!(
+        world
+            .resident
+            .current_binding_in(world.source.scope(), "answer")
+            .unwrap()
+            .0,
+        winner
+    );
+    let loss = UnavailableBinding {
+        name: "answer".into(),
+        session: world.resident.state.lib().session_id().0,
+        variable: winner.raw(),
+    };
+    drop(execution);
+    drop(world);
+    let run = recovery.owner.clone();
+    drop(recovery);
+
+    let reopened = RecoveryFixture::reopen(run.clone());
+    let mut world = reopen_recovery_world(
+        library(4442, &reopened, effects.include_paths()),
+        &effects,
+        &captured,
+    );
+    // The recovery report deduplicates equal losses across owners.
+    let check_loss = |world: &RecoveryWorld, owner: &RecoveryPublicOwner| {
+        let surface = graph(world.resident.state.lib())
+            .surface(owner)
+            .unwrap()
+            .unwrap();
+        let lost = surface.bindings.get("answer").unwrap();
+        assert_eq!((lost.session, lost.variable), (loss.session, loss.variable));
+    };
+    check_loss(&world, &joined);
+    check_loss(&world, &captured);
+    assert_eq!(
+        world
+            .resident
+            .declaration_recovery_report()
+            .unwrap()
+            .unavailable_bindings,
+        std::slice::from_ref(&loss)
+    );
+    let scaffold = Arc::new(observation_scaffold(&world.recipe, Vec::new()));
+    let query = NameQuery {
+        scope: NameScope::Current,
+        namespace: NameNamespace::Value,
+        name: "answer".into(),
+    };
+    let check_scope = |world: &mut RecoveryWorld, owner: &RecoveryPublicOwner| {
+        let source = if owner == &captured {
+            world.source.clone()
+        } else {
+            let scope = world.resident.state.recover_public_scope(owner).unwrap();
+            let source = world
+                .resident
+                .adopt_initial_notebook_scope_with_source(scope, None)
+                .unwrap();
+            bootstrap_world_for(&mut world.resident, &world.recipe, &source);
+            source
+        };
+        let scope = source.scope();
+        assert!(world.resident.current_binding_in(scope, "answer").is_none());
+        assert_world_expression(
+            &mut world.resident,
+            &source,
+            &world.recipe,
+            &scaffold,
+            "makeResult (41 :: Int)",
+            "HiddenResult",
+        );
+        let answer = observe_world_question(
+            &mut world.resident,
+            &source,
+            &world.recipe,
+            &scaffold,
+            WorldObservationQuestion::Type(query.clone()),
+        );
+        let exported = world.resident.exact_exports_in(scope, &["answer"]);
+        let listed = world
+            .resident
+            .current_decl_heads_in(scope)
+            .into_iter()
+            .any(|(name, _)| name == "answer");
+        if owner == &before {
+            assert!(
+                matches!(&answer, ScopedReply::Type(info) if info.identifier.name == "answer"),
+                "{owner:?}: {answer:?}"
+            );
+            assert!(listed);
+            exported.unwrap();
+        } else {
+            assert_eq!(
+                answer,
+                ScopedReply::Error(QueryError::Unknown(query.clone())),
+                "losing the checked winner must not expose the previous declaration for {owner:?}"
+            );
+            assert!(!listed);
+            assert!(
+                matches!(exported, Err(ExactExportError::UnknownExport { name, .. }) if name == "answer")
+            );
+        }
+    };
+    for owner in [&before, &joined, &captured] {
+        check_scope(&mut world, owner);
+    }
+
+    // The original qualified name remains usable. A normal cell must reject
+    // the same occurrence unqualified, even when no inspection is requested.
+    let original = world
+        .resident
+        .state
+        .lib()
+        .current_recovered_declaration_in(world.source.scope())
+        .unwrap();
+    assert_world_expression(
+        &mut world.resident,
+        &world.source,
+        &world.recipe,
+        &scaffold,
+        &format!("{}.answer (41 :: Int)", original.root().module),
+        "Int",
+    );
+    drop(original);
+    let probe = begin_recovery_execution(&mut world);
+    let work = plan_fixture_cell_for(
+        &mut world.resident,
+        &world.recipe,
+        "answer (41 :: Int)",
+        probe.clone(),
+    )
+    .unwrap();
+    let failure = tidepool_testing::with_settlement(|report| {
+        turn::compile_cell_program_admitted(work, report)
+    })
+    .err()
+    .expect("unqualified expression must fail before execution");
+    assert!(
+        matches!(&failure.cause,
+            turn::CellCheckCause::Compiler(crate::CompileError::Diagnostics(diagnostics))
+            if diagnostics.iter().any(|diag| diag.message.contains("answer")
+                && diag.span.as_ref().is_some_and(|span| span.file == "<cell>" && span.start_line == 1))
+        ),
+        "{failure:?}"
+    );
+    drop(probe);
+
+    // A private authored tip still certifies its complete ancestry. The new
+    // public join selects only the current heads. Both must survive reopening.
+    let recaptured = owner(4);
+    let edit = begin_recovery_execution(&mut world);
+    complete_recovery_cell(&mut world, &edit, "another :: Int\nanother = 53");
+    capture_earned_context(
+        &mut world.resident.state,
+        edit.private_scope(),
+        recaptured.clone(),
+    );
+    publish_recovery_world(&mut world, &edit, captured.clone());
+    drop(edit);
+    check_scope(&mut world, &captured);
+    let joined_tip = world
+        .resident
+        .state
+        .lib()
+        .current_joined_declaration_in(world.source.scope())
+        .unwrap();
+    assert!(joined_tip
+        .exports()
+        .iter()
+        .all(|group| group.head.occurrence != "answer"));
+    drop(joined_tip);
+    drop(world);
+    drop(reopened);
+
+    let third = RecoveryFixture::reopen(run);
+    let mut world = reopen_recovery_world(
+        library(4443, &third, effects.include_paths()),
+        &effects,
+        &captured,
+    );
+    for owner in [&recaptured, &captured] {
+        check_loss(&world, owner);
+        check_scope(&mut world, owner);
+    }
+    let replacement = begin_recovery_execution(&mut world);
+    complete_recovery_cell(
+        &mut world,
+        &replacement,
+        concat!(
+            "answer :: Bool\nanswer = True\n",
+            "if answer && (case makeResult (41 :: Int) of { HiddenResult n -> n == 42 }) ",
+            "then pure () else error \"lost original declaration\"",
+        ),
+    );
+    publish_recovery_world(&mut world, &replacement, captured.clone());
+    assert_world_expression(
+        &mut world.resident,
+        &world.source,
+        &world.recipe,
+        &scaffold,
+        "answer",
+        "Bool",
+    );
+    let surface = graph(world.resident.state.lib())
+        .surface(&captured)
+        .unwrap()
+        .unwrap();
+    assert!(!surface.bindings.contains_key("answer"));
+    check_loss(&world, &recaptured);
 }
 
 #[test]
@@ -608,10 +889,10 @@ fn capture_earned_context(
         crate::session::recovery::ContextMaterializationWork::default()
     );
     let after = producer.public_visibility_snapshot_in(child).unwrap();
-    assert_eq!(after.bindings, before.bindings);
-    assert_eq!(after.source_instances, before.source_instances);
-    assert_eq!(after.declaration_tip, before.declaration_tip);
-    assert_eq!(after.epoch, before.epoch + 1);
+    assert_eq!(after.bindings(), before.bindings());
+    assert_eq!(after.source_instances(), before.source_instances());
+    assert_eq!(after.declaration_tip(), before.declaration_tip());
+    assert_eq!(after.epoch(), before.epoch() + 1);
     let captured = producer.lib().current_exact_context_in(child).unwrap();
     assert!(Arc::ptr_eq(&original, &captured));
     assert_eq!(captured.snapshot().graph_selection().unwrap(), selection);
@@ -828,7 +1109,7 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         PublicManifestCommit::Durable
     ));
     let child_snapshot = producer.public_visibility_snapshot_in(child).unwrap();
-    assert_eq!(child_snapshot.declaration_tip, expected.declaration_tip);
+    assert_eq!(child_snapshot.declaration_tip(), expected.declaration_tip());
     assert_eq!(
         recovery
             .store
@@ -860,8 +1141,8 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         .public_visibility_snapshot_in(additional_child)
         .unwrap();
     assert_eq!(
-        additional_snapshot.declaration_tip,
-        expected.declaration_tip
+        additional_snapshot.declaration_tip(),
+        expected.declaration_tip()
     );
     let _additional_source = assert_durable_recovery_admission(
         &mut world.resident,
@@ -893,8 +1174,8 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         store_path: recovery.store.path().to_owned(),
         original: original.0,
         dependent: dependent.0,
-        epoch: expected.epoch,
-        declaration_tip: expected.declaration_tip.0,
+        epoch: expected.epoch(),
+        declaration_tip: expected.declaration_tip().0,
         result_file: durable_root.join("fresh-worker-result.json"),
     };
     drop(recovery);
@@ -936,7 +1217,7 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         )
         .unwrap()
         .unwrap();
-    assert_eq!(successor.epoch, expected.epoch + 1);
+    assert_eq!(successor.epoch, expected.epoch() + 1);
     assert!(reopened
         .store
         .read_public_owner(
@@ -1044,9 +1325,9 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
     assert!(consumer.recover_public_scope(&owner(1)).is_err());
     let before = published_recovery_state(&recovery);
     let snapshot = consumer.public_visibility_snapshot_in(public).unwrap();
-    assert_eq!(snapshot.declaration_tip, Generation(spec.declaration_tip));
-    assert_eq!(snapshot.epoch, spec.epoch + 1);
-    assert!(snapshot.bindings.is_empty());
+    assert_eq!(snapshot.declaration_tip(), Generation(spec.declaration_tip));
+    assert_eq!(snapshot.epoch(), spec.epoch + 1);
+    assert!(snapshot.bindings().is_empty());
     let mut recovered_scopes = vec![(public, owner(2))];
     for (path, incarnation) in [
         ("root/exact-recovery/child", 3),
@@ -1057,11 +1338,11 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
         let child_scope = consumer.recover_public_scope(&child_owner).unwrap();
         let child_snapshot = consumer.public_visibility_snapshot_in(child_scope).unwrap();
         assert_eq!(
-            child_snapshot.declaration_tip,
+            child_snapshot.declaration_tip(),
             Generation(spec.declaration_tip)
         );
-        assert_eq!(child_snapshot.epoch, 1);
-        assert!(child_snapshot.bindings.is_empty());
+        assert_eq!(child_snapshot.epoch(), 1);
+        assert!(child_snapshot.bindings().is_empty());
         recovered_scopes.push((child_scope, child_owner));
     }
     let captured = consumer.recover_public_scope(&owner(45)).unwrap();
@@ -1191,8 +1472,8 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
         );
         let source = resident.state.prepared_lexical_scope_lease(scope).unwrap();
         super::world_cell_test_support::bootstrap_world_for(&mut resident, &recipe, &source);
-        let mut public_before = resident.public_visibility_snapshot_in(scope).unwrap();
-        assert_eq!(public_before.machine_incarnation, machine_incarnation);
+        let public_before = resident.public_visibility_snapshot_in(scope).unwrap();
+        assert_eq!(public_before.machine_incarnation(), machine_incarnation);
         let handles_before = resident.value_handle_count();
         let execution = Arc::new(
             super::world_cell_test_support::source_action_with_original(
@@ -1238,19 +1519,17 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
         assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 2);
         let after = resident.public_visibility_snapshot_in(scope).unwrap();
         let incarnation = after
-            .machine_incarnation
+            .machine_incarnation()
             .expect("native execution installs a machine");
         assert_eq!(*machine_incarnation.get_or_insert(incarnation), incarnation);
-        public_before.machine_incarnation = machine_incarnation;
-        assert_eq!(after, public_before);
+        assert_eq!(after.epoch(), public_before.epoch());
+        assert_eq!(after.declaration_tip(), public_before.declaration_tip());
+        assert_eq!(after.binding_snapshot(), public_before.binding_snapshot());
         drop(prefix);
         drop(execution);
         resident.retire_scope(private);
         assert_eq!(resident.value_handle_count(), handles_before);
-        assert_eq!(
-            resident.public_visibility_snapshot_in(scope),
-            Some(public_before)
-        );
+        assert_eq!(resident.public_visibility_snapshot_in(scope), Some(after));
         assert_same_content(&recovery, &before);
     }
     std::fs::write(
@@ -1409,7 +1688,7 @@ fn successor_transfer_fences_old_admissions_after_commit_or_commit_error() {
                 recovered
                     .public_visibility_snapshot_in(successor)
                     .unwrap()
-                    .epoch,
+                    .epoch(),
                 2
             );
             assert!(matches!(
@@ -1426,7 +1705,10 @@ fn successor_transfer_fences_old_admissions_after_commit_or_commit_error() {
             assert!(matches!(outcome, PublicManifestCommit::Durable));
             assert!(session.recover_public_scope(&owner(1)).is_err());
             assert_eq!(
-                session.public_visibility_snapshot_in(target).unwrap().epoch,
+                session
+                    .public_visibility_snapshot_in(target)
+                    .unwrap()
+                    .epoch(),
                 2
             );
         }
@@ -1490,7 +1772,7 @@ fn initial_public_owner_survives_restart_before_first_cell() {
         session
             .public_visibility_snapshot_in(target)
             .unwrap()
-            .declaration_tip,
+            .declaration_tip(),
         Generation(0)
     );
 }
@@ -1555,7 +1837,7 @@ fn durable_child_initializer_preserves_parent_and_refuses_a_local_only_owner() {
     );
     assert!(session.lib().tips.contains_key(&child));
     let expected = session.public_visibility_snapshot_in(child).unwrap();
-    assert_eq!(expected.epoch, 1);
+    assert_eq!(expected.epoch(), 1);
     let _child_source = assert_durable_recovery_admission(
         &mut world.resident,
         &world.recipe,
@@ -1628,8 +1910,8 @@ fn durable_child_commit_error_requires_reopen_without_reinitializing_or_reexecut
         ResidentSession::from_persistent_for_test(frunk::HNil, EmptyOutput, recovered);
     let expected_parent = resident.public_visibility_snapshot_in(parent).unwrap();
     let expected_child = resident.public_visibility_snapshot_in(child).unwrap();
-    assert_eq!(expected_parent.epoch, 1);
-    assert_eq!(expected_child.epoch, 1);
+    assert_eq!(expected_parent.epoch(), 1);
+    assert_eq!(expected_child.epoch(), 1);
     let _parent_source = assert_durable_recovery_admission(
         &mut resident,
         &world.recipe,

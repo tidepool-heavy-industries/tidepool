@@ -184,17 +184,6 @@ impl ExportItem {
     }
 }
 
-/// Replace complete export groups by namespace and head name. Constructor or method
-/// collisions between different heads remain for GHC to diagnose.
-pub(super) fn extend_exports_by_head(exports: &mut Vec<ExportItem>, introduced: &[ExportItem]) {
-    for item in introduced {
-        exports.retain(|prior| {
-            prior.head_name() != item.head_name() || prior.head_namespace() != item.head_namespace()
-        });
-        exports.push(item.clone());
-    }
-}
-
 /// Compose selected compiler identities, never identities reconstructed from source heads.
 /// Replacements remove complete groups in the same namespace; hidden instance and
 /// family evidence remains owned independently by the declaration certificates.
@@ -682,23 +671,8 @@ impl DeclLog {
         Ok(Some(suffix))
     }
 
-    /// The currently in-scope declaration heads (value/type/class names) paired
-    /// with the generation of their LATEST defining turn (latest-wins across
-    /// turns, mirroring the eval-time module scoping), as seen from `tip` —
-    /// walks `tip`'s parent chain rather than assuming the log is one flat
-    /// history. Lets a caller with several tips in flight (one per scope)
-    /// query each independently. Backs the persistent declaration environment half of the
-    /// `tidepool://session/bindings` live-state snapshot.
-    #[must_use]
-    pub fn current_heads_at(&self, tip: Generation) -> Vec<(String, u64)> {
-        self.current_items_at(tip)
-            .into_iter()
-            .map(|(item, generation)| (item.head_name().to_string(), generation))
-            .collect()
-    }
-
-    /// The exact current export items paired with their defining generation.
-    /// This is the metadata-preserving form of [`Self::current_heads_at`].
+    /// Declaration heads and their latest defining generations. The scope
+    /// owner applies unavailable binding winners before exposing these rows.
     #[must_use]
     pub fn current_items_at(&self, tip: Generation) -> Vec<(ExportItem, u64)> {
         let mut map = BTreeMap::new();
@@ -714,19 +688,6 @@ impl DeclLog {
             }
         }
         map.into_values().collect()
-    }
-
-    /// Visible export groups in introduction order, with the latest definition
-    /// of each head in its own namespace.
-    pub(crate) fn exports_at(&self, tip: Generation) -> Vec<ExportItem> {
-        let mut exports = Vec::new();
-        for g in self.chain_from_root(tip) {
-            let turn = self
-                .turn(g)
-                .expect("scope chain contains only committed nodes");
-            extend_exports_by_head(&mut exports, &turn.items);
-        }
-        exports
     }
 }
 
@@ -1092,9 +1053,6 @@ mod tests {
         assert_eq!(operator.render_entry(), "pattern (:~:)");
         assert_eq!(pattern.head_namespace(), ExportNamespace::Constructor);
         assert!(pattern.value_names().next().is_none());
-        let mut exports = vec![ty("PublishedPattern", &["Constructor"])];
-        extend_exports_by_head(&mut exports, std::slice::from_ref(&pattern));
-        assert_eq!(exports.len(), 2);
         let mut certified = DeclarationExport {
             kind: DeclarationKind::Value,
             head: ExportIdentity {
@@ -1107,6 +1065,12 @@ mod tests {
             children: Vec::new(),
         };
         assert_eq!(ExportItem::try_from(&certified).unwrap(), pattern);
+        let mut same_type = certified.clone();
+        same_type.kind = DeclarationKind::Type;
+        same_type.head.namespace = ExportNamespace::Type;
+        let mut selected = vec![same_type.clone()];
+        extend_authored_exports(&mut selected, std::slice::from_ref(&certified));
+        assert_eq!(selected, [same_type, certified.clone()]);
         certified.head.record_parent = Some("AnotherPattern".into());
         assert!(ExportItem::try_from(&certified).is_err());
         certified.head.record_parent = None;

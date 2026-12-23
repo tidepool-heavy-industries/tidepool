@@ -642,7 +642,7 @@ mod tests {
             resident
                 .public_visibility_snapshot_in(restored)
                 .unwrap()
-                .declaration_tip,
+                .declaration_tip(),
             local
         );
         resident.retire_scope(execution.private_scope());

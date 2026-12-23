@@ -5550,7 +5550,7 @@ mod tests {
                             for binder in &bound {
                                 assert!(
                         visible
-                            .bindings
+                            .bindings()
                             .iter()
                             .any(|(name, id)| name == &binder.name
                                 && *id == tidepool_repr::SessionVarId::from_extract(binder.var_id)),
@@ -5675,7 +5675,7 @@ mod tests {
             let scope = self.resident.run_context().lexical_scope;
             let visible = self.resident.public_visibility_snapshot_in(scope).unwrap();
             let id = visible
-                .bindings
+                .bindings()
                 .iter()
                 .find_map(|(binding, id)| (binding == name).then_some(*id))
                 .unwrap_or_else(|| panic!("missing binding {name} in scope {scope:?}"));
@@ -5709,8 +5709,9 @@ mod tests {
                 .public_visibility_snapshot_in(self.execution.private_scope())
                 .unwrap();
             let private_winners = private
-                .bindings
-                .into_iter()
+                .bindings()
+                .iter()
+                .cloned()
                 .filter(|(name, _)| expected.contains(name))
                 .collect::<Vec<_>>();
             assert_eq!(private_winners.len(), expected.len());
@@ -5767,12 +5768,13 @@ mod tests {
                     .unwrap(),
                 crate::session::PublicManifestCommit::Ephemeral
             ));
-            let public = self.execution.admitted_public().unwrap().scope;
+            let public = self.execution.admitted_public().unwrap().scope();
             let published = self.resident.public_visibility_snapshot_in(public).unwrap();
             assert_eq!(
                 published
-                    .bindings
-                    .into_iter()
+                    .bindings()
+                    .iter()
+                    .cloned()
                     .filter(|(name, _)| expected.contains(name))
                     .collect::<Vec<_>>(),
                 private_winners,
@@ -5784,7 +5786,7 @@ mod tests {
         }
 
         fn begin_next_execution(&mut self) {
-            let public = self.execution.admitted_public().unwrap().scope;
+            let public = self.execution.admitted_public().unwrap().scope();
             let admitted = self
                 .resident
                 .with_source_compiler_transaction(
@@ -5918,13 +5920,16 @@ mod tests {
             Some(CheckedExpressionLift::Effectful)
         );
         fixture.execute(cell);
-        let public = fixture.execution.admitted_public().unwrap().scope;
+        let public = fixture.execution.admitted_public().unwrap().scope();
         let visible = fixture
             .resident
             .public_visibility_snapshot_in(public)
             .unwrap();
         for name in ["historyStart", "historyEnd"] {
-            assert!(visible.bindings.iter().all(|(binding, _)| binding != name));
+            assert!(visible
+                .bindings()
+                .iter()
+                .all(|(binding, _)| binding != name));
         }
         fixture.publish_execution(&["historyStart", "historyEnd"]);
         fixture.assert_number("historyEnd", 39);
@@ -6125,29 +6130,29 @@ mod tests {
         // A first-cell preparation initializes the resident machine. All
         // public binding, declaration and source authority remains unchanged.
         assert!(
-            before.machine_incarnation.is_none(),
+            before.machine_incarnation().is_none(),
             "fixture starts before machine allocation"
         );
         assert!(
-            after.machine_incarnation.is_some(),
+            after.machine_incarnation().is_some(),
             "preparation initializes its actual machine owner"
         );
         assert_eq!(
             (
-                after.scope,
-                after.epoch,
-                after.declaration_tip,
-                after.bindings,
-                after.source_instances,
-                after.source_selection
+                after.scope(),
+                after.epoch(),
+                after.declaration_tip(),
+                after.bindings(),
+                after.source_instances(),
+                after.binding_snapshot()
             ),
             (
-                before.scope,
-                before.epoch,
-                before.declaration_tip,
-                before.bindings,
-                before.source_instances,
-                before.source_selection
+                before.scope(),
+                before.epoch(),
+                before.declaration_tip(),
+                before.bindings(),
+                before.source_instances(),
+                before.binding_snapshot()
             ),
             "preparation cannot publish notebook state"
         );
@@ -7136,6 +7141,9 @@ prepare_cell_program_admitted(owner, admission, report)
     #[test]
     #[serial_test::serial]
     fn checked_host_carrier_cancellation_after_reservation_preserves_prefix() {
+        use crate::session::world_cell_test_support::{
+            begin_state_fixture_execution, source_action_with_original, InputRecipe,
+        };
         use crate::session::{HostBindingType, HostCarrier, HostPayload, SourceImports};
         tidepool_testing::eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
@@ -7143,13 +7151,20 @@ prepare_cell_program_admitted(owner, admission, report)
         let lib = crate::session::SessionLib::open(tidepool_repr::SessionId(1008), root.path())
             .unwrap()
             .with_validation_include(effects.include_paths().to_vec());
+        let recipe = InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            effects.include_paths().to_vec(),
+        );
+        let mut state = crate::session::PersistentSession::new(Some(lib), 1024 * 1024);
+        let source = state.mint_notebook_scope_with_lease(None).unwrap();
+        let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
+        let scope = execution.private_scope();
         let mut resident = crate::session::ResidentSession::from_persistent_for_test(
             frunk::HNil,
             CheckedHomeOutput,
-            crate::session::PersistentSession::new(Some(lib), 1024 * 1024),
+            state,
         );
-        let source = resident.mint_notebook_scope_with_lease(None).unwrap();
-        let scope = source.scope();
         resident
             .set_run_context(crate::session::SessionRunContext {
                 lexical_scope: scope,
@@ -7157,10 +7172,14 @@ prepare_cell_program_admitted(owner, admission, report)
             })
             .unwrap();
         let view = resident.compile_view_in(scope).unwrap();
-        let imports = view.turn_imports(&SourceImports::from_specs(["qualified Data.Text"]));
+        let imports = view.turn_imports(&SourceImports::from_specs([
+            "qualified Data.Text as T",
+            "qualified Data.Text.Internal as Text",
+            "qualified GHC.Exts as Exts",
+        ]));
         let specification = Arc::new(
             CellRecipe::new(
-                "let carrier = Data.Text.pack \"\"".to_owned(),
+                "carrier <- pure (case Exts.noinline (T.pack \"\") of Text.Text bytes offset len -> Text.Text bytes offset len)".to_owned(),
                 crate::session::resident_cell_check_template(
                     effects.preamble(),
                     effects.row(),
@@ -7178,17 +7197,12 @@ prepare_cell_program_admitted(owner, admission, report)
             )
             .unwrap(),
         );
-        let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
-            effects.preamble().to_owned(),
-            effects.row().to_owned(),
-            effects.include_paths().to_vec(),
-        );
-        crate::session::world_cell_test_support::bootstrap_world_for(
-            &mut resident,
-            &recipe,
-            &source,
-        );
         let original = source.original_source().clone();
+        let preparation =
+            source_action_with_original(&mut resident, original.clone(), |resident, _| {
+                resident.prepare_private_host_carrier(execution.clone(), [1; 32], None)
+            })
+            .unwrap();
         let settled = original
             .with_source_compiler_transaction(
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
@@ -7199,7 +7213,7 @@ prepare_cell_program_admitted(owner, admission, report)
                     prepare_world_cell_plan_admitted(
                         owner,
                         WorldCellPreparation::Host(
-                            resident.prepare_published_host_cell(scope).unwrap(),
+                            resident.prepare_private_host_cell(preparation).unwrap(),
                         ),
                         crate::session::world_cell_test_support::world_recipe(&specification),
                     )
@@ -7207,19 +7221,16 @@ prepare_cell_program_admitted(owner, admission, report)
             )
             .unwrap();
         let plan = finish_world_cell_plan_admitted(settled).unwrap();
-        let admitted = crate::session::world_cell_test_support::source_action_with_original(
-            &mut resident,
-            original.clone(),
-            |resident, _| {
+        let admitted =
+            source_action_with_original(&mut resident, original.clone(), |resident, _| {
                 resident.admit_world_planned_host_carrier(
                     plan,
                     "carrier".to_owned(),
                     HostBindingType::TEXT,
                     [1; 32],
                 )
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         let cancellation = crate::CompilerTransactionCancellation::new();
         let outcome = admitted
             .compiler_preparation_source()
@@ -7234,14 +7245,11 @@ prepare_cell_program_admitted(owner, admission, report)
         assert_eq!(*outcome.close(), crate::CompilerTransactionClose::Clean);
         let (checked, program) = finish_cell_program_admitted(outcome).unwrap();
         let prefix = resident.begin_cell_program(program).unwrap().unwrap();
-        let reservation = crate::session::world_cell_test_support::source_action_with_original(
-            &mut resident,
-            original,
-            |resident, _| {
+        let reservation =
+            source_action_with_original(&mut resident, original.clone(), |resident, _| {
                 resident.admit_checked_item(prefix.clone(), checked.checked_item(0).unwrap())
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         let TurnResult::Bind {
             bound, compiled, ..
         } = consume_cell_program_item(reservation.clone()).unwrap()
@@ -7261,14 +7269,22 @@ prepare_cell_program_admitted(owner, admission, report)
         let carrier = carrier.with_images(images).unwrap();
         let before = prefix.snapshot();
         let requests = tidepool_extract_cmd::extract_spawn_count();
+        let visible = resident.public_visibility_snapshot_in(scope).unwrap();
+        let residency = resident.residency();
         cancellation.cancel();
-        let failure = resident
-            .mount_checked_host_input(
+        let failure = source_action_with_original(&mut resident, original, |resident, _| {
+            resident.mount_private_host_input(
                 crate::session::HostInputVisibility::Visible,
+                &execution,
                 &carrier,
                 HostPayload::Text("never mounted"),
             )
-            .unwrap_err();
+        })
+        .err()
+        .expect("cancelled reservation cannot mount");
+        assert_eq!(execution.pending_host_count(), 0);
+        assert_eq!(resident.public_visibility_snapshot_in(scope), Some(visible));
+        assert_eq!(resident.residency(), residency);
         assert!(matches!(failure,
             crate::session::ResidentError::Session(crate::session::SessionError::Compile(CompileError::Io(error)))
             if error.kind() == std::io::ErrorKind::Interrupted
@@ -7759,8 +7775,8 @@ prepare_cell_program_admitted(owner, admission, report)
                 compile_cell_program_admitted(admission.clone(), settlement)
             });
             let original = session.public_visibility_snapshot_in(scope).unwrap();
-            assert_eq!(original.declaration_tip, Generation(0));
-            assert_eq!(original.epoch, 0);
+            assert_eq!(original.declaration_tip(), Generation(0));
+            assert_eq!(original.epoch(), 0);
             assert!(session
                 .lib()
                 .log
@@ -7796,8 +7812,8 @@ prepare_cell_program_admitted(owner, admission, report)
             .unwrap();
             assert_eq!(commit.generation, Generation(1));
             let visible = session.public_visibility_snapshot_in(scope).unwrap();
-            assert_eq!(visible.declaration_tip, Generation(1));
-            assert_eq!(visible.epoch, 1);
+            assert_eq!(visible.declaration_tip(), Generation(1));
+            assert_eq!(visible.epoch(), 1);
             assert!(session
                 .lib()
                 .log
@@ -7809,7 +7825,7 @@ prepare_cell_program_admitted(owner, admission, report)
                 session
                     .public_visibility_snapshot_in(ScopeId::ROOT)
                     .unwrap()
-                    .epoch,
+                    .epoch(),
                 0
             );
             drop(checked);
@@ -8231,8 +8247,9 @@ prepare_cell_program_admitted(owner, admission, report)
         let private_winners = resident
             .public_visibility_snapshot_in(execution.private_scope())
             .unwrap()
-            .bindings
-            .into_iter()
+            .bindings()
+            .iter()
+            .cloned()
             .filter(|(name, _)| name == "historical" || name == "local")
             .collect::<std::collections::BTreeMap<_, _>>();
         assert_eq!(private_winners.len(), 2);
@@ -8273,8 +8290,9 @@ prepare_cell_program_admitted(owner, admission, report)
         let public_bindings = resident.public_visibility_snapshot_in(public).unwrap();
         assert_eq!(
             public_bindings
-                .bindings
-                .into_iter()
+                .bindings()
+                .iter()
+                .cloned()
                 .filter(|(name, _)| name == "historical" || name == "local")
                 .collect::<std::collections::BTreeMap<_, _>>(),
             private_winners,

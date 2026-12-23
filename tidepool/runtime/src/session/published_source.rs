@@ -210,7 +210,7 @@ impl PersistentSession {
         {
             return Err(SessionTransitionReason::OwnerChanged.into());
         }
-        let scope = pending.admitted.scope;
+        let scope = pending.admitted.scope();
         if self.public_visibility_snapshot_in(scope).as_ref() != Some(&pending.admitted)
             || self.scope_version(scope).as_ref() != Some(&pending.transition.predecessor)
         {
@@ -226,7 +226,7 @@ impl PersistentSession {
         original_source: &Arc<super::RuntimeOriginalSource>,
         residency: super::ResidentSessionResidency,
     ) -> Result<AdmittedPublishedSourceWorld, SessionError> {
-        let scope = pending.admitted.scope;
+        let scope = pending.admitted.scope();
         let owner = self.source_publication_owner(scope)?;
         if let Some(owner) = &owner {
             self.validate_durable_public_admission(owner, scope)?;
@@ -268,7 +268,7 @@ impl PersistentSession {
     ) -> Result<AdmittedPublishedSourceWorld, SessionError> {
         match &bootstrap {
             Some(bootstrap)
-                if self.validate_durable_public_bootstrap(bootstrap)?.scope == scope => {}
+                if self.validate_durable_public_bootstrap(bootstrap)?.scope() == scope => {}
             None if self.source_publication_owner(scope)?.is_none() => {}
             _ => return Err(SessionError::WrongPublicManifestTicket),
         }
@@ -291,7 +291,7 @@ impl PersistentSession {
         residency: super::ResidentSessionResidency,
     ) -> Result<AdmittedPublishedSourceWorld, SessionError> {
         self.validate_source_proposal(&pending)?;
-        let scope = pending.admitted.scope;
+        let scope = pending.admitted.scope();
         let key = pending.transition.successor.clone();
         let admitted = self.capture_compiler_world_with_context(
             scope,
@@ -377,7 +377,7 @@ impl PersistentSession {
             settlement,
         } = completed;
         self.validate_source_proposal(&pending)?;
-        let scope = pending.admitted.scope;
+        let scope = pending.admitted.scope();
         let owner = match settlement {
             SourcePublicationSettlement::Ordinary { owner } => {
                 if self.source_publication_owner(scope)? != owner {
@@ -391,7 +391,7 @@ impl PersistentSession {
             SourcePublicationSettlement::Bootstrap {
                 bootstrap: Some(bootstrap),
             } => {
-                if self.validate_durable_public_bootstrap(&bootstrap)?.scope != scope {
+                if self.validate_durable_public_bootstrap(&bootstrap)?.scope() != scope {
                     return Err(SessionError::WrongPublicManifestTicket);
                 }
                 Some(bootstrap.owner().clone())
@@ -443,11 +443,11 @@ impl PersistentSession {
                 .map(|selected| selected.references().to_vec());
             replacement.set_live_visibility(
                 lib.id,
-                &pending.admitted.bindings,
+                pending.admitted.bindings(),
                 &[],
                 self.recovery_source_instances(
                     Some(&surface),
-                    &pending.admitted.source_instances,
+                    pending.admitted.source_instances(),
                     &[],
                 )?,
             );
@@ -466,7 +466,7 @@ impl PersistentSession {
         };
         // All allocation for the new native selection precedes visibility.
         let mut tip = self.lib().tips.get(&scope).cloned().unwrap_or_default();
-        tip.tip = pending.admitted.declaration_tip;
+        tip.tip = pending.admitted.declaration_tip();
         tip.exact_context = Some(context);
         tip.inspection_world.install(world.association.clone());
         for source in pending.selections {

@@ -233,11 +233,11 @@ fn reservations_refill_and_unrelated_private_facts_preserve_certificate_through_
     let intent_b = resident.freeze_private_execution(&b).unwrap();
     for intent in [&intent_a, &intent_b] {
         let admitted = intent.admitted_public();
-        assert!(admitted.machine_incarnation.is_some());
+        assert!(admitted.machine_incarnation().is_some());
         assert_eq!(
             resident
                 .state
-                .public_visibility_snapshot_in(admitted.scope)
+                .public_visibility_snapshot_in(admitted.scope())
                 .as_ref(),
             Some(admitted)
         );
@@ -420,7 +420,7 @@ fn semantic_change_between_metadata_retry_and_refresh_retains_execution_intent()
         .unwrap()
         .id;
     let intent = resident.freeze_private_execution(&admission).unwrap();
-    assert_eq!(intent.native_write_ids(), [held]);
+    assert_eq!(intent.native_writes(), [("held".to_owned(), held)]);
     let ExecutionPublication::Bindings(base) = resident
         .state
         .restage_execution_publication(owner.clone(), intent.clone())
@@ -452,8 +452,8 @@ fn semantic_change_between_metadata_retry_and_refresh_retains_execution_intent()
     let current_public = resident
         .public_visibility_snapshot_in(source.scope())
         .unwrap();
-    assert_eq!(current_public.epoch, old_public.epoch + 1);
-    assert_eq!(current_public.bindings, old_public.bindings);
+    assert_eq!(current_public.epoch(), old_public.epoch() + 1);
+    assert_eq!(current_public.bindings(), old_public.bindings());
     assert_eq!(
         resident
             .public_visibility_snapshot_in(admission.private_scope())

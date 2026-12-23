@@ -637,7 +637,7 @@ fn fenced_run_refuses_value_only_cell_and_private_scope_activation() {
     assert!(session
         .public_visibility_snapshot_in(private.private_scope())
         .unwrap()
-        .machine_incarnation
+        .machine_incarnation()
         .is_some());
     assert_eq!(session.lib().generation(), Generation(0));
     let original = private.original_source().unwrap();
@@ -913,7 +913,7 @@ fn checked_declaration_refusal_preserves_prefix_then_installs_prepared_successor
         session
             .public_visibility_snapshot_in(private)
             .unwrap()
-            .declaration_tip,
+            .declaration_tip(),
         Generation(1)
     );
     assert_eq!(session.lib().scope_tip(public), Generation(0));

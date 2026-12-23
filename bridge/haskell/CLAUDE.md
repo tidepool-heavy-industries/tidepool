@@ -329,6 +329,14 @@ the hidden native graph. Keep canonical certificates, package facts and required
 Core metadata for SOURCE admission. The compiler projection grants no native
 execution or completed runtime value.
 
+The lexical root carries each scope’s unavailable checked values after recovery.
+A nonempty sorted set uses `TPCWLEX5` with the ordered imports, declaration,
+observation, offered and installed facades, then the unavailable names. Empty
+sets retain the ordinary lexical encoding. Keep original export certificates
+complete. Demand, observation and final checking refine unqualified imports
+in the same order. A lost value shadows inherited names until a newer binding
+or declaration wins. Qualified imports keep their original selection.
+
 Full World correlation stays on requests, lineage, reservations and settlement.
 Compiler-input identity includes the exact projected scoped pairs and all
 preparation inputs but excludes the opaque full Context CID. Only an actual held

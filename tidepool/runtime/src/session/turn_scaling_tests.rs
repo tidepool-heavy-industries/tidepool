@@ -1983,8 +1983,9 @@ where
     let mut expected_public_winners: std::collections::BTreeMap<_, _> = resident
         .public_visibility_snapshot_in(public)
         .unwrap()
-        .bindings
-        .into_iter()
+        .bindings()
+        .iter()
+        .cloned()
         .collect();
     let execution = Arc::new(source_action_with_original(
         resident,
@@ -2417,7 +2418,8 @@ where
         let private_winners = resident
             .public_visibility_snapshot_in(execution.private_scope())
             .unwrap()
-            .bindings;
+            .bindings()
+            .to_vec();
         let intent = measured(
             resident,
             images,
@@ -2426,11 +2428,11 @@ where
             None,
             |resident| resident.freeze_private_execution(&execution).unwrap(),
         );
-        for id in intent.native_write_ids() {
-            let (name, _) = private_winners
-                .iter()
-                .find(|(_, winner)| winner == id)
-                .expect("sealed native write must be a final private winner");
+        for write @ (name, id) in intent.native_writes() {
+            assert!(
+                private_winners.contains(write),
+                "sealed native write must be a final private winner"
+            );
             expected_public_winners.insert(name.clone(), *id);
         }
         let publication =
@@ -2536,7 +2538,7 @@ where
                 resident
                     .public_visibility_snapshot_in(public)
                     .unwrap()
-                    .declaration_tip,
+                    .declaration_tip(),
                 generation,
                 "publication installs the accepted join reservation"
             );
@@ -2545,7 +2547,7 @@ where
             resident
                 .public_visibility_snapshot_in(public)
                 .unwrap()
-                .bindings,
+                .bindings(),
             expected_public_winners.into_iter().collect::<Vec<_>>(),
             "publication must preserve prior public winners and publish sealed native writes"
         );
@@ -2856,7 +2858,8 @@ fn guarded_integer_capture_rejects_wrong_native_result() {
     let before = resident
         .public_visibility_snapshot_in(public)
         .unwrap()
-        .bindings;
+        .bindings()
+        .to_vec();
     let source = guarded_integer_capture_source("41", 42);
     let error = try_execute_cell_with_template_imports_expectation(
         &mut resident,
@@ -2891,7 +2894,7 @@ fn guarded_integer_capture_rejects_wrong_native_result() {
         resident
             .public_visibility_snapshot_in(public)
             .unwrap()
-            .bindings,
+            .bindings(),
         before,
         "failed integer guard must publish no captured binding"
     );
@@ -3061,7 +3064,7 @@ fn resident_capture_cells(
         serde_json::json!({
             "schema": 1, "composition": "private-session", "kind": "warmup_cell",
             "counters": counters(&resident, &images),
-            "source_instances": resident.public_visibility_snapshot_in(public).unwrap().source_instances.len(),
+            "source_instances": resident.public_visibility_snapshot_in(public).unwrap().source_instances().len(),
             "heap_live_bytes": resident.heap_stats().map(|stats| stats.live_bytes),
             "index": warm_capture.index, "label": warm_capture.label,
             "elapsed_ns": warm_elapsed.as_nanos(), "completed": true, "captured": true,
@@ -3112,7 +3115,7 @@ fn resident_capture_cells(
             serde_json::json!({
                 "schema": 1, "composition": "private-session", "kind": "warm_cell",
                 "counters": counters(&resident, &images),
-                "source_instances": resident.public_visibility_snapshot_in(public).unwrap().source_instances.len(),
+                "source_instances": resident.public_visibility_snapshot_in(public).unwrap().source_instances().len(),
                 "heap_live_bytes": resident.heap_stats().map(|stats| stats.live_bytes),
                 "index": index, "label": captured.label,
                 "elapsed_ns": elapsed.as_nanos(), "completed": true, "captured": true,

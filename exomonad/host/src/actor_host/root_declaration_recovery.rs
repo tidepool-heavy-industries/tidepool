@@ -646,8 +646,8 @@ mod tests {
         assert!(successor.recover_public_scope(&successor_owner).is_err());
         let recovered = successor.recover_public_scope(&first_owner).unwrap();
         let snapshot = successor.public_visibility_snapshot_in(recovered).unwrap();
-        assert!(snapshot.bindings.is_empty());
-        assert!(snapshot.source_instances.is_empty());
+        assert!(snapshot.bindings().is_empty());
+        assert!(snapshot.source_instances().is_empty());
         assert!(successor
             .restage_execution_publication(first_owner, intent)
             .is_err());

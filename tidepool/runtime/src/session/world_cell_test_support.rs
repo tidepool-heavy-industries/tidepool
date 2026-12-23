@@ -993,7 +993,7 @@ where
                     .public_visibility_snapshot_in(execution.private_scope())
                     .unwrap();
                 assert!(visible
-                    .bindings
+                    .bindings()
                     .iter()
                     .any(|(name, id)| name == &bound[0].name
                         && *id == SessionVarId::from_extract(bound[0].var_id)));

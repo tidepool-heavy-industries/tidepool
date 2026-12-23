@@ -1,13 +1,13 @@
 //! Runtime-owned immutable compilation and private execution admission.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use tidepool_codegen::binding_table::{BindingTipId, SourceLeaseKey};
 use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::execution_schema::SymbolIdentity;
-use tidepool_repr::Generation;
+use tidepool_repr::{Generation, SessionVarId};
 use tidepool_toolchain::checked_cell::{
     CheckedValueArtifact, HostBindingInterfaceRequest, PreparedHostTypes,
 };
@@ -173,11 +173,7 @@ pub struct PrivateExecutionAdmission {
     private_scope: ScopeId,
     compiler_basis: PrivateExecutionCompilerBasis,
     binding_tip: BindingTipId,
-    pub(super) completed_values: parking_lot::Mutex<
-        std::collections::HashMap<tidepool_repr::SessionVarId, CertifiedPrivateValueWrite>,
-    >,
     state: Arc<parking_lot::Mutex<PrivateExecutionState>>,
-    final_intent: parking_lot::Mutex<Option<Arc<super::FrozenWorldExecution>>>,
 }
 
 /// One notebook's terminal native obligation. This retains the original
@@ -215,61 +211,66 @@ impl PrivateExecutionCleanup {
         ) {
             return Ok(PrivateExecutionCleanupProgress::PublicationPending);
         }
-        let mut state = self.admission.state.lock();
-        if state.phase == PrivateExecutionPhase::Freezing {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
-        if state.phase != PrivateExecutionPhase::Closed {
-            state.phase = PrivateExecutionPhase::Closing;
-        }
+        self.admission.state.lock().begin_cleanup()?;
         Ok(PrivateExecutionCleanupProgress::Ready)
     }
 }
 
 static_assertions::assert_not_impl_any!(PrivateExecutionCleanup: Clone, Copy);
 
-struct PrivateExecutionState {
-    phase: PrivateExecutionPhase,
+/// Checked completion takes prefix exclusion before this lifecycle. The
+/// execution points back to an active prefix only through a weak reference.
+/// Closing retains the exact outstanding obligations until they drain.
+enum PrivateExecutionState {
+    Open(PrivateRun),
+    Freezing(PrivateSettlement),
+    Frozen(FrozenPrivateExecution),
+    Draining(PrivateRun),
+    Releasing(FrozenPrivateExecution),
+    Superseded(PrivateCheckedItemProgress),
+    Closed(PrivateCheckedItemProgress),
+}
+
+struct PrivateRun {
     authored: PrivateAuthoredProgram,
-    accepted_visible_revision: u64,
-    applied_visible_revision: u64,
-    unapplied_visible_hosts: std::collections::HashSet<tidepool_repr::SessionVarId>,
-    accepted_host_progress: Option<Arc<PrivateHostBindingProgress>>,
-    pending_hosts: std::collections::HashMap<tidepool_repr::SessionVarId, HostInputVisibility>,
+    writes: PrivateWrites,
+    pending_hosts: HashMap<SessionVarId, PendingPrivateHost>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PrivateExecutionPhase {
-    Open,
-    Freezing,
-    Frozen,
-    Superseded,
-    Closing,
-    Closed,
+enum PendingPrivateHost {
+    Mounted(HostInputVisibility),
+    Retiring(HostInputVisibility),
 }
 
-impl PrivateExecutionState {
-    /// Prepare the next ordered cursor before any item publishes its writes.
-    /// Only the final item can turn the running cell into a settled frontier.
-    fn after_item(
-        &self,
-        prefix: &Arc<RuntimeCheckedPrefix>,
-        next: usize,
-        successor: &tidepool_toolchain::compiler_world::CheckedWorldSuccessor,
-    ) -> Result<PrivateAuthoredProgram, SessionError> {
-        let digest = prefix.admission.digest();
-        let settled = PrivateExecutionAdmission::active_terminal(self, digest)?;
-        if next == prefix.program.items().len() {
-            Ok(PrivateAuthoredProgram::Ready(
-                settled.complete_program(&prefix.program, successor)?,
-            ))
-        } else {
-            Ok(PrivateAuthoredProgram::Active {
-                prefix: Arc::downgrade(prefix),
-                admission_digest: digest,
-                settled: Arc::clone(settled),
-                predecessor: Arc::clone(successor.world()),
-            })
+type PrivateValues = HashMap<SessionVarId, CertifiedPrivateValueWrite>;
+
+/// The only external readers are immutable freeze attempts. While open,
+/// admission has exclusive ownership of the writes.
+#[derive(Default)]
+struct PrivateWrites {
+    completed: Arc<PrivateValues>,
+    accepted_visible_revision: u64,
+    unapplied_visible_hosts: Vec<SessionVarId>,
+    accepted_host_progress: Option<Arc<PrivateHostBindingProgress>>,
+}
+
+struct PrivateSettlement {
+    frontier: Arc<PrivateSettledFrontier>,
+    writes: PrivateWrites,
+}
+
+struct FrozenPrivateExecution {
+    settlement: PrivateSettlement,
+    intent: Arc<super::FrozenWorldExecution>,
+}
+
+impl PrivateSettlement {
+    fn reopen(self) -> PrivateRun {
+        PrivateRun {
+            authored: PrivateAuthoredProgram::Ready(self.frontier),
+            writes: self.writes,
+            pending_hosts: HashMap::new(),
         }
     }
 }
@@ -278,16 +279,181 @@ enum PrivateAuthoredProgram {
     Ready(Arc<PrivateSettledFrontier>),
     Active {
         prefix: std::sync::Weak<RuntimeCheckedPrefix>,
-        admission_digest: [u8; 32],
         settled: Arc<PrivateSettledFrontier>,
-        predecessor: Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
+        step: Arc<RuntimeCheckedPrefixSnapshot>,
     },
     Failed,
     ReturnedAfterRetirement {
         completion: ReturnedProgramCompletion,
         bindings: Vec<DiscardedPrivateBinding>,
     },
-    Superseded(PrivateCheckedItemProgress),
+}
+
+impl PrivateExecutionState {
+    fn open(&self) -> Result<&PrivateRun, SessionError> {
+        match self {
+            Self::Open(run) => Ok(run),
+            _ => Err(SessionError::StaleStagedDeclaration),
+        }
+    }
+
+    fn open_mut(&mut self) -> Result<&mut PrivateRun, SessionError> {
+        match self {
+            Self::Open(run) => Ok(run),
+            _ => Err(SessionError::StaleStagedDeclaration),
+        }
+    }
+
+    fn pending_owner(&self) -> Option<&PrivateRun> {
+        match self {
+            Self::Open(run) | Self::Draining(run) => Some(run),
+            _ => None,
+        }
+    }
+
+    fn pending_owner_mut(&mut self) -> Result<&mut PrivateRun, SessionError> {
+        match self {
+            Self::Open(run) | Self::Draining(run) => Ok(run),
+            _ => Err(SessionError::StaleStagedDeclaration),
+        }
+    }
+
+    fn writes(&self) -> Option<&PrivateWrites> {
+        match self {
+            Self::Open(run) | Self::Draining(run) => Some(&run.writes),
+            Self::Freezing(settlement) => Some(&settlement.writes),
+            Self::Frozen(frozen) | Self::Releasing(frozen) => Some(&frozen.settlement.writes),
+            Self::Superseded(_) | Self::Closed(_) => None,
+        }
+    }
+
+    fn checked_progress(&self) -> PrivateCheckedItemProgress {
+        let frontier = match self {
+            Self::Open(run) | Self::Draining(run) => match &run.authored {
+                PrivateAuthoredProgram::Ready(frontier) => frontier,
+                _ => return PrivateCheckedItemProgress::Started,
+            },
+            Self::Freezing(settlement) => &settlement.frontier,
+            Self::Frozen(frozen) | Self::Releasing(frozen) => &frozen.settlement.frontier,
+            Self::Superseded(progress) | Self::Closed(progress) => return *progress,
+        };
+        match frontier.publication() {
+            CompletedPrivateCompilerProgress::Checked(_) => PrivateCheckedItemProgress::Completed,
+            CompletedPrivateCompilerProgress::TerminalPrefix(_) => {
+                PrivateCheckedItemProgress::TerminalPrefix
+            }
+            _ => PrivateCheckedItemProgress::NotStarted,
+        }
+    }
+
+    /// Move an owned phase while holding exclusive access. The terminal
+    /// summary is sufficient when resources must be released after unlocking.
+    fn take(&mut self) -> Self {
+        let closed = Self::Closed(self.checked_progress());
+        std::mem::replace(self, closed)
+    }
+
+    fn begin_cleanup(&mut self) -> Result<(), SessionError> {
+        if matches!(self, Self::Freezing(_)) {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        *self = match self.take() {
+            Self::Open(run) => Self::Draining(run),
+            Self::Frozen(frozen) => Self::Releasing(frozen),
+            state => state,
+        };
+        Ok(())
+    }
+}
+
+impl PrivateRun {
+    fn active_at(
+        &self,
+        owner: &RuntimeCheckedPrefix,
+        snapshot: &Arc<RuntimeCheckedPrefixSnapshot>,
+    ) -> Result<&Arc<PrivateSettledFrontier>, SessionError> {
+        match &self.authored {
+            PrivateAuthoredProgram::Active {
+                prefix,
+                settled,
+                step,
+            } if std::ptr::eq(prefix.as_ptr(), owner) && Arc::ptr_eq(step, snapshot) => Ok(settled),
+            _ => Err(SessionError::StaleStagedDeclaration),
+        }
+    }
+
+    fn fail(&mut self, owner: &RuntimeCheckedPrefix) -> Option<PrivateAuthoredProgram> {
+        matches!(&self.authored, PrivateAuthoredProgram::Active { prefix, .. }
+            if std::ptr::eq(prefix.as_ptr(), owner))
+        .then(|| std::mem::replace(&mut self.authored, PrivateAuthoredProgram::Failed))
+    }
+
+    /// Verify the exact predecessor and its single issued compiler step before
+    /// publication. Even a discard can advance without changing the World.
+    fn prepare_step(
+        &mut self,
+        prefix: &Arc<RuntimeCheckedPrefix>,
+        prior: &Arc<RuntimeCheckedPrefixSnapshot>,
+        compiled: &tidepool_toolchain::checked_cell::ExactCompiledPrefix,
+        successor: &tidepool_toolchain::compiler_world::CheckedWorldSuccessor,
+    ) -> Result<PrivateStep<'_>, SessionError> {
+        let settled = self.active_at(prefix, prior)?;
+        if compiled.next_item() != prior.compiler_prefix.next_item() + 1 {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        let next = if compiled.next_item() == prefix.program.items().len() {
+            PrivateSuccessor::Complete(settled.complete_program(&prefix.program, successor)?)
+        } else {
+            PrivateSuccessor::Continue {
+                prefix: Arc::downgrade(prefix),
+                settled: Arc::clone(settled),
+            }
+        };
+        Ok(PrivateStep { run: self, next })
+    }
+}
+
+struct PrivateStep<'a> {
+    run: &'a mut PrivateRun,
+    next: PrivateSuccessor,
+}
+
+enum PrivateSuccessor {
+    Continue {
+        prefix: std::sync::Weak<RuntimeCheckedPrefix>,
+        settled: Arc<PrivateSettledFrontier>,
+    },
+    Complete(Arc<PrivateSettledFrontier>),
+}
+
+impl PrivateStep<'_> {
+    /// Both cursors observe one immutable step. The active prefix owns the
+    /// previous reservation until its caller has released both guards.
+    fn commit(
+        self,
+        state: &mut RuntimeCheckedState,
+        snapshot: Arc<RuntimeCheckedPrefixSnapshot>,
+        values: impl IntoIterator<Item = (SessionVarId, CertifiedPrivateValueWrite)>,
+    ) {
+        Arc::make_mut(&mut self.run.writes.completed).extend(values);
+        match self.next {
+            PrivateSuccessor::Continue { prefix, settled } => {
+                self.run.authored = PrivateAuthoredProgram::Active {
+                    prefix,
+                    settled,
+                    step: Arc::clone(&snapshot),
+                };
+                state.phase = CellPhase::Ready(snapshot);
+            }
+            PrivateSuccessor::Complete(frontier) => {
+                state.phase = CellPhase::Complete {
+                    snapshot,
+                    settled: Arc::downgrade(&frontier),
+                };
+                self.run.authored = PrivateAuthoredProgram::Ready(frontier);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,7 +467,8 @@ enum ReturnedProgramCompletion {
 pub(super) struct CompletedPrivateFrontier<'a> {
     admission: &'a PrivateExecutionAdmission,
     frontier: Arc<PrivateSettledFrontier>,
-    scope_lease: Arc<RuntimeLexicalScopeLease>,
+    values: Arc<PrivateValues>,
+    retained: Option<Arc<super::FrozenWorldExecution>>,
 }
 
 impl<'a> CompletedPrivateFrontier<'a> {
@@ -314,7 +481,15 @@ impl<'a> CompletedPrivateFrontier<'a> {
     }
 
     pub(super) fn scope_lease(&self) -> &Arc<RuntimeLexicalScopeLease> {
-        &self.scope_lease
+        &self.admission.scope_lease
+    }
+
+    pub(super) fn values(&self) -> &PrivateValues {
+        &self.values
+    }
+
+    pub(super) fn retained(&self) -> Option<&Arc<super::FrozenWorldExecution>> {
+        self.retained.as_ref()
     }
 }
 
@@ -324,14 +499,10 @@ impl std::fmt::Debug for PrivateAuthoredProgram {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ready(frontier) => formatter.debug_tuple("Ready").field(frontier).finish(),
-            Self::Active {
-                admission_digest,
-                predecessor,
-                ..
-            } => formatter
+            Self::Active { step, .. } => formatter
                 .debug_struct("Active")
-                .field("admission_digest", admission_digest)
-                .field("predecessor", predecessor.logical_id())
+                .field("next_item", &step.compiler_prefix.next_item())
+                .field("predecessor", step.world().logical_id())
                 .finish(),
             Self::Failed => formatter.write_str("Failed"),
             Self::ReturnedAfterRetirement {
@@ -342,9 +513,6 @@ impl std::fmt::Debug for PrivateAuthoredProgram {
                 .field("completion", completion)
                 .field("bindings", bindings)
                 .finish(),
-            Self::Superseded(progress) => {
-                formatter.debug_tuple("Superseded").field(progress).finish()
-            }
         }
     }
 }
@@ -382,32 +550,80 @@ pub(super) enum PrivateHostMountWindow {
     FreezingForPublication,
 }
 
-impl PrivateHostMountWindow {
-    fn admits(self, phase: PrivateExecutionPhase) -> bool {
-        phase == PrivateExecutionPhase::Open
-            || self == Self::FreezingForPublication && phase == PrivateExecutionPhase::Freezing
+impl PrivateExecutionState {
+    fn reconciling(
+        &mut self,
+        window: PrivateHostMountWindow,
+    ) -> Result<(&mut Arc<PrivateSettledFrontier>, &mut PrivateWrites), SessionError> {
+        match (window, self) {
+            (PrivateHostMountWindow::OpenExecution, Self::Open(run)) => {
+                let PrivateAuthoredProgram::Ready(frontier) = &mut run.authored else {
+                    return Err(SessionError::WorldCellPublicationIncomplete);
+                };
+                Ok((frontier, &mut run.writes))
+            }
+            (PrivateHostMountWindow::FreezingForPublication, Self::Freezing(settlement)) => {
+                Ok((&mut settlement.frontier, &mut settlement.writes))
+            }
+            _ => Err(SessionError::StaleStagedDeclaration),
+        }
     }
 }
 
+/// Only this outstanding transition can move Freezing to Frozen. Refusal or
+/// unwind restores the exact settled frontier, including reconciled hosts.
 pub(super) struct PrivateFreezeTransition<'a> {
-    admission: &'a PrivateExecutionAdmission,
-    committed: bool,
+    admission: Option<&'a PrivateExecutionAdmission>,
 }
 
 impl PrivateFreezeTransition<'_> {
-    pub(super) fn commit(mut self) {
-        self.admission.state.lock().phase = PrivateExecutionPhase::Frozen;
-        self.committed = true;
+    pub(super) fn commit(mut self, intent: Arc<super::FrozenWorldExecution>) {
+        let admission = self.admission.take().expect("one private freeze");
+        let mut state = admission.state.lock();
+        let PrivateExecutionState::Freezing(settlement) = state.take() else {
+            unreachable!("the freeze owner holds exclusive settlement")
+        };
+        *state = PrivateExecutionState::Frozen(FrozenPrivateExecution { settlement, intent });
     }
 }
 
 impl Drop for PrivateFreezeTransition<'_> {
     fn drop(&mut self) {
-        if !self.committed {
-            let mut state = self.admission.state.lock();
-            if state.phase == PrivateExecutionPhase::Freezing {
-                state.phase = PrivateExecutionPhase::Open;
-            }
+        let Some(admission) = self.admission.take() else {
+            return;
+        };
+        let mut state = admission.state.lock();
+        let PrivateExecutionState::Freezing(settlement) = state.take() else {
+            unreachable!("only the outstanding freeze can reopen settlement")
+        };
+        *state = PrivateExecutionState::Open(settlement.reopen());
+    }
+}
+
+/// Keep the pending slot visible to cleanup and freeze while the resident
+/// performs the actual retirement without holding the private lifecycle lock.
+struct PendingRetirement<'a> {
+    admission: &'a PrivateExecutionAdmission,
+    id: SessionVarId,
+    kind: HostInputVisibility,
+    committed: bool,
+}
+
+impl Drop for PendingRetirement<'_> {
+    fn drop(&mut self) {
+        let mut state = self.admission.state.lock();
+        let run = state
+            .pending_owner_mut()
+            .expect("retirement keeps its pending slot");
+        debug_assert_eq!(
+            run.pending_hosts.get(&self.id),
+            Some(&PendingPrivateHost::Retiring(self.kind))
+        );
+        if self.committed {
+            run.pending_hosts.remove(&self.id);
+        } else {
+            run.pending_hosts
+                .insert(self.id, PendingPrivateHost::Mounted(self.kind));
         }
     }
 }
@@ -450,12 +666,10 @@ pub type PrivatePreparationWork = ResidentSessionWork<PrivatePreparationSnapshot
 pub type CellAdmissionWork = ResidentSessionWork<RuntimeCellAdmission>;
 
 /// One exact authored preparation offer. It names the session's current World
-/// association and accepted/applied watermarks without owning mutable state.
+/// association and settled frontier without owning mutable state.
 pub struct PrivatePreparationSnapshot {
     execution: Arc<PrivateExecutionAdmission>,
     association: Arc<super::inspection::InspectionWorldAssociation>,
-    accepted_revision: u64,
-    applied_revision: u64,
     frontier: Arc<PrivateSettledFrontier>,
     selected_input: Option<tidepool_repr::SessionVarId>,
 }
@@ -576,7 +790,7 @@ enum PrivateHostConstructor {
 
 enum PrivateCarrierMode {
     Ready(Arc<PrivateSettledFrontier>),
-    Active { admission_digest: [u8; 32] },
+    Active(std::sync::Weak<RuntimeCheckedPrefixSnapshot>),
 }
 
 impl PrivateHostCarrierPreparation {
@@ -620,16 +834,16 @@ struct PrivateExecutionCompilerBasis {
     admitted_context: Option<Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
 }
 
-fn private_pending_is_ready(
-    state: &PrivateExecutionState,
-    selected: Option<tidepool_repr::SessionVarId>,
-) -> bool {
-    match selected {
-        Some(id) => {
-            state.pending_hosts.len() == 1
-                && state.pending_hosts.get(&id) == Some(&HostInputVisibility::Hidden)
+impl PrivateRun {
+    fn pending_matches(&self, selected: Option<SessionVarId>) -> bool {
+        match selected {
+            Some(id) => {
+                self.pending_hosts.len() == 1
+                    && self.pending_hosts.get(&id)
+                        == Some(&PendingPrivateHost::Mounted(HostInputVisibility::Hidden))
+            }
+            None => self.pending_hosts.is_empty(),
         }
-        None => state.pending_hosts.is_empty(),
     }
 }
 
@@ -637,12 +851,12 @@ fn execution_snapshot_is_ready(
     state: &PrivateExecutionState,
     snapshot: &PrivatePreparationSnapshot,
 ) -> Result<(), SessionError> {
-    if state.phase != PrivateExecutionPhase::Open
-        || state.accepted_visible_revision != snapshot.accepted_revision
-        || state.applied_visible_revision != snapshot.applied_revision
-        || snapshot.accepted_revision != snapshot.applied_revision
-        || !private_pending_is_ready(state, snapshot.selected_input)
-        || !matches!(&state.authored, PrivateAuthoredProgram::Ready(frontier)
+    let run = state.open()?;
+    // Reconciliation always issues a new frontier, even when every accepted
+    // host is already shadowed and its World would otherwise be unchanged.
+    if !run.writes.unapplied_visible_hosts.is_empty()
+        || !run.pending_matches(snapshot.selected_input)
+        || !matches!(&run.authored, PrivateAuthoredProgram::Ready(frontier)
             if Arc::ptr_eq(frontier, &snapshot.frontier))
     {
         return Err(SessionError::StaleStagedDeclaration);
@@ -665,7 +879,7 @@ pub(super) struct WorldExecutionAdmissionFacts {
 
 #[derive(Clone)]
 pub(super) struct CertifiedPrivateValueWrite {
-    name: String,
+    name: tidepool_repr::BindingName,
     identity: SymbolIdentity,
     generation: Generation,
     root_id: u64,
@@ -742,10 +956,13 @@ impl RuntimeBindingInterfaceReservation {
         self.target.scope()
     }
 
-    pub(super) fn activation_snapshot(&self) -> Option<&Arc<PrivatePreparationSnapshot>> {
+    pub(super) fn activation_snapshot(
+        &self,
+    ) -> Result<Option<&Arc<PrivatePreparationSnapshot>>, SessionError> {
         match &self.target {
-            BindingInterfaceTarget::Activation { snapshot, .. } => Some(snapshot),
-            BindingInterfaceTarget::Direct(_) | BindingInterfaceTarget::PrivateHost(_) => None,
+            BindingInterfaceTarget::Activation { snapshot, .. } => Ok(Some(snapshot)),
+            BindingInterfaceTarget::Direct(_) => Ok(None),
+            BindingInterfaceTarget::PrivateHost(_) => Err(SessionError::StaleStagedDeclaration),
         }
     }
 }
@@ -776,6 +993,13 @@ pub struct RuntimeHostBindingAdmission {
 }
 
 impl RuntimeHostBindingAdmission {
+    pub(super) fn private_host_execution(&self) -> Option<&Arc<PrivateExecutionAdmission>> {
+        match &self.reservation.target {
+            BindingInterfaceTarget::PrivateHost(preparation) => Some(&preparation.execution),
+            BindingInterfaceTarget::Direct(_) | BindingInterfaceTarget::Activation { .. } => None,
+        }
+    }
+
     pub fn interface_request(&self) -> &Arc<HostBindingInterfaceRequest> {
         &self.reservation.request
     }
@@ -844,9 +1068,9 @@ impl PersistentSession {
                 if entry.scope != execution.private_scope()
                     && execution
                         .admitted_public()?
-                        .bindings
-                        .iter()
-                        .any(|(name, id)| name == &binding && *id == entry.id) =>
+                        .binding_snapshot()
+                        .winner(&entry.name)
+                        == Some(entry.id) =>
             {
                 ActivationBindingPredecessor::ReplaceInherited {
                     id: entry.id,
@@ -940,24 +1164,6 @@ impl PersistentSession {
             request,
             consumed: std::sync::atomic::AtomicBool::new(false),
             target,
-        }))
-    }
-
-    pub(super) fn admit_host_binding_interface(
-        &mut self,
-        scope: ScopeId,
-        binding: String,
-        prototype: Arc<super::resident::HostBindingPrototype>,
-    ) -> Result<Arc<RuntimeHostBindingAdmission>, SessionError> {
-        let reservation = self.admit_binding_interface(
-            scope,
-            binding,
-            prototype.compiler().clone(),
-            prototype.authority_digest(),
-        )?;
-        Ok(Arc::new(RuntimeHostBindingAdmission {
-            reservation,
-            prototype,
         }))
     }
 
@@ -1098,6 +1304,10 @@ impl PersistentSession {
 }
 impl CertifiedPrivateValueWrite {
     pub(super) fn name(&self) -> &str {
+        &self.name.0
+    }
+
+    pub(super) fn binding_name(&self) -> &tidepool_repr::BindingName {
         &self.name
     }
 
@@ -1109,7 +1319,7 @@ impl CertifiedPrivateValueWrite {
         entry.module == tidepool_repr::SessionModule::val(self.generation)
             && entry.value.identity == self.identity
             && entry.value.handle.raw().0 == self.root_id
-            && entry.name.0 == self.name
+            && entry.name == self.name
     }
 }
 
@@ -1132,6 +1342,14 @@ pub struct PendingHostValueWrite {
 pub(super) struct PendingActivationMount(Option<PreparedActivationMountWrite>);
 
 impl PendingActivationMount {
+    pub(super) fn execution(&self) -> &Arc<PrivateExecutionAdmission> {
+        &self
+            .0
+            .as_ref()
+            .expect("one private activation registration")
+            .execution
+    }
+
     pub(super) fn mounted(mut self) -> PreparedActivationMountWrite {
         self.0.take().expect("one private activation registration")
     }
@@ -1184,7 +1402,7 @@ impl PreparedActivationMountWrite {
             scope: self.execution.private_scope(),
             id: tidepool_repr::SessionVarId::from_extract(self.binder.var_id),
             write: CertifiedPrivateValueWrite {
-                name: self.binder.name.clone(),
+                name: tidepool_repr::BindingName(self.binder.name.clone()),
                 identity: SymbolIdentity {
                     unit: "main".into(),
                     module: self.binder.module,
@@ -1390,34 +1608,6 @@ impl PendingHostValueWrite {
         session: &PersistentSession,
         scope: ScopeId,
         binder: &super::BoundBinder,
-        execution: Arc<tidepool_toolchain::checked_cell::ExactCompiledItem>,
-    ) -> Result<Self, SessionError> {
-        Self::mounted_with_proof(
-            session,
-            scope,
-            binder,
-            CertifiedPrivateValueProof::Execution(execution),
-        )
-    }
-
-    pub(super) fn mounted_host_interface(
-        session: &PersistentSession,
-        scope: ScopeId,
-        binder: &super::BoundBinder,
-        interface: Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>,
-    ) -> Result<Self, SessionError> {
-        Self::mounted_with_proof(
-            session,
-            scope,
-            binder,
-            CertifiedPrivateValueProof::HostInterface(interface),
-        )
-    }
-
-    fn mounted_with_proof(
-        session: &PersistentSession,
-        scope: ScopeId,
-        binder: &super::BoundBinder,
         proof: CertifiedPrivateValueProof,
     ) -> Result<Self, SessionError> {
         let generation = proof.generation()?;
@@ -1435,7 +1625,7 @@ impl PendingHostValueWrite {
             scope,
             id,
             write: CertifiedPrivateValueWrite {
-                name: entry.name.0.clone(),
+                name: entry.name.clone(),
                 identity: entry.value.identity.clone(),
                 generation: entry.module.gen,
                 root_id: entry.value.handle.raw().0,
@@ -1446,12 +1636,13 @@ impl PendingHostValueWrite {
         })
     }
 
-    pub(super) fn retain_private_hidden_mount(
+    pub(super) fn retain_private_mount(
         mut self,
         session: &PersistentSession,
         execution: Arc<PrivateExecutionAdmission>,
         before: Arc<super::inspection::InspectionWorldAssociation>,
         after: Arc<super::inspection::InspectionWorldAssociation>,
+        kind: HostInputVisibility,
     ) -> Result<Self, SessionError> {
         if !self.matches_private_mount(session, &execution)
             || !Arc::ptr_eq(&before.world, &after.world)
@@ -1479,45 +1670,7 @@ impl PendingHostValueWrite {
             execution,
             before,
             after,
-            kind: HostInputVisibility::Hidden,
-        });
-        Ok(self)
-    }
-
-    pub(super) fn retain_private_visible_mount(
-        mut self,
-        session: &PersistentSession,
-        execution: Arc<PrivateExecutionAdmission>,
-        before: Arc<super::inspection::InspectionWorldAssociation>,
-        after: Arc<super::inspection::InspectionWorldAssociation>,
-    ) -> Result<Self, SessionError> {
-        if !self.matches_private_mount(session, &execution)
-            || !Arc::ptr_eq(&before.world, &after.world)
-            || !Arc::ptr_eq(&before.base.source, &after.base.source)
-            || !before
-                .base
-                .original_source
-                .same_observation(&after.base.original_source)
-            || !before.base.target.same_observation(&after.base.target)
-            || !session.inspection_world_base_is_current(
-                &after.base,
-                &after.base.source,
-                &execution.original_source()?,
-            )
-            || !session
-                .lib()
-                .tips
-                .get(&self.scope)
-                .and_then(|tip| tip.inspection_world.live())
-                .is_some_and(|live| Arc::ptr_eq(live, &after))
-        {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
-        self.private_mount = Some(PrivateHostMount {
-            execution,
-            before,
-            after,
-            kind: HostInputVisibility::Visible,
+            kind,
         });
         Ok(self)
     }
@@ -1614,18 +1767,14 @@ impl PendingHostValueWrite {
         }
 
         let mut state = admission.state.lock();
-        if state.phase != PrivateExecutionPhase::Open
-            || state.pending_hosts.get(&self.id) != Some(&HostInputVisibility::Visible)
-            || admission.frozen_intent().is_some()
+        let run = state.open_mut()?;
+        if run.pending_hosts.get(&self.id)
+            != Some(&PendingPrivateHost::Mounted(HostInputVisibility::Visible))
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        let accepted_revision = state
-            .accepted_visible_revision
-            .checked_add(1)
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        let mut completed = admission.completed_values.lock();
-        if let Some(prior) = completed.get(&self.id) {
+        let writes = &mut run.writes;
+        if let Some(prior) = writes.completed.get(&self.id) {
             if prior.name != self.write.name
                 || prior.identity != self.write.identity
                 || prior.generation != self.write.generation
@@ -1644,12 +1793,14 @@ impl PendingHostValueWrite {
                 before: mount.before.clone(),
                 after: mount.after.clone(),
             });
-            completed.insert(self.id, write);
-            state.unapplied_visible_hosts.insert(self.id);
-            state.accepted_visible_revision = accepted_revision;
+            writes.accepted_visible_revision = writes
+                .accepted_visible_revision
+                .checked_add(1)
+                .ok_or(SessionError::StaleStagedDeclaration)?;
+            Arc::make_mut(&mut writes.completed).insert(self.id, write);
+            writes.unapplied_visible_hosts.push(self.id);
         }
-        state.pending_hosts.remove(&self.id);
-        drop(completed);
+        run.pending_hosts.remove(&self.id);
         drop(state);
         self.private_mount.take();
         Ok(())
@@ -1668,69 +1819,66 @@ impl PrivateExecutionAdmission {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn frozen_intent(&self) -> Option<Arc<super::FrozenWorldExecution>> {
-        self.final_intent.lock().clone()
-    }
-
-    pub(super) fn retain_frozen_intent(&self, intent: Arc<super::FrozenWorldExecution>) {
-        let mut retained = self.final_intent.lock();
-        assert!(
-            retained.is_none(),
-            "one frozen intent per private execution"
-        );
-        *retained = Some(intent);
+        match &*self.state.lock() {
+            PrivateExecutionState::Frozen(frozen) | PrivateExecutionState::Releasing(frozen) => {
+                Some(Arc::clone(&frozen.intent))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn finish_cleanup(&self) -> Result<PrivateExecutionCleanupProgress, SessionError> {
         // Existing completion takes prefix exclusion before private exclusion.
-        let prefix = match &self.state.lock().authored {
-            PrivateAuthoredProgram::Active { prefix, .. } => prefix.upgrade(),
+        let prefix = match &*self.state.lock() {
+            PrivateExecutionState::Draining(PrivateRun {
+                authored: PrivateAuthoredProgram::Active { prefix, .. },
+                ..
+            }) => prefix.upgrade(),
             _ => None,
         };
         let mut prefix_state = prefix.as_ref().map(|prefix| prefix.state.lock());
         let mut state = self.state.lock();
-        if !matches!(
-            state.phase,
-            PrivateExecutionPhase::Closing | PrivateExecutionPhase::Closed
-        ) {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
-        if prefix_state
-            .as_ref()
-            .is_some_and(|state| state.running().is_some())
-        {
-            return Ok(PrivateExecutionCleanupProgress::CheckedWorkPending);
-        }
-        if !state.pending_hosts.is_empty() {
-            return Ok(PrivateExecutionCleanupProgress::HostMountsPending(
-                state.pending_hosts.len(),
-            ));
-        }
-        if matches!(state.authored, PrivateAuthoredProgram::Active { .. }) {
-            if let Some(prefix) = prefix_state.as_mut() {
-                prefix.phase = CellPhase::Failed(prefix.snapshot().clone());
+        match &*state {
+            PrivateExecutionState::Draining(run) => {
+                if prefix_state
+                    .as_ref()
+                    .is_some_and(|state| state.running().is_some())
+                {
+                    return Ok(PrivateExecutionCleanupProgress::CheckedWorkPending);
+                }
+                if !run.pending_hosts.is_empty() {
+                    return Ok(PrivateExecutionCleanupProgress::HostMountsPending(
+                        run.pending_hosts.len(),
+                    ));
+                }
+                if matches!(&run.authored, PrivateAuthoredProgram::Active { .. }) {
+                    if let Some(prefix) = prefix_state.as_mut() {
+                        prefix.phase = CellPhase::Failed(prefix.snapshot().clone());
+                    }
+                }
             }
-            state.authored = PrivateAuthoredProgram::Failed;
+            PrivateExecutionState::Releasing(_) => {}
+            PrivateExecutionState::Closed(_) | PrivateExecutionState::Superseded(_) => {
+                return Ok(PrivateExecutionCleanupProgress::Ready);
+            }
+            _ => return Err(SessionError::StaleStagedDeclaration),
         }
-        state.phase = PrivateExecutionPhase::Closed;
-        let intent = self.final_intent.lock().take();
+        let released = state.take();
         drop(state);
         drop(prefix_state);
-        // Publication retries preserve the same Arc until terminal close.
-        // External publication owners retain their own exact selection.
-        drop(intent);
+        // This can release native custody and external publication owners.
+        drop(released);
         Ok(PrivateExecutionCleanupProgress::Ready)
     }
 
     pub(super) fn admit_pending_host_retirement(&self) -> Result<(), SessionError> {
-        if matches!(
-            self.state.lock().phase,
-            PrivateExecutionPhase::Open | PrivateExecutionPhase::Closing
-        ) {
-            Ok(())
-        } else {
-            Err(SessionError::StaleStagedDeclaration)
-        }
+        self.state
+            .lock()
+            .pending_owner()
+            .map(|_| ())
+            .ok_or(SessionError::StaleStagedDeclaration)
     }
 
     /// Exact admission incarnation, retained independently of source liveness.
@@ -1742,23 +1890,7 @@ impl PrivateExecutionAdmission {
     }
 
     pub fn checked_progress(&self) -> PrivateCheckedItemProgress {
-        match &self.state.lock().authored {
-            PrivateAuthoredProgram::Ready(frontier) => match frontier.publication() {
-                CompletedPrivateCompilerProgress::Checked(_) => {
-                    PrivateCheckedItemProgress::Completed
-                }
-                CompletedPrivateCompilerProgress::TerminalPrefix(_) => {
-                    PrivateCheckedItemProgress::TerminalPrefix
-                }
-                _ => PrivateCheckedItemProgress::NotStarted,
-            },
-            PrivateAuthoredProgram::Active { .. }
-            | PrivateAuthoredProgram::Failed
-            | PrivateAuthoredProgram::ReturnedAfterRetirement { .. } => {
-                PrivateCheckedItemProgress::Started
-            }
-            PrivateAuthoredProgram::Superseded(progress) => *progress,
-        }
+        self.state.lock().checked_progress()
     }
 
     pub(super) fn completed_frontier(
@@ -1766,124 +1898,116 @@ impl PrivateExecutionAdmission {
         world: &Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
     ) -> Result<CompletedPrivateFrontier<'_>, SessionError> {
         let state = self.state.lock();
-        if !matches!(
-            state.phase,
-            PrivateExecutionPhase::Freezing | PrivateExecutionPhase::Frozen
-        ) {
-            return Err(super::SessionTransitionReason::WrongPhase.into());
-        }
-        match &state.authored {
-            PrivateAuthoredProgram::Ready(frontier)
-                if frontier.matches_world(world)
-                    && state.accepted_visible_revision == state.applied_visible_revision
-                    && state.pending_hosts.is_empty() =>
-            {
-                Ok(CompletedPrivateFrontier {
-                    admission: self,
-                    frontier: Arc::clone(frontier),
-                    scope_lease: Arc::clone(&self.scope_lease),
-                })
+        let (settlement, retained) = match &*state {
+            PrivateExecutionState::Freezing(settlement) => (settlement, None),
+            PrivateExecutionState::Frozen(frozen) => {
+                (&frozen.settlement, Some(Arc::clone(&frozen.intent)))
             }
-            _ => Err(SessionError::WorldCellPublicationIncomplete),
+            _ => return Err(super::SessionTransitionReason::WrongPhase.into()),
+        };
+        if !settlement.frontier.matches_world(world)
+            || !settlement.writes.unapplied_visible_hosts.is_empty()
+        {
+            return Err(SessionError::WorldCellPublicationIncomplete);
         }
+        Ok(CompletedPrivateFrontier {
+            admission: self,
+            frontier: Arc::clone(&settlement.frontier),
+            values: Arc::clone(&settlement.writes.completed),
+            retained,
+        })
     }
 
     pub(super) fn begin_freeze(&self) -> Result<Option<PrivateFreezeTransition<'_>>, SessionError> {
         let mut state = self.state.lock();
-        match state.phase {
-            PrivateExecutionPhase::Frozen => {
-                return self
-                    .frozen_intent()
-                    .map(|_| None)
-                    .ok_or(SessionError::StaleStagedDeclaration);
-            }
-            PrivateExecutionPhase::Freezing
-            | PrivateExecutionPhase::Superseded
-            | PrivateExecutionPhase::Closing
-            | PrivateExecutionPhase::Closed => {
-                return Err(SessionError::StaleStagedDeclaration);
-            }
-            PrivateExecutionPhase::Open => {}
+        if matches!(*state, PrivateExecutionState::Frozen(_)) {
+            return Ok(None);
         }
-        if !state.pending_hosts.is_empty()
-            || !matches!(state.authored, PrivateAuthoredProgram::Ready(_))
+        let run = state.open()?;
+        if !run.pending_hosts.is_empty()
+            || !matches!(&run.authored, PrivateAuthoredProgram::Ready(_))
         {
             tracing::debug!(target: "tidepool::session::private_host_mount",
-                scope = self.private_scope.0, phase = ?state.phase, progress = ?state.authored,
-                pending_hosts = state.pending_hosts.len(),
-                accepted_revision = state.accepted_visible_revision,
-                applied_revision = state.applied_visible_revision,
+                scope = self.private_scope.0, progress = ?run.authored,
+                pending_hosts = run.pending_hosts.len(),
+                accepted_revision = run.writes.accepted_visible_revision,
+                unapplied = run.writes.unapplied_visible_hosts.len(),
                 "private freeze refused before reconciliation");
             return Err(SessionError::WorldCellPublicationIncomplete);
         }
-        state.phase = PrivateExecutionPhase::Freezing;
+        let PrivateExecutionState::Open(PrivateRun {
+            authored: PrivateAuthoredProgram::Ready(frontier),
+            writes,
+            ..
+        }) = state.take()
+        else {
+            unreachable!("validated ready execution under its lifecycle guard")
+        };
+        *state = PrivateExecutionState::Freezing(PrivateSettlement { frontier, writes });
         Ok(Some(PrivateFreezeTransition {
-            admission: self,
-            committed: false,
+            admission: Some(self),
         }))
     }
 
     pub(super) fn ensure_open(&self) -> Result<(), SessionError> {
-        let state = self.state.lock();
-        if state.phase != PrivateExecutionPhase::Open {
-            tracing::debug!(
-                target: "tidepool::session::private_host_mount",
-                progress = ?state.authored,
-                phase = ?state.phase,
-                "private execution open check refused after freeze"
-            );
-            Err(SessionError::StaleStagedDeclaration)
-        } else {
-            Ok(())
-        }
+        self.state.lock().open().map(|_| ())
     }
 
     pub(super) fn register_pending_host(
         &self,
-        id: tidepool_repr::SessionVarId,
+        id: SessionVarId,
         kind: HostInputVisibility,
     ) -> Result<(), SessionError> {
         let mut state = self.state.lock();
-        if state.phase != PrivateExecutionPhase::Open || state.pending_hosts.contains_key(&id) {
+        let pending = &mut state.open_mut()?.pending_hosts;
+        let std::collections::hash_map::Entry::Vacant(slot) = pending.entry(id) else {
             return Err(SessionError::StaleStagedDeclaration);
-        }
-        state.pending_hosts.insert(id, kind);
+        };
+        slot.insert(PendingPrivateHost::Mounted(kind));
         Ok(())
     }
 
     pub(super) fn settle_pending_host(
         &self,
-        id: tidepool_repr::SessionVarId,
+        id: SessionVarId,
         kind: HostInputVisibility,
     ) -> Result<(), SessionError> {
         let mut state = self.state.lock();
-        if state.pending_hosts.get(&id) == Some(&kind) {
-            state.pending_hosts.remove(&id);
-            Ok(())
-        } else {
-            Err(SessionError::StaleStagedDeclaration)
+        let pending = &mut state.pending_owner_mut()?.pending_hosts;
+        if pending.get(&id) != Some(&PendingPrivateHost::Mounted(kind)) {
+            return Err(SessionError::StaleStagedDeclaration);
         }
+        pending.remove(&id);
+        Ok(())
     }
 
-    /// Commit one exact private retirement while excluding freeze and
-    /// acceptance for the whole transition. The binding, World association
-    /// and pending-host ownership become observable together.
+    /// Reserve the exact pending mount across the resident's fallible source
+    /// transaction. No private guard is held across callbacks or their drops.
     pub(super) fn commit_pending_retirement(
         &self,
-        id: tidepool_repr::SessionVarId,
+        id: SessionVarId,
         kind: HostInputVisibility,
         commit: impl FnOnce() -> Result<(), SessionError>,
     ) -> Result<(), SessionError> {
-        let mut state = self.state.lock();
-        if !matches!(
-            state.phase,
-            PrivateExecutionPhase::Open | PrivateExecutionPhase::Closing
-        ) || state.pending_hosts.get(&id) != Some(&kind)
-        {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
+        let mut retirement = {
+            let mut state = self.state.lock();
+            let run = state.pending_owner_mut()?;
+            if run.pending_hosts.get(&id) != Some(&PendingPrivateHost::Mounted(kind))
+                || (kind == HostInputVisibility::Visible && run.writes.completed.contains_key(&id))
+            {
+                return Err(SessionError::StaleStagedDeclaration);
+            }
+            run.pending_hosts
+                .insert(id, PendingPrivateHost::Retiring(kind));
+            PendingRetirement {
+                admission: self,
+                id,
+                kind,
+                committed: false,
+            }
+        };
         commit()?;
-        state.pending_hosts.remove(&id);
+        retirement.committed = true;
         Ok(())
     }
 
@@ -1891,67 +2015,55 @@ impl PrivateExecutionAdmission {
         &self,
         prefix: &Arc<RuntimeCheckedPrefix>,
         snapshot: &PrivatePreparationSnapshot,
+        step: &Arc<RuntimeCheckedPrefixSnapshot>,
         state: &mut PrivateExecutionState,
     ) -> Result<(), SessionError> {
-        let admission_digest = prefix.admission.digest();
-        if state.phase != PrivateExecutionPhase::Open {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
-        if matches!(&state.authored, PrivateAuthoredProgram::Active { admission_digest: active, .. }
-            if *active == admission_digest)
-        {
+        let run = state.open()?;
+        if run.active_at(prefix, step).is_ok() {
             return Ok(());
         }
         execution_snapshot_is_ready(state, snapshot)?;
-        state.authored = PrivateAuthoredProgram::Active {
+        if step.compiler_prefix.next_item() != 0 || !Arc::ptr_eq(step.world(), snapshot.world()) {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        state.open_mut()?.authored = PrivateAuthoredProgram::Active {
             prefix: Arc::downgrade(prefix),
-            admission_digest,
-            settled: snapshot.frontier.clone(),
-            predecessor: snapshot.world().clone(),
+            settled: Arc::clone(&snapshot.frontier),
+            step: Arc::clone(step),
         };
         Ok(())
     }
 
-    fn active_terminal(
-        state: &PrivateExecutionState,
-        admission_digest: [u8; 32],
-    ) -> Result<&Arc<PrivateSettledFrontier>, SessionError> {
-        match &state.authored {
-            PrivateAuthoredProgram::Active {
-                admission_digest: active,
-                settled,
-                ..
-            } if state.phase == PrivateExecutionPhase::Open && *active == admission_digest => {
-                Ok(settled)
-            }
-            _ => Err(SessionError::StaleStagedDeclaration),
-        }
+    fn fail_authored_program(&self, prefix: &RuntimeCheckedPrefix) {
+        let displaced = self
+            .state
+            .lock()
+            .pending_owner_mut()
+            .ok()
+            .and_then(|run| run.fail(prefix));
+        drop(displaced);
     }
 
-    fn fail_authored_program(&self, admission_digest: [u8; 32]) {
-        let mut state = self.state.lock();
-        if matches!(&state.authored,
-            PrivateAuthoredProgram::Active { admission_digest: active, .. }
-                if *active == admission_digest)
-        {
-            state.authored = PrivateAuthoredProgram::Failed;
-        }
-    }
-
-    pub(super) fn accepted_host_progress(&self) -> Option<Arc<PrivateHostBindingProgress>> {
-        self.state.lock().accepted_host_progress.clone()
+    fn accepted_host_progress(&self) -> Option<Arc<PrivateHostBindingProgress>> {
+        self.state.lock().writes()?.accepted_host_progress.clone()
     }
 
     pub fn pending_host_count(&self) -> usize {
-        self.state.lock().pending_hosts.len()
+        self.state
+            .lock()
+            .pending_owner()
+            .map_or(0, |run| run.pending_hosts.len())
     }
 
-    pub(super) fn current_visible_watermarks(&self) -> (u64, u64) {
-        let state = self.state.lock();
-        (
-            state.accepted_visible_revision,
-            state.applied_visible_revision,
-        )
+    #[cfg(test)]
+    pub(in crate::session) fn completed_write_names(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .writes()
+            .into_iter()
+            .flat_map(|writes| writes.completed.values())
+            .map(|value| value.name().to_owned())
+            .collect()
     }
 
     /// Share the exact admitted scope without minting a different selection.
@@ -2632,28 +2744,16 @@ impl RuntimeLexicalScopeLease {
             .upgrade()
             .ok_or(SessionError::StaleStagedDeclaration)?;
         let state = private.lock();
-        if state.phase != PrivateExecutionPhase::Open {
+        let same_predecessor = match &state.open()?.authored {
+            PrivateAuthoredProgram::Ready(frontier) => frontier.matches_world(world),
+            PrivateAuthoredProgram::Active { step, .. } => Arc::ptr_eq(step.world(), world),
+            PrivateAuthoredProgram::Failed
+            | PrivateAuthoredProgram::ReturnedAfterRetirement { .. } => false,
+        };
+        if !same_predecessor {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        let install = match admission {
-            CompilerWorldAdmission::Observe => false,
-            CompilerWorldAdmission::Install => {
-                let same_predecessor = match &state.authored {
-                    PrivateAuthoredProgram::Ready(frontier) => frontier.matches_world(world),
-                    PrivateAuthoredProgram::Active { predecessor, .. } => {
-                        Arc::ptr_eq(predecessor, world)
-                    }
-                    PrivateAuthoredProgram::Failed
-                    | PrivateAuthoredProgram::ReturnedAfterRetirement { .. }
-                    | PrivateAuthoredProgram::Superseded(_) => false,
-                };
-                if !same_predecessor {
-                    return Err(SessionError::StaleStagedDeclaration);
-                }
-                true
-            }
-        };
-        Ok(action(install))
+        Ok(action(true))
     }
 
     pub fn original_source(&self) -> &Arc<RuntimeOriginalSource> {
@@ -3001,7 +3101,10 @@ enum CellPhase {
     Running(Arc<RunningCheckedItem>),
     Parked(Arc<RunningCheckedItem>),
     Capturing(Arc<RunningCheckedItem>),
-    Complete(Arc<RuntimeCheckedPrefixSnapshot>),
+    Complete {
+        snapshot: Arc<RuntimeCheckedPrefixSnapshot>,
+        settled: std::sync::Weak<PrivateSettledFrontier>,
+    },
     TerminalPrefix(Arc<RuntimeCheckedPrefixSnapshot>),
     HostConstructorConsumed(Arc<RuntimeCheckedPrefixSnapshot>),
     Failed(Arc<RuntimeCheckedPrefixSnapshot>),
@@ -3033,7 +3136,7 @@ impl RuntimeCheckedState {
     fn snapshot(&self) -> &Arc<RuntimeCheckedPrefixSnapshot> {
         match &self.phase {
             CellPhase::Ready(snapshot)
-            | CellPhase::Complete(snapshot)
+            | CellPhase::Complete { snapshot, .. }
             | CellPhase::TerminalPrefix(snapshot)
             | CellPhase::HostConstructorConsumed(snapshot)
             | CellPhase::Failed(snapshot)
@@ -3081,24 +3184,12 @@ impl RuntimeCheckedState {
         self.phase = CellPhase::Running(Arc::clone(&running));
         Ok(running)
     }
-
-    fn commit(
-        &mut self,
-        snapshot: Arc<RuntimeCheckedPrefixSnapshot>,
-        program: &tidepool_toolchain::checked_cell::CellProgram,
-    ) {
-        self.phase = if snapshot.compiler_prefix.next_item() == program.items().len() {
-            CellPhase::Complete(snapshot)
-        } else {
-            CellPhase::Ready(snapshot)
-        };
-    }
 }
 
 impl Drop for RuntimeCheckedPrefix {
     fn drop(&mut self) {
         if let Some(private) = self.admission.private_execution() {
-            private.fail_authored_program(self.admission.digest());
+            private.fail_authored_program(self);
         }
     }
 }
@@ -3152,13 +3243,10 @@ impl Drop for ReservedCheckedItemStart {
             .private_execution()
             .map(|private| private.state.lock());
         state.phase = CellPhase::Failed(admission.snapshot().clone());
-        let displaced = private.as_mut().and_then(|private| {
-            matches!(&private.authored,
-                PrivateAuthoredProgram::Active { prefix: active, admission_digest, .. }
-                    if active.ptr_eq(&Arc::downgrade(prefix))
-                        && *admission_digest == prefix.admission.digest())
-            .then(|| std::mem::replace(&mut private.authored, PrivateAuthoredProgram::Failed))
-        });
+        let displaced = private
+            .as_mut()
+            .and_then(|private| private.pending_owner_mut().ok())
+            .and_then(|run| run.fail(prefix));
         drop(private);
         drop(state);
         drop(displaced);
@@ -3255,13 +3343,17 @@ impl RuntimeCheckedPrefixSnapshot {
         scope: ScopeId,
         private: Option<&PrivateExecutionState>,
     ) -> bool {
-        let continuing = private.is_some_and(|state| {
-            state.phase == PrivateExecutionPhase::Open
-                && matches!(&state.authored, PrivateAuthoredProgram::Active { admission_digest, .. }
-                    if *admission_digest == admission.digest())
-        });
-        if !continuing {
-            return self.is_current(session, scope);
+        match private {
+            Some(PrivateExecutionState::Open(PrivateRun {
+                authored: PrivateAuthoredProgram::Active { step, .. },
+                ..
+            })) if std::ptr::eq(step.as_ref(), self) => {}
+            None
+            | Some(PrivateExecutionState::Open(PrivateRun {
+                authored: PrivateAuthoredProgram::Ready(_),
+                ..
+            })) => return self.is_current(session, scope),
+            _ => return false,
         }
         let (Ok(original), Ok(source)) = (
             admission.original_source(),
@@ -3283,7 +3375,7 @@ impl RuntimeCheckedPrefixSnapshot {
     }
 
     pub fn native_shares(&self) -> &[SourceLeaseKey] {
-        &self.visibility.source_instances
+        self.visibility.source_instances()
     }
     /// The original baseline remains available independently of settlements.
     pub fn admitted_retained_imports(&self) -> impl Iterator<Item = (&SymbolIdentity, u64)> {
@@ -3521,7 +3613,7 @@ fn validate_private_value_overlay<'a>(
     // complete certified export policy and remain conservatively refused.
     if super::paired_publication::declaration_value_members(
         session.lib(),
-        snapshot.visibility.declaration_tip,
+        snapshot.visibility.declaration_tip(),
     )?
     .iter()
     .any(|name| names.contains(name.as_str()))
@@ -3604,8 +3696,6 @@ impl RuntimeCheckedReturnOwner {
             && Arc::ptr_eq(&prefix.admission.owner, &execution.owner)
             && prefix.admission.owner_epoch == execution.owner_epoch
             && prefix.admission.session == execution.session
-            && execution.frozen_intent().is_none()
-            && private_state.phase == PrivateExecutionPhase::Open
             && prefix.admission.digest() == self.admission_digest
             && prefix
                 .admission
@@ -3618,8 +3708,10 @@ impl RuntimeCheckedReturnOwner {
                 .admission
                 .private_execution()
                 .is_some_and(|actual| Arc::ptr_eq(actual, execution))
-            && matches!(&private_state.authored, PrivateAuthoredProgram::Active { prefix: active, admission_digest, .. }
-                if std::sync::Weak::ptr_eq(active, &self.prefix) && *admission_digest == self.admission_digest)
+            && private_state
+                .open()
+                .is_ok_and(|run| run.active_at(prefix, prefix_state.snapshot()).is_ok())
+            && self.prefix.ptr_eq(&Arc::downgrade(prefix))
             && matches!(&prefix_state.phase, CellPhase::Parked(current) if Arc::ptr_eq(current, running))
             && running.retirement.get().is_none()
     }
@@ -3655,11 +3747,13 @@ impl PrivateExecutionAdmission {
         {
             return Err(super::SessionTransitionReason::OwnerChanged.into());
         }
-        let state = self.state.lock();
-        if state.phase != PrivateExecutionPhase::Open
-            || self.frozen_intent().is_some()
-            || !matches!(state.authored, PrivateAuthoredProgram::Ready(_))
-        {
+        if !matches!(
+            &*self.state.lock(),
+            PrivateExecutionState::Open(PrivateRun {
+                authored: PrivateAuthoredProgram::Ready(_),
+                ..
+            })
+        ) {
             return Err(super::SessionTransitionReason::WrongPhase.into());
         }
         session.validate_lexical_scope_lease(scope, &self.scope_lease)?;
@@ -3681,8 +3775,11 @@ impl PrivateExecutionAdmission {
         self: &Arc<Self>,
         session: &PersistentSession,
     ) -> Result<RuntimeCheckedReturnOwner, SessionError> {
-        let prefix = match &self.state.lock().authored {
-            PrivateAuthoredProgram::Active { prefix, .. } => prefix.upgrade(),
+        let prefix = match &*self.state.lock() {
+            PrivateExecutionState::Open(PrivateRun {
+                authored: PrivateAuthoredProgram::Active { prefix, .. },
+                ..
+            }) => prefix.upgrade(),
             _ => None,
         }
         .ok_or(super::SessionTransitionReason::WrongPhase)?;
@@ -3803,23 +3900,19 @@ impl CheckedItemBorrow {
         }
         let scope = prefix.admission.scope;
         session.validate_lexical_scope_lease(scope, &prefix.admission._retained_scope)?;
-        if private_state
-            .as_ref()
-            .is_some_and(|state| state.phase != PrivateExecutionPhase::Open)
-        {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
-        if private_state.as_ref().is_some_and(|private| match &private.authored {
-            PrivateAuthoredProgram::Active { prefix: active, admission_digest, .. } => {
-                !std::sync::Weak::ptr_eq(active, &self.prefix)
-                    || *admission_digest != prefix.admission.digest()
+        if let Some(private) = private_state.as_deref() {
+            let run = private.open()?;
+            let current = match &run.authored {
+                PrivateAuthoredProgram::Active { .. } => {
+                    run.active_at(&prefix, state.snapshot()).is_ok()
+                }
+                PrivateAuthoredProgram::Ready(frontier) => matches!(&state.phase,
+                    CellPhase::Complete { settled, .. } if settled.ptr_eq(&Arc::downgrade(frontier))),
+                _ => false,
+            };
+            if !current {
+                return Err(super::SessionTransitionReason::OwnerChanged.into());
             }
-            PrivateAuthoredProgram::Ready(frontier) => {
-                !matches!(&state.phase, CellPhase::Complete(snapshot) if frontier.matches_world(snapshot.world()))
-            }
-            _ => true,
-        }) {
-            return Err(super::SessionTransitionReason::OwnerChanged.into());
         }
         if self.running.execution.item().index() != self.item_index {
             return Err(super::SessionTransitionReason::OwnerChanged.into());
@@ -3856,7 +3949,7 @@ impl CheckedItemBorrow {
                 || self.kind == ChildBorrowKind::GreenThread
                     && match &state.phase {
                         CellPhase::Running(current) => Arc::ptr_eq(current, &self.running),
-                        CellPhase::Ready(snapshot) | CellPhase::Complete(snapshot) => {
+                        CellPhase::Ready(snapshot) | CellPhase::Complete { snapshot, .. } => {
                             snapshot.compiler_prefix.next_item() == self.item_index + 1
                         }
                         _ => false,
@@ -3957,7 +4050,7 @@ impl Drop for CheckedCaptureTicket {
         {
             state.phase = CellPhase::Failed(state.snapshot().clone());
             if let Some(private) = self.prefix.admission.private_execution() {
-                private.fail_authored_program(self.prefix.admission.digest());
+                private.fail_authored_program(&self.prefix);
             }
         }
     }
@@ -4017,15 +4110,14 @@ impl CheckedTurnCompletion {
         private: &Arc<PrivateExecutionAdmission>,
     ) -> Result<PreparedTerminalPrefix, SessionError> {
         self.with_terminal_state(session, private, |state, lifecycle| {
-            let frontier = PrivateExecutionAdmission::active_terminal(
-                lifecycle,
-                self.prefix.admission.digest(),
-            )?
-            .complete_terminal_prefix(
-                &self.prefix.program,
-                &self.running.execution,
-                state.snapshot().world(),
-            )?;
+            let frontier = lifecycle
+                .open()?
+                .active_at(&self.prefix, state.snapshot())?
+                .complete_terminal_prefix(
+                    &self.prefix.program,
+                    &self.running.execution,
+                    state.snapshot().world(),
+                )?;
             Ok(PreparedTerminalPrefix {
                 prefix: self.prefix.clone(),
                 running: self.running.clone(),
@@ -4049,9 +4141,10 @@ impl CheckedTurnCompletion {
             if !prepared.frontier.matches_world(state.snapshot().world()) {
                 return Err(SessionError::WorldCellPublicationBaseStale);
             }
+            let run = lifecycle.open_mut()?;
             state.phase = CellPhase::TerminalPrefix(state.snapshot().clone());
             Ok(std::mem::replace(
-                &mut lifecycle.authored,
+                &mut run.authored,
                 PrivateAuthoredProgram::Ready(prepared.frontier),
             ))
         })?;
@@ -4130,7 +4223,7 @@ impl CheckedTurnCompletion {
         session.validate_lexical_scope_lease(scope, &self.prefix.admission._retained_scope)?;
         if private_state
             .as_ref()
-            .is_some_and(|state| state.phase != PrivateExecutionPhase::Open)
+            .is_some_and(|state| state.open().is_err())
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
@@ -4192,7 +4285,7 @@ impl CheckedTurnCompletion {
         {
             state.phase = CellPhase::Failed(state.snapshot().clone());
             if let Some(private) = self.prefix.admission.private_execution() {
-                private.fail_authored_program(self.prefix.admission.digest());
+                private.fail_authored_program(&self.prefix);
             }
         }
     }
@@ -4322,9 +4415,12 @@ impl CheckedTurnCompletion {
         captured: super::resident::CapturedCheckedValueSet,
     ) -> Result<CheckedCaptureSettlement, SessionError> {
         self.validate_capture_ticket(ticket)?;
-        if let Some(private) = self.prefix.admission.private_execution() {
-            private.ensure_open()?;
-        }
+        let private = self
+            .prefix
+            .admission
+            .private_execution()
+            .ok_or(SessionError::StaleStagedDeclaration)?;
+        private.ensure_open()?;
         session.validate_lexical_scope_lease(
             self.prefix.admission.scope,
             &self.prefix.admission._retained_scope,
@@ -4335,41 +4431,24 @@ impl CheckedTurnCompletion {
                 .original_source()?
                 .validate_source_issuer()?;
         }
+        // Keep uninstalled roots alive across both guards on every source
+        // refusal and unwind. A successful settlement consumes them once.
+        let mut pending;
         let mut state = self.prefix.state.lock();
         if !self.prefix.admission.belongs_to(session)
             || !matches!(&state.phase, CellPhase::Capturing(running) if Arc::ptr_eq(running, &self.running))
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
+        if private.private_scope() != self.prefix.admission.scope
+            || self.running.execution.item().index() != state.snapshot().compiler_prefix.next_item()
         {
-            let private = self
-                .prefix
-                .admission
-                .private_execution()
-                .ok_or(SessionError::StaleStagedDeclaration)?;
-            if private.private_scope() != self.prefix.admission.scope
-                || self.running.execution.item().index()
-                    != state.snapshot().compiler_prefix.next_item()
-            {
-                return Err(SessionError::StaleStagedDeclaration);
-            }
+            return Err(SessionError::StaleStagedDeclaration);
         }
         if let Some(proof) = self.running.retirement.get() {
-            let private = self
-                .prefix
-                .admission
-                .private_execution()
-                .ok_or(SessionError::StaleStagedDeclaration)?;
             let mut lifecycle = private.state.lock();
-            let PrivateAuthoredProgram::Active {
-                admission_digest, ..
-            } = &lifecycle.authored
-            else {
-                return Err(super::SessionTransitionReason::WrongPhase.into());
-            };
-            if *admission_digest != self.prefix.admission.digest() {
-                return Err(SessionError::StaleStagedDeclaration);
-            }
+            let run = lifecycle.open_mut()?;
+            run.active_at(&self.prefix, state.snapshot())?;
             let bindings = captured
                 .values()
                 .iter()
@@ -4388,10 +4467,16 @@ impl CheckedTurnCompletion {
             // Completion of this native return is not a completed compiler frontier.
             // The staged values retain their custody until dropped below; none are installed.
             state.phase = CellPhase::ReturnedAfterRetirement(state.snapshot().clone());
-            lifecycle.authored = PrivateAuthoredProgram::ReturnedAfterRetirement {
-                completion,
-                bindings: bindings.clone(),
-            };
+            let prior = std::mem::replace(
+                &mut run.authored,
+                PrivateAuthoredProgram::ReturnedAfterRetirement {
+                    completion,
+                    bindings: bindings.clone(),
+                },
+            );
+            drop(lifecycle);
+            drop(state);
+            drop(prior);
             drop(captured);
             return Ok(CheckedCaptureSettlement::Discarded(bindings));
         }
@@ -4399,28 +4484,25 @@ impl CheckedTurnCompletion {
             .snapshot()
             .compiler_prefix
             .append(self.running.execution.clone())?;
-        let completed_values = self.prefix.admission.private_execution().map(|private| {
-            let values = captured
-                .values()
-                .iter()
-                .map(|value| {
-                    (
-                        value.id(),
-                        CertifiedPrivateValueWrite {
-                            name: value.name().to_owned(),
-                            identity: value.identity().clone(),
-                            generation: value.generation(),
-                            root_id: value.handle().raw().0,
-                            proof: CertifiedPrivateValueProof::Execution(
-                                self.running.execution.clone(),
-                            ),
-                            visible_host: None,
-                        },
-                    )
-                })
-                .collect::<Vec<_>>();
-            (private, values)
-        });
+        let completed_values = captured
+            .values()
+            .iter()
+            .map(|value| {
+                (
+                    value.id(),
+                    CertifiedPrivateValueWrite {
+                        name: tidepool_repr::BindingName(value.name().to_owned()),
+                        identity: value.identity().clone(),
+                        generation: value.generation(),
+                        root_id: value.handle().raw().0,
+                        proof: CertifiedPrivateValueProof::Execution(
+                            self.running.execution.clone(),
+                        ),
+                        visible_host: None,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
         let successor = {
             let predecessor = state.snapshot().world();
             let mut bindings = Vec::with_capacity(captured.values().len());
@@ -4450,12 +4532,6 @@ impl CheckedTurnCompletion {
             .iter()
             .map(|value| value.id().raw())
             .collect::<Vec<_>>();
-        let private = self.prefix.admission.private_execution();
-        let mut lifecycle = private.map(|private| private.state.lock());
-        let progress = lifecycle
-            .as_ref()
-            .map(|state| state.after_item(&self.prefix, compiler_prefix.next_item(), &successor))
-            .transpose()?;
         let prepared = prepare_checked_snapshot(
             session,
             &state,
@@ -4465,22 +4541,27 @@ impl CheckedTurnCompletion {
             successor,
         )?;
         let captured = captured.prepare_commit(session, ticket)?;
+        pending = Some((prepared, captured, completed_values));
+        let mut lifecycle = private.state.lock();
         self.prefix
             .admission
             .with_open_sources(|| -> Result<(), SessionError> {
                 if !self.prefix.admission.belongs_to(session) {
                     return Err(super::SessionTransitionReason::OwnerChanged.into());
                 }
+                let (prepared, _, _) = pending.as_ref().expect("prepared capture");
+                let step = lifecycle.open_mut()?.prepare_step(
+                    &self.prefix,
+                    state.snapshot(),
+                    &prepared.compiler_prefix,
+                    &prepared.successor,
+                )?;
+                let (prepared, captured, completed_values) = pending.take().expect("one capture");
                 captured.commit(session);
-                prepared.commit(session, &mut state, &self.prefix.program);
-                if let Some((state, progress)) = lifecycle.as_mut().zip(progress) {
-                    state.authored = progress;
-                }
-                if let Some((private, values)) = completed_values {
-                    private.completed_values.lock().extend(values);
-                }
+                prepared.commit(session, &mut state, step, completed_values);
                 Ok(())
             })??;
+        drop(lifecycle);
         {
             let output = self.prefix.program.world_program();
             let successor = state.snapshot().world();
@@ -4561,7 +4642,8 @@ impl PreparedCheckedSnapshot {
         self,
         session: &mut PersistentSession,
         state: &mut RuntimeCheckedState,
-        program: &tidepool_toolchain::checked_cell::CellProgram,
+        step: PrivateStep<'_>,
+        values: impl IntoIterator<Item = (SessionVarId, CertifiedPrivateValueWrite)>,
     ) {
         let scope = self.scope;
         // Only the preflighted value insertions changed this exclusively held
@@ -4582,7 +4664,7 @@ impl PreparedCheckedSnapshot {
                 base: super::inspection::InspectionWorldBase {
                     scope,
                     key: key.clone(),
-                    binding_snapshot: visibility.source_selection.clone(),
+                    binding_snapshot: visibility.binding_snapshot().clone(),
                     owner: session.admission_owner().clone(),
                     epoch: session.admission_owner().epoch(),
                     source,
@@ -4608,7 +4690,7 @@ impl PreparedCheckedSnapshot {
             })
         };
         state.interface_index.commit(self.added_interface);
-        state.commit(snapshot, program);
+        step.commit(state, snapshot, values);
     }
 }
 
@@ -4784,6 +4866,21 @@ impl RuntimeCellAdmission {
         }
     }
 
+    fn private_host_preparation(&self) -> Option<&PrivateHostCarrierPreparation> {
+        match &self.purpose {
+            RuntimeCellPurpose::HostCarrier {
+                private_preparation,
+                ..
+            } => private_preparation.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn private_host_execution(&self) -> Option<&Arc<PrivateExecutionAdmission>> {
+        self.private_host_preparation()
+            .map(|preparation| &preparation.execution)
+    }
+
     pub(super) fn host_carrier(&self) -> Option<(&str, super::resident::HostBindingType)> {
         match &self.purpose {
             RuntimeCellPurpose::HostCarrier {
@@ -4945,7 +5042,7 @@ impl PersistentSession {
             return Err(SessionError::StaleStagedDeclaration);
         }
         let ready = matches!(
-            execution.state.lock().authored,
+            &execution.state.lock().open()?.authored,
             PrivateAuthoredProgram::Ready(_)
         );
         let association = if ready {
@@ -4954,22 +5051,17 @@ impl PersistentSession {
             self.current_private_world_association(&execution)?
         };
         let state = execution.state.lock();
-        if state.phase != PrivateExecutionPhase::Open {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
-        let mode = match &state.authored {
+        let mode = match &state.open()?.authored {
             PrivateAuthoredProgram::Ready(frontier)
                 if frontier.matches_world(&association.world) =>
             {
                 PrivateCarrierMode::Ready(frontier.clone())
             }
-            PrivateAuthoredProgram::Active {
-                admission_digest,
-                predecessor,
-                ..
-            } if Arc::ptr_eq(predecessor, &association.world) => PrivateCarrierMode::Active {
-                admission_digest: *admission_digest,
-            },
+            PrivateAuthoredProgram::Active { step, .. }
+                if Arc::ptr_eq(step.world(), &association.world) =>
+            {
+                PrivateCarrierMode::Active(Arc::downgrade(step))
+            }
             _ => return Err(SessionError::WorldCellPublicationIncomplete),
         };
         drop(state);
@@ -5012,26 +5104,16 @@ impl PersistentSession {
             return Err(SessionError::StaleStagedDeclaration);
         }
         let state = preparation.execution.state.lock();
-        let same_mode = match (&preparation.mode, &state.authored) {
+        let same_mode = match (&preparation.mode, &state.open()?.authored) {
             (PrivateCarrierMode::Ready(captured), PrivateAuthoredProgram::Ready(current)) => {
                 Arc::ptr_eq(captured, current)
             }
-            (
-                PrivateCarrierMode::Active {
-                    admission_digest: captured,
-                },
-                PrivateAuthoredProgram::Active {
-                    admission_digest: current,
-                    predecessor,
-                    ..
-                },
-            ) => captured == current && Arc::ptr_eq(predecessor, &preparation.association.world),
+            (PrivateCarrierMode::Active(captured), PrivateAuthoredProgram::Active { step, .. }) => {
+                captured.ptr_eq(&Arc::downgrade(step))
+            }
             _ => false,
         };
-        if state.phase != PrivateExecutionPhase::Open
-            || !same_mode
-            || !Arc::ptr_eq(&current.world, &preparation.association.world)
-        {
+        if !same_mode || !Arc::ptr_eq(&current.world, &preparation.association.world) {
             return Err(SessionError::StaleStagedDeclaration);
         }
         Ok(())
@@ -5047,13 +5129,11 @@ impl PersistentSession {
         let store = self.held_admission_store()?;
         let prefix = admission.prefix();
         prefix.started.checkpoint()?;
-        if let RuntimeCellPurpose::HostCarrier {
-            private_preparation: Some(preparation),
-            ..
-        } = &prefix.admission.purpose
-        {
-            self.validate_private_host_carrier(preparation)?;
-        }
+        let preparation = prefix
+            .admission
+            .private_host_preparation()
+            .ok_or(SessionError::StaleStagedDeclaration)?;
+        self.validate_private_host_carrier(preparation)?;
         let mut state = prefix.state.lock();
         let scope = prefix.admission.scope;
         if prefix.admission.host_carrier() != Some((binding, expected))
@@ -5219,6 +5299,7 @@ impl PersistentSession {
                 execution.claim_authored_program(
                     &prefix,
                     preparation,
+                    state.snapshot(),
                     private_state
                         .as_deref_mut()
                         .expect("private admission guard"),
@@ -5264,7 +5345,6 @@ impl PersistentSession {
         prior.scoped_inputs.validate_item(self, item)?;
         let compiler_prefix = prior.compiler_prefix.append_pure_discard(item.clone())?;
         let successor = prefix.program.item_successor(prior.world(), item, [])?;
-        let progress = lifecycle.after_item(prefix, compiler_prefix.next_item(), &successor)?;
         let prepared =
             prepare_checked_snapshot(self, &state, owner, compiler_prefix, None, successor)?;
         owner.with_open_sources(|| {
@@ -5272,8 +5352,13 @@ impl PersistentSession {
             if !prior.is_current_predecessor_locked(owner, self, owner.scope, Some(&lifecycle)) {
                 return Err(SessionError::StaleStagedDeclaration);
             }
-            prepared.commit(self, &mut state, &prefix.program);
-            lifecycle.authored = progress;
+            let step = lifecycle.open_mut()?.prepare_step(
+                prefix,
+                prior,
+                &prepared.compiler_prefix,
+                &prepared.successor,
+            )?;
+            prepared.commit(self, &mut state, step, []);
             Ok(())
         })?
     }
@@ -5382,10 +5467,12 @@ impl PersistentSession {
                     prepared.projection.composition(),
                 )?;
             timing.advance("validate_predecessor");
-            let mut lifecycle = prefix
+            let private = prefix
                 .admission
                 .private_execution()
-                .map(|private| private.state.lock());
+                .ok_or(SessionError::StaleStagedDeclaration)?;
+            let mut lifecycle = private.state.lock();
+            let run = lifecycle.open_mut()?;
             let commit = {
                 let predecessor = state.snapshot().world().clone();
                 let source = prefix.admission.world_source_reference()?.clone();
@@ -5419,10 +5506,11 @@ impl PersistentSession {
                     self.validate_selected_stage_input(input)?;
                 }
                 timing.advance("prepare_and_install");
+                let before = Arc::clone(&prior);
                 self.install_checked_declaration_with_world(
                 declaration,
-                &prior.visibility,
-                |key, visibility, delta| {
+                &before.visibility,
+                move |key, visibility, delta| {
                     let successor = prefix.program.declaration_item_successor(
                         &predecessor,
                         item,
@@ -5436,14 +5524,12 @@ impl PersistentSession {
                                 )
                             }))),
                     )?;
-                    let progress = lifecycle.as_ref()
-                        .map(|state| state.after_item(prefix, compiler_prefix.next_item(), &successor))
-                        .transpose()?;
+                    let step = run.prepare_step(prefix, &prior, &compiler_prefix, &successor)?;
                     let association = Arc::new(super::inspection::InspectionWorldAssociation {
                         base: super::inspection::InspectionWorldBase {
                             scope,
                             key: key.clone(),
-                            binding_snapshot: visibility.source_selection.clone(),
+                            binding_snapshot: visibility.binding_snapshot().clone(),
                             owner,
                             epoch,
                             source,
@@ -5468,10 +5554,7 @@ impl PersistentSession {
                         let tip = lib.tips.get_mut(&scope).expect("prepared declaration scope");
                         tip.native_sources.insert(authored_source);
                         tip.inspection_world.install(association);
-                        state.commit(next, &prefix.program);
-                        if let Some((state, progress)) = lifecycle.as_mut().zip(progress) {
-                            state.authored = progress;
-                        }
+                        step.commit(&mut state, next, []);
                     })
                 },
             )?
@@ -6169,11 +6252,7 @@ impl PersistentSession {
             original_source,
             ..
         } = &admission.compiler_basis;
-        if let RuntimeCellPurpose::HostCarrier {
-            private_preparation: Some(preparation),
-            ..
-        } = &admission.purpose
-        {
+        if let Some(preparation) = admission.private_host_preparation() {
             self.validate_private_host_carrier(preparation)?;
         }
         let execution = admission.private_execution();
@@ -6221,7 +6300,7 @@ impl PersistentSession {
                 if let Some((lifecycle, preparation)) = private_lifecycle.as_mut() {
                     execution_snapshot_is_ready(&lifecycle, preparation)?;
                     let frontier = preparation.frontier.complete_empty_program(&program)?;
-                    lifecycle.authored = PrivateAuthoredProgram::Ready(frontier);
+                    lifecycle.open_mut()?.authored = PrivateAuthoredProgram::Ready(frontier);
                 }
                 Ok::<(), SessionError>(())
             })??;
@@ -6234,12 +6313,7 @@ impl PersistentSession {
                 .map(|row| (row.owner().gen(), row.bytes_owned())),
         )?;
         let scoped_inputs = self.bind_world_scoped_inputs(&program, &admission)?;
-        let mut visibility = self
-            .public_visibility_snapshot_in(scope)
-            .ok_or(SessionError::DeadScope(scope))?;
-        // Keep the exact binding proof issued with the retained key. The full
-        // visibility check below also checks this proof against current state.
-        visibility.source_selection = association.base.binding_snapshot.clone();
+        let visibility = self.visibility_for_checked_prefix(&association.base);
         let snapshot = Arc::new(RuntimeCheckedPrefixSnapshot {
             world: reservation.plan().world_owned().clone(),
             key: association.base.key.clone(),
@@ -6382,8 +6456,11 @@ impl PersistentSession {
         }
         // Completion takes checked-prefix exclusion before private lifecycle
         // exclusion, then issuer locks. Inspect without retaining the first guard.
-        let active_prefix = match &execution.state.lock().authored {
-            PrivateAuthoredProgram::Active { prefix, .. } => Some(
+        let active_prefix = match &*execution.state.lock() {
+            PrivateExecutionState::Open(PrivateRun {
+                authored: PrivateAuthoredProgram::Active { prefix, .. },
+                ..
+            }) => Some(
                 prefix
                     .upgrade()
                     .ok_or(SessionError::WorldCellPublicationIncomplete)?,
@@ -6392,17 +6469,17 @@ impl PersistentSession {
         };
         let mut prefix_state = active_prefix.as_ref().map(|prefix| prefix.state.lock());
         let mut state = execution.state.lock();
-        if state.phase != PrivateExecutionPhase::Open || execution.frozen_intent().is_some() {
+        let PrivateExecutionState::Open(run) = &*state else {
             return Err(super::SessionTransitionReason::WrongPhase.into());
-        }
-        if !state.pending_hosts.is_empty() {
+        };
+        if !run.pending_hosts.is_empty() {
             return Err(SessionError::WorldCellPublicationIncomplete);
         }
         // Failed installation/capture can change runtime custody without
         // advancing a successful compiler frontier. Cleanup authenticates the
         // retained source/target owners; publication still requires a current key.
         let association = self.retained_private_world_association(execution)?;
-        let compiler_progress = match &state.authored {
+        let compiler_progress = match &run.authored {
             PrivateAuthoredProgram::Ready(frontier) => {
                 if !frontier.matches_world(&association.world) {
                     return Err(SessionError::WorldCellPublicationBaseStale);
@@ -6422,27 +6499,19 @@ impl PersistentSession {
                     }
                 }
             }
-            PrivateAuthoredProgram::Active {
-                prefix,
-                admission_digest,
-                predecessor,
-                ..
-            } => {
+            PrivateAuthoredProgram::Active { .. } => {
                 let Some(active) = active_prefix.as_ref() else {
                     return Err(SessionError::WorldCellPublicationIncomplete);
                 };
                 let checked = prefix_state
                     .as_ref()
                     .ok_or(SessionError::WorldCellPublicationIncomplete)?;
-                if !std::sync::Weak::ptr_eq(prefix, &Arc::downgrade(active))
-                    || *admission_digest != active.admission.digest()
+                if run.active_at(active, checked.snapshot()).is_err()
                     || !checked.can_abort_after_source_retirement()
                 {
                     return Err(SessionError::WorldCellPublicationIncomplete);
                 }
-                if !Arc::ptr_eq(predecessor, &association.world)
-                    || !Arc::ptr_eq(checked.snapshot().world(), &association.world)
-                {
+                if !Arc::ptr_eq(checked.snapshot().world(), &association.world) {
                     return Err(SessionError::WorldCellPublicationBaseStale);
                 }
                 SupersededCompilerProgress::Incomplete
@@ -6451,34 +6520,33 @@ impl PersistentSession {
             | PrivateAuthoredProgram::ReturnedAfterRetirement { .. } => {
                 SupersededCompilerProgress::Incomplete
             }
-            PrivateAuthoredProgram::Superseded(_) => {
-                return Err(super::SessionTransitionReason::WrongPhase.into())
-            }
         };
         let original = execution.original_source()?;
         let owner = execution.owner.clone();
-        let settled = owner.with_source_transition(|_| {
+        let settled = owner.with_source_transition(move |_| {
             // Validate canonical custody again under the exclusive issuer lock.
             original.validate_local_source_issuer()?;
             execution.scope_lease.validate_local_source_issuer()?;
-            if execution.owner_epoch != owner.epoch()
+            if execution.owner_epoch != execution.owner.epoch()
                 || !self.bindings().is_live(execution.private_scope())
                 || execution.private_scope().is_root()
             {
                 return Err(super::SessionTransitionReason::OwnerChanged.into());
             }
             proof.validate_current(original.source_admission())?;
-            let completed = execution.completed_values.lock();
-            let mut bindings = completed
+            let run = state.open()?;
+            let mut bindings = run
+                .writes
+                .completed
                 .iter()
                 .map(|(id, value)| DiscardedPrivateBinding {
                     id: *id,
-                    name: value.name.clone(),
+                    name: value.name().to_owned(),
                 })
                 .collect::<Vec<_>>();
             if let PrivateAuthoredProgram::ReturnedAfterRetirement {
                 bindings: returned, ..
-            } = &state.authored
+            } = &run.authored
             {
                 bindings.extend(returned.iter().cloned());
             }
@@ -6486,12 +6554,12 @@ impl PersistentSession {
             let writes = DiscardedPrivateWrites {
                 bindings,
                 declarations: self.lib().scope_tip(execution.private_scope())
-                    != execution.compiler_basis.admitted.declaration_tip,
-                accepted_host_mounts: state.accepted_visible_revision,
+                    != execution.compiler_basis.admitted.declaration_tip(),
+                accepted_host_mounts: run.writes.accepted_visible_revision,
                 compiler_progress,
             };
             let complete = matches!(
-                &state.authored,
+                &run.authored,
                 PrivateAuthoredProgram::Ready(_)
                     | PrivateAuthoredProgram::ReturnedAfterRetirement {
                         completion: ReturnedProgramCompletion::Complete,
@@ -6502,46 +6570,32 @@ impl PersistentSession {
                 && writes.bindings.is_empty()
                 && !writes.declarations
                 && writes.accepted_host_mounts == 0;
-            drop(completed);
-            // No fallible work follows this terminal transition. Retiring the
-            // private frame uses the existing root/native ownership accounting.
-            let completed = std::mem::take(&mut *execution.completed_values.lock());
+            // No fallible work follows this terminal transition. Source
+            // exclusion still protects the private frame during retirement.
             if compiler_progress == SupersededCompilerProgress::Incomplete {
                 if let Some(checked) = prefix_state.as_mut() {
                     checked.abort_after_source_retirement();
                 }
             }
-            state.phase = PrivateExecutionPhase::Superseded;
-            let authored = std::mem::replace(
-                &mut state.authored,
-                PrivateAuthoredProgram::Superseded(match compiler_progress {
-                    SupersededCompilerProgress::Checked => PrivateCheckedItemProgress::Completed,
-                    SupersededCompilerProgress::TerminalPrefix => {
-                        PrivateCheckedItemProgress::TerminalPrefix
-                    }
-                    SupersededCompilerProgress::Incomplete => PrivateCheckedItemProgress::Started,
-                    _ => PrivateCheckedItemProgress::NotStarted,
-                }),
-            );
+            let progress = state.checked_progress();
+            let released =
+                std::mem::replace(&mut *state, PrivateExecutionState::Superseded(progress));
+            drop(state);
+            drop(prefix_state);
             let retirement = self.retire_scope_exclusive(
                 execution.private_scope(),
                 ScopeSourceRetirement::RetireSourceAdmission,
             );
-            let host_progress = state.accepted_host_progress.take();
-            let visible_hosts = std::mem::take(&mut state.unapplied_visible_hosts);
             let outcome = if empty {
                 SupersededPrivateExecution::Empty { retirement }
             } else {
                 SupersededPrivateExecution::Discarded { writes, retirement }
             };
-            Ok::<_, SessionError>((outcome, completed, authored, host_progress, visible_hosts))
+            Ok::<_, SessionError>((outcome, released))
         });
-        drop(state);
-        drop(prefix_state);
-        // Metadata may release native/source custody. Drop it only after all
-        // issuer, private and prefix exclusion has been released.
-        let (outcome, completed, authored, host_progress, visible_hosts) = settled?;
-        drop((completed, authored, host_progress, visible_hosts));
+        // Release retained source and native custody outside issuer exclusion.
+        let (outcome, released) = settled?;
+        drop(released);
         Ok(outcome)
     }
 
@@ -6551,37 +6605,34 @@ impl PersistentSession {
         window: PrivateHostMountWindow,
     ) -> Result<Arc<super::inspection::InspectionWorldAssociation>, SessionError> {
         let association = self.current_private_world_association(execution)?;
-        let (accepted_revision, unapplied_visible_hosts, prior_progress, frontier) = {
-            let state = execution.state.lock();
-            let phase_ok = window.admits(state.phase);
-            let PrivateAuthoredProgram::Ready(frontier) = &state.authored else {
-                return Err(SessionError::WorldCellPublicationIncomplete);
-            };
-            if !phase_ok || !frontier.matches_world(&association.world) {
+        let (accepted_revision, mut rows, prior_progress, frontier) = {
+            let mut state = execution.state.lock();
+            let (frontier, writes) = state.reconciling(window)?;
+            if !frontier.matches_world(&association.world) {
                 return Err(SessionError::StaleStagedDeclaration);
             }
-            if state.accepted_visible_revision == state.applied_visible_revision {
+            if writes.unapplied_visible_hosts.is_empty() {
                 return Ok(association);
             }
+            let rows = writes
+                .unapplied_visible_hosts
+                .iter()
+                .map(|id| {
+                    writes
+                        .completed
+                        .get(id)
+                        .cloned()
+                        .map(|write| (*id, write))
+                        .ok_or(SessionError::StaleStagedDeclaration)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             (
-                state.accepted_visible_revision,
-                state.unapplied_visible_hosts.clone(),
-                state.accepted_host_progress.clone(),
+                writes.accepted_visible_revision,
+                rows,
+                writes.accepted_host_progress.clone(),
                 frontier.clone(),
             )
         };
-        let completed = execution.completed_values.lock();
-        let mut rows = unapplied_visible_hosts
-            .iter()
-            .map(|id| {
-                completed
-                    .get(id)
-                    .cloned()
-                    .map(|write| (*id, write))
-                    .ok_or(SessionError::StaleStagedDeclaration)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(completed);
         rows.sort_by_key(|(id, _)| id.raw());
 
         let mut bindings = Vec::with_capacity(rows.len());
@@ -6641,13 +6692,11 @@ impl PersistentSession {
             world: successor.world().clone(),
         });
 
-        {
+        let prior = {
             let mut state = execution.state.lock();
-            let phase_ok = window.admits(state.phase);
-            if !phase_ok
-                || state.accepted_visible_revision != accepted_revision
-                || !matches!(&state.authored, PrivateAuthoredProgram::Ready(current)
-                    if Arc::ptr_eq(current, &frontier))
+            let (current, writes) = state.reconciling(window)?;
+            if writes.accepted_visible_revision != accepted_revision
+                || !Arc::ptr_eq(current, &frontier)
                 || self
                     .lib()
                     .tips
@@ -6663,15 +6712,17 @@ impl PersistentSession {
                 .expect("validated private World association")
                 .inspection_world
                 .install(successor_association.clone());
-            for (id, disposition) in &processed {
-                state.unapplied_visible_hosts.remove(id);
-                tracing::debug!(target: "tidepool::session::private_host_mount",
-                    binding = id.raw(), ?disposition, accepted_revision,
-                    "private accepted host delta processed");
-            }
-            state.applied_visible_revision = accepted_revision;
-            state.accepted_host_progress = Some(successor.progress().clone());
-            state.authored = PrivateAuthoredProgram::Ready(successor_frontier);
+            writes.unapplied_visible_hosts.clear();
+            *current = successor_frontier;
+            writes
+                .accepted_host_progress
+                .replace(successor.progress().clone())
+        };
+        drop(prior);
+        for (id, disposition) in &processed {
+            tracing::debug!(target: "tidepool::session::private_host_mount",
+                binding = id.raw(), ?disposition, accepted_revision,
+                "private accepted host delta processed");
         }
         tracing::debug!(
             target: "tidepool::session::private_host_mount",
@@ -6708,22 +6759,22 @@ impl PersistentSession {
             .transpose()?;
         {
             let state = execution.state.lock();
-            if state.phase != PrivateExecutionPhase::Open
-                || !matches!(state.authored, PrivateAuthoredProgram::Ready(_))
-                || !private_pending_is_ready(&state, selected_input)
-            {
+            if !state.open().is_ok_and(|run| {
+                matches!(&run.authored, PrivateAuthoredProgram::Ready(_))
+                    && run.pending_matches(selected_input)
+            }) {
                 return Err(SessionError::WorldCellPublicationIncomplete);
             }
         }
         let association = self
             .reconcile_private_visible_hosts(&execution, PrivateHostMountWindow::OpenExecution)?;
         let state = execution.state.lock();
-        let frontier = match &state.authored {
+        let run = state.open()?;
+        let frontier = match &run.authored {
             PrivateAuthoredProgram::Ready(frontier)
-                if state.phase == PrivateExecutionPhase::Open
-                    && state.accepted_visible_revision == state.applied_visible_revision
+                if run.writes.unapplied_visible_hosts.is_empty()
                     && frontier.matches_world(&association.world)
-                    && private_pending_is_ready(&state, selected_input) =>
+                    && run.pending_matches(selected_input) =>
             {
                 frontier.clone()
             }
@@ -6733,8 +6784,6 @@ impl PersistentSession {
             PrivatePreparationSnapshot {
                 execution: execution.clone(),
                 association,
-                accepted_revision: state.accepted_visible_revision,
-                applied_revision: state.applied_visible_revision,
                 frontier,
                 selected_input,
             },
@@ -6841,17 +6890,17 @@ impl PersistentSession {
             return Err(fail(Failure::Scope { mapped }));
         }
         let current =
-            (snapshot.declaration_tip != Generation(0)).then_some(snapshot.declaration_tip);
+            (snapshot.declaration_tip() != Generation(0)).then_some(snapshot.declaration_tip());
         if surface.declaration_root != current {
             return Err(fail(Failure::DeclarationTip {
                 published: surface.declaration_root,
                 current,
             }));
         }
-        if surface.epoch != snapshot.epoch {
+        if surface.epoch != snapshot.epoch() {
             return Err(fail(Failure::Epoch {
                 published: surface.epoch,
-                current: snapshot.epoch,
+                current: snapshot.epoch(),
             }));
         }
         retained.validate_owner()?;
@@ -6950,7 +6999,7 @@ impl PersistentSession {
             .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
         self.lib_mut().seed_scope(public_scope, public_tip);
         let private_scope =
-            self.fork_world_execution_scope(public_scope, &world.admitted.source_selection)?;
+            self.fork_world_execution_scope(public_scope, world.admitted.binding_snapshot())?;
         let result = (|| {
             // The exact newly minted scope has not escaped. The canonical lease
             // queues release on unwind; ordinary refusal retires it below after
@@ -6983,17 +7032,13 @@ impl PersistentSession {
                 private_scope,
                 compiler_basis,
                 binding_tip,
-                completed_values: parking_lot::Mutex::new(std::collections::HashMap::new()),
-                state: Arc::new(parking_lot::Mutex::new(PrivateExecutionState {
-                    phase: PrivateExecutionPhase::Open,
-                    authored: PrivateAuthoredProgram::Ready(frontier),
-                    accepted_visible_revision: 0,
-                    applied_visible_revision: 0,
-                    unapplied_visible_hosts: std::collections::HashSet::new(),
-                    accepted_host_progress: None,
-                    pending_hosts: std::collections::HashMap::new(),
-                })),
-                final_intent: parking_lot::Mutex::new(None),
+                state: Arc::new(parking_lot::Mutex::new(PrivateExecutionState::Open(
+                    PrivateSettlement {
+                        frontier,
+                        writes: PrivateWrites::default(),
+                    }
+                    .reopen(),
+                ))),
             };
             prepared
                 .scope_lease
@@ -8213,21 +8258,21 @@ mod tests {
             session
                 .public_visibility_snapshot_in(first.scope())
                 .unwrap()
-                .machine_incarnation,
+                .machine_incarnation(),
             None
         );
         session.reserve_admitted_machine_incarnation(None).unwrap();
         let incarnation = session
             .public_visibility_snapshot_in(first.scope())
             .unwrap()
-            .machine_incarnation;
+            .machine_incarnation();
         assert!(incarnation.is_some());
         session.reserve_admitted_machine_incarnation(None).unwrap();
         assert_eq!(
             session
                 .public_visibility_snapshot_in(second.scope())
                 .unwrap()
-                .machine_incarnation,
+                .machine_incarnation(),
             incarnation
         );
         assert!(session.prepared_mut().is_none());
@@ -8241,14 +8286,14 @@ mod tests {
                 session
                     .public_visibility_snapshot_in(first.scope())
                     .unwrap()
-                    .machine_incarnation,
+                    .machine_incarnation(),
                 incarnation
             );
             assert_eq!(
                 session
                     .public_visibility_snapshot_in(second.scope())
                     .unwrap()
-                    .machine_incarnation,
+                    .machine_incarnation(),
                 incarnation
             );
         });

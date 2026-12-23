@@ -1353,6 +1353,32 @@ impl WorldObservationScaffold {
     }
 }
 
+/// A recovered winner still hides inherited values even though its heap slot
+/// no longer exists. It grants neither a checked binding nor a new interface.
+#[derive(Clone, Debug, Default)]
+struct UnavailableWorldValues {
+    names: imbl::OrdSet<String>,
+    metadata_bytes: u64,
+}
+
+impl UnavailableWorldValues {
+    fn charge(name: &str) -> u64 {
+        name.len() as u64 + 32
+    }
+
+    fn supersede<'a>(&mut self, winners: impl IntoIterator<Item = &'a str>) -> bool {
+        let before = self.names.len();
+        if before != 0 {
+            for name in winners {
+                if self.names.remove(name).is_some() {
+                    self.metadata_bytes -= Self::charge(name);
+                }
+            }
+        }
+        self.names.len() != before
+    }
+}
+
 /// Ordered import syntax with separately issued declaration and observation facts.
 /// Source selection and runtime grants remain with their owning admissions.
 #[derive(Clone, Debug)]
@@ -1360,6 +1386,7 @@ pub struct CompilerWorldLexicalSurface {
     import_lines: Arc<[String]>,
     installed: Arc<[crate::declaration_join::SelectedFacadeReference]>,
     declaration: Option<WorldDeclarationSelection>,
+    unavailable: UnavailableWorldValues,
     observation: Option<Arc<WorldObservationScaffold>>,
     /// Observation grants whose source owner is not already installed in this scope.
     request_publications: Arc<[crate::declaration_join::PublicationComposition]>,
@@ -1496,23 +1523,59 @@ impl CompilerWorldLexicalSurface {
             installed,
             import_lines: import_lines.into(),
             declaration,
+            unavailable: UnavailableWorldValues::default(),
             observation: None,
             request_publications: Arc::default(),
             metadata_bytes: bytes,
         })
     }
 
-    fn declaration_successor(
+    /// Supply the unavailable VALUE winners of this exact lexical scope.
+    /// Original declarations retain their complete certified export groups.
+    pub fn with_unavailable_values(
+        mut self,
+        names: impl IntoIterator<Item = String>,
+    ) -> Result<Self, CompileError> {
+        let mut unavailable = UnavailableWorldValues::default();
+        let allowance = capture_allowance()?;
+        for name in names {
+            crate::host_work::checkpoint()?;
+            if name.is_empty() || name.contains('\0') {
+                return Err(source_failure("invalid unavailable World value"));
+            }
+            unavailable.metadata_bytes = unavailable
+                .metadata_bytes
+                .checked_add(UnavailableWorldValues::charge(&name))
+                .ok_or_else(source_size_failure)?;
+            let bytes = self
+                .metadata_bytes
+                .checked_add(unavailable.metadata_bytes)
+                .ok_or_else(source_size_failure)?;
+            if bytes > allowance {
+                return Err(binding_capture_refusal(bytes, allowance));
+            }
+            if unavailable.names.insert(name).is_some() {
+                return Err(source_failure("duplicate unavailable World value"));
+            }
+        }
+        self.unavailable = unavailable;
+        Ok(self)
+    }
+
+    fn declaration_successor<'a>(
         &self,
         import_lines: Vec<String>,
         join: Arc<crate::declaration_join::AcceptedJoin>,
+        declared_names: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, CompileError> {
-        Self::from_scope_imports(
+        let mut next = Self::from_scope_imports(
             import_lines,
             Some(WorldDeclarationSelection::Joined(join)),
             self.installed.clone(),
-        )?
-        .with_observation(self.observation.clone())
+        )?;
+        next.unavailable = self.unavailable.clone();
+        next.unavailable.supersede(declared_names);
+        next.with_observation(self.observation.clone())
     }
 
     pub fn with_observation(
@@ -1530,8 +1593,11 @@ impl CompilerWorldLexicalSurface {
             .and_then(|bytes| bytes.checked_add(new))
             .ok_or_else(source_size_failure)?;
         let allowance = capture_allowance()?;
-        if bytes > allowance {
-            return Err(binding_capture_refusal(bytes, allowance));
+        let total = bytes
+            .checked_add(self.unavailable.metadata_bytes)
+            .ok_or_else(source_size_failure)?;
+        if total > allowance {
+            return Err(binding_capture_refusal(total, allowance));
         }
         self.request_publications = match &observation {
             None => Arc::default(),
@@ -1646,7 +1712,10 @@ impl CompilerWorldLexicalSurface {
         // installed reference. Only new requests need a second source of
         // declarations. GHC must see one wildcard import per original.
         let projections = &self.request_publications;
-        let version = if !self.installed.is_empty() {
+        let has_unavailable = !self.unavailable.names.is_empty();
+        let version = if has_unavailable {
+            "TPCWLEX5"
+        } else if !self.installed.is_empty() {
             "TPCWLEX4"
         } else if !projections.is_empty() {
             "TPCWLEX3"
@@ -1663,7 +1732,7 @@ impl CompilerWorldLexicalSurface {
                     scaffold.value(&self.installed)
                 }),
         ];
-        if !projections.is_empty() || !self.installed.is_empty() {
+        if !projections.is_empty() || !self.installed.is_empty() || has_unavailable {
             let mut facades = Vec::with_capacity(projections.len());
             for projection in projections.iter() {
                 projection
@@ -1675,7 +1744,7 @@ impl CompilerWorldLexicalSurface {
             }
             fields.push(world_array(facades));
         }
-        if !self.installed.is_empty() {
+        if !self.installed.is_empty() || has_unavailable {
             let mut installed = Vec::with_capacity(self.installed.len());
             for facade in self.installed.iter() {
                 facade.validate_in(primary)?;
@@ -1688,6 +1757,11 @@ impl CompilerWorldLexicalSurface {
                 ]));
             }
             fields.push(world_array(installed));
+        }
+        if has_unavailable {
+            fields.push(world_array(
+                self.unavailable.names.iter().map(world_text).collect(),
+            ));
         }
         let lexical = world_array(fields);
         let root = materializer
@@ -1732,6 +1806,16 @@ impl CompilerWorldOpenInputs {
         lexical: CompilerWorldLexicalSurface,
         directory: Arc<tempfile::TempDir>,
     ) -> Result<Self, CompileError> {
+        if lexical
+            .unavailable
+            .names
+            .iter()
+            .any(|name| bindings.entries.contains_key(name))
+        {
+            return Err(source_failure(
+                "World value is both visible and unavailable",
+            ));
+        }
         Ok(Self {
             primary_context,
             completion: None,
@@ -2702,11 +2786,17 @@ impl crate::checked_cell::CellProgram {
             promotion_qualifier_invocations = advance.promotion_qualifier_invocations,
             changed_primary_owners = advance.changed_owners.len(),
             "World declaration support admitted");
+        let introduced = authored
+            .introduced_exports()
+            .iter()
+            .flat_map(|export| std::iter::once(&export.head).chain(&export.children))
+            .filter(|id| id.namespace != crate::declaration_join::ExportNamespace::Type)
+            .map(|id| id.occurrence.as_str());
         let lexical = predecessor
             .restoration
             .inputs
             .lexical
-            .declaration_successor(import_lines, joined.clone())?;
+            .declaration_successor(import_lines, joined.clone(), introduced)?;
         let mut changes = BTreeMap::new();
         let mut added = Vec::new();
         for (name, binding) in visible_changes {
@@ -2875,20 +2965,23 @@ pub struct CompilerWorldDeclarationPublication {
 
 impl CompilerWorld {
     /// Prepare the common joined publication before the runtime commit claim.
+    /// The runtime supplies the same winning names used to retire public
+    /// bindings. A cumulative join may also contain older hidden exports.
     /// The primary owner validates the facade's exact issued binding and keeps
     /// the coherent context and inputs together in the returned product.
     pub fn prepare_declaration_publication(
         self: &Arc<Self>,
         publication: &crate::declaration_join::PublicationComposition,
         import_lines: Vec<String>,
+        declared_names: &[String],
     ) -> Result<CompilerWorldDeclarationPublication, CompileError> {
         let joined = publication.join();
         let advance = self.restoration.advance_declaration_primary(publication)?;
-        let lexical = self
-            .restoration
-            .inputs
-            .lexical
-            .declaration_successor(import_lines, joined.clone())?;
+        let lexical = self.restoration.inputs.lexical.declaration_successor(
+            import_lines,
+            joined.clone(),
+            declared_names.iter().map(String::as_str),
+        )?;
         Ok(CompilerWorldDeclarationPublication {
             base: self.clone(),
             advance,
@@ -3351,6 +3444,13 @@ impl CompilerWorld {
         let directory = Arc::new(crate::artifacts::compiler_scratch_directory()?);
         inputs.directory = directory.clone();
         inputs.bindings = delta.bindings;
+        let superseded = inputs.lexical.unavailable.supersede(
+            delta
+                .occurrences
+                .iter()
+                .filter(|name| inputs.bindings.entries.contains_key(*name))
+                .map(String::as_str),
+        );
         if query_scope != prior.inputs.bindings.query_scope {
             let restoration = inputs.prepare_for(primary_inputs, prior.producer, prior.profile)?;
             return Ok(Arc::new(Self {
@@ -3420,6 +3520,8 @@ impl CompilerWorld {
             primary_associations = materializer
                 .materialize_map(Some(&prior.primary_associations), &associations)
                 .map_err(|error| source_failure(error.to_string()))?;
+        }
+        if superseded || matches!(primary, Some(WorldPrimaryAdvance::Declaration { .. })) {
             lexical_root = inputs
                 .lexical
                 .materialize(primary_inputs.context(), &mut materializer)?;
@@ -5611,6 +5713,7 @@ impl WorldInputResources {
         let envelope_bytes = (self.sources.encoded().len() as u64)
             .checked_add(self.bindings.metadata_bytes)
             .and_then(|n| n.checked_add(self.lexical.metadata_bytes))
+            .and_then(|n| n.checked_add(self.lexical.unavailable.metadata_bytes))
             .ok_or_else(source_size_failure)?;
         let mut remaining_raw = capture_allowance()?
             .checked_sub(envelope_bytes)
@@ -14845,6 +14948,39 @@ mod identity_tests {
             ),
             "a distinct actual product must fail the writer's source validation"
         );
+    }
+
+    #[test]
+    fn unavailable_value_winners_commit_to_one_lexical_root_until_superseded() {
+        let primary = ExactDeclarationContext::new(&[], &[], Vec::new()).unwrap();
+        let lexical = CompilerWorldLexicalSurface::from_import_lines(Vec::new(), None).unwrap();
+        let root = |surface: &CompilerWorldLexicalSurface| {
+            let store = MemoryBlockstore::new();
+            let mut materializer = Materializer::new(&store);
+            surface.materialize(&primary, &mut materializer).unwrap()
+        };
+        let lost = |names: &[&str]| {
+            lexical
+                .clone()
+                .with_unavailable_values(names.iter().map(|name| (*name).to_owned()))
+        };
+        let inherited = lost(&["id", "answer"]).unwrap();
+        assert_eq!(root(&lexical), root(&lost(&[]).unwrap()));
+        assert_ne!(root(&lexical), root(&inherited));
+        assert_eq!(root(&inherited), root(&lost(&["answer", "id"]).unwrap()));
+        assert!(lost(&["answer", "answer"]).is_err());
+        assert!(lost(&[""]).is_err());
+        assert!(lost(&["a\0b"]).is_err());
+
+        let mut next = inherited.clone();
+        assert!(!next.unavailable.supersede(["other"]));
+        assert_eq!(root(&next), root(&inherited));
+        assert!(next.unavailable.supersede(["answer"]));
+        assert_eq!(root(&next), root(&lost(&["id"]).unwrap()));
+        assert!(next.unavailable.supersede(["id"]));
+        assert_eq!(root(&next), root(&lexical));
+        assert_eq!(next.unavailable.metadata_bytes, 0);
+        assert_ne!(root(&next), root(&inherited));
     }
 
     #[test]

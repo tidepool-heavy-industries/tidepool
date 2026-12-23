@@ -141,7 +141,7 @@ pub use inspection::{
 
 pub use persistent::{
     DeclarationPlaneCommit, DurablePublicBootstrap, MachineLease, PersistentSession,
-    ScopeRetirement,
+    PublicVisibilitySnapshot, ScopeRetirement,
 };
 
 pub use admission::{
@@ -278,7 +278,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tidepool_codegen::binding_table::SourceLeaseKeys;
 use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::{Generation, SessionId, SessionModule, SessionVarId};
 
@@ -534,21 +533,6 @@ pub enum RecoveryInitializationFailure {
     RepeatedIncarnation,
 }
 
-/// Exact public lexical view captured under one resident-machine checkout.
-/// The epoch is persistent-session owned and distinct from compiler allocation
-/// generations; the declaration tip and full binding identities also permit
-/// exact stale checks while concurrent publication is being introduced.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublicVisibilitySnapshot {
-    pub scope: ScopeId,
-    pub epoch: u64,
-    pub declaration_tip: Generation,
-    pub machine_incarnation: Option<SessionId>,
-    pub bindings: Vec<(String, SessionVarId)>,
-    pub source_instances: SourceLeaseKeys,
-    pub source_selection: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
-}
-
 /// Exact runtime issuing owner and incarnation. Epoch changes fence all held work.
 #[derive(Clone)]
 pub struct OwnerStamp {
@@ -604,25 +588,13 @@ pub struct DurableWriteBase {
     store_revision: StoreRevision,
     allocation_ceiling: Generation,
     artifact_root: PathBuf,
-    binding_writes: Vec<(String, SessionVarId)>,
     final_source_instances: recovery::RecoverySourceInstances,
-}
-
-impl DurableWriteBase {
-    /// The observed frame is already complete and ordered. Replay just the
-    /// winning writes last so a binding with the same name replaces it.
-    fn binding_updates<'a>(
-        &'a self,
-        public: &'a PublicVisibilitySnapshot,
-    ) -> impl Iterator<Item = &'a (String, SessionVarId)> + Clone {
-        public.bindings.iter().chain(&self.binding_writes)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindingPublicationPolicy {
     ExactPromotion,
-    ActivationInput,
+    ActivationInput(SessionVarId),
 }
 
 /// Each attempt observes a public predecessor and write base for one frozen
@@ -850,6 +822,14 @@ fn publication_disposition<T>(
 }
 
 impl PublicManifestBase {
+    /// Replay only the winning private writes after the observed public frame.
+    fn binding_updates(&self) -> impl Iterator<Item = &(String, SessionVarId)> + Clone {
+        self.expected_public
+            .bindings()
+            .iter()
+            .chain(self.intent.native_writes())
+    }
+
     /// Stage the exact binding and native source-instance winners captured by
     /// the session owner. This encodes bytes without borrowing the machine.
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
@@ -860,7 +840,7 @@ impl PublicManifestBase {
                     .stage_binding_surface(
                         &base.owner,
                         self.session,
-                        base.binding_updates(&self.expected_public),
+                        self.binding_updates(),
                         base.final_source_instances.clone(),
                     )
                     .map_err(|error| recovery::graph_error(&self.path, error))?,
@@ -1001,6 +981,7 @@ enum DurableScopeBinding {
 #[derive(Clone, Default)]
 pub(crate) struct ScopeDeclarationState {
     pub(crate) tip: Generation,
+    unavailable_bindings: lexical_projection::UnavailableBindings,
     /// Authenticated scope selection. A checked World may also carry
     /// request-only imports and completion, neither of which chooses this
     /// declaration projection or grants a stored receipt.
@@ -1013,12 +994,44 @@ pub(crate) struct ScopeDeclarationState {
 }
 
 impl ScopeDeclarationState {
+    /// Cold attachment and ownership transfer both restore the scope's winners
+    /// independently of the shared declaration evidence and physical custody.
+    fn recovered(
+        surface: &recovery::RecoveryPublicSurface,
+        exact_context: Option<recovery::ScopedCompilerContext>,
+    ) -> Result<Self, SessionError> {
+        let initial_facades = surface
+            .initial_facades
+            .clone()
+            .map(|references| {
+                lexical_projection::InitialDeclarationFacades::recover(
+                    exact_context.as_ref().map(|context| context.exact()),
+                    references,
+                )
+            })
+            .transpose()?;
+        let published_sources = exact_context
+            .as_ref()
+            .map(|context| context.exact().published_source_original_selections())
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            tip: surface.declaration_root.unwrap_or(Generation(0)),
+            unavailable_bindings: lexical_projection::UnavailableBindings::restored(surface),
+            exact_context,
+            published_sources,
+            initial_facades,
+            ..Self::default()
+        })
+    }
+
     /// A fork can share lexical facts and completed native work. A live
     /// World also observes its original target lease, which belongs to the
     /// parent alone. The destination installs its own association.
     fn fork(&self) -> Self {
         Self {
             tip: self.tip,
+            unavailable_bindings: self.unavailable_bindings.clone(),
             exact_context: self.exact_context.clone(),
             published_sources: self.published_sources.clone(),
             native_sources: self.native_sources.clone(),
@@ -1207,7 +1220,6 @@ impl SessionLib {
         intent: Arc<FrozenWorldExecution>,
         expected_public: PublicVisibilitySnapshot,
         public_view: PublicationViewWitness,
-        binding_writes: Vec<(String, SessionVarId)>,
         final_source_instances: recovery::RecoverySourceInstances,
     ) -> Result<PublicManifestBase, SessionError> {
         let owner = intent
@@ -1245,7 +1257,6 @@ impl SessionLib {
                 store_revision: state.store_revision,
                 allocation_ceiling: state.allocation_ceiling,
                 artifact_root: state.artifact_root.clone(),
-                binding_writes,
                 final_source_instances,
             }),
         })
@@ -1727,6 +1738,13 @@ impl SessionLib {
             .map_or(Generation(0), |state| state.tip)
     }
 
+    fn unavailable_bindings_in(&self, scope: ScopeId) -> lexical_projection::UnavailableBindings {
+        self.tips
+            .get(&scope)
+            .map(|state| state.unavailable_bindings.clone())
+            .unwrap_or_default()
+    }
+
     /// Freeze the source's declaration tip on fork or start an isolated scope
     /// at the empty generation.
     ///
@@ -1740,10 +1758,7 @@ impl SessionLib {
             .or_insert_with(|| ScopeDeclarationState {
                 tip: inherited,
                 exact_context: context.map(recovery::ScopedCompilerContext::new),
-                published_sources: Vec::new(),
-                native_sources: Default::default(),
-                inspection_world: Default::default(),
-                initial_facades: None,
+                ..Default::default()
             });
     }
 
@@ -1910,7 +1925,10 @@ impl SessionLib {
     /// [`Self::current_decl_heads`], but for `scope`'s own parent chain.
     #[must_use]
     pub fn current_decl_heads_in(&self, scope: ScopeId) -> Vec<(String, u64)> {
-        self.log.current_heads_at(self.scope_tip(scope))
+        self.current_declarations_in(scope)
+            .into_iter()
+            .map(|(item, generation)| (item.head_name().to_owned(), generation))
+            .collect()
     }
 
     /// Current GHC declaration exports with their exact defining generations.
@@ -1924,7 +1942,14 @@ impl SessionLib {
     /// Scoped [`Self::current_declarations`].
     #[must_use]
     pub fn current_declarations_in(&self, scope: ScopeId) -> Vec<(ExportItem, u64)> {
-        self.log.current_items_at(self.scope_tip(scope))
+        let mut items = self.log.current_items_at(self.scope_tip(scope));
+        let unavailable = self.unavailable_bindings_in(scope);
+        if !unavailable.is_empty() {
+            items.retain(|(item, _)| {
+                unavailable.permits_head(item.head_namespace(), item.head_name())
+            });
+        }
+        items
     }
 
     /// Select a model-visible export membrane from the exact declaration
@@ -1954,7 +1979,7 @@ impl SessionLib {
         namespace: Option<tidepool_toolchain::declaration_join::ExportNamespace>,
         heads: &[&str],
     ) -> Result<ExactExportSurface, ExactExportError> {
-        let available = self.log.exports_at(self.scope_tip(scope));
+        let available = self.current_declarations_in(scope);
         let mut selected = std::collections::BTreeSet::new();
         for head in heads
             .iter()
@@ -1963,6 +1988,7 @@ impl SessionLib {
         {
             let mut matching = available
                 .iter()
+                .map(|(item, _)| item)
                 .filter(|item| {
                     item.head_name() == head
                         && namespace.is_none_or(|namespace| namespace == item.head_namespace())
@@ -2309,11 +2335,11 @@ mod tests {
             .iter()
             .all(|tip| *tip != child_tip));
         assert_eq!(
-            lib.log.current_heads_at(child_tip),
+            lib.current_decl_heads_in(child.private_scope()),
             [("answer".to_owned(), first.0)]
         );
         assert_eq!(
-            lib.log.current_heads_at(next),
+            lib.current_decl_heads_in(parent.private_scope()),
             [("answer".to_owned(), next.0)]
         );
     }
@@ -2658,11 +2684,8 @@ mod tests {
             &execution,
             "data Version = OldVersion Int deriving Show\nold <- pure (OldVersion 1)",
         );
-        let original = resident
-            .public_visibility_snapshot_in(private)
-            .unwrap()
-            .bindings;
-        assert!(original.iter().any(|(name, _)| name == "old"));
+        let original = resident.public_visibility_snapshot_in(private).unwrap();
+        assert!(original.bindings().iter().any(|(name, _)| name == "old"));
         let (after, _, _) = execute_fixture_cell_for(
             &mut resident,
             &source,
@@ -2675,8 +2698,8 @@ mod tests {
             resident
                 .public_visibility_snapshot_in(private)
                 .unwrap()
-                .bindings,
-            original
+                .bindings(),
+            original.bindings()
         );
         execute_fixture_cell_for(
             &mut resident, &source, &recipe, &execution,

@@ -815,7 +815,7 @@ impl InputFixture {
             .unwrap();
         for binder in &bound {
             assert!(
-                published.bindings.iter().any(|(name, id)| {
+                published.bindings().iter().any(|(name, id)| {
                     name == &binder.name && *id == SessionVarId::from_extract(binder.var_id)
                 }),
                 "ROOT must select the original checked receiver binding ID"
@@ -1280,7 +1280,7 @@ fn publish_checked_fixture(
     let intent = resident
         .freeze_private_execution(execution)
         .expect("freeze the checked fixture publication");
-    assert_eq!(intent.native_write_ids().len(), native_writes);
+    assert_eq!(intent.native_writes().len(), native_writes);
     source_action(resident, |resident, settlement| {
         let publication = resident
             .restage_ephemeral_execution_publication(intent)
@@ -2142,8 +2142,7 @@ fn run_checked_binding(
             ..resident.public_context()
         })
         .unwrap();
-    let (bound, compiled, _) =
-        compile_checked_binding(resident, recipe, source, execution);
+    let (bound, compiled, _) = compile_checked_binding(resident, recipe, source, execution);
     let [binder] = bound.as_slice() else {
         panic!("one actual checked binding");
     };
@@ -2232,7 +2231,7 @@ fn publish_fixture_declaration(
         .unwrap();
     for (binder, certificate) in retained {
         assert!(published
-            .bindings
+            .bindings()
             .iter()
             .any(|(name, id)| name == &binder.name
                 && *id == SessionVarId::from_extract(binder.var_id)));
@@ -2266,8 +2265,7 @@ fn original_value_probe(
         .unwrap();
     // The actual checked bind evaluates the original input and its display.
     let source = format!("originalInputProbe <- pure (({source}), T.pack (P.show ({source})))");
-    let (bound, compiled, _) =
-        compile_checked_binding(resident, recipe, &source, execution);
+    let (bound, compiled, _) = compile_checked_binding(resident, recipe, &source, execution);
     assert_eq!(bound.len(), 1);
     let ResidentOutcome::Completed { result, .. } = source_action(resident, |resident, _| {
         resident.run_checked_fixture(compiled.code(), &bound)
@@ -4132,16 +4130,18 @@ fn activation_opaque_input_native_owner_survives_same_spelling_source_shadow() {
     let original_projection = resident
         .public_visibility_snapshot_in(resident.public_scope())
         .unwrap()
-        .bindings
-        .into_iter()
+        .bindings()
+        .iter()
+        .cloned()
         .find(|(name, _)| name == "originalProject")
         .unwrap()
         .1;
     let original_input = resident
         .public_visibility_snapshot_in(resident.public_scope())
         .unwrap()
-        .bindings
-        .into_iter()
+        .bindings()
+        .iter()
+        .cloned()
         .find(|(name, _)| name == "originalInput")
         .unwrap()
         .1;
@@ -4203,7 +4203,7 @@ fn activation_opaque_input_native_owner_survives_same_spelling_source_shadow() {
     ] {
         assert!(
             selected
-                .bindings
+                .bindings()
                 .iter()
                 .any(|(selected, actual)| selected == name && *actual == id),
             "shadowing preserves the actual original checked value ID"
@@ -6793,8 +6793,8 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     let installed = resident
         .public_visibility_snapshot_in(producer_scope)
         .unwrap();
-    assert_ne!(installed.source_instances, before.source_instances);
-    assert!(installed.source_instances.iter().any(|key| resident
+    assert_ne!(installed.source_instances(), before.source_instances());
+    assert!(installed.source_instances().iter().any(|key| resident
         .state
         .bindings()
         .native_instance(key)
@@ -6862,19 +6862,20 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     let recipient_sources = resident
         .public_visibility_snapshot_in(activation_scope)
         .unwrap()
-        .source_instances;
+        .source_instances()
+        .clone();
     let base = resident
         .snapshot_activation_publication(&activation_execution, &preview)
         .unwrap();
     assert_eq!(
-        base.intent.private_snapshot().source_instances,
-        recipient_sources,
+        base.intent.private_snapshot().source_instances(),
+        &recipient_sources,
         "Final publication keeps the recipient's exact source selection"
     );
     let intent = activation_execution.frozen_intent().unwrap();
     assert_eq!(
         intent.binding_policy,
-        crate::session::BindingPublicationPolicy::ActivationInput
+        crate::session::BindingPublicationPolicy::ActivationInput(published_binding)
     );
     assert!(matches!(
         source_action(&mut resident, |resident, _| resident
@@ -6884,7 +6885,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         PublicManifestCommit::Durable
     ));
     let published = resident.public_visibility_snapshot_in(public).unwrap();
-    assert_eq!(published.source_instances, before.source_instances);
+    assert_eq!(published.source_instances(), before.source_instances());
     let mut expected_binding_ids = before_binding_ids;
     expected_binding_ids.push(published_binding);
     expected_binding_ids.sort_by_key(|id| id.raw());
@@ -6895,11 +6896,11 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
             .scope_reachable_binding_ids(public),
         expected_binding_ids
     );
-    let mut expected_bindings = before.bindings.clone();
+    let mut expected_bindings = before.bindings().to_vec();
     expected_bindings.push(("sessionInput".into(), published_binding));
     expected_bindings.sort_by(|left, right| left.0.cmp(&right.0));
-    assert_eq!(published.bindings, expected_bindings);
-    assert_eq!(published.epoch, before.epoch + 1);
+    assert_eq!(published.bindings(), expected_bindings);
+    assert_eq!(published.epoch(), before.epoch() + 1);
     assert_eq!(resident.state.bindings().tip_id(public), before_binding_tip);
     let selection = resident
         .state
@@ -6920,7 +6921,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
             .unwrap()
     );
 
-    assert_eq!(published.declaration_tip, before.declaration_tip);
+    assert_eq!(published.declaration_tip(), before.declaration_tip());
     assert!(!resident
         .current_decl_heads_in(public)
         .iter()
@@ -7835,6 +7836,37 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     })
     .expect("the same interface reservation remains usable after cancellation");
     assert_eq!(execution.pending_host_count(), 1);
+    let mounted_id = SessionVarId::from_extract(hidden.binding().var_id);
+    // Retirement excludes a second settlement but leaves the state observable
+    // while the resident performs fallible work. Failure restores the mount.
+    std::thread::scope(|threads| {
+        let refused = execution.commit_pending_retirement(
+            mounted_id,
+            crate::session::HostInputVisibility::Hidden,
+            || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let observer = execution.clone();
+                threads.spawn(move || {
+                    let count = observer.pending_host_count();
+                    let duplicate = observer.settle_pending_host(
+                        mounted_id,
+                        crate::session::HostInputVisibility::Hidden,
+                    );
+                    let _ = tx.send((
+                        count,
+                        matches!(duplicate, Err(SessionError::StaleStagedDeclaration)),
+                    ));
+                });
+                let observation = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("private lifecycle remains observable during retirement");
+                assert_eq!(observation, (1, true));
+                Err(SessionError::StaleStagedDeclaration)
+            },
+        );
+        assert!(matches!(refused, Err(SessionError::StaleStagedDeclaration)));
+    });
+    assert_eq!(execution.pending_host_count(), 1);
     assert!(!resident
         .binding_names_in(private)
         .iter()
@@ -7843,7 +7875,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
         resident
             .public_visibility_snapshot_in(private)
             .unwrap()
-            .bindings
+            .bindings()
             .iter()
             .any(|(name, _)| name == "hiddenHost"),
         "publication identity retains hidden custody independently of name visibility"
@@ -9492,7 +9524,7 @@ fn frozen_world_retry_keeps_completed_effect_and_original_binding() {
     let completed = source_action(&mut resident, |resident, _| resident.resume(hole, ())).unwrap();
     assert!(matches!(completed, ResidentOutcome::Completed { .. }));
     let intent = resident.freeze_private_execution(&a).unwrap();
-    let [original_id] = intent.native_write_ids() else {
+    let [(_, original_id)] = intent.native_writes() else {
         panic!("one completed binding")
     };
     let original_id = *original_id;
@@ -9708,6 +9740,9 @@ fn frozen_world_unchanged_and_declaration_controls_preserve_source_refusals() {
                     ))
                 ));
                 assert!(execution.frozen_intent().is_none());
+                execution
+                    .ensure_open()
+                    .expect("a refused freeze restores the settled execution");
                 assert_eq!(
                     resident.public_visibility_snapshot_in(execution.public_scope()),
                     Some(public_before)
@@ -9737,7 +9772,7 @@ fn frozen_world_unchanged_and_declaration_controls_preserve_source_refusals() {
             intent.retained_private_scope(),
             &execution.retained_lexical_scope()
         ));
-        assert!(intent.native_write_ids().is_empty());
+        assert!(intent.native_writes().is_empty());
         match history {
             History::Declaration => assert!(matches!(
                 intent.world().progress,
@@ -9910,7 +9945,10 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
         .snapshot_activation_publication(&execution, &preview)
         .unwrap();
     let intent = execution.frozen_intent().unwrap().clone();
-    assert_eq!(intent.native_write_ids(), &[first_binding]);
+    assert_eq!(
+        intent.native_writes(),
+        [("sessionInput".to_owned(), first_binding)]
+    );
     let replay = resident
         .snapshot_activation_publication(&execution, &preview)
         .unwrap();
@@ -10313,8 +10351,8 @@ mod admission_pair_tests {
             resident
                 .public_visibility_snapshot_in(scope)
                 .unwrap()
-                .source_selection,
-            association.base.binding_snapshot
+                .binding_snapshot(),
+            &association.base.binding_snapshot
         );
 
         if matches!(base, LaterInputBase::VisibilityAdvanced) {
@@ -10465,8 +10503,8 @@ mod admission_pair_tests {
                 let held = live(session);
                 session.retire_failed_turn_source_instances(scope, Some(registration));
                 let restored = session.public_visibility_snapshot_in(scope).unwrap();
-                assert_eq!(initial.source_instances, restored.source_instances);
-                assert_eq!(initial.source_selection, restored.source_selection);
+                assert_eq!(initial.source_instances(), restored.source_instances());
+                assert_eq!(initial.binding_snapshot(), restored.binding_snapshot());
                 let after = live(session);
                 assert!(Arc::ptr_eq(&after.world, &before.world));
                 let current = session.state.inspection_world_base_is_current(
@@ -10476,7 +10514,7 @@ mod admission_pair_tests {
                 );
                 assert_eq!(current, matches!(change, Change::None), "{change:?}");
                 if current {
-                    assert_eq!(after.base.binding_snapshot, initial.source_selection);
+                    assert_eq!(&after.base.binding_snapshot, initial.binding_snapshot());
                 } else {
                     assert!(
                         Arc::ptr_eq(&held, &after),

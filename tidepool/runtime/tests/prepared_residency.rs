@@ -569,7 +569,17 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
     };
     let work = HostWorkObservation::new();
     let left_checked = work.scope(|| install(&mut left));
+    let before_held = (registry.hits(), registry.misses());
     let right_checked = work.scope(|| install(&mut right));
+    assert!(
+        registry.hits() > before_held.0,
+        "the independently reserved held binding must reuse compiled code"
+    );
+    assert_eq!(
+        registry.misses(),
+        before_held.1,
+        "the sibling's held binding must use the original image"
+    );
     let counts = work.snapshot();
     assert_eq!(counts.get(C::NativeApplySupportPrepared), 0);
     assert_eq!(counts.get(C::NativeApplySupportPinned), 2);
@@ -918,7 +928,7 @@ fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
         .unwrap();
     for binder in [&binder_a, &binder_b, &binder_text] {
         assert!(visible
-            .bindings
+            .bindings()
             .iter()
             .any(|(name, id)| name == &binder.name
                 && *id == tidepool_repr::SessionVarId::from_extract(binder.var_id)));
