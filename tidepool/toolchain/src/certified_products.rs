@@ -15627,6 +15627,9 @@ fn certify_products_with_support(
                     &bundle.native_census.package_interfaces,
                     validation,
                 )?;
+                // Cached globals come from the admitted census in wire order.
+                // Compare the issuing choices before receiver-side resolution
+                // can normalize an import against a different source graph.
                 if original.groups.len() != accepted.groups.len()
                     || accepted
                         .groups
@@ -15634,10 +15637,11 @@ fn certify_products_with_support(
                         .zip(&original.groups)
                         .any(|(selected, stored)| {
                             selected.original_ordinal != stored.ordinal
+                                || selected.globals != stored.globals
                                 || selected.site_metadata != stored.sites
                         })
                 {
-                    return Err(CertificationError::Mismatch("cached typed-site companion"));
+                    return Err(CertificationError::Mismatch("cached group witness"));
                 }
                 if accepted.module_version.as_ref() != Some(&bundle.owner.module_version)
                     || bundle.owner.skinny_iface_sha256 != accepted.skinny_iface_sha256
@@ -35709,21 +35713,42 @@ pub(crate) mod tests {
         CertifiedModuleReceipt,
         crate::recovery_artifacts::CertifiedRecoveryProduct,
     ) {
+        cached_candidate_fixture(root, module, [3; 32], Vec::new(), &BTreeMap::new())
+    }
+
+    fn cached_candidate_fixture(
+        root: &Path,
+        module: &str,
+        producer_sha256: [u8; 32],
+        groups: Vec<(u32, Vec<PendingImportOwner>)>,
+        packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
+    ) -> (
+        crate::module_candidates::CandidateBundle,
+        CertifiedModuleReceipt,
+        crate::recovery_artifacts::CertifiedRecoveryProduct,
+    ) {
         let source = root.join(format!("{module}.hs"));
         let source_text = format!("module {module} where\n");
         std::fs::write(&source, &source_text).unwrap();
-        let product = empty_original("main", module, &[0x42]);
-        let product_bytes = tidepool_test_data::prepared_encode::encode_module_products(
-            std::slice::from_ref(&product),
+        let draft = original_groups_fixture_in_unit_with_sites(
+            "main",
+            module,
+            groups,
+            7,
+            packages,
+            vec![0x42],
+            &BTreeMap::new(),
+            &[],
         );
-        let package_bytes = empty_package_roots(module, &product.interface);
-        let owner = CachedHomeOwner {
-            unit: "main".into(),
-            module: module.into(),
-            module_version: ModuleVersion([7; 32]),
-            skinny_iface_sha256: sha(&product.interface),
-            product_sha256: sha(&product_bytes),
-        };
+        let recovery = fixture_finalized_product_with_source(
+            draft,
+            producer_sha256,
+            sha(source_text.as_bytes()),
+        );
+        let owner = recovery.owner().clone();
+        let package_bytes = recovery.package_imports_bytes().to_vec();
+        let product_bytes = recovery.product_bytes().to_vec();
+        let census = decode_home_witness(recovery.certification_bytes()).unwrap();
         let mut evidence = evidence("target");
         evidence.modules[0].module = "Target".into();
         evidence.sources.push(SourceEvidence {
@@ -35740,17 +35765,8 @@ pub(crate) mod tests {
         });
         let interface_path = root.join(format!("{module}.hi"));
         let package_path = root.join(format!("{module}.hi.packages"));
-        std::fs::write(&interface_path, &product.interface).unwrap();
+        std::fs::write(&interface_path, recovery.interface_bytes()).unwrap();
         std::fs::write(&package_path, &package_bytes).unwrap();
-        let recovery = crate::recovery_artifacts::OriginalDraft::from_certification(
-            owner.clone(),
-            product.interface.clone(),
-            product_bytes.clone(),
-            package_bytes.clone(),
-            encode_home_certification(&owner, &[], &BTreeMap::new()).unwrap(),
-        );
-        let recovery =
-            fixture_finalized_product_with_source(recovery, [3; 32], sha(source_text.as_bytes()));
         let accepted = CertifiedModuleReceipt {
             origin: ProductOrigin::Cached,
             unit: owner.unit.clone(),
@@ -35761,7 +35777,15 @@ pub(crate) mod tests {
             source_sha256: sha(source_text.as_bytes()),
             dependency_witness_sha256: sha(&serde_json::to_vec(&evidence).unwrap()),
             interface_requirements: BTreeMap::new(),
-            groups: Default::default(),
+            groups: census
+                .groups
+                .into_iter()
+                .map(|group| AcceptedGroup {
+                    original_ordinal: group.ordinal,
+                    globals: group.globals,
+                    site_metadata: group.sites,
+                })
+                .collect(),
         };
         (
             crate::module_candidates::CandidateBundle {
@@ -35787,6 +35811,110 @@ pub(crate) mod tests {
             accepted,
             recovery,
         )
+    }
+
+    #[test]
+    fn cached_candidate_keeps_issued_package_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let package = |name: &str, body: &[u8]| {
+            let selected_path = root.join(name);
+            std::fs::write(&selected_path, body).unwrap();
+            PackageInterfaceWitness {
+                selected_path,
+                sha256: sha(body),
+            }
+        };
+        let first = package("issued.hi", b"first");
+        let binder = testing::identity("External", "entry");
+        let key = (binder.unit.clone(), binder.module.clone());
+        let packages = BTreeMap::from([(key.clone(), first.clone())]);
+        let import = PendingImportOwner::Package {
+            unit: key.0.clone(),
+            module: key.1.clone(),
+            binder,
+            interface_digest: first.sha256,
+        };
+        let (bundle, accepted, original) = cached_candidate_fixture(
+            root,
+            "Fresh",
+            sha(&[3; 32]),
+            vec![(7, vec![import])],
+            &packages,
+        );
+        let input = root.join("Target.hs");
+        std::fs::write(&input, "target").unwrap();
+        let mut evidence = (*bundle.evidence).clone();
+        evidence.sources[0].path = input.clone();
+        evidence.modules[0].source = input.clone();
+        evidence.modules[0].product = ProductAvailability::InterfaceOnly;
+        let worker = serde_json::to_vec(&evidence).unwrap();
+        let candidates = CandidateInventory {
+            by_owner: BTreeMap::from([((accepted.unit.clone(), accepted.module.clone()), bundle)]),
+            contextual_native_availability: Vec::new(),
+        };
+        let mut receipt = CertifiedReceipt {
+            package_links: PackageLinks::empty(),
+            source_recipe: WorkerExecutionSource::Ordinary,
+            finalization: fixture_finalization(Some(root), std::slice::from_ref(&accepted)),
+            modules: vec![accepted],
+            targets: BTreeMap::new(),
+            packages,
+        };
+        let empty = ParsedModuleProducts::decode(
+            &portable_module_archive(&[]),
+            &receipt_bytes(&value_array([
+                value_text("TPPKGBUNDLES"),
+                Value::Integer(1.into()),
+                value_array([]),
+            ])),
+        )
+        .unwrap();
+        let source =
+            crate::artifacts::admit_compiler_source(empty.operation(), &worker, &input, "target")
+                .unwrap();
+        let certify = |receipt: &CertifiedReceipt| {
+            certify_products(
+                Some(&candidates),
+                receipt,
+                &empty,
+                &source,
+                root,
+                &[3; 32],
+                &[root.into()],
+                None,
+            )
+        };
+        let valid = certify(&receipt).unwrap();
+        assert_eq!(
+            valid.data().recovery_products[0].certification_bytes(),
+            original.certification_bytes()
+        );
+
+        // Relocating unchanged package bytes preserves the import.
+        receipt
+            .packages
+            .insert(key.clone(), package("offered.hi", b"first"));
+        certify(&receipt).expect("the import binds the package digest independently of its path");
+
+        // Both the package file and its current witness agree. Only the
+        // selected import differs from the native census of this cache hit.
+        let alternate = package("offered.hi", b"alternate");
+        let ReceiptImportOwner::Package {
+            interface_digest, ..
+        } = &mut Arc::make_mut(&mut receipt.modules[0].groups)[0].globals[0].owner
+        else {
+            unreachable!()
+        };
+        *interface_digest = alternate.sha256;
+        receipt.packages.insert(key, alternate);
+        let error = certify(&receipt)
+            .err()
+            .expect("cache hit accepted a different package import");
+        assert!(
+            matches!(&error, CertificationError::Mismatch("cached group witness")),
+            "{error:?}"
+        );
     }
 
     fn cached_closure_pair(
