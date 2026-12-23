@@ -7890,25 +7890,16 @@ mod tests {
                     &mut offer_validation,
                 )
                 .unwrap();
-                let offers = requirements
-                    .iter()
-                    .map(|requirement| {
-                        assert_eq!(requirement.original, native_id);
-                        issuer.issue_native_offer(
-                            &native.descriptor.owner,
-                            Some(requirement.clone()),
-                            &mut offer_validation,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()
+                let proof = issuer
+                    .issue_native_offer(
+                        &native.descriptor.owner,
+                        Some(selected.clone()),
+                        &mut offer_validation,
+                    )
                     .unwrap();
-                let catalog = crate::artifact_inventory::NativeDependencyCatalog::from_source(
-                    context.compiler_source_support(),
-                )
-                .unwrap();
-                let admitted = projection
-                    .admit_interfaces_with_native_offers(available, vec![], &offers, &catalog)
-                    .unwrap();
+                assert_eq!(requirements.len(), 1);
+                assert_eq!(proof.proof(), Some(selected));
+                let admitted = issuer.artifacts();
                 admitted
                     .native_requirements_from_roots(&[NativeRequirementRoot::Group {
                         artifact: native_id,

@@ -7371,16 +7371,6 @@ impl CompilerSourceSupport {
     }
 }
 
-/// Only the projection owner can classify offers as namespace contributions.
-/// Private-qualified body custody is deliberately absent from this view.
-pub(super) struct NativeNamespaceContributions(Vec<IssuedNativeOffer>);
-
-impl NativeNamespaceContributions {
-    pub(super) fn offers(&self) -> &[IssuedNativeOffer] {
-        &self.0
-    }
-}
-
 enum CompilerRolePayloads<'a> {
     Retained(RetainedArtifactPayloads<'a>),
     Metadata(&'a BTreeMap<ArtifactId, Arc<ArtifactEntry>>),
@@ -7400,89 +7390,6 @@ impl CompilerRolePayloads<'_> {
 impl CompilerInputProjection {
     pub fn role_view(&self) -> AssemblyRoleView<'_> {
         AssemblyRoleView(self)
-    }
-
-    /// Retained offers keep their original exact custody. Current admissions
-    /// consume only contributions derived from this issued compiler namespace.
-    fn native_namespace_contributions(
-        &self,
-        parent: &ArtifactView,
-        offers: &[IssuedNativeOffer],
-    ) -> Result<NativeNamespaceContributions, CompileError> {
-        let originals = self
-            .roles()
-            .into_iter()
-            .filter_map(|role| role.original())
-            .collect::<BTreeSet<_>>();
-        let mut contributions = Vec::new();
-        for offer in offers {
-            let Some(consumed) = offer.within_assembly(self.role_view(), parent)? else {
-                continue;
-            };
-            if originals.contains(&consumed.original()) || consumed.offers_groups_for(&originals) {
-                contributions.push(consumed);
-            } else if !consumed.qualifies_assembly(self.role_view(), parent) {
-                return Err(admission_failure(
-                    ArtifactInventoryFailure::NativeRootOutsideView {
-                        artifact: consumed.original(),
-                    },
-                ));
-            }
-        }
-        Ok(NativeNamespaceContributions(contributions))
-    }
-
-    pub(crate) fn admit_interfaces_with_native_offers(
-        &self,
-        parent: &ArtifactView,
-        entries: Vec<Arc<ArtifactEntry>>,
-        offers: &[IssuedNativeOffer],
-        catalog: &NativeDependencyCatalog<'_>,
-    ) -> Result<ArtifactView, CompileError> {
-        let contributions = self.native_namespace_contributions(parent, offers)?;
-        parent.inventory().admit_projected_with_native_offers(
-            parent,
-            entries,
-            self,
-            &contributions,
-            Some(catalog),
-        )
-    }
-
-    // Pure initial-policy oracle for explicitly issued original/canonical pairs.
-    // Existing request/source continuations must use the catalog-bearing entry.
-    #[cfg(test)]
-    pub(crate) fn admit_interfaces_under_unissued_policy(
-        &self,
-        parent: &ArtifactView,
-        entries: Vec<Arc<ArtifactEntry>>,
-        offers: &[IssuedNativeOffer],
-    ) -> Result<ArtifactView, CompileError> {
-        let contributions = self.native_namespace_contributions(parent, offers)?;
-        parent.inventory().admit_projected_with_native_offers(
-            parent,
-            entries,
-            self,
-            &contributions,
-            None,
-        )
-    }
-
-    pub(crate) fn issue_complete_native_availability(
-        &self,
-        parent: &ArtifactView,
-        entries: Vec<Arc<ArtifactEntry>>,
-        offers: &[IssuedNativeOffer],
-        dependencies: &NativeDependencyCatalog<'_>,
-    ) -> Result<super::native_availability::CheckedNativeAvailability, CompileError> {
-        let contributions = self.native_namespace_contributions(parent, offers)?;
-        parent.inventory().issue_private_complete_availability(
-            parent,
-            entries,
-            self,
-            &contributions,
-            dependencies,
-        )
     }
 
     /// Narrow one issued namespace to authenticated source owners and their

@@ -1,75 +1,6 @@
 use super::compiler_projection::SelectedNativeSupport;
 use super::*;
 
-/// Exact dependency grants borrow the actual selected source owner.
-pub(crate) struct NativeDependencyCatalog<'a>(&'a CompilerSourceSupport);
-
-impl<'a> NativeDependencyCatalog<'a> {
-    pub(crate) fn from_source(source: &'a CompilerSourceSupport) -> Result<Self, CompileError> {
-        Ok(Self(source))
-    }
-
-    #[cfg(test)]
-    fn selected_support(
-        &self,
-        owner: &ExactModuleIdentity,
-        group: NativeGroupBinding,
-    ) -> Option<&SelectedNativeSupport> {
-        self.0
-            .compiler_roles()
-            .selected_native_support(owner, group)
-    }
-
-    pub(super) fn original_namespace_pair(
-        &self,
-        owner: &ExactModuleIdentity,
-    ) -> Result<Option<(ArtifactBinding, ArtifactBinding)>, CompileError> {
-        Ok(self.0.world_primary_type_row(owner).and_then(|row| {
-            row.original_binding
-                .map(|original| (*original, *row.interface_binding))
-        }))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn decision<'b>(&'b self, owner: &ExactModuleIdentity) -> InputNativeDecision<'b> {
-        self.0.compiler_roles().native_decision(owner)
-    }
-
-    #[cfg(test)]
-    fn group_supports(
-        &self,
-        key: NativeGroupKey,
-        owner: &tidepool_repr::execution_schema::CachedHomeOwner,
-    ) -> Vec<(NativeGroupBinding, &IssuedNativeOffer)> {
-        let mut supports = BTreeMap::new();
-        if let InputNativeDecision::IssuedChoices(choices) = self.decision(&module_identity(owner))
-        {
-            if let Some(group) = choices
-                .get(&key.original_ordinal)
-                .filter(|group| group.binding.artifact() == key.artifact)
-            {
-                if let Some(selected) = self.selected_support(&module_identity(owner), *group) {
-                    if let Some(offer) = selected.checked_acquisitions(*group).next() {
-                        supports.insert(*group, offer);
-                    }
-                }
-                return supports.into_iter().collect();
-            }
-        }
-        // A fresh product's emitted dependency may consume available input
-        // code without choosing that code as an older executable root. An
-        // explicitly selected group above must keep its exact acquisition.
-        if let Some(support) = self.0.native_availability().dependency_support(key, owner) {
-            for group in support.groups() {
-                if let Some(offer) = support.offer_for_group(group) {
-                    supports.entry(group).or_insert(offer);
-                }
-            }
-        }
-        supports.into_iter().collect()
-    }
-}
-
 /// One operation's chosen exact bindings and their inseparable acquisition.
 /// Payload and file custody are staged until the receiving admission succeeds.
 #[derive(Default)]
@@ -2076,33 +2007,6 @@ pub(super) fn bind_certified_input_demand(
     Ok(acquired)
 }
 
-/// Carried source inputs cannot issue a fresh physical product. New bodies
-/// enter through the completed current-cohort issuer instead.
-pub(super) fn bind_fresh_product_dependencies(
-    _state: &mut InventoryState,
-    _parent: &ArtifactView,
-    _consumed_namespace: &BTreeMap<ExactModuleIdentity, Arc<ArtifactEntry>>,
-    _entries: &impl ArtifactEntryMap<ArtifactId>,
-    fresh: &BTreeSet<NativeGroupKey>,
-    _catalog: &NativeDependencyCatalog<'_>,
-) -> Result<CertifiedNativeDemandAcquisition, CompileError> {
-    if let Some(group) = fresh.iter().next() {
-        return Err(native_admission_failure(
-            *group,
-            NativeAdmissionRefusal::CurrentProductNotCompleted {
-                original: group.artifact,
-                original_ordinal: group.original_ordinal,
-            },
-        ));
-    }
-    Ok(CertifiedNativeDemandAcquisition {
-        entries: BTreeMap::new(),
-        bindings: BTreeMap::new(),
-        offers: Vec::new(),
-        sources: NativeSourceReceipts::default(),
-    })
-}
-
 impl CertifiedNativeDemandAcquisition {
     fn validate_dependency_namespace(
         &self,
@@ -3086,27 +2990,6 @@ impl CheckedNativeAvailability {
         })
     }
 
-    pub(super) fn from_complete_custody(
-        admitted: IssuedArtifactCustody,
-        originals: &[ArtifactId],
-    ) -> Result<Self, CompileError> {
-        let entries = admitted.entries.clone();
-        let offers = IssuedNativeOffer::issue_custody(admitted, originals)?;
-        if offers
-            .iter()
-            .any(|offer| matches!(offer.body, NativeOfferBody::Partial(_)))
-        {
-            return Err(failure(
-                "complete availability lacks its issued group census",
-            ));
-        }
-        Ok(Self {
-            offers,
-            entries,
-            roots: originals.iter().copied().collect(),
-        })
-    }
-
     pub(super) fn from_cohort_custody(
         admitted: IssuedArtifactCustody,
         originals: &[ArtifactId],
@@ -3890,10 +3773,6 @@ impl IssuedNativeOffer {
         &self.0.custody.required_scopes
     }
 
-    pub(super) fn offers_groups_for(&self, originals: &BTreeSet<ArtifactId>) -> bool {
-        !self.0.custody.native_originals.is_disjoint(originals)
-    }
-
     pub(super) fn contains_checked_group(&self, group: NativeGroupBinding) -> bool {
         self.0
             .custody
@@ -4421,29 +4300,40 @@ pub(super) fn assert_actual_emitted_dependency_policy(
                     && contribution.offer().is_full()
             }));
     }
-    let catalog = NativeDependencyCatalog::from_source(available).unwrap();
-    assert!(matches!(catalog.decision(&helper.descriptor.owner),
-        InputNativeDecision::IssuedChoices(choices) if choices.is_empty()));
-    let supports = catalog.group_supports(key, product.owner());
-    assert_eq!(supports.len(), 1);
-    assert_eq!(supports[0].0, expected_group);
-    assert!(supports[0].1.same_issuance(expected_offer));
+    assert!(
+        matches!(available.compiler_roles().native_decision(&helper.descriptor.owner),
+        InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
+    );
+    let support = available
+        .native_availability()
+        .dependency_support(key, product.owner())
+        .unwrap();
+    assert_eq!(
+        support.groups().collect::<BTreeSet<_>>(),
+        BTreeSet::from([expected_group])
+    );
+    assert!(support
+        .offer_for_group(expected_group)
+        .unwrap()
+        .same_issuance(expected_offer));
     assert!(expected_offer.is_full());
 
-    let catalog = NativeDependencyCatalog::from_source(missing).unwrap();
-    assert!(matches!(catalog.decision(&helper.descriptor.owner),
+    let roles = missing.compiler_roles();
+    assert!(matches!(roles.native_decision(&helper.descriptor.owner),
         InputNativeDecision::IssuedChoices(choices)
             if choices.get(&expected_group.original_ordinal) == Some(&expected_group)));
     assert!(matches!(
-        catalog.selected_support(&helper.descriptor.owner, expected_group),
+        roles.selected_native_support(&helper.descriptor.owner, expected_group),
         Some(SelectedNativeSupport::Missing(_))
     ));
     assert!(missing
         .native_offers()
         .iter()
         .any(|offer| offer.same_issuance(expected_offer)));
-    assert!(catalog.group_supports(key, product.owner()).is_empty(),
-        "an actual emitted dependency cannot repair a selected ordinal's missing acquisition from Full availability");
+    assert!(
+        !roles.selects_native_root_from(&helper.descriptor.owner, expected_group, expected_offer),
+        "full availability cannot supply a selected ordinal's missing acquisition"
+    );
 }
 
 #[cfg(test)]
@@ -5504,7 +5394,6 @@ mod normalized_dependency_tests {
             .chain([ArtifactId([255; 32])])
             .collect::<Vec<_>>();
         for source in [&complete, &retained, &repeated] {
-            let catalog = NativeDependencyCatalog::from_source(source).unwrap();
             for original in &originals {
                 for original_ordinal in [3, 7, 9, 11, u32::MAX] {
                     let key = NativeGroupKey {
@@ -5515,7 +5404,20 @@ mod normalized_dependency_tests {
                     // existing payload and a wholly absent payload key.
                     for product in &products {
                         assert_same_supports(
-                            catalog.group_supports(key, product.owner()),
+                            source
+                                .native_availability()
+                                .dependency_support(key, product.owner())
+                                .map(|support| {
+                                    support
+                                        .groups()
+                                        .collect::<BTreeSet<_>>()
+                                        .into_iter()
+                                        .map(|group| {
+                                            (group, support.offer_for_group(group).unwrap())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                             exhaustive_group_supports(
                                 source.native_availability().rows(),
                                 key,
@@ -5531,34 +5433,34 @@ mod normalized_dependency_tests {
                 }
             }
         }
-        let catalog = NativeDependencyCatalog::from_source(&retained).unwrap();
-        assert!(!catalog
-            .group_supports(
+        let available = retained.native_availability();
+        assert!(available
+            .dependency_support(
                 NativeGroupKey {
                     artifact: hidden_id,
-                    original_ordinal: 7
+                    original_ordinal: 7,
                 },
                 products[0].owner()
             )
-            .is_empty());
-        assert!(catalog
-            .group_supports(
+            .is_some());
+        assert!(available
+            .dependency_support(
                 NativeGroupKey {
                     artifact: hidden_id,
-                    original_ordinal: 9
+                    original_ordinal: 9,
                 },
                 products[0].owner()
             )
-            .is_empty());
-        assert!(catalog
-            .group_supports(
+            .is_none());
+        assert!(available
+            .dependency_support(
                 NativeGroupKey {
                     artifact: sibling_id,
-                    original_ordinal: 11
+                    original_ordinal: 11,
                 },
                 products[2].owner()
             )
-            .is_empty());
+            .is_none());
         let context = ExactDeclarationContext::new(&[], &[], vec![])
             .unwrap()
             .extend_issued_compiler_support(&retained)

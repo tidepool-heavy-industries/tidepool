@@ -2192,8 +2192,6 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
     );
     {
         let source = inputs.compiler_source_support();
-        let catalog =
-            crate::artifact_inventory::NativeDependencyCatalog::from_source(source).unwrap();
         let a_interface = Arc::new(ArtifactEntry::canonical(
             recovered[0].product.module_interface().clone(),
         ));
@@ -2216,7 +2214,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
             "the retained Full would qualify without the actual physical row restriction"
         );
         assert!(matches!(
-            catalog.decision(&identity(
+            source.compiler_roles().native_decision(&identity(
                 &recovered[1].product.owner().unit,
                 &recovered[1].product.owner().module,
             )),
@@ -2257,19 +2255,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
         "a B receipt must release unrelated C payload ownership"
     );
 
-    let catalog = crate::artifact_inventory::NativeDependencyCatalog::from_source(
-        private.compiler_source_support(),
-    )
-    .unwrap();
-    let admitted = private
-        .role_projection()
-        .admit_interfaces_with_native_offers(
-            &private.issued_artifacts(),
-            vec![],
-            &private.native_offers(),
-            &catalog,
-        )
-        .unwrap();
+    let admitted = private.issued_artifacts();
     let graph = admitted.capture_graph_selection();
     assert!(graph
         .namespace
@@ -2321,7 +2307,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
     };
     let cursor_before = admitted.capture_graph_selection();
     let denied = consume(
-        &admitted,
+        admitted,
         &selected,
         &mixed_target,
         &accepted,
@@ -2360,7 +2346,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
     assert_eq!(cause["native_refusal"]["body_present"], true);
     assert_eq!(admitted.capture_graph_selection(), cursor_before);
     let retried = consume(
-        &admitted,
+        admitted,
         &selected,
         &targets[0],
         &accepted[..1],
@@ -2372,7 +2358,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
         "failed mixed selection cannot change the retry's exact issuer"
     );
     let groups = consume(
-        &admitted,
+        admitted,
         &selected,
         &targets[0],
         &accepted[..1],
@@ -2399,7 +2385,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
         .is_empty());
 
     assert!(matches!(
-        consume(&admitted, &selected, &targets[1], &accepted[1..], &mut validation),
+        consume(admitted, &selected, &targets[1], &accepted[1..], &mut validation),
         Err(CompileError::ArtifactInventory(error)) if matches!(error.failure,
             crate::artifact_inventory::ArtifactInventoryFailure::NativeGroupUnavailable {
                 artifact, original_ordinal: 9001,
@@ -2440,27 +2426,13 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
         .values()
         .any(|entry| entry.descriptor.id == replacement_a.descriptor.id));
     assert!(!request.native_selection.availability.0.contains_key(&a_id));
-    let offers = request
-        .native_selection
-        .availability
-        .0
-        .values()
-        .flat_map(|availability| availability.offers().cloned())
-        .collect::<Vec<_>>();
-    let catalog = crate::artifact_inventory::NativeDependencyCatalog::from_source(
-        request.compiler_source_support(),
-    )
-    .unwrap();
     let request_selection =
         crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
             &request,
             &validation.inventory,
         )
         .unwrap();
-    let selected_view = request
-        .projection()
-        .admit_interfaces_with_native_offers(&request.artifacts(), vec![], &offers, &catalog)
-        .unwrap();
+    let selected_view = request.artifacts();
     let graph = selected_view.capture_graph_selection();
     assert!(graph
         .namespace
@@ -2482,7 +2454,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
         BTreeSet::from([selected_b7]),
     );
     let requested_groups = consume(
-        &selected_view,
+        selected_view,
         &request_selection,
         &targets[0],
         &accepted[..1],
@@ -2499,7 +2471,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
     );
     assert!(!request.native_selection.availability.0[&b_id].permits(9001));
     assert!(matches!(
-        consume(&selected_view, &request_selection, &targets[1], &accepted[1..], &mut validation),
+        consume(selected_view, &request_selection, &targets[1], &accepted[1..], &mut validation),
         Err(CompileError::ArtifactInventory(error)) if matches!(error.failure,
             crate::artifact_inventory::ArtifactInventoryFailure::NativeGroupUnavailable {
                 artifact, original_ordinal: 9001,
@@ -2881,18 +2853,7 @@ fn retained_dependency_support_refuses_a_selected_conflicting_backedge() {
             Some(&private),
         )
         .expect("without a conflicting selected A, B retains its real A9001 dependency");
-    let catalog = crate::artifact_inventory::NativeDependencyCatalog::from_source(
-        issued.compiler_source_support(),
-    )
-    .unwrap();
-    projection
-        .admit_interfaces_with_native_offers(
-            &private.issued_artifacts(),
-            vec![],
-            &private.native_offers(),
-            &catalog,
-        )
-        .expect("typed admission accepts the same exact dependency closure");
+    projection.validate(issued.artifacts()).unwrap();
 
     let replacement = product("BackedgeAncestor", 99);
     assert_eq!(
@@ -2914,19 +2875,18 @@ fn retained_dependency_support_refuses_a_selected_conflicting_backedge() {
     assert!(
         ProtectedScaffoldRequirements::default()
             .compiler_inputs(
-                &context(selected, selected_projection.clone(), &mut offer_validation),
+                &context(
+                    selected.clone(),
+                    selected_projection.clone(),
+                    &mut offer_validation
+                ),
                 Some(&private),
             )
             .is_err(),
         "transport must not discard B's real backedge to old A"
     );
-    let typed = selected_projection
-        .admit_interfaces_with_native_offers(
-            &private.issued_artifacts(),
-            vec![replacement],
-            &private.native_offers(),
-            &catalog,
-        )
+    let typed = selected
+        .retain_issued_offer_custody(private.native_offers().iter().cloned())
         .expect("type-only custody does not consume the incompatible native backedge");
     assert!(typed.selected_native_groups().is_empty());
     selected_projection.validate(&typed).unwrap();

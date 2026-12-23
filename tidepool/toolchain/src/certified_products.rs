@@ -25267,14 +25267,14 @@ pub(crate) mod tests {
             .projection()
             .merge(&CompilerInputProjection::from_issued_entries(&[original.clone()]).unwrap())
             .unwrap();
-        let catalog =
-            crate::artifact_inventory::NativeDependencyCatalog::from_source(&closed).unwrap();
-        let selected_input = input_roles
-            .admit_interfaces_with_native_offers(
+        let selected_input = closed
+            .artifacts()
+            .inventory()
+            .admit_projected_with_native_requirements(
                 closed.artifacts(),
                 vec![original.clone()],
-                closed.native_offers(),
-                &catalog,
+                &input_roles,
+                &[],
             )
             .unwrap();
         let input_graph = selected_input.capture_graph_selection();
@@ -29676,8 +29676,8 @@ pub(crate) mod tests {
             .own_group_candidates().unwrap(), NativeGroupCandidates::NewProduct(groups) if groups.is_empty())
         );
         let entries = vec![g_entry.clone(), j_entry.clone(), values_new.clone()];
-        // Complete the general PrivateAvailability issuer before the bound
-        // consumer: J's exact input closure contains the old binding of G7.
+        // Complete the current cohort before the bound consumer. J's
+        // input closure contains the old binding of G7.
         let finished = crate::declaration_context::CapturedCompilerStage::issue(
             current,
             request.artifacts(),
@@ -37510,10 +37510,6 @@ pub(crate) mod tests {
                 emitted.native_availability().snapshot_facts().unwrap()[&entry.descriptor.id].mode,
                 crate::declaration_context::NativeTransportMode::Full
             );
-            assert!(emitted
-                .native_offers()
-                .iter()
-                .any(|offer| offer.original() == entry.descriptor.id && offer.is_full()));
             let projection = context
                 .compiler_input_projection()
                 .interface_only()
@@ -37524,16 +37520,26 @@ pub(crate) mod tests {
                     .unwrap(),
                 )
                 .unwrap();
-            let catalog =
-                crate::artifact_inventory::NativeDependencyCatalog::from_source(emitted).unwrap();
-            let selected = projection
-                .admit_interfaces_with_native_offers(
+            let offer = emitted
+                .native_offers()
+                .iter()
+                .find(|offer| offer.original() == entry.descriptor.id && offer.is_full())
+                .unwrap();
+            let selected = context
+                .artifact_view()
+                .inventory()
+                .admit_projected_with_native_requirements(
                     context.artifact_view(),
                     vec![entry.clone()],
-                    emitted.native_offers(),
-                    &catalog,
+                    &projection,
+                    &[],
                 )
                 .unwrap();
+            assert!(offer.matches_direct_canonical_binding(
+                entry.descriptor.id,
+                projection.snapshot_roles()[&fresh_identity].interface(),
+                &selected
+            ));
             assert!(selected
                 .capture_graph_selection()
                 .namespace

@@ -45,8 +45,8 @@ pub use compiler_projection::{
 };
 pub(crate) use native_availability::CheckedSupportGraph;
 pub(crate) use native_availability::{
-    validate_consumed_native_namespace, IssuedNativeOffer, NativeDependencyCatalog,
-    NativeOfferContribution, NativeOfferTransition, ValidatedFreshNativeAvailability,
+    validate_consumed_native_namespace, IssuedNativeOffer, NativeOfferContribution,
+    NativeOfferTransition, ValidatedFreshNativeAvailability,
 };
 mod scope_proof;
 pub use scope_proof::ScopeProofV3;
@@ -1633,46 +1633,18 @@ enum CompilerNativeDemand<'a> {
 enum ArtifactRootIntent<'a> {
     SuppliedArtifacts,
     Certified(&'a crate::certified_products::CertifiedSourceSelection),
+    #[cfg(test)]
     Projected(&'a CompilerInputProjection, &'a [NativeOriginalRequirement]),
-    PrivateAvailability {
-        projection: &'a CompilerInputProjection,
-        selected: &'a [IssuedNativeOffer],
-        dependencies: &'a NativeDependencyCatalog<'a>,
-    },
     CurrentCohort {
         selection: &'a crate::certified_products::CertifiedSourceSelection,
         classified: &'a native_availability::ClassifiedNativeCohort,
     },
-    Offered(
-        &'a CompilerInputProjection,
-        &'a [IssuedNativeOffer],
-        Option<&'a NativeDependencyCatalog<'a>>,
-    ),
 }
 
 impl ArtifactRootIntent<'_> {
-    fn input_constraints(
-        &self,
-    ) -> Option<(&CompilerInputProjection, &NativeDependencyCatalog<'_>)> {
-        match self {
-            Self::PrivateAvailability {
-                projection,
-                dependencies,
-                ..
-            } => Some((projection, dependencies)),
-            Self::Offered(projection, _, Some(catalog)) => Some((projection, catalog)),
-            _ => None,
-        }
-    }
-
     fn native_original_requirements(&self) -> Vec<NativeOriginalRequirement> {
         match self {
-            Self::SuppliedArtifacts => Vec::new(),
-            // Checked availability is not a selected graph. Its membership
-            // is queried only for certified fresh dependency demand below.
-            Self::PrivateAvailability { .. } | Self::CurrentCohort { .. } | Self::Offered(..) => {
-                Vec::new()
-            }
+            Self::SuppliedArtifacts | Self::CurrentCohort { .. } => Vec::new(),
             Self::Certified(selection) => {
                 let mut requirements = Vec::new();
                 for proof in selection.new_product_native_requirements() {
@@ -1682,6 +1654,7 @@ impl ArtifactRootIntent<'_> {
                 }
                 requirements
             }
+            #[cfg(test)]
             Self::Projected(projection, preferred) => {
                 let mut requirements = projection
                     .roles()
@@ -4873,7 +4846,8 @@ impl ArtifactInventory {
 
     /// The compiler-role owner supplies the exact namespace before adding
     /// authenticated interface facts. Historical parents remain independent custody.
-    fn admit_projected_with_native_requirements(
+    #[cfg(test)]
+    pub(crate) fn admit_projected_with_native_requirements(
         &self,
         parent: &ArtifactView,
         entries: Vec<Arc<ArtifactEntry>>,
@@ -4900,40 +4874,6 @@ impl ArtifactInventory {
             entries,
             NativeArtifactDemand::ScopeInterfaces,
             ArtifactRootIntent::Projected(projection, requirements),
-        )
-        .map(|admission| admission.artifacts)
-    }
-    /// Accept exact availability support without importing the issuer's roots.
-    /// An offer may supply groups for a projected dependency while its own
-    /// original remains outside the compiler namespace.
-    fn admit_projected_with_native_offers(
-        &self,
-        parent: &ArtifactView,
-        entries: Vec<Arc<ArtifactEntry>>,
-        projection: &CompilerInputProjection,
-        contributions: &compiler_projection::NativeNamespaceContributions,
-        catalog: Option<&NativeDependencyCatalog<'_>>,
-    ) -> Result<ArtifactView, CompileError> {
-        let offers = contributions.offers();
-        let offered = projection
-            .roles()
-            .iter()
-            .filter_map(CompilerInputRole::original)
-            .collect::<BTreeSet<_>>();
-        for offer in offers {
-            if !offered.contains(&offer.original()) && !offer.offers_groups_for(&offered) {
-                return Err(admission_failure(
-                    ArtifactInventoryFailure::NativeRootOutsideView {
-                        artifact: offer.original(),
-                    },
-                ));
-            }
-        }
-        self.admit_shared_with_intent(
-            parent,
-            entries,
-            NativeArtifactDemand::ScopeInterfaces,
-            ArtifactRootIntent::Offered(projection, offers, catalog),
         )
         .map(|admission| admission.artifacts)
     }
@@ -4984,70 +4924,6 @@ impl ArtifactInventory {
         .validate_current_cohort(selection, validation)?;
         classified.finish_checked(selection, &validated);
         Ok(validated)
-    }
-
-    /// Issue complete private products using only the request's exact external
-    /// dependency proofs. This temporary view does not publish execution demand.
-    fn issue_private_complete_availability(
-        &self,
-        parent: &ArtifactView,
-        entries: Vec<Arc<ArtifactEntry>>,
-        projection: &CompilerInputProjection,
-        contributions: &compiler_projection::NativeNamespaceContributions,
-        dependencies: &NativeDependencyCatalog<'_>,
-    ) -> Result<native_availability::CheckedNativeAvailability, CompileError> {
-        let availability = contributions.offers();
-        self.check_complete_availability_offers(projection, availability)?;
-        let groups = entries
-            .iter()
-            .flat_map(|entry| {
-                entry
-                    .native_group_ordinals
-                    .iter()
-                    .map(|ordinal| NativeGroupKey {
-                        artifact: entry.descriptor.id,
-                        original_ordinal: *ordinal,
-                    })
-            })
-            .collect();
-        let originals = entries
-            .iter()
-            .map(|entry| entry.descriptor.id)
-            .collect::<Vec<_>>();
-        let custody = self.issue_selected_custody(
-            parent,
-            entries,
-            groups,
-            false,
-            ArtifactRootIntent::PrivateAvailability {
-                projection,
-                selected: availability,
-                dependencies,
-            },
-        )?;
-        native_availability::CheckedNativeAvailability::from_complete_custody(custody, &originals)
-    }
-
-    fn check_complete_availability_offers(
-        &self,
-        projection: &CompilerInputProjection,
-        availability: &[IssuedNativeOffer],
-    ) -> Result<(), CompileError> {
-        let offered = projection
-            .roles()
-            .iter()
-            .filter_map(CompilerInputRole::original)
-            .collect::<BTreeSet<_>>();
-        for offer in availability {
-            if !offered.contains(&offer.original()) && !offer.offers_groups_for(&offered) {
-                return Err(admission_failure(
-                    ArtifactInventoryFailure::NativeRootOutsideView {
-                        artifact: offer.original(),
-                    },
-                ));
-            }
-        }
-        Ok(())
     }
 
     fn admit_shared_with_intent(
@@ -5210,7 +5086,6 @@ impl ArtifactInventory {
             .map(|(id, entry)| (*id, Arc::clone(entry)))
             .collect::<BTreeMap<_, _>>();
         selected.extend(supplied.clone());
-        let mut consumed_namespace = None;
         let namespace_ids = match root_intent {
             ArtifactRootIntent::Certified(issued)
             | ArtifactRootIntent::CurrentCohort {
@@ -5218,17 +5093,9 @@ impl ArtifactInventory {
             } => issued
                 .artifact_ids_from_entries(&selected)
                 .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?,
-            ArtifactRootIntent::Projected(projection, _)
-            | ArtifactRootIntent::Offered(projection, _, _)
-            | ArtifactRootIntent::PrivateAvailability { projection, .. } => {
-                let namespace = projection.entries_from_artifacts(&selected)?;
-                if matches!(
-                    root_intent,
-                    ArtifactRootIntent::Offered(..)
-                        | ArtifactRootIntent::PrivateAvailability { .. }
-                ) {
-                    consumed_namespace = Some(namespace);
-                }
+            #[cfg(test)]
+            ArtifactRootIntent::Projected(projection, _) => {
+                projection.entries_from_artifacts(&selected)?;
                 let ids = projection
                     .roles()
                     .into_iter()
@@ -5329,12 +5196,7 @@ impl ArtifactInventory {
                         row.original_binding
                             .map(|original| (*original, *row.interface_binding))
                     }),
-                _ => match root_intent.input_constraints() {
-                    Some((_, catalog)) => {
-                        catalog.original_namespace_pair(&entry.descriptor.owner)?
-                    }
-                    None => None,
-                },
+                _ => None,
             };
             if let Some((carrier, canonical)) = pair {
                 retain_namespace_pair(carrier, canonical)?;
@@ -5347,18 +5209,6 @@ impl ArtifactInventory {
             ArtifactRootIntent::CurrentCohort { classified, .. } => {
                 Some(native_availability::bind_classified_cohort(
                     &mut state, parent, &selected, classified,
-                )?)
-            }
-            ArtifactRootIntent::PrivateAvailability { dependencies, .. } => {
-                Some(native_availability::bind_fresh_product_dependencies(
-                    &mut state,
-                    parent,
-                    consumed_namespace
-                        .as_ref()
-                        .expect("private compiler namespace"),
-                    &selected,
-                    &groups,
-                    dependencies,
                 )?)
             }
             ArtifactRootIntent::Certified(selection) => {
@@ -10572,6 +10422,7 @@ impl ArtifactView {
         Ok(())
     }
 
+    #[cfg(test)]
     fn merge_selected(
         &self,
         other: &Self,
