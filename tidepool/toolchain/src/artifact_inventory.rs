@@ -14334,6 +14334,31 @@ mod tests {
         }
     }
 
+    fn retained_source_selection(
+        issued: &ArtifactView,
+        projection: &CompilerInputProjection,
+    ) -> crate::certified_products::CertifiedSourceSelection {
+        let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+        let producer = issued.descriptors().first().unwrap().producer_sha256;
+        let support = crate::declaration_context::issue_fixture_compiler_support(
+            projection.clone(),
+            issued.clone(),
+            &mut validation,
+        )
+        .unwrap();
+        let context =
+            crate::declaration_context::ExactDeclarationContext::new(&[], &[], Vec::new())
+                .unwrap()
+                .extend_issued_compiler_support(&support)
+                .unwrap();
+        let captured = context.capture_world_primary_inputs(producer).unwrap();
+        crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
+            captured.inputs(),
+            &validation.inventory,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn bound_segment_preserves_explicit_groups_and_same_carrier_ambiguity() {
         for explicit in [false, true] {
@@ -14370,29 +14395,14 @@ mod tests {
                 // with the exact historical proof rather than a Values source role.
                 let projection =
                     CompilerInputProjection::from_issued_entries(&[native.clone()]).unwrap();
-                let requirements =
-                    NativeOriginalRequirement::for_projection(&projection, &view, &[]).unwrap();
-                assert_eq!(requirements.len(), 1);
-                let mut validation =
-                    crate::recovery_artifacts::PackageInterfaceValidation::default();
-                let mut selection =
-                    crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-                        &projection,
-                        &view.metadata_snapshot(),
-                        &validation.inventory,
-                    )
-                    .unwrap();
-                selection
-                    .with_new_product_dependencies(&view.metadata_snapshot(), &requirements)
-                    .unwrap();
-                let issued = crate::declaration_context::CapturedCompilerStage::issue(
+                let selection = retained_source_selection(&view, &projection);
+                let output = crate::declaration_context::CapturedCompilerStage::issue(
                     selection,
                     &view,
-                    vec![native.clone()],
-                    &mut validation,
+                    vec![],
+                    &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
                 )
                 .unwrap();
-                let output = issued;
                 let completed =
                     CompilerSourceSupport::close_complete_output(output.compiler_inputs()).unwrap();
                 let closure = output.output().selected_original_closure().unwrap();
@@ -14444,12 +14454,27 @@ mod tests {
                 left.artifacts().namespace()[&canonical],
                 right.artifacts().namespace()[&canonical]
             );
-            assert!(
-                matches!(left.merge(right), Err(CompileError::ArtifactInventory(error))
-                if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }
-                    if artifact == id)),
-                "two actually issued competing choices must refuse"
-            );
+            // Ordered composition selects the receiver's complete role. A new
+            // unqualified read of that carrier still has two possible groups.
+            for (winner, peer, wanted, hidden) in [
+                (left, right, expected, competing),
+                (right, left, competing, expected),
+            ] {
+                let joined = winner.merge(peer).unwrap();
+                let artifacts = joined.artifacts();
+                assert!(artifacts.roots().contains(&InventoryNodeKey::Group(wanted)));
+                assert!(!artifacts.roots().contains(&InventoryNodeKey::Group(hidden)));
+                assert!(artifacts
+                    .capture_graph_selection()
+                    .native_groups
+                    .contains(&hidden));
+                let refused =
+                    NativeOriginalRequirement::from_issued_group_custody(id, canonical, artifacts);
+                assert!(
+                    matches!(refused, Err(CompileError::ArtifactInventory(error))
+                    if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact } if artifact == id))
+                );
+            }
             let peer = right.for_source_owners(&BTreeSet::new()).unwrap();
             let chosen = left.merge(&peer).unwrap();
             let expected_keys = BTreeSet::from([NativeGroupKey {
@@ -14805,28 +14830,14 @@ mod tests {
                 .unwrap();
             let projection =
                 CompilerInputProjection::from_issued_entries(&[native.clone()]).unwrap();
-            let requirements =
-                NativeOriginalRequirement::for_projection(&projection, &physical, &[]).unwrap();
-            assert_eq!(requirements.len(), 1);
-            let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-            let mut selection =
-                crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-                    &projection,
-                    &physical.metadata_snapshot(),
-                    &validation.inventory,
-                )
-                .unwrap();
-            selection
-                .with_new_product_dependencies(&physical.metadata_snapshot(), &requirements)
-                .unwrap();
-            let issued = crate::declaration_context::CapturedCompilerStage::issue(
+            let selection = retained_source_selection(&physical, &projection);
+            let output = crate::declaration_context::CapturedCompilerStage::issue(
                 selection,
                 &physical,
-                vec![native.clone()],
-                &mut validation,
+                vec![],
+                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
             )
             .unwrap();
-            let output = issued;
             let completed =
                 CompilerSourceSupport::close_complete_output(output.compiler_inputs()).unwrap();
             let closure = output.output().selected_original_closure().unwrap();
@@ -17122,7 +17133,7 @@ mod tests {
     }
 
     #[test]
-    fn bound_resolver_refuses_ambiguous_full_native_owner_without_changing_custody() {
+    fn unselected_native_owners_cannot_change_or_block_an_empty_request() {
         let inventory = ArtifactInventory::default();
         let first = issued_native_groups("Original", vec![(0, Vec::new())], &[], &BTreeMap::new());
         let ArtifactPayload::Original(product) = &first.payload else {
@@ -17162,9 +17173,25 @@ mod tests {
         let selected = bound_selection_for_entries(&combined, &[]);
         let graph = combined.capture_graph_selection();
         let nodes = inventory.node_count();
-        assert!(
-            matches!(inventory.bind_segment(&combined, vec![], &selected, &mut crate::recovery_artifacts::PackageInterfaceValidation::default()), Err(CompileError::ArtifactInventory(error)) if matches!(error.failure, ArtifactInventoryFailure::OwnerConflict { .. }) && error.owner_conflict.is_some())
-        );
+        let bound = inventory
+            .bind_segment(
+                &combined,
+                vec![],
+                &selected,
+                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+            )
+            .unwrap();
+        assert!(bound
+            .captured_stage()
+            .issued_artifacts()
+            .namespace()
+            .is_empty());
+        assert!(bound
+            .captured_stage()
+            .issued_artifacts()
+            .selected_native_groups()
+            .is_empty());
+        drop(bound);
         assert_eq!(combined.capture_graph_selection(), graph);
         assert_eq!(inventory.node_count(), nodes);
         let recovered_inventory = ArtifactInventory::default();
@@ -19114,17 +19141,29 @@ mod tests {
         // The new output owns its root; its dependency keeps the historical child.
         let assert_new_target = |target: &ArtifactView| {
             assert_eq!(target.selected_native_groups(), expected_keys);
-            let groups = target.capture_graph_selection().native_groups;
+            // Historical sibling groups remain in custody. Test the concrete
+            // handles reached by execution rather than all retained bytes.
+            let groups = {
+                let state = target.lease.inventory.0.lock().unwrap();
+                let selected = target.selected_nodes(&state);
+                assert!(!selected
+                    .iter()
+                    .any(|node| node.artifact() == unrelated.descriptor.id));
+                selected
+                    .iter()
+                    .filter_map(|node| match node {
+                        InventoryNodeKey::Group(binding) => Some(*binding),
+                        InventoryNodeKey::Artifact(_) => None,
+                    })
+                    .collect::<BTreeSet<_>>()
+            };
             assert!(groups.contains(&historical_child));
             let root_group = *groups
                 .iter()
                 .find(|group| group.binding.artifact() == root.descriptor.id)
                 .unwrap();
             assert_eq!(root_group.original_ordinal, 12);
-            assert_eq!(
-                groups.into_iter().collect::<BTreeSet<_>>(),
-                BTreeSet::from([root_group, historical_child])
-            );
+            assert_eq!(groups, BTreeSet::from([root_group, historical_child]));
             assert!(target.binding_dependencies().contains(&(
                 InventoryNodeKey::Group(root_group),
                 InventoryNodeKey::Group(historical_child),
@@ -19133,7 +19172,8 @@ mod tests {
                     required_ordinal: 7,
                 },
             )));
-            assert!(!target.artifact_ids().contains(&unrelated.descriptor.id));
+            assert!(!target.namespace().contains_key(&unrelated.descriptor.id));
+            assert!(target.artifact_ids().contains(&unrelated.descriptor.id));
         };
         let ordinary = CompilerInputProjection::from_issued_entries(&[
             Arc::new(root.clone()),
@@ -19165,6 +19205,7 @@ mod tests {
                 .roles()
                 .iter()
                 .any(CompilerInputRole::is_published_source_original));
+            let inventory = retained.artifacts().inventory();
             let child_reusable = projection
                 .roles()
                 .iter()
@@ -19215,12 +19256,14 @@ mod tests {
                     )
                     .err()
                     .expect("product completion requires the private child proof");
+                let ArtifactPayload::Original(child_product) = &child.payload else {
+                    unreachable!()
+                };
                 assert!(
-                    matches!(&missing_private, CompileError::ArtifactInventory(error)
-                    if matches!(&error.failure,
-                        ArtifactInventoryFailure::NativeGroupUnavailable { artifact, original_ordinal: 7 }
-                        if *artifact == child.descriptor.id)
-                    && error.native_refusal.is_none()),
+                    matches!(&missing_private, CompileError::CompilerEvidence(error)
+                    if matches!(error.as_ref(), crate::certified_products::CertificationError::SourceOutsideCompilerSelection {
+                        owner, requested_version, original_ordinal: 7,
+                    } if owner == &child.descriptor.owner && requested_version == &child_product.owner().module_version)),
                     "missing private proof at product completion returned {missing_private:?}"
                 );
             }
@@ -19256,6 +19299,14 @@ mod tests {
                     Some(historical_child)
                 );
             }
+            // Reopening consumes the exact historical issuer, without
+            // claiming that either retained product was just produced.
+            let previous = if child_reusable {
+                issuer.clone()
+            } else {
+                issuer.select_roots(vec![root.descriptor.id]).unwrap()
+            };
+            let inherited = retained_source_selection(&previous, &projection);
             for (joined, projected) in [
                 retained.clone(),
                 types
@@ -19295,8 +19346,8 @@ mod tests {
                 let fixed = inventory
                     .bind_segment(
                         &admitted,
-                        vec![Arc::new(root.clone())],
-                        &receipt,
+                        vec![],
+                        &inherited,
                         &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
                     )
                     .unwrap();
@@ -19328,7 +19379,6 @@ mod tests {
                     closed.namespace().contains_key(&child.descriptor.id),
                     child_reusable
                 );
-                assert!(!closed.artifact_ids().contains(&unrelated.descriptor.id));
                 let cold = ArtifactInventory::default();
                 let reopened = cold
                     .recover_selection(
@@ -19357,8 +19407,8 @@ mod tests {
                 let fixed = cold
                     .bind_segment(
                         &readmitted,
-                        vec![Arc::new(root.clone())],
-                        &receipt,
+                        vec![],
+                        &inherited,
                         &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
                     )
                     .unwrap();
@@ -19462,7 +19512,7 @@ mod tests {
         assert_eq!(root_choices.len(), 2);
         let mut ambiguous =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-                &projection,
+                &ordinary,
                 &joined.metadata_snapshot(),
                 &validation.inventory,
             )
@@ -19470,6 +19520,7 @@ mod tests {
         ambiguous
             .with_new_product_dependencies(&joined.metadata_snapshot(), &preserved)
             .unwrap();
+        let inventory = joined.inventory();
         let interfaces = inventory
             .admit_certified_with_demand(
                 &joined,
@@ -19484,14 +19535,14 @@ mod tests {
             .iter()
             .all(|root| matches!(root, InventoryNodeKey::Artifact(_))));
         let denied = inventory
-            .bind_segment(
+            .admit_certified_with_demand(
                 &interfaces,
                 vec![Arc::new(root.clone())],
+                NativeArtifactDemand::AllGroups,
                 &ambiguous,
-                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
             )
             .err()
-            .expect("product completion refuses competing root proofs");
+            .expect("direct demand refuses competing root proofs");
         assert!(
             matches!(&denied, CompileError::ArtifactInventory(error)
                 if matches!(&error.failure,
@@ -19504,7 +19555,7 @@ mod tests {
                         original,
                         original_ordinal: 12,
                     }) if *original == root.descriptor.id)),
-            "competing root proofs at product completion returned {denied:?}"
+            "competing root proofs at direct demand returned {denied:?}"
         );
     }
 
@@ -21241,10 +21292,18 @@ mod tests {
                     .count(),
                 2 * count as usize
             );
+            let roots = std::array::from_fn::<_, 2, _>(|i| {
+                sources[i]
+                    .select_roots(vec![originals[i].descriptor.id])
+                    .unwrap()
+            });
+            let ArtifactPayload::Original(helper_product) = &helper.payload else {
+                unreachable!()
+            };
             for reverse in [false, true] {
                 let first = usize::from(reverse);
-                let joined = sources[first]
-                    .merge_selected(&sources[1 - first], &interfaces)
+                let joined = roots[first]
+                    .merge_selected(&roots[1 - first], &interfaces)
                     .unwrap();
                 let selected = joined
                     .inventory()
@@ -21325,16 +21384,7 @@ mod tests {
                 model.check(&recovered).unwrap_or_else(|error| {
                     panic!("stage=recovery, helper_groups={count}, reverse={reverse}: {error}")
                 });
-                let mut certified =
-                    crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-                        &projection,
-                        &recovered.metadata_snapshot(),
-                        &crate::recovery_artifacts::PackageInterfaceValidation::default().inventory,
-                    )
-                    .unwrap();
-                certified
-                    .with_new_product_dependencies(&recovered.metadata_snapshot(), &requirements)
-                    .unwrap();
+                let certified = retained_source_selection(&recovered, &projection);
                 let bound = recovered_inventory
                     .bind_segment(
                         &recovered,
@@ -21374,16 +21424,36 @@ mod tests {
 
                 let before_bound_graph = recovered.capture_graph_selection();
                 let before_bound_nodes = recovered_inventory.node_count();
-                assert!(matches!({
-                let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+                let mut validation =
+                    crate::recovery_artifacts::PackageInterfaceValidation::default();
                 let (prepared, accepted) = source_target_data(&[(&helper, 7)]);
-                let observed = crate::certified_products::AuthenticatedTargetImports::issue(&prepared, &accepted, &validation.inventory).unwrap();
-                recovered_inventory.select_native_target(bound.captured_stage().physical_cohort(), observed, None, Some(&recovered), &[], &BTreeMap::new(), &mut validation)
-                }.map(|admitted| admitted.artifacts().clone()), Err(CompileError::ArtifactInventory(error))
-                                   if error.native_refusal == Some(NativeAdmissionRefusal::CurrentProductNotCompleted {
-                                       original: helper.descriptor.id,
-                                       original_ordinal: 7,
-                                   })));
+                let observed = crate::certified_products::AuthenticatedTargetImports::issue(
+                    &prepared,
+                    &accepted,
+                    &validation.inventory,
+                )
+                .unwrap();
+                let denied = recovered_inventory
+                    .select_native_target(
+                        bound.captured_stage().physical_cohort(),
+                        observed,
+                        None,
+                        Some(&recovered),
+                        &[],
+                        &BTreeMap::new(),
+                        &mut validation,
+                    )
+                    .err()
+                    .expect("direct target must not acquire a hidden dependency");
+                assert!(
+                    matches!(&denied, CompileError::ArtifactInventory(error)
+                    if error.failure == ArtifactInventoryFailure::NativeGroupUnavailable {
+                        artifact: helper.descriptor.id, original_ordinal: 7,
+                    } && error.native_refusal == Some(NativeAdmissionRefusal::RootChoiceMissing {
+                        owner: helper.descriptor.owner.clone(),
+                    })),
+                    "the hidden dependency has no root choice: {denied:?}"
+                );
                 assert_eq!(recovered_inventory.node_count(), before_bound_nodes);
                 assert_eq!(recovered.capture_graph_selection(), before_bound_graph);
 
@@ -21401,10 +21471,13 @@ mod tests {
                     .unwrap()
                     .unwrap(),
                 );
-                let chosen = joined
+                let explicit = sources[first]
+                    .merge_selected(&roots[1 - first], &interfaces)
+                    .unwrap();
+                let chosen = explicit
                     .inventory()
                     .admit_projected_with_native_requirements(
-                        &joined,
+                        &explicit,
                         vec![helper.clone()],
                         &helper_projection,
                         &helper_requirements,
@@ -21414,19 +21487,7 @@ mod tests {
                 model.check(&chosen).unwrap_or_else(|error| {
                     panic!("stage=explicit_helper_admission, helper_groups={count}, reverse={reverse}: {error}")
                 });
-                let mut chosen_certified =
-                    crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-                        &helper_projection,
-                        &chosen.metadata_snapshot(),
-                        &crate::recovery_artifacts::PackageInterfaceValidation::default().inventory,
-                    )
-                    .unwrap();
-                chosen_certified
-                    .with_new_product_dependencies(
-                        &chosen.metadata_snapshot(),
-                        &helper_requirements,
-                    )
-                    .unwrap();
+                let chosen_certified = retained_source_selection(&chosen, &helper_projection);
                 let chosen_bound = chosen
                     .inventory()
                     .bind_segment(
@@ -21469,16 +21530,42 @@ mod tests {
                     &[&helper],
                     &BTreeMap::new(),
                 ));
-                let fresh_projection = projection
+                let fresh_projection = interfaces
                     .merge(&CompilerInputProjection::from_issued_entries(&[fresh.clone()]).unwrap())
                     .unwrap();
                 let before_graph = selected.capture_graph_selection();
                 let before_nodes = selected.inventory().node_count();
-                assert!(matches!(selected.inventory().admit_shared_with_intent(
-                &selected, vec![fresh], NativeArtifactDemand::AllGroups,
-                ArtifactRootIntent::Projected(&fresh_projection, &requirements),
-            ).map(|admitted| admitted.artifacts), Err(CompileError::ArtifactInventory(error)) if matches!(error.failure,
-                ArtifactInventoryFailure::BindingAmbiguity { artifact } if artifact == helper.descriptor.id)));
+                let mut validation =
+                    crate::recovery_artifacts::PackageInterfaceValidation::default();
+                let fresh_issuer = selected
+                    .inventory()
+                    .admit_shared_with_demand(
+                        &selected,
+                        vec![fresh.clone()],
+                        NativeArtifactDemand::ScopeInterfaces,
+                    )
+                    .unwrap();
+                let fresh_selection =
+                    crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
+                        &fresh_projection,
+                        &fresh_issuer.metadata_snapshot(),
+                        &validation.inventory,
+                    )
+                    .unwrap();
+                let denied = selected
+                    .inventory()
+                    .bind_segment(&selected, vec![fresh], &fresh_selection, &mut validation)
+                    .err()
+                    .expect("a fresh product cannot borrow either hidden descendant");
+                assert!(
+                    matches!(&denied, CompileError::CompilerEvidence(error)
+                    if matches!(error.as_ref(), crate::certified_products::CertificationError::SourceOutsideCompilerSelection {
+                        owner, requested_version, original_ordinal: 7,
+                    } if owner == &helper.descriptor.owner && requested_version == &helper_product.owner().module_version)),
+                    "a private descendant does not grant direct source selection: {denied:?}"
+                );
+                drop(fresh_selection);
+                drop(fresh_issuer);
                 assert_eq!(selected.inventory().node_count(), before_nodes);
                 assert_eq!(selected.capture_graph_selection(), before_graph);
                 let conflicts = sources.each_ref().map(|view| {

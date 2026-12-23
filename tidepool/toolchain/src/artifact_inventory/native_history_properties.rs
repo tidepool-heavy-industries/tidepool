@@ -415,13 +415,11 @@ impl Rows {
     ) -> View {
         // An inherited physical body is not a newly requested root. Existing
         // immutable rows stay in parent.physical independently of this plan.
-        let mut planned_groups = demanded.clone();
-        planned_groups.extend(&parent.demand);
+        let planned_groups = demanded;
         let graph = issued.capture_graph_selection();
         let planned_namespace = issued.namespace();
-        // Planning may issue an unused row without retaining it. Observe opaque
-        // namespace identities here; roots and raw edges independently determine
-        // which of those identities can appear in the exported graph.
+        // Namespace and executable demand advance independently. A retained
+        // historical carrier cannot silently become a direct compiler input.
         assert_eq!(
             planned_namespace.keys().copied().collect::<BTreeSet<_>>(),
             *available
@@ -508,7 +506,7 @@ impl Rows {
                 unreachable!()
             };
             assert!(
-                planned_groups.contains(&raw),
+                planned_groups.contains(&raw) || parent.root_bindings.contains(&row),
                 "unrequested issued group root: {group:?}"
             );
             issued_groups.insert(row);
@@ -613,15 +611,7 @@ impl Rows {
                 .iter()
                 .filter_map(|(id, row)| supplied_roots.contains(id).then_some(*row)),
         );
-        for raw in &planned_groups {
-            // A closed selected descendant is physical evidence, not another
-            // explicit root. New root intent comes from this request or the
-            // prior exact root frontier, independently of the returned census.
-            let is_root = demanded.contains(raw)
-                || parent
-                    .root_bindings
-                    .iter()
-                    .any(|row| row.fact == Fact::Group(*raw));
+        for raw in planned_groups {
             let carrier = namespace[&catalog.originals[raw.0].descriptor.id];
             let fresh = issued_groups
                 .iter()
@@ -639,9 +629,7 @@ impl Rows {
                     "newly planned group uses chosen carrier"
                 );
                 selected.insert(*chosen);
-                if is_root {
-                    root_bindings.insert(*chosen);
-                }
+                root_bindings.insert(*chosen);
             } else {
                 // An issuer can return an already-held exact row when two
                 // branches issued equal group rows under the same carrier.
@@ -665,14 +653,12 @@ impl Rows {
                     matching.is_subset(&parent.physical),
                     "unobserved fresh issuing identity"
                 );
-                if is_root {
-                    if matching.len() == 1 {
-                        root_bindings.extend(&matching);
-                    } else {
-                        // Scope interning may reuse one qualified prior issuer.
-                        // Keep an independent allowed relation, never all peers.
-                        root_options.insert(*raw, matching.clone());
-                    }
+                if matching.len() == 1 {
+                    root_bindings.extend(&matching);
+                } else {
+                    // Scope interning may reuse one qualified prior issuer.
+                    // Keep an independent allowed relation, never all peers.
+                    root_options.insert(*raw, matching.clone());
                 }
                 selected.extend(matching);
             }
@@ -680,6 +666,7 @@ impl Rows {
 
         let mut physical = self.close(selected);
         physical.extend(&parent.physical);
+        physical.extend(namespace.values());
         View {
             inventory: parent.inventory,
             physical,
@@ -696,8 +683,7 @@ impl Rows {
 struct View {
     inventory: usize,
     physical: BTreeSet<Physical>,
-    // Full planning choices may include an unused, unretained issued row.
-    // Exported namespace membership is their intersection with physical custody.
+    // Current direct choices are always retained, independently of demand.
     namespace: BTreeMap<ArtifactId, Physical>,
     // Artifact-root observation and closed executable demand are distinct
     // from the complete physical byte custody.
@@ -963,7 +949,7 @@ struct Coverage {
     merges: usize,
     cross_merges: usize,
     custody_batches: usize,
-    unretained_planning_choices: usize,
+    hidden_custody_choices: usize,
     batch_pushes: usize,
     batch_repeated_owners: usize,
     batch_distinct_owners: usize,
@@ -1300,7 +1286,7 @@ fn run_history_observed(
             } => {
                 if let Some(view) = model[*parent].clone() {
                     let supplied = catalog.supplied_ids(*future);
-                    let mut available = carrier_ids(&view.facts());
+                    let mut available = view.namespace.keys().copied().collect::<BTreeSet<_>>();
                     available.extend(&supplied);
                     let demanded = catalog.group_closure(&root_groups(*root));
                     let wanted = catalog.facts(available.clone(), demanded.clone());
@@ -1338,11 +1324,8 @@ fn run_history_observed(
                             &supplied,
                             &identity_roots,
                         );
-                        coverage.unretained_planning_choices += admitted
-                            .namespace
-                            .values()
-                            .filter(|row| !admitted.physical.contains(row))
-                            .count();
+                        coverage.hidden_custody_choices +=
+                            carrier_ids(&view.facts()).difference(&available).count();
                         admitted.roots = view.roots.clone();
                         admitted.roots.extend(supplied);
                         admitted
@@ -3082,7 +3065,7 @@ fn custody_only_planning_choice_does_not_become_a_namespace_root() {
         },
     ]);
     let coverage = run_history(&catalog, &history).unwrap();
-    assert!(coverage.unretained_planning_choices > 0);
+    assert!(coverage.hidden_custody_choices > 0);
     assert!(coverage.custody_batches >= 2 && coverage.batch_repeated_owners > 0);
 }
 
