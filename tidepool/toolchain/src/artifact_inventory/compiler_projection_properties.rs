@@ -1954,8 +1954,8 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             "request continuation preserves each issuing canonical binding"
                         );
 
-                        // Restore the same decisions and Full offers against the same
-                        // physical graph. Only the live acquisition is absent.
+                        // Reacquire each selected issuer, then withdraw each one
+                        // independently while preserving identical Full availability.
                         let facts = rooted.native_fact_owner();
                         let restored = CompilerSourceSupport::authenticate_recorded_rows(
                             rooted.artifacts().clone(),
@@ -1968,6 +1968,11 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                         rooted.assert_selected_indexes();
                         restored.assert_selected_indexes();
                         assert_eq!(restored.native_fact_owner(), facts);
+                        let reacquired = receive(&restored, &ORDINALS).unwrap();
+                        assert_eq!(
+                            reacquired.capture_graph_selection().native_groups,
+                            expected_exact
+                        );
                         for ordinal in ORDINALS {
                             let candidate = expected_exact
                                 .iter()
@@ -1977,7 +1982,20 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                 })
                                 .copied()
                                 .unwrap();
-                            let target = receive(&restored, &[ordinal]).map(|_| ());
+                            let missing = rooted.fixture_without_selected_offer(
+                                &catalog.original(module, version).descriptor.owner,
+                                candidate,
+                            );
+                            let missing = CompilerSourceSupport::authenticate_recorded_rows(
+                                rooted.artifacts().clone(),
+                                missing.recorded_rows(),
+                                &facts.offers,
+                                &facts.native_availability,
+                                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(
+                                ),
+                            )
+                            .unwrap();
+                            let target = receive(&missing, &[ordinal]).map(|_| ());
                             assert!(
                                 matches!(&target, Err(CompileError::ArtifactInventory(error))
                                 if error.failure == ArtifactInventoryFailure::NativeGroupUnavailable {

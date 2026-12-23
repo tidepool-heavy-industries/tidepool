@@ -36,7 +36,8 @@ pub use ownership_observation::{
 mod native_availability;
 pub(crate) use compiler_projection::{
     AcquiredNativeClosures, CarriedCompilerSelection, CompilerPrimaryInput, CompilerSourceSupport,
-    DemandCompilerProjection, InputNativeDecision, NativeCarrierChoice, SelectedCompilerRows,
+    DemandCompilerProjection, InputNativeDecision, NativeCarrierChoice, RecordedNativeGroup,
+    SelectedCompilerRows,
 };
 pub use compiler_projection::{
     AdmittedCompilerRoles, AssemblyRoleView, CompilerInputProjection, CompilerInputRole,

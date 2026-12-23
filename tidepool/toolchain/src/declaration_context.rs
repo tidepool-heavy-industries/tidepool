@@ -2156,17 +2156,6 @@ impl NativeTransportAvailability {
         })
     }
 
-    pub(crate) fn grants_from(
-        &self,
-        binding: crate::artifact_inventory::NativeGroupBinding,
-        offer: &crate::artifact_inventory::IssuedNativeOffer,
-    ) -> bool {
-        self.original_artifact_id() == binding.binding.artifact()
-            && self.contributions.iter().any(|contribution| {
-                contribution.offer().same_issuance(offer) && contribution.contains_group(binding)
-            })
-    }
-
     pub(crate) fn has_own_offer(&self) -> bool {
         self.offers()
             .any(|offer| offer.original() == self.original_artifact_id())

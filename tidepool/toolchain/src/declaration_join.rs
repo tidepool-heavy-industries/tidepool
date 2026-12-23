@@ -4460,7 +4460,7 @@ mod authored_tests {
         let original_choices = choices(context.compiler_source_support());
         assert!(original_choices
             .values()
-            .all(|group| original_graph.native_groups.contains(group)));
+            .all(|group| original_graph.native_groups.contains(&group.binding())));
         let original_offers = context
             .compiler_source_support()
             .native_offer_observations()

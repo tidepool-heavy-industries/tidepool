@@ -344,7 +344,8 @@ impl<'a> AdmittedCompilerRoles<'a> {
         offer: &IssuedNativeOffer,
     ) -> bool {
         self.selected_native_group(owner, group)
-            .is_some_and(|choice| choice.grants_from(offer))
+            .and_then(SelectedNativeGroup::acquired)
+            .is_some_and(|choice| choice.offer().same_issuance(offer))
     }
 
     pub fn get(self, owner: &ExactModuleIdentity) -> Option<CompilerRoleFacts<'a>> {
@@ -2084,23 +2085,62 @@ impl CompilerSourceSupport {
     }
 }
 
-/// A recovered grant proves past use. Only a live choice can supply code
-/// for a new native root.
-#[derive(Clone, Debug)]
-pub(super) enum SelectedNativeGroup {
-    Acquired(AcquiredNativeGroup),
-    Recovered {
-        binding: NativeGroupBinding,
-        permission: Arc<crate::declaration_context::NativeTransportAvailability>,
-    },
+/// Durable and live choices have the same shape. Recovery must reacquire the
+/// precise recorded offer. A binding without an offer stays unsupported even
+/// when its group is available elsewhere in the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum NativeGroupChoice<Offer> {
+    Acquired(OfferedNativeGroup<Offer>),
     Missing(NativeGroupBinding),
 }
 
-/// The offer and its exact group are inseparable after admission.
-#[derive(Clone, Debug)]
-pub(super) struct AcquiredNativeGroup {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OfferedNativeGroup<Offer> {
     binding: NativeGroupBinding,
-    offer: IssuedNativeOffer,
+    offer: Offer,
+}
+
+pub(crate) type RecordedNativeGroup = NativeGroupChoice<[u8; 32]>;
+pub(super) type SelectedNativeGroup = NativeGroupChoice<IssuedNativeOffer>;
+pub(super) type AcquiredNativeGroup = OfferedNativeGroup<IssuedNativeOffer>;
+
+impl<Offer> NativeGroupChoice<Offer> {
+    pub(crate) fn binding(&self) -> NativeGroupBinding {
+        match self {
+            Self::Acquired(issued) => issued.binding,
+            Self::Missing(binding) => *binding,
+        }
+    }
+}
+
+impl RecordedNativeGroup {
+    pub(crate) fn issued(binding: NativeGroupBinding, offer: [u8; 32]) -> Self {
+        Self::Acquired(OfferedNativeGroup { binding, offer })
+    }
+
+    pub(crate) fn offer_id(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Acquired(group) => Some(group.offer),
+            Self::Missing(_) => None,
+        }
+    }
+
+    fn restore(
+        &self,
+        offers: &BTreeMap<[u8; 32], IssuedNativeOffer>,
+    ) -> Result<SelectedNativeGroup, CompileError> {
+        match self {
+            Self::Acquired(group) => SelectedNativeGroup::acquire(
+                group.binding,
+                offers
+                    .get(&group.offer)
+                    .ok_or_else(|| missing_publication_root(group.binding))?,
+            ),
+            Self::Missing(binding) => Ok(SelectedNativeGroup::Missing(*binding)),
+        }
+    }
 }
 
 fn missing_publication_root(binding: NativeGroupBinding) -> CompileError {
@@ -2143,28 +2183,19 @@ impl SelectedNativeGroup {
         AcquiredNativeGroup::new(binding, offer).map(Self::Acquired)
     }
 
-    pub(super) fn binding(&self) -> NativeGroupBinding {
-        match self {
-            Self::Acquired(issued) => issued.binding,
-            Self::Recovered { binding, .. } | Self::Missing(binding) => *binding,
-        }
+    fn recorded(&self) -> Result<RecordedNativeGroup, CompileError> {
+        Ok(match self {
+            Self::Acquired(group) => {
+                RecordedNativeGroup::issued(group.binding, group.offer.snapshot_identity()?)
+            }
+            Self::Missing(binding) => RecordedNativeGroup::Missing(*binding),
+        })
     }
 
     pub(super) fn acquired(&self) -> Option<&AcquiredNativeGroup> {
         match self {
             Self::Acquired(issued) => Some(issued),
-            Self::Recovered { .. } | Self::Missing(_) => None,
-        }
-    }
-
-    fn grants_from(&self, offer: &IssuedNativeOffer) -> bool {
-        match self {
-            Self::Acquired(issued) => issued.offer.same_issuance(offer),
-            Self::Recovered {
-                binding,
-                permission,
-            } => permission.grants_from(*binding, offer),
-            Self::Missing(_) => false,
+            Self::Missing(_) => None,
         }
     }
 
@@ -2172,9 +2203,6 @@ impl SelectedNativeGroup {
         self.binding() == other.binding()
             && match (self, other) {
                 (Self::Acquired(a), Self::Acquired(b)) => a.offer.same_issuance(&b.offer),
-                (Self::Recovered { permission: a, .. }, Self::Recovered { permission: b, .. }) => {
-                    Arc::ptr_eq(a, b)
-                }
                 (Self::Missing(_), Self::Missing(_)) => true,
                 _ => false,
             }
@@ -4257,6 +4285,17 @@ impl CompilerSourceSupport {
             offers: BTreeSet::new(),
             native_availability: BTreeSet::new(),
         };
+        let mut offers = BTreeMap::new();
+        let mut retain_offer = |offer: &IssuedNativeOffer| -> Result<(), CompileError> {
+            let id = offer.snapshot_identity()?;
+            if let std::collections::btree_map::Entry::Vacant(slot) = offers.entry(id) {
+                charge(operation.reserve::<([u8; 32], IssuedNativeOffer, [usize; 4])>(1))?;
+                charge(operation.reserve::<([u8; 32], [usize; 4])>(1))?;
+                keys.offers.insert(id);
+                slot.insert(offer.clone());
+            }
+            Ok(())
+        };
         let mut namespace = BTreeMap::new();
         // The demand owner already checked these exact rows against this
         // source and closed their canonical and Original requirements.
@@ -4269,6 +4308,14 @@ impl CompilerSourceSupport {
             charge(operation.charge(1))?;
             charge(operation.reserve::<(ExactModuleIdentity, [usize; 4])>(1))?;
             charge(operation.charge(owner.unit.len().saturating_add(owner.module.len())))?;
+            if let InputNativeDecision::IssuedChoices(choices) = row.native_decision() {
+                for (_, group) in choices.iter() {
+                    charge(operation.charge(1))?;
+                    if let Some(choice) = group.acquired() {
+                        retain_offer(choice.offer())?;
+                    }
+                }
+            }
             keys.roles.insert(owner.clone());
             for (binding, _) in row.bindings() {
                 if namespace
@@ -4286,7 +4333,6 @@ impl CompilerSourceSupport {
             }
         }
         timing.advance("availability");
-        let mut offers = BTreeMap::new();
         for row in availability.rows() {
             crate::host_work::checkpoint()?;
             crate::host_work::record_host_work(
@@ -4334,13 +4380,7 @@ impl CompilerSourceSupport {
                 keys.native_availability.insert(id);
             }
             for offer in row.offers() {
-                let id = offer.snapshot_identity()?;
-                if !offers.contains_key(&id) {
-                    charge(operation.reserve::<([u8; 32], IssuedNativeOffer, [usize; 4])>(1))?;
-                    charge(operation.reserve::<([u8; 32], [usize; 4])>(1))?;
-                    keys.offers.insert(id);
-                    offers.insert(id, offer.clone());
-                }
+                retain_offer(offer)?;
             }
         }
         // Executable bindings are derived from certified rows during
@@ -5575,7 +5615,13 @@ impl CompilerSourceSupport {
                 let RecordedNativeChoices::Issued { groups } = row.native_choices()? else {
                     return None;
                 };
-                Some((owner.clone(), groups.clone()))
+                Some((
+                    owner.clone(),
+                    groups
+                        .iter()
+                        .map(|(ordinal, choice)| (*ordinal, choice.binding()))
+                        .collect::<imbl::OrdMap<u32, NativeGroupBinding>>(),
+                ))
             })
             .collect()
     }
@@ -5926,43 +5972,36 @@ impl CompilerSourceSupport {
                 ));
             }
         }
-        let offers = offer_facts
+        let proof_map = offer_facts
             .iter()
             .map(|(key, fact)| {
                 if *key != fact.identity()? {
                     return Err(failure("native offer key differs from its issued facts"));
                 }
-                fact.restore(&self.artifacts, validation)
+                let offer = fact.restore(&self.artifacts, validation)?;
+                if offer.snapshot_identity()? != *key {
+                    return Err(failure(
+                        "recovered native offer changed its recorded identity",
+                    ));
+                }
+                Ok((*key, offer))
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        let proof_map = offers
-            .iter()
-            .map(|offer| Ok((offer.snapshot_facts().identity()?, offer.clone())))
             .collect::<Result<BTreeMap<_, _>, CompileError>>()?;
         let availability = crate::declaration_context::RequestNativeAvailability::restore(
             availability_facts,
             &proof_map,
             &self.artifacts,
         )?;
-        // Each restored offer checked its exact bindings, payloads and scopes
-        // against this selection. Reattaching it does not issue new carrier
-        // seeds or change the recorded compiler selection.
-        let mut draft = self.reopen();
-        draft.native_offers = offers.into();
-        draft.native_offer_facts = offer_facts.clone();
-        draft.native_availability = availability;
-        let restored = draft.close()?;
-        restored
-            .native_availability
-            .validate_role_coverage(restored.compiler_roles())?;
-        let state = restored
+        // Restore the selections and availability against one set of proof
+        // owners. No intermediate compiler support can lose its chosen issuer.
+        let state = self
             .artifacts
             .lease
             .inventory
             .0
             .lock()
             .expect("inventory lock");
-        let mut selected = restored.selected.as_ref().clone();
+        let mut selected = self.selected.as_ref().clone();
         for (owner, record) in roles {
             let RecordedCompilerRow::Original {
                 native_choices: RecordedNativeChoices::Issued { groups },
@@ -5980,41 +6019,43 @@ impl CompilerSourceSupport {
                 .expect("authenticated recorded Original")
                 .0
                 .artifact;
-            for (ordinal, group) in groups {
-                let node = InventoryNodeKey::Group(*group);
-                if *ordinal != group.original_ordinal
-                    || group.binding.artifact() != original
-                    || !(restored.artifacts.roots().contains(&node)
-                        || restored
-                            .native_offers
-                            .iter()
-                            .any(|offer| offer.contains_checked_group(*group)))
-                    || !state.contains_node(&node)
-                {
-                    return Err(failure(
-                        "recorded input decision is outside its authenticated custody",
-                    ));
-                }
-            }
-            let permission = restored.native_availability.issued_row(original);
             let row = row.clone().with_native_choices(
-                &restored.artifacts.lease,
-                groups.values().map(|&binding| {
-                    Ok(match permission {
-                        Some(permission) => SelectedNativeGroup::Recovered {
-                            binding,
-                            permission: permission.clone(),
-                        },
-                        None => SelectedNativeGroup::Missing(binding),
-                    })
+                &self.artifacts.lease,
+                groups.iter().map(|(ordinal, choice)| {
+                    let group = choice.binding();
+                    let node = InventoryNodeKey::Group(group);
+                    // The exact offer proves custody when present. A missing
+                    // choice must still name a real retained group, and the
+                    // custody check cannot turn it into a supported choice.
+                    if *ordinal != group.original_ordinal
+                        || group.binding.artifact() != original
+                        || !state.contains_node(&node)
+                        || (matches!(choice, RecordedNativeGroup::Missing(_))
+                            && !self.artifacts.roots().contains(&node)
+                            && !proof_map
+                                .values()
+                                .any(|offer| offer.contains_checked_group(group)))
+                    {
+                        return Err(failure(
+                            "recorded input decision is outside its authenticated custody",
+                        ));
+                    }
+                    choice.restore(&proof_map)
                 }),
             )?;
             selected.insert_incoming(owner.clone(), row)?;
         }
         drop(state);
-        let mut draft = restored.reopen();
+        let mut draft = self.reopen();
         draft.selected = Arc::new(selected);
-        draft.close()
+        draft.native_offers = proof_map.into_values().collect::<Vec<_>>().into();
+        draft.native_offer_facts = offer_facts.clone();
+        draft.native_availability = availability;
+        let restored = draft.close()?;
+        restored
+            .native_availability
+            .validate_role_coverage(restored.compiler_roles())?;
+        Ok(restored)
     }
 
     pub(crate) fn from_joined_interface(
@@ -11996,7 +12037,7 @@ mod tests {
             Some(SelectedNativeGroup::Acquired(_))
         ));
         let facts = actual.native_fact_owner();
-        let missing = actual
+        let restored = actual
             .restore_native_maps(
                 actual.recorded_rows(),
                 &facts.offers,
@@ -12005,15 +12046,39 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            missing.compiler_roles().selected_native_group(owner, group),
-            Some(SelectedNativeGroup::Recovered { .. })
+            restored
+                .compiler_roles()
+                .selected_native_group(owner, group),
+            Some(SelectedNativeGroup::Acquired(_))
         ));
+        let full = actual
+            .compiler_roles()
+            .selected_native_group(owner, group)
+            .unwrap()
+            .acquired()
+            .unwrap()
+            .offer();
+        assert!(full.is_full());
+        let partial = full.dependency_transition();
+        let partial = partial.offer().unwrap();
+        assert!(partial.contains_checked_group(group));
+        assert!(!facts
+            .offers
+            .contains_key(&partial.snapshot_identity().unwrap()));
+        assert!(
+            actual
+                .publish_produced_original(actual.artifacts(), partial)
+                .is_err(),
+            "an otherwise compatible grant must have a durable offer"
+        );
+        let missing = actual.fixture_without_selected_offer(owner, group);
+        assert_ne!(missing.native_fact_owner().commitment(), facts.commitment());
         let owners = BTreeSet::from([owner.clone()]);
         let generated = ExactModuleIdentity {
             unit: "fixture".into(),
             module: "NoGeneratedOwner".into(),
         };
-        for source in [&actual, &missing] {
+        for source in [&actual, &restored, &missing] {
             let private =
                 crate::declaration_context::OriginalCompilerInputs::from_issued_support(source);
             let restricted = source.source_support(&owners).unwrap();
@@ -12411,31 +12476,57 @@ mod tests {
                 &mut offer_validation,
             )
             .unwrap();
-        assert!(matches!(
-            recovered
-                .compiler_roles()
-                .selected_native_group(owner, group),
-            Some(SelectedNativeGroup::Recovered { .. })
-        ));
-        let attached = recovered
+        // The same graph still holds the correct offer. Neither an absent
+        // reference nor an actual offer for a different group can replace it.
+        let foreign = a
+            .native_offers()
+            .iter()
+            .find(|o| !o.contains_checked_group(group))
+            .unwrap();
+        let foreign_id = foreign.snapshot_identity().unwrap();
+        assert!(facts.offers.contains_key(&foreign_id));
+        assert!(!facts.offers.contains_key(&[0; 32]));
+        for offer in [[0; 32], foreign_id] {
+            let mut rows = a.recorded_rows().clone();
+            let RecordedCompilerRow::Original {
+                native_choices: RecordedNativeChoices::Issued { groups },
+                ..
+            } = rows.get_mut(owner).unwrap()
+            else {
+                panic!("issued input")
+            };
+            groups.insert(7, RecordedNativeGroup::issued(group, offer));
+            assert!(matches!(
+                a.restore_native_maps(&rows, &facts.offers, &facts.native_availability, &mut offer_validation),
+                Err(CompileError::ArtifactInventory(error)) if error.native_refusal ==
+                    Some(NativeAdmissionRefusal::InputIssuedSupportMissing { candidate: group })
+            ));
+        }
+        let restored = selected(&recovered);
+        assert!(!restored.same_issuance(&issuer_a));
+        assert!(restored.same_recorded_facts(&issuer_a));
+        assert!(selected(&recovered.merge(&a).unwrap()).same_issuance(&restored));
+        let missing = a.fixture_without_selected_offer(owner, group);
+        let missing = missing
+            .restore_native_maps(
+                missing.recorded_rows(),
+                &facts.offers,
+                &facts.native_availability,
+                &mut offer_validation,
+            )
+            .unwrap();
+        let attached = missing
             .retain_custody(&a.artifacts)
             .unwrap()
             .retain_offers(a.native_offers.iter().cloned())
             .unwrap();
-        assert!(matches!(
-            attached
-                .compiler_roles()
-                .selected_native_group(owner, group),
-            Some(SelectedNativeGroup::Recovered { .. })
-        ));
-        assert!(matches!(
-            recovered
-                .merge(&a)
-                .unwrap()
-                .compiler_roles()
-                .selected_native_group(owner, group),
-            Some(SelectedNativeGroup::Recovered { .. })
-        ));
+        for source in [&missing, &attached, &missing.merge(&a).unwrap()] {
+            assert!(matches!(
+                source.compiler_roles().selected_native_group(owner, group),
+                Some(SelectedNativeGroup::Missing(id)) if *id == group
+            ));
+        }
+        assert!(selected(&a.merge(&missing).unwrap()).same_issuance(&issuer_a));
         assert!(selected(&a.merge(&recovered).unwrap()).same_issuance(&issuer_a));
     }
 
@@ -12673,7 +12764,13 @@ mod tests {
             else {
                 panic!("the fixture issued the receiving Original");
             };
-            groups.insert(7, historical_parent);
+            let Some(RecordedNativeChoices::Issued { groups: prior }) =
+                historical.recorded_rows()[owner].native_choices()
+            else {
+                panic!("historical parent has an issued decision")
+            };
+            assert_eq!(prior[&7].binding(), historical_parent);
+            groups.insert(7, prior[&7]);
             assert!(
                 matches!(recover(&crossed), Err(CompileError::ArtifactInventory(error))
                 if error.native_refusal == Some(NativeAdmissionRefusal::InputNoCompatibleCandidate {

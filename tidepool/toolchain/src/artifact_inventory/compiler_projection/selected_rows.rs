@@ -272,7 +272,7 @@ impl std::ops::Index<&ExactModuleIdentity> for SelectedCompilerRows {
 pub(crate) struct IssuedNativeChoices {
     selected: imbl::OrdMap<u32, SelectedNativeGroup>,
     // Durable facts can outlive the acquired inputs that supplied them.
-    recorded: imbl::OrdMap<u32, NativeGroupBinding>,
+    recorded: imbl::OrdMap<u32, RecordedNativeGroup>,
 }
 
 impl IssuedNativeChoices {
@@ -311,8 +311,8 @@ impl IssuedNativeChoices {
                     ));
                 }
             } else {
+                recorded.insert(binding.original_ordinal, group.recorded()?);
                 selected.insert(binding.original_ordinal, group);
-                recorded.insert(binding.original_ordinal, binding);
             }
         }
         Ok(Self { selected, recorded })
@@ -334,10 +334,10 @@ impl IssuedNativeChoices {
     }
 
     pub(crate) fn bindings(&self) -> impl Iterator<Item = NativeGroupBinding> + '_ {
-        self.recorded.values().copied()
+        self.selected.values().map(SelectedNativeGroup::binding)
     }
 
-    pub(crate) fn recorded(&self) -> imbl::OrdMap<u32, NativeGroupBinding> {
+    pub(crate) fn recorded(&self) -> imbl::OrdMap<u32, RecordedNativeGroup> {
         self.recorded.clone()
     }
 
@@ -353,6 +353,41 @@ impl IssuedNativeChoices {
 
 #[cfg(test)]
 impl CompilerSourceSupport {
+    /// Keep the binding, permissions and broader custody fixed while removing
+    /// exactly one selection's grant. Exercise the real live-to-recorded path.
+    pub(crate) fn fixture_without_selected_offer(
+        &self,
+        owner: &ExactModuleIdentity,
+        binding: NativeGroupBinding,
+    ) -> Self {
+        let role = &self.selected[owner];
+        let InputNativeDecision::IssuedChoices(choices) = role.native_decision() else {
+            panic!("fixture requires an issued choice")
+        };
+        assert!(choices
+            .selected(binding.original_ordinal)
+            .and_then(SelectedNativeGroup::acquired)
+            .is_some_and(|choice| choice.binding() == binding));
+        let replacement = role
+            .clone()
+            .with_native_choices(
+                &self.artifacts.lease,
+                choices.selected.values().map(|choice| {
+                    Ok(if choice.binding() == binding {
+                        SelectedNativeGroup::Missing(binding)
+                    } else {
+                        choice.clone()
+                    })
+                }),
+            )
+            .unwrap();
+        let mut draft = self.reopen();
+        Arc::make_mut(&mut draft.selected)
+            .insert_incoming(owner.clone(), replacement)
+            .unwrap();
+        draft.close().unwrap()
+    }
+
     /// Recompute the projections from the acquired payloads and groups.
     /// Reading the cached projections to build the oracle would mask drift.
     pub(crate) fn assert_selected_indexes(&self) {
@@ -425,7 +460,18 @@ impl CompilerSourceSupport {
                     assert_eq!(groups.len(), choices.selected.len());
                     for (ordinal, group) in &choices.selected {
                         assert_eq!(group.binding().original_ordinal, *ordinal);
-                        assert_eq!(group.binding(), groups[ordinal]);
+                        assert_eq!(group.binding(), groups[ordinal].binding());
+                        match (group, &groups[ordinal]) {
+                            (
+                                SelectedNativeGroup::Acquired(live),
+                                RecordedNativeGroup::Acquired(record),
+                            ) => assert_eq!(
+                                live.offer().snapshot_facts().identity().unwrap(),
+                                record.offer
+                            ),
+                            (SelectedNativeGroup::Missing(_), RecordedNativeGroup::Missing(_)) => {}
+                            _ => panic!("selected issuer drift for {owner:?} at {ordinal}"),
+                        }
                     }
                 }
                 _ => panic!("native decision drift for {owner:?}"),

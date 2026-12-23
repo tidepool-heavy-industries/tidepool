@@ -324,13 +324,16 @@ those references and preserves the recorded mode, even when a partial graph can
 now qualify as complete. Recorded Full validates its complete exact carrier and
 canonical edge in its issuing graph, including proofs with no compiler namespace.
 Current request compatibility remains a separate check after restoration.
-Narrowing projects availability rows and their backing offers together: every
-contribution retains its issuer in the same fact owner. Intersect permissions
+Narrowing retains each offer referenced by an availability contribution or
+an acquired group choice. Each supported choice records its exact offer ID.
+Recovery checks the group against that reacquired offer and its carrier.
+A selected binding without an offer remains unsupported after recovery. Intersect permissions
 with prior same-issuance contributions instead of recreating them from broader
 custody. Source-root relevance pruning belongs to explicit narrowing, not support
 accumulation. Cold keyed projection may reuse only unchanged fact leaves; changed
 permission rows enter the closing fact owner through their issued delta.
-Context snapshots use version 11. They retain selected source scope, native
+Context snapshots use version 12 and publication native facts use version 4.
+They retain selected source scope, native
 availability and references to the linked components and acquired occurrence
 records held by compiler prefixes. Restore authenticates exact product and source
 custody and ordered occurrence choices through the linked owner. Decoded records

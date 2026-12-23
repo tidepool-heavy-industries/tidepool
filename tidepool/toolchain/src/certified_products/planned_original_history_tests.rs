@@ -605,7 +605,13 @@ fn assert_transferred_original_choices(
             .into_iter()
             .filter(|group| group.binding.artifact() == *id)
             .collect::<BTreeSet<_>>();
-        assert_eq!(groups.values().copied().collect::<BTreeSet<_>>(), expected);
+        assert_eq!(
+            groups
+                .values()
+                .map(|choice| choice.binding())
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
     }
 }
 

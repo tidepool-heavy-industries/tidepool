@@ -13832,7 +13832,17 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
             expected_published_choices.clone(),
             false,
         ),
-        (withdrawn_support, expected_published_choices, true),
+        (withdrawn_support, expected_published_choices.clone(), false),
+        (
+            published
+                .compiler_source_support()
+                .fixture_without_selected_offer(
+                    &entry.descriptor.owner,
+                    expected_published_choices[&fixture.first],
+                ),
+            expected_published_choices,
+            true,
+        ),
     ];
     let type_baseline = published
         .compiler_source_support()
@@ -13925,7 +13935,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
         assert!(matches!(
             support.checked_native_input_decision(entry.descriptor.id, canonical, native.owner()).unwrap(),
             crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices)
-                if choices.recorded() == expected_choices
+                if choices.bindings().eq(expected_choices.values().copied())
         ));
         let context = if role.is_published_source_original() {
             published
@@ -14004,13 +14014,12 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
             .rebuild(|facts| facts.compiler_support = wider_support)
             .finish()
             .unwrap();
-        for (history, context, missing_selected_acquisition) in [
-            ("original", context, missing_selected_acquisition),
-            ("cold", cold, true),
+        for (history, context) in [
+            ("original", context),
+            ("cold", cold),
             (
                 "cold with wider offers and custody",
                 cold_with_wider_custody,
-                true,
             ),
         ] {
             assert_eq!(
@@ -14040,7 +14049,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                 assert!(matches!(
                     reused.compiler_roles().native_decision(&entry.descriptor.owner),
                     crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices)
-                        if choices.recorded() == expected_choices
+                        if choices.bindings().eq(expected_choices.values().copied())
                 ));
                 let directory = tempfile::tempdir().unwrap();
                 let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
@@ -14070,7 +14079,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                         .checked_native_input_decision(entry.descriptor.id, canonical, native.owner())
                         .unwrap(),
                     crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices)
-                        if choices.recorded() == expected_choices
+                        if choices.bindings().eq(expected_choices.values().copied())
                 ));
                 let mut validation = PackageInterfaceValidation::default();
                 let selection =
@@ -14177,7 +14186,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
             }
         }
     }
-    assert_eq!(histories, 24);
+    assert_eq!(histories, 30);
 
     let source = published.compiler_source_support();
     // Withdraw only the decision. Publication still requires the recorded

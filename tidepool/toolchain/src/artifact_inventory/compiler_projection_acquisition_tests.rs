@@ -606,12 +606,13 @@ fn assert_fresh_dependency_permission_boundary(
     // variants below cannot replace its completed source authority.
     let parent = completed.assert_fresh_dependency_from_published_source(helper, ordinal);
 
-    // Restore actual recorded choices through the production authentication
-    // owner. Decoding authentic graph facts cannot restore their live grant.
+    // An explicitly missing selection stays missing through recovery, even
+    // when the same helper's complete offer is attached afterwards.
     let facts = full.native_fact_owner();
-    let missing = full
+    let missing = full.fixture_without_selected_offer(owner, expected_group);
+    let missing = missing
         .restore_native_maps(
-            full.recorded_rows(),
+            missing.recorded_rows(),
             &facts.offers,
             &facts.native_availability,
             &mut validation,
@@ -625,7 +626,7 @@ fn assert_fresh_dependency_permission_boundary(
         missing
             .compiler_roles()
             .selected_native_group(owner, expected_group),
-        Some(SelectedNativeGroup::Recovered { .. })
+        Some(SelectedNativeGroup::Missing(group)) if *group == expected_group
     ));
     let expected_offers = full
         .native_offers()
@@ -1401,13 +1402,13 @@ fn assert_fresh_world_original_selection(
             }
             _ => None,
         })
-        .collect::<imbl::OrdMap<_, _>>();
+        .collect::<imbl::OrdMap<u32, NativeGroupBinding>>();
     let InputNativeDecision::IssuedChoices(groups) =
         selected.compiler_roles().native_decision(owner)
     else {
         panic!("fresh capture issues its exact completed own-offer choices")
     };
-    assert_eq!(groups.recorded(), expected_groups);
+    assert!(groups.bindings().eq(expected_groups.values().copied()));
     for group in groups.bindings() {
         let support = selected
             .compiler_roles()

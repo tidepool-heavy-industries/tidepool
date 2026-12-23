@@ -879,7 +879,7 @@ fn publication_native_descriptor_refuses_old_version_and_missing_map_roots() {
         verify_block(cid, bytes).unwrap();
     }
     let descriptor: PublicationNativeDescriptor = read_value(&store, &valid_root).unwrap();
-    assert_eq!(descriptor.version, 3);
+    assert_eq!(descriptor.version, PUBLICATION_NATIVE_VERSION);
     for root in [
         &descriptor.roles,
         &descriptor.offers,
@@ -905,7 +905,7 @@ fn publication_native_descriptor_refuses_old_version_and_missing_map_roots() {
         native_availability: Option<SnapshotMapRoot>,
     }
     let valid = DescriptorData {
-        version: 3,
+        version: PUBLICATION_NATIVE_VERSION,
         roles: Some(descriptor.roles),
         offers: Some(descriptor.offers),
         native_availability: Some(descriptor.native_availability),
@@ -917,7 +917,7 @@ fn publication_native_descriptor_refuses_old_version_and_missing_map_roots() {
         (
             "old version",
             DescriptorData {
-                version: 1,
+                version: PUBLICATION_NATIVE_VERSION - 1,
                 ..valid.clone()
             },
         ),
@@ -1051,7 +1051,11 @@ fn recorded_compiler_row_codec_refuses_foreign_group_and_ordinal() {
             original,
             provenance: RecordedOriginalProvenance::Reusable,
             native_choices: RecordedNativeChoices::Issued {
-                groups: std::iter::once((ordinal, group)).collect(),
+                groups: std::iter::once((
+                    ordinal,
+                    crate::artifact_inventory::RecordedNativeGroup::Missing(group),
+                ))
+                .collect(),
             },
         };
         let mut writer = Materializer::new(&store);
@@ -2802,6 +2806,7 @@ enum OfferReferenceEdit {
     RemoveRow(u8),
     ReplaceOffer(u8, u8),
     Role(u8),
+    Choice(u8, Option<u8>),
     Noop,
 }
 
@@ -2869,6 +2874,13 @@ fn empty_native_maps() -> PublicationNativeMaps {
 // persistent diff, materializer, or hydration algorithm.
 fn recompute_offer_references(maps: &PublicationNativeMaps) -> BTreeMap<[u8; 32], usize> {
     let mut counts = BTreeMap::new();
+    for role in maps.roles.values() {
+        if let Some(RecordedNativeChoices::Issued { groups }) = role.native_choices() {
+            for offer in groups.values().filter_map(|choice| choice.offer_id()) {
+                *counts.entry(offer).or_default() += 1;
+            }
+        }
+    }
     for row in maps.native_availability.values() {
         for contribution in row.contributions.values() {
             *counts.entry(contribution.offer).or_default() += 1;
@@ -2937,6 +2949,47 @@ fn replay_offer_reference_history(edits: &[OfferReferenceEdit]) -> (usize, usize
                     },
                     RecordedCompilerRow::InterfaceOnly {
                         interface: ArtifactId([*value; 32]),
+                    },
+                );
+            }
+            OfferReferenceEdit::Choice(slot, issued) => {
+                use crate::artifact_inventory::{
+                    NativeGroupBinding, NativeGroupIssuer, RecordedNativeGroup,
+                };
+                let owner = ExactModuleIdentity {
+                    unit: "fixture".into(),
+                    module: "Role".into(),
+                };
+                let original = ArtifactId([2; 32]);
+                let mut groups = match maps
+                    .roles
+                    .get(&owner)
+                    .and_then(RecordedCompilerRow::native_choices)
+                {
+                    Some(RecordedNativeChoices::Issued { groups }) => groups.clone(),
+                    _ => OrdMap::new(),
+                };
+                let group = NativeGroupBinding {
+                    binding: NativeGroupIssuer::from_observation(
+                        original,
+                        ArtifactSelectionId([5; 32]),
+                    ),
+                    original_ordinal: u32::from(*slot),
+                };
+                let choice = match issued {
+                    Some(index) => {
+                        RecordedNativeGroup::issued(group, offers[usize::from(*index)].0)
+                    }
+                    None => RecordedNativeGroup::Missing(group),
+                };
+                groups.insert(group.original_ordinal, choice);
+                maps.roles.insert(
+                    owner,
+                    RecordedCompilerRow::Original {
+                        interface: ArtifactId([3; 32]),
+                        original,
+                        provenance: RecordedOriginalProvenance::Reusable,
+                        native_choices: RecordedNativeChoices::Issued { groups },
                     },
                 );
             }
@@ -3025,6 +3078,21 @@ fn publication_native_offer_references_refuse_dangling_transitions_before_encodi
         ]),
         (3, 1)
     );
+    assert_eq!(
+        replay_offer_reference_history(&[
+            Choice(0, Some(1)),
+            Offer(1, true),
+            Choice(0, Some(1)),
+            Choice(1, Some(1)),
+            Row(0, vec![1]),
+            Choice(0, None),
+            RemoveRow(0),
+            Offer(1, false),
+            Role(0),
+            Offer(1, false),
+        ]),
+        (8, 2),
+    );
     // Serde admission reaches the same invariant before trusting a supplied root.
     let (offers, template) = offer_reference_fixture();
     let empty = PublicationNativeFacts::maintain(None, empty_native_maps()).unwrap();
@@ -3054,6 +3122,7 @@ proptest! {
             (0u8..6).prop_map(OfferReferenceEdit::RemoveRow),
             (0u8..4,0u8..4).prop_map(|(a,b)| OfferReferenceEdit::ReplaceOffer(a,b)),
             (0u8..4).prop_map(OfferReferenceEdit::Role),
+            (0u8..4, prop::option::of(0u8..4)).prop_map(|(n, offer)| OfferReferenceEdit::Choice(n, offer)),
             Just(OfferReferenceEdit::Noop),
         ], 1..48)
     ) {

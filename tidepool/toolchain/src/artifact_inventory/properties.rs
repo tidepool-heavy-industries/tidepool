@@ -1507,7 +1507,7 @@ proptest! {
                         .map(|cause| match cause {
                             NativeSourceCause::Current => ModelSourceOrigin::Current,
                             NativeSourceCause::PriorProgram => ModelSourceOrigin::PriorProgram,
-                            NativeSourceCause::Unwitnessed | NativeSourceCause::Historical(compiler_projection::SelectedNativeGroup::Missing(_) | compiler_projection::SelectedNativeGroup::Recovered { .. }) => ModelSourceOrigin::Missing,
+                            NativeSourceCause::Unwitnessed | NativeSourceCause::Historical(compiler_projection::SelectedNativeGroup::Missing(_)) => ModelSourceOrigin::Missing,
                             NativeSourceCause::Historical(_) => panic!("model has no live historical acquisitions"),
                         }).collect::<BTreeSet<_>>();
                     prop_assert_eq!(actual, expected, "logical source state {:?}, root {:?}", logical, root_origin);

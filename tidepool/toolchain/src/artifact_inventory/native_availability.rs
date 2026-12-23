@@ -4318,7 +4318,7 @@ pub(super) fn assert_actual_emitted_dependency_policy(
             if choices.binding(expected_group.original_ordinal) == Some(expected_group)));
     assert!(matches!(
         roles.selected_native_group(&helper.descriptor.owner, expected_group),
-        Some(SelectedNativeGroup::Recovered { .. })
+        Some(SelectedNativeGroup::Missing(group)) if *group == expected_group
     ));
     assert!(missing
         .native_offers()

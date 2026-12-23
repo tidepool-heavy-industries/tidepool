@@ -2600,7 +2600,7 @@ pub(crate) struct PublicationNativeMaps {
 pub(crate) struct PublicationNativeFacts {
     maps: PublicationNativeMaps,
     receipt: NativeFactReceipt,
-    // Derived from contributions on this immutable owner, never transported.
+    // Selected choices and availability contributions both retain offer facts.
     offer_references: OrdMap<[u8; 32], usize>,
     contribution_receipts: OrdMap<[u8; 32], MaterializedNativeContribution>,
 }
@@ -2720,6 +2720,75 @@ impl PublicationNativeFacts {
         let rows = prior.map_or(&empty_rows, |prior| &prior.native_availability);
         let offers = prior.map_or(&empty_offers, |prior| &prior.offers);
         let mut references = prior.map_or_else(OrdMap::new, |prior| prior.offer_references.clone());
+        let mut update_offer =
+            |old: Option<[u8; 32]>, new: Option<[u8; 32]>| -> Result<(), SnapshotError> {
+                if old == new {
+                    return Ok(());
+                }
+                if let Some(id) = old {
+                    let count = references
+                        .get(&id)
+                        .copied()
+                        .and_then(|count| count.checked_sub(1))
+                        .ok_or_else(|| {
+                            malformed("publication native offer reference count is absent")
+                        })?;
+                    if count == 0 {
+                        references.remove(&id);
+                    } else {
+                        references.insert(id, count);
+                    }
+                }
+                if let Some(id) = new {
+                    if !maps.offers.contains_key(&id) {
+                        return Err(malformed("publication native row references missing offer"));
+                    }
+                    let count = references
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            malformed("publication native offer reference count overflow")
+                        })?;
+                    references.insert(id, count);
+                }
+                Ok(())
+            };
+        // A selected group can outlive demand for its body. Its exact issuer
+        // must survive even if no availability contribution points to it.
+        let no_roles = OrdMap::new();
+        let no_choices = OrdMap::new();
+        let roles = prior.map_or(&no_roles, |prior| &prior.roles);
+        for edit in roles.diff(&maps.roles) {
+            check()?;
+            let (before, after) = match edit {
+                DiffItem::Add(_, role) => {
+                    (&no_choices, role.issued_groups().unwrap_or(&no_choices))
+                }
+                DiffItem::Remove(_, role) => {
+                    (role.issued_groups().unwrap_or(&no_choices), &no_choices)
+                }
+                DiffItem::Update {
+                    old: (_, old),
+                    new: (_, new),
+                } => (
+                    old.issued_groups().unwrap_or(&no_choices),
+                    new.issued_groups().unwrap_or(&no_choices),
+                ),
+            };
+            for choice in before.diff(after) {
+                check()?;
+                match choice {
+                    DiffItem::Add(_, group) => update_offer(None, group.offer_id())?,
+                    DiffItem::Remove(_, group) => update_offer(group.offer_id(), None)?,
+                    DiffItem::Update {
+                        old: (_, old),
+                        new: (_, new),
+                    } => update_offer(old.offer_id(), new.offer_id())?,
+                }
+            }
+        }
         let mut contributions =
             prior.map_or_else(OrdMap::new, |prior| prior.contribution_receipts.clone());
         let mut edited = std::collections::BTreeSet::new();
@@ -2772,18 +2841,6 @@ impl PublicationNativeFacts {
                         .references
                         .checked_sub(1)
                         .ok_or_else(|| malformed("native contribution reference underflow"))?;
-                    let count = references
-                        .get(&old.offer)
-                        .copied()
-                        .and_then(|count| count.checked_sub(1))
-                        .ok_or_else(|| {
-                            malformed("publication native offer reference count is absent")
-                        })?;
-                    if count == 0 {
-                        references.remove(&old.offer);
-                    } else {
-                        references.insert(old.offer, count);
-                    }
                 }
                 if let Some((key, new)) = new {
                     match contributions.get_mut(key) {
@@ -2810,21 +2867,11 @@ impl PublicationNativeFacts {
                             );
                         }
                     }
-                    if !maps.offers.contains_key(&new.offer) {
-                        return Err(
-                            malformed("publication native row references missing offer").into()
-                        );
-                    }
-                    let count = references
-                        .get(&new.offer)
-                        .copied()
-                        .unwrap_or(0)
-                        .checked_add(1)
-                        .ok_or_else(|| {
-                            malformed("publication native offer reference count overflow")
-                        })?;
-                    references.insert(new.offer, count);
                 }
+                update_offer(
+                    old.map(|(_, value)| value.offer),
+                    new.map(|(_, value)| value.offer),
+                )?;
             }
         }
         for change in offers.diff(&maps.offers) {
@@ -2995,7 +3042,7 @@ impl PublicationNativeFacts {
             codec: PhantomData,
         };
         let descriptor = PublicationNativeDescriptor {
-            version: 3,
+            version: PUBLICATION_NATIVE_VERSION,
             roles: roles.root.clone(),
             offers: offers.root.clone(),
             native_availability: native_availability.root.clone(),
@@ -3193,7 +3240,7 @@ impl PublicationNativeFacts {
                 )?;
             timing.advance("materialize_root");
             let root = writer.materialize_value(&PublicationNativeDescriptor {
-                version: 3,
+                version: PUBLICATION_NATIVE_VERSION,
                 roles: roles.root.clone(),
                 offers: offers.root.clone(),
                 native_availability: native_availability.root.clone(),
@@ -3412,11 +3459,20 @@ pub(crate) enum RecordedNativeChoices {
     Unissued,
     Issued {
         #[serde(with = "serde_ord_map")]
-        groups: OrdMap<u32, crate::artifact_inventory::NativeGroupBinding>,
+        groups: OrdMap<u32, crate::artifact_inventory::RecordedNativeGroup>,
     },
 }
 
 impl RecordedCompilerRow {
+    fn issued_groups(
+        &self,
+    ) -> Option<&OrdMap<u32, crate::artifact_inventory::RecordedNativeGroup>> {
+        match self.native_choices()? {
+            RecordedNativeChoices::Issued { groups } => Some(groups),
+            RecordedNativeChoices::Unissued => None,
+        }
+    }
+
     pub(crate) fn interface(&self) -> ArtifactId {
         match self {
             Self::InterfaceOnly { interface } | Self::Original { interface, .. } => *interface,
@@ -3538,6 +3594,7 @@ impl SnapshotValueCodec<ExactModuleIdentity, RecordedCompilerRow> for CompilerRo
             } => {
                 if let RecordedNativeChoices::Issued { groups } = &native_choices {
                     if groups.iter().any(|(ordinal, group)| {
+                        let group = group.binding();
                         *ordinal != group.original_ordinal || group.binding.artifact() != original
                     }) {
                         return Err(malformed(
@@ -3655,9 +3712,9 @@ fn hydrate_publication_native<BS: Blockstore>(
         return Ok(Arc::clone(facts));
     }
     let descriptor: PublicationNativeDescriptor = read_value(store, cid)?;
-    if descriptor.version != 3 {
+    if descriptor.version != PUBLICATION_NATIVE_VERSION {
         return Err(malformed(
-            "publication native facts require version 3 recorded rows",
+            "publication native facts require exact recorded offer references",
         ));
     }
     let roles = hydrate_map_owned::<_, _, CompilerRowCodec, _>(store, &descriptor.roles)?;
@@ -3701,7 +3758,8 @@ fn hydrate_publication_native<BS: Blockstore>(
     Ok(facts)
 }
 
-const CONTEXT_ENCODING_VERSION: u32 = 11;
+const PUBLICATION_NATIVE_VERSION: u32 = 4;
+const CONTEXT_ENCODING_VERSION: u32 = 12;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

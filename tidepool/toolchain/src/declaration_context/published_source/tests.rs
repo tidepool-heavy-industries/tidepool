@@ -1305,7 +1305,10 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                     .collect::<BTreeSet<_>>()
             );
             assert_eq!(
-                groups.values().copied().collect::<BTreeSet<_>>(),
+                groups
+                    .values()
+                    .map(|choice| choice.binding())
+                    .collect::<BTreeSet<_>>(),
                 fresh_originals
                     .native_closure()
                     .selected_native_bindings()
