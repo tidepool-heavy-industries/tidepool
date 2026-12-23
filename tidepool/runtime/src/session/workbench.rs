@@ -827,10 +827,9 @@ pub fn resident_cell_check_template(preamble: &str, effect_stack: &str, imports:
         "qualified Data.Type.Equality as TidepoolWorkbenchEquality",
     );
     let preamble = cell_check_header(&preamble);
+    let pin = super::turn::effect_row_pin(effect_stack);
     format!(
-        "{preamble}\n\
-         __tidepoolInEffectRow :: Eff {effect_stack} value -> Eff {effect_stack} value\n\
-         __tidepoolInEffectRow = id\n\
+        "{preamble}\n{pin}\
          default Applicative (Eff {effect_stack})\n\
          default Monad (Eff {effect_stack})\n\
          class TidepoolCellPure value\n\
@@ -844,9 +843,9 @@ pub fn resident_cell_check_template(preamble: &str, effect_stack: &str, imports:
          class TidepoolCellExpression value where {{ \
            __tidepoolCellExpression :: value -> Eff {effect_stack} () }}\n\
          instance {{-# OVERLAPPING #-}} (effects TidepoolWorkbenchEquality.~ {effect_stack}) => TidepoolCellExpression (Eff effects value) where {{ \
-           __tidepoolCellExpression action = action >> pure () }}\n\
+           __tidepoolCellExpression action = action TidepoolWorkbenchPrelude.>> TidepoolWorkbenchPrelude.pure () }}\n\
          instance {{-# OVERLAPPABLE #-}} TidepoolCellPure value => TidepoolCellExpression value where {{ \
-           __tidepoolCellExpression _ = pure () }}\n\
+           __tidepoolCellExpression _ = TidepoolWorkbenchPrelude.pure () }}\n\
          {{{{CELL_DECLS}}}}\n\
          __tidepool_cell_check :: Eff {effect_stack} ()\n\
          __tidepool_cell_check = do {{\n\

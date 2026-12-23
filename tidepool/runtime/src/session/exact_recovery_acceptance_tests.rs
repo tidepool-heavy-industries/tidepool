@@ -377,6 +377,69 @@ fn recovered_binding_losses_follow_subsequent_public_winners() {
 }
 
 #[test]
+fn recovered_names_do_not_capture_generated_cell_support() {
+    use super::world_cell_test_support::plan_fixture_specification_for;
+    tidepool_testing::eval_harness::require_extract();
+    let effects = TestEffectSurface::minimal(&[]).unwrap();
+    let durable = tempfile::tempdir().unwrap();
+    let recovery = RecoveryFixture::create(durable.path());
+    let owner = owner(1);
+    let mut world = recovery_world(
+        library(4434, &recovery, effects.include_paths()),
+        &effects,
+        Some(owner.clone()),
+    );
+    let execution = begin_recovery_execution(&mut world);
+    complete_recovery_cell(
+        &mut world,
+        &execution,
+        "seed :: Int\nseed = 41\nlet id = seed\nlet pure = seed",
+    );
+    publish_recovery_world(&mut world, &execution, owner.clone());
+    drop(execution);
+    drop(world);
+
+    let reopened = RecoveryFixture::reopen(recovery.owner.clone());
+    let mut world = reopen_recovery_world(
+        library(4435, &reopened, effects.include_paths()),
+        &effects,
+        &owner,
+    );
+    let lost = world.resident.declaration_recovery_report().unwrap();
+    assert_eq!(
+        lost.unavailable_bindings
+            .iter()
+            .map(|binding| binding.name.as_str())
+            .collect::<Vec<_>>(),
+        ["id", "pure"]
+    );
+
+    // The resident compiler and the explicit template both need an effect-row
+    // pin even for a bare value. Neither helper may depend on user resolution.
+    let execution = begin_recovery_execution(&mut world);
+    let spec = Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+        source: "seed + 1".into(),
+        environment: tidepool_extract_cmd::WorldCellEnvironment::Resident {
+            preamble: resident_world_cell_environment(&world.recipe.preamble, ""),
+            effect_row: world.recipe.row.clone(),
+        },
+    });
+    let work =
+        plan_fixture_specification_for(&mut world.resident, spec, execution.clone()).unwrap();
+    tidepool_testing::with_settlement(|report| turn::compile_cell_program_admitted(work, report))
+        .expect("ordinary resident cell after a lost Prelude name");
+    world.resident.retire_scope(execution.private_scope());
+
+    let execution = begin_recovery_execution(&mut world);
+    complete_recovery_cell(
+        &mut world,
+        &execution,
+        "import qualified Prelude as P\nif seed + 1 == 42 then P.pure () else P.error \"wrong recovered value\"",
+    );
+    world.resident.retire_scope(execution.private_scope());
+}
+
+#[test]
 fn recovered_owner_validation_checks_the_current_domain_without_minting_scopes() {
     let durable = tempfile::tempdir().unwrap();
     let recovery = RecoveryFixture::create(durable.path());

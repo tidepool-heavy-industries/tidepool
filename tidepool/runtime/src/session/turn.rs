@@ -2402,6 +2402,14 @@ enum ExpressionResult {
     OpaqueToken,
 }
 
+/// An effect-row pin must also work when the notebook shadows Prelude.id.
+pub(super) fn effect_row_pin(effect_stack: &str) -> String {
+    format!(
+        "__tidepoolInEffectRow :: Eff {effect_stack} value -> Eff {effect_stack} value\n\
+         __tidepoolInEffectRow action = action\n"
+    )
+}
+
 fn assemble_expression_module_with_result(
     preamble_with_imports: &str,
     target: &str,
@@ -2421,10 +2429,7 @@ fn assemble_expression_module_with_result(
     } else {
         with_resume_import(preamble_with_imports)
     };
-    out.push_str(&format!(
-        "__tidepoolInEffectRow :: Eff {effect_stack} value -> Eff {effect_stack} value\n\
-         __tidepoolInEffectRow = id\n"
-    ));
+    out.push_str(&effect_row_pin(effect_stack));
     if matches!(lift, ExpressionLift::Pure) {
         out.push_str(concat!(
             "\nclass TidepoolPureWorkbenchValue value\n",
@@ -2436,7 +2441,7 @@ fn assemble_expression_module_with_result(
             "('TidepoolWorkbenchTypeError.Text \"an Eff action must typecheck in the current workbench effect row\") ",
             "=> TidepoolPureWorkbenchValue (Eff effects value)\n",
             "__tidepoolPureWorkbenchValue :: TidepoolPureWorkbenchValue value => value -> value\n",
-            "__tidepoolPureWorkbenchValue = id\n",
+            "__tidepoolPureWorkbenchValue value = value\n",
         ));
     }
     out.push_str("-- [user]\n");

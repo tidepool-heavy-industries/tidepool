@@ -3846,7 +3846,8 @@ cellEnvironmentSource (WorldCellRecipe _ template) = template
 cellEnvironmentSource (ResidentWorldCell _ header row) = unlines
   [ header
   , "__tidepoolInEffectRow :: Eff " ++ row ++ " value -> Eff " ++ row ++ " value"
-  , "__tidepoolInEffectRow = id"
+  -- No free term names here. Notebook bindings can hide even Prelude.id.
+  , "__tidepoolInEffectRow action = action"
   , "default Applicative (Eff " ++ row ++ ")"
   , "default Monad (Eff " ++ row ++ ")"
   ]
