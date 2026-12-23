@@ -1930,15 +1930,38 @@ fn normalized_availability_hydration_refuses_broken_structural_references() {
             Err(SnapshotError::Malformed(message)) if message == expected));
     }
     let snapshot = availability_wire_snapshot(NativeTransportMode::IssuedGroups, Some(vec![]));
-    let mut maps = snapshot.native_fact_owner.maps.clone();
-    let row = maps
-        .native_availability
-        .get_mut(&ArtifactId([1; 32]))
+    let original = ArtifactId([1; 32]);
+    let row = &snapshot.native_availability()[&original];
+    let fact = row.contributions.values().next().unwrap();
+    let wrong_key = [99u8; 32];
+    let mut writer = Materializer::new(&store);
+    assert!(matches!(
+        NativeContributionCodec::encode_with_key(&mut writer, &wrong_key, fact),
+        Err(SnapshotError::Malformed(message)) if message == "native contribution key differs from its facts"
+    ));
+
+    // Re-key the wire reference directly. A reader must refuse a malformed
+    // contribution even when the trusted writer cannot produce one.
+    let valid = write_raw_native_context(&store, &snapshot, &snapshot.native_fact_owner.maps);
+    let mut descriptor: ContextDescriptor = read_value(&store, valid.cid()).unwrap();
+    let row_cid: Cid = lookup_map(&store, &descriptor.native_availability, &original)
+        .unwrap()
         .unwrap();
-    let fact = row.contributions.values().next().unwrap().clone();
-    row.contributions = OrdMap::new();
-    row.contributions.insert([99; 32], fact);
-    let root = write_raw_native_context(&store, &snapshot, &maps);
+    let mut wire: NativeAvailabilityWire = read_value(&store, &row_cid).unwrap();
+    let contribution: Cid = lookup_map(&store, &wire.contributions, &fact.identity().unwrap())
+        .unwrap()
+        .unwrap();
+    wire.contributions = writer
+        .materialize_map::<[u8; 32], Cid>(None, &[(wrong_key, contribution)].into_iter().collect())
+        .unwrap()
+        .root;
+    let row_cid = writer.materialize_value(&wire).unwrap();
+    descriptor.native_availability = writer
+        .materialize_map::<ArtifactId, Cid>(None, &[(original, row_cid)].into_iter().collect())
+        .unwrap()
+        .root;
+    let root = ContextRoot(writer.materialize_value(&descriptor).unwrap());
+    install(&store, writer.finish().unwrap());
     assert!(matches!(hydrate_context(&store, &root),
         Err(SnapshotError::Malformed(message)) if message == "native contribution key differs from fact identity"));
 
