@@ -5849,10 +5849,27 @@ fn activation_preview_failed_execution_admission_after_spend_stays_consumed() {
 
 #[test]
 fn world_and_preview_share_exact_home_helpers_without_replaying_actions() {
+    check_world_preview_history(FirstStepDemand::World);
+}
+
+#[test]
+fn preview_first_home_demand_is_followed_by_the_same_world() {
+    check_world_preview_history(FirstStepDemand::Preview);
+}
+
+enum FirstStepDemand {
+    World,
+    Preview,
+}
+
+fn check_world_preview_history(first: FirstStepDemand) {
+    use tidepool_toolchain::artifact_inventory::ArtifactDescriptor;
+    use tidepool_toolchain::declaration_join::ExactModuleIdentity;
+
     // Measure overlap on actual execution grants. The declaration context also
     // contains canonical inputs that this particular target may never call.
-    fn helpers(turn: &CompiledTurn) -> BTreeMap<String, [u8; 32]> {
-        let mut names = BTreeMap::new();
+    fn check_helpers(turn: &CompiledTurn, interface: &ArtifactDescriptor, expected: &[&str]) {
+        let mut names = BTreeSet::new();
         let target = turn
             .certification
             .as_ref()
@@ -5864,17 +5881,16 @@ fn world_and_preview_share_exact_home_helpers_without_replaying_actions() {
                 unreachable!("HOME grant must have a HOME body")
             };
             let owner = body.owner();
-            if owner.unit == "main" && owner.module == "ActivationDisplayOriginal" {
+            if owner.unit == interface.owner.unit && owner.module == interface.owner.module {
+                assert_eq!(owner.skinny_iface_sha256, interface.interface_sha256);
                 for (id, _) in body.exported_values() {
                     if matches!(id.occurrence.as_str(), "step" | "score") {
-                        assert!(names
-                            .insert(id.occurrence.clone(), owner.skinny_iface_sha256)
-                            .is_none());
+                        assert!(names.insert(id.occurrence.clone()));
                     }
                 }
             }
         }
-        names
+        assert_eq!(names, expected.iter().copied().map(str::to_owned).collect());
     }
 
     let session = SessionId(1946);
@@ -5888,23 +5904,32 @@ fn world_and_preview_share_exact_home_helpers_without_replaying_actions() {
             ..resident.public_context()
         })
         .unwrap();
-    let (bound, producer, _) = compile_checked_binding(
-        &mut resident,
-        &recipe,
-        include_str!("fixtures/activation-input-opaque.hs"),
-        execution.clone(),
+    let (make, initial, rendered): (&str, &[&str], &str) = match first {
+        FirstStepDemand::World => ("Original.make", &["step"], "96"),
+        FirstStepDemand::Preview => ("Original.direct", &[], "90"),
+    };
+    let request = format!(
+        "_ <- Agents.request @() (Ref.internalAgentRef 17 1) ({make} 42) Agents.defaultRequestOptions >> pure ()"
     );
+    let (bound, producer, _) =
+        compile_checked_binding(&mut resident, &recipe, &request, execution.clone());
     assert!(bound.is_empty());
-    let selected = helpers(&producer);
-    let interface = selected["step"];
-    assert_eq!(selected, BTreeMap::from([("step".to_owned(), interface)]));
-    let original = producer
-        .code()
-        .original_source()
-        .unwrap()
-        .unwrap()
-        .execution()
-        .identity();
+    let original = producer.original_execution_evidence().unwrap();
+    let context = original.context();
+    let role = context
+        .compiler_roles()
+        .get(&ExactModuleIdentity {
+            unit: "main".into(),
+            module: "ActivationDisplayOriginal".into(),
+        })
+        .expect("the producer selected the original Task interface");
+    let interface = context
+        .artifact_view()
+        .descriptors()
+        .into_iter()
+        .find(|entry| entry.id == role.interface())
+        .unwrap();
+    check_helpers(&producer, &interface, initial);
     let fixture = InputFixture {
         root,
         session,
@@ -5926,26 +5951,17 @@ fn world_and_preview_share_exact_home_helpers_without_replaying_actions() {
         else {
             panic!("the original Task dictionary must render")
         };
-        assert_eq!(
-            preview
-                .proof()
-                .original_display_context()
-                .execution_evidence()
-                .identity(),
-            original
-        );
-        assert_eq!(
-            helpers(&preview.renderer.compiled),
-            BTreeMap::from([
-                ("step".to_owned(), interface),
-                ("score".to_owned(), interface)
-            ])
-        );
+        assert!(preview
+            .proof()
+            .original_display_context()
+            .execution_evidence()
+            .same_authenticated_execution(&original));
+        check_helpers(&preview.renderer.compiled, &interface, &["step", "score"]);
         let ResidentOutcome::Completed { result, .. } = run_preview(receiver, preview).unwrap()
         else {
             panic!("preview must finish without effects")
         };
-        assert_eq!(result.to_json(), serde_json::json!(["96", false]));
+        assert_eq!(result.to_json(), serde_json::json!([rendered, false]));
     });
     assert_eq!(
         resident.parked_holes(),
@@ -5967,10 +5983,7 @@ fn world_and_preview_share_exact_home_helpers_without_replaying_actions() {
         "laterScore <- pure (Original.score 17)",
         Some(serde_json::json!(34)),
     );
-    assert_eq!(
-        helpers(&following),
-        BTreeMap::from([("score".to_owned(), interface)])
-    );
+    check_helpers(&following, &interface, &["score"]);
     assert!(resident.parked_holes().is_empty());
 }
 
