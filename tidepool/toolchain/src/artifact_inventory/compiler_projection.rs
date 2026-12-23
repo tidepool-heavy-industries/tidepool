@@ -1856,6 +1856,10 @@ struct SupportDraft {
     input_decisions: RecordedInputNativeDecisions,
 }
 
+fn same_native_issuances(left: &[IssuedNativeOffer], right: &[IssuedNativeOffer]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.same_issuance(b))
+}
+
 impl SupportDraft {
     /// Reconcile whole issued rows while preserving both closed custody sets.
     /// No acquisition is reconstructed from the resulting namespace.
@@ -2131,14 +2135,39 @@ impl SupportDraft {
                     .retain_issued_offer_custody(offers.iter().cloned())?;
                 self.native_availability =
                     rows.for_compiler_roles(self.selected.admitted_roles(), &self.artifacts)?;
-                self.native_offer_facts = CompilerSourceSupport::projected_offer_facts(
-                    &self.native_offer_facts,
-                    &offers,
-                )?;
-                self.native_offers = offers.into();
-                Ok(self)
+                self.with_projected_offers(offers)
             }
         }
+    }
+
+    /// Keep the live acquisitions and their recorded facts together. An equal
+    /// snapshot digest cannot stand in for an independently acquired offer.
+    fn with_projected_offers(
+        mut self,
+        offers: Vec<IssuedNativeOffer>,
+    ) -> Result<Self, CompileError> {
+        if same_native_issuances(&self.native_offers, &offers) {
+            return Ok(self);
+        }
+        let mut facts = self.native_offer_facts.clone();
+        let mut retained = BTreeSet::new();
+        for offer in &offers {
+            let identity = offer.snapshot_identity()?;
+            retained.insert(identity);
+            if !facts.contains_key(&identity) {
+                facts.insert(identity, offer.snapshot_facts());
+            }
+        }
+        for identity in self
+            .native_offer_facts
+            .keys()
+            .filter(|id| !retained.contains(*id))
+        {
+            facts.remove(identity);
+        }
+        self.native_offer_facts = facts;
+        self.native_offers = offers.into();
+        Ok(self)
     }
 
     /// Restore the draft invariant after a narrowing operation: every carried
@@ -4358,26 +4387,6 @@ impl CompilerSourceSupport {
         .close_with_contribution_donor(Some(other.native_fact_owner.as_ref()));
         timing.finish(result.is_ok());
         result
-    }
-
-    fn projected_offer_facts(
-        prior: &imbl::OrdMap<[u8; 32], crate::exact_context::NativeOfferSnapshotFacts>,
-        offers: &[IssuedNativeOffer],
-    ) -> Result<imbl::OrdMap<[u8; 32], crate::exact_context::NativeOfferSnapshotFacts>, CompileError>
-    {
-        let mut facts = prior.clone();
-        let mut retained = BTreeSet::new();
-        for offer in offers {
-            let identity = offer.snapshot_identity()?;
-            retained.insert(identity);
-            if !facts.contains_key(&identity) {
-                facts.insert(identity, offer.snapshot_facts());
-            }
-        }
-        for identity in prior.keys().filter(|id| !retained.contains(*id)) {
-            facts.remove(identity);
-        }
-        Ok(facts)
     }
 
     pub(crate) fn for_output_continuation(
@@ -6893,18 +6902,14 @@ impl CompilerSourceSupport {
             selected.admitted_roles(),
             &self.artifacts,
         )?;
-        let native_offer_facts = Self::projected_offer_facts(&self.native_offer_facts, &offers)?;
         SupportDraft {
             native_availability,
             projection,
-            artifacts: self.artifacts.clone(),
-            native_offers: offers.into(),
-            native_fact_owner: Some(Arc::clone(&self.native_fact_owner)),
-            native_offer_facts,
-            native_closures: self.native_closures.clone(),
             selected,
             input_decisions,
+            ..self.reopen()
         }
+        .with_projected_offers(offers)?
         .close()
     }
 
@@ -7441,19 +7446,16 @@ impl CompilerSourceSupport {
             source_roots.admitted_roles(),
             &self.artifacts,
         )?;
-        let native_offer_facts = Self::projected_offer_facts(&self.native_offer_facts, &offers)?;
         let artifacts = artifacts.retain_issued_offer_custody(offers.iter().cloned())?;
         SupportDraft {
             native_availability,
             projection,
             artifacts,
-            native_fact_owner: Some(Arc::clone(&self.native_fact_owner)),
-            native_offer_facts,
-            native_closures: self.native_closures.clone(),
-            native_offers: offers.into(),
             selected,
             input_decisions: decisions,
+            ..self.reopen()
         }
+        .with_projected_offers(offers)?
         .retain_completion_custody()
     }
 
@@ -10483,6 +10485,10 @@ mod tests {
             // source narrowing agrees with the independent validating route.
             let owners = BTreeSet::from([historical.descriptor.owner.clone()]);
             let narrowed = reusable.source_support(&owners).unwrap();
+            assert!(Arc::ptr_eq(
+                &reusable.native_offers,
+                &narrowed.native_offers
+            ));
             let legacy = reusable
                 .projection
                 .source_support_facts(&reusable.artifacts, &owners)
