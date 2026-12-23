@@ -2233,6 +2233,9 @@ fn classify_certification_path_error(error: RecoveryArtifactError) -> RecoveryAr
         RecoveryArtifactError::Unavailable(path) => {
             RecoveryArtifactError::CertifiedOwnersUnavailable(path)
         }
+        RecoveryArtifactError::DigestMismatch(path) => {
+            RecoveryArtifactError::CertifiedOwnersDigestMismatch(path)
+        }
         other => other,
     }
 }
@@ -2857,9 +2860,11 @@ pub(crate) fn capture_module_payload(
     if !metadata.is_file()
         || metadata.len() == 0
         || metadata.len() > limit
-        || size.is_some_and(|size| size != metadata.len())
     {
         return Err(RecoveryArtifactError::InvalidCapturedPayload(path));
+    }
+    if size.is_some_and(|size| size != metadata.len()) {
+        return Err(RecoveryArtifactError::DigestMismatch(path));
     }
     validation
         .inventory
@@ -3391,7 +3396,8 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
         &reference.certification_sha256,
         CERTIFICATION_LIMIT.min(reference.certification_bytes),
         validation,
-    )?;
+    )
+    .map_err(classify_certification_path_error)?;
     if certification_bytes.len() as u64 != reference.certification_bytes {
         return Err(RecoveryArtifactError::InvalidReference);
     }
