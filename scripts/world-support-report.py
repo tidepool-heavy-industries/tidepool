@@ -146,9 +146,15 @@ class Stage:
         certificate = (directory / "certified-products.cbor").read_bytes()
         sidecars = (directory / "module-package-imports.cbor").read_bytes()
         magic, version, rows = decode(manifest)
-        if (magic, version) != ("TPMODMAN", 1):
+        self.fragment_products = None
+        sizes = {}
+        if (magic, version) == ("TPFRAGMAN", 1):
+            self.bodies, self.fragment_products, sizes = inspect_fragments(directory, rows, backing)
+        elif (magic, version) == ("TPMODMAN", 1):
+            # Historical captures used whole-singleton delivery.
+            self.bodies = index((r[:2], r[2:]) for r in rows)
+        else:
             raise ValueError("unsupported module manifest")
-        self.bodies = index((r[:2], r[2:]) for r in rows)
         magic, version, rows = decode(sidecars)
         if (magic, version) != ("TPPKGBUNDLES", 1):
             raise ValueError("unsupported package sidecars")
@@ -218,6 +224,7 @@ class Stage:
             "support_seal": support_ref[0].hex() if support_ref is not None else None,
             "support_groups": sum(len(self.modules[k][8]) for k in support),
             "inline_groups": sum(len(r[8]) for r in fields[2]),
+            **sizes,
             "manifest_rows": len(self.bodies),
             "logical_singleton_bytes": sum(size for size, _ in self.bodies.values()),
             "pack_bytes": (directory / "module-product-pack.cbor").stat().st_size,
@@ -265,6 +272,10 @@ def unpack_module(blob):
             or not isinstance(modules, tuple) or len(modules) != 1):
         raise ValueError("unsupported singleton")
     unit, name, _, groups = modules[0]
+    return unpack_groups((unit, name), magic, groups)
+
+
+def unpack_groups(owner, magic, groups):
     if not isinstance(groups, tuple) or (magic == "TPSLICE" and not groups):
         raise ValueError("invalid singleton group inventory")
     rows = []
@@ -280,10 +291,88 @@ def unpack_module(blob):
             raise ValueError("unsupported type graph")
         rows.append((ordinal, Group(tuple(map(receipt_symbol, binders)), group[10], (),
                                     len(raw), sha256(raw).hexdigest(), group[11], len(nodes))))
-    return ModuleProduct((unit, name), magic, index(rows))
+    return ModuleProduct(owner, magic, index(rows))
 
 
-def materialized(stage, directory, transfers):
+def normalized_frame(owner, tag, interface, groups):
+    """Reproduce the current singleton commitment without assembling its bytes."""
+    digest, size = sha256(), 0
+
+    def emit(data):
+        nonlocal size
+        digest.update(data)
+        size += len(data)
+
+    emit(cbor_header(4, 3))
+    emit(commitment_cbor(tag))
+    emit(commitment_cbor(1))
+    emit(cbor_header(4, 1))
+    emit(cbor_header(4, 4))
+    for name in owner:
+        emit(commitment_cbor(name))
+    emit(cbor_header(2, len(interface)))
+    emit(interface)
+    emit(cbor_header(4, len(groups)))
+    for raw in groups:
+        emit(cbor_header(2, len(raw)))
+        emit(raw)
+    return size, digest.digest()
+
+
+def inspect_fragments(directory, rows, backing):
+    magic, version, blobs = decode((directory / "module-product-pack.cbor").read_bytes())
+    if (magic, version) != ("TPFRAGPACK", 1) or not isinstance(blobs, tuple):
+        raise ValueError("unsupported fragment pack")
+    supplied = index((sha256(blob).digest(), blob) for blob in blobs)
+    order, uses = {}, Counter()
+
+    def resolve(size, seal):
+        if (type(size) is not int or size <= 0 or not isinstance(seal, bytes)
+                or len(seal) != 32 or order.setdefault(seal, size) != size):
+            raise ValueError("invalid fragment reference")
+        uses[seal] += 1
+        body = supplied.get(seal, backing.get(("fragment", seal, size)))
+        if body is None:
+            raise ValueError("no preceding fragment transfer")
+        if len(body) != size:
+            raise ValueError("fragment size mismatch")
+        return body
+
+    products, commitments = {}, {}
+    for unit, name, coverage, iface, references in rows:
+        owner = unit, name
+        if owner in products:
+            raise ValueError("duplicate fragment owner")
+        if (coverage not in ("complete", "selected") or not isinstance(references, tuple)
+                or (coverage == "selected" and not references)):
+            raise ValueError("invalid fragment coverage")
+        tag = "TPMOD" if coverage == "complete" else "TPSLICE"
+        interface = resolve(*iface)
+        groups = tuple(resolve(size, seal) for _, size, seal in references)
+        product = unpack_groups(owner, tag, groups)
+        if (any(type(row[0]) is not int for row in references)
+                or tuple(product.groups) != tuple(row[0] for row in references)):
+            raise ValueError("manifest group ordinal mismatch")
+        if any(symbol[:2] != owner for group in product.groups.values() for symbol in group.binders):
+            raise ValueError("fragment owner mismatch")
+        commitments[owner] = normalized_frame(owner, tag, interface, groups)
+        products[owner] = product
+
+    if list(supplied) != [seal for seal in order if seal in supplied]:
+        raise ValueError("unlisted or out-of-order fragment")
+    for seal, blob in supplied.items():
+        backing["fragment", seal, len(blob)] = blob
+    return commitments, products, {
+        "logical_fragments": sum(uses.values()),
+        "logical_fragment_bytes": sum(order[k] * n for k, n in uses.items()),
+        "distinct_fragments": len(order),
+        "distinct_fragment_bytes": sum(order.values()),
+        "received_fragments": len(supplied),
+        "received_fragment_bytes": sum(map(len, supplied.values())),
+    }
+
+
+def unpack_legacy(stage, directory, transfers):
     magic, version, blobs = decode((directory / "module-product-pack.cbor").read_bytes())
     if (magic, version) != ("TPMODPACK", 1):
         raise ValueError("unsupported module pack")
@@ -293,19 +382,29 @@ def materialized(stage, directory, transfers):
     for seal, blob in supplied.items():
         transfers[seal] = len(blob), unpack_module(blob)
 
-    groups = {}
+    products = {}
     for key, (size, seal) in stage.bodies.items():
         if seal not in transfers:
             raise ValueError(f"no preceding singleton transfer for {key}")
         actual_size, product = transfers[seal]
         if (size, key) != (actual_size, product.owner):
             raise ValueError("singleton size or owner mismatch")
+        products[key] = product
+    return products
+
+
+def materialized(stage, directory, transfers):
+    products = stage.fragment_products
+    if products is None:
+        products = unpack_legacy(stage, directory, transfers)
+    groups = {}
+    for key, product in products.items():
         witnesses = index((i, refs) for i, refs, _ in stage.modules[key][8])
         if product.groups.keys() != witnesses.keys():
             raise ValueError("group inventory mismatch")
         for ordinal, group in product.groups.items():
             groups[(*key, ordinal)] = group._replace(witnesses=witnesses[ordinal])
-    return groups
+    return groups, products
 
 
 def item_packages(packages, additions):
@@ -408,27 +507,28 @@ def home_demand(groups, uses, witnesses, packages, bindings, entry_id, additions
                       follow(roots | local | scaffold))
 
 
-def commitment_cbor(value):
-    """Canonical package-stage fields, including optional symbol parents."""
-    def header(major, n):
-        if 0 <= n < 24:
-            return bytes([major * 32 + n])
-        for i, width in enumerate((1, 2, 4, 8)):
-            if 0 <= n < 1 << (8 * width):
-                return bytes([major * 32 + 24 + i]) + n.to_bytes(width, "big")
-        raise ValueError("invalid commitment integer")
+def cbor_header(major, n):
+    if 0 <= n < 24:
+        return bytes([major * 32 + n])
+    for i, width in enumerate((1, 2, 4, 8)):
+        if 0 <= n < 1 << (8 * width):
+            return bytes([major * 32 + 24 + i]) + n.to_bytes(width, "big")
+    raise ValueError("invalid commitment integer")
 
+
+def commitment_cbor(value):
+    """Canonical commitment fields, including optional symbol parents."""
     if value is None:
         return b"\xf6"
     if type(value) is int:
-        return header(0, value)
+        return cbor_header(0, value)
     if isinstance(value, bytes):
-        return header(2, len(value)) + value
+        return cbor_header(2, len(value)) + value
     if isinstance(value, str):
         data = value.encode()
-        return header(3, len(data)) + data
+        return cbor_header(3, len(data)) + data
     if isinstance(value, tuple):
-        return header(4, len(value)) + b"".join(map(commitment_cbor, value))
+        return cbor_header(4, len(value)) + b"".join(map(commitment_cbor, value))
     raise ValueError("unsupported package commitment field")
 
 
@@ -553,14 +653,12 @@ def execution_demand(stage, directory, transfers):
             or (magic, version, kind) != ("TPCERT", 14, "segment-item")
             or selection[2] != sha256(program).digest()):
         raise ValueError("unsupported item or program commitment mismatch")
-    groups = materialized(stage, directory, transfers)
+    groups, products = materialized(stage, directory, transfers)
     demand = home_demand(
         groups, target[7], witnesses, stage.packages, target[11], target[12], additions
     )
     occurrences = package_closure(stage.links, selection, demand.checked)
-    # A delta can omit bytes. Only the verified singleton tag establishes
-    # coverage, even if a slice contains every known group.
-    products = {key: transfers[seal][1] for key, (_, seal) in stage.bodies.items()}
+    # The issuing coverage survives physical omissions and byte reuse.
     complete_scaffold = products[demand.entry[:2]].tag == "TPMOD"
     return {
         "target": selection[3],
