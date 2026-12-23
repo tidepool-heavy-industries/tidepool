@@ -1258,14 +1258,50 @@ impl PackageInterfaceDecision {
     }
 }
 
+/// A compiler observation still has a physical location to check. Once
+/// acquired, the interface carries its own bytes and exact package owner.
+#[derive(Clone, Copy)]
+pub(crate) enum PackageInterfaceRef<'a> {
+    Observed(&'a PackageInterfaceWitness),
+    Held(&'a CertifiedPackageInterface),
+}
+
+impl PackageInterfaceRef<'_> {
+    pub(crate) fn sha256(&self) -> &[u8; 32] {
+        match self {
+            Self::Observed(witness) => &witness.sha256,
+            Self::Held(token) => token.sha256(),
+        }
+    }
+
+    pub(crate) fn verify(
+        &self,
+        owner: &(String, String),
+        validation: &mut PackageInterfaceValidation,
+    ) -> CertResult<()> {
+        match self {
+            Self::Observed(witness) if witness.selected_path.is_absolute() => {
+                verify_package_interface(validation, witness)
+            }
+            Self::Held(token) if token.unit() == owner.0 && token.module() == owner.1 => Ok(()),
+            _ => Err(CertificationError::Mismatch("package interface witness")),
+        }
+    }
+}
+
 /// Borrowed package lookup lets item additions coexist with immutable originals
 /// without copying their availability map or selecting unused packages.
 pub(crate) trait PackageInterfaceLookup {
-    fn get(&self, owner: &(String, String)) -> Option<&PackageInterfaceWitness>;
+    fn lookup(&self, owner: &(String, String)) -> Option<PackageInterfaceRef<'_>>;
 }
 impl PackageInterfaceLookup for BTreeMap<(String, String), PackageInterfaceWitness> {
-    fn get(&self, owner: &(String, String)) -> Option<&PackageInterfaceWitness> {
-        BTreeMap::get(self, owner)
+    fn lookup(&self, owner: &(String, String)) -> Option<PackageInterfaceRef<'_>> {
+        self.get(owner).map(PackageInterfaceRef::Observed)
+    }
+}
+impl PackageInterfaceLookup for PackageInterfaceCustody {
+    fn lookup(&self, owner: &(String, String)) -> Option<PackageInterfaceRef<'_>> {
+        self.get(owner).map(|token| PackageInterfaceRef::Held(token))
     }
 }
 
@@ -10464,7 +10500,7 @@ fn validate_package_owner(
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<()> {
     let witness = package_owner_witness(unit, module, binder, interface_digest, sources, packages)?;
-    verify_package_interface(validation, witness)
+    witness.verify(&(unit.into(), module.into()), validation)
 }
 
 fn package_owner_witness<'a>(
@@ -10474,7 +10510,7 @@ fn package_owner_witness<'a>(
     interface_digest: &[u8; 32],
     sources: &SourceGroupMap,
     packages: &'a impl PackageInterfaceLookup,
-) -> CertResult<&'a PackageInterfaceWitness> {
+) -> CertResult<PackageInterfaceRef<'a>> {
     if sources.contains_module(unit, module) {
         return Err(CertificationError::Mismatch(
             "home owner downgraded to package",
@@ -10484,9 +10520,9 @@ fn package_owner_witness<'a>(
         return Err(CertificationError::Mismatch("package owner identity"));
     }
     let witness = packages
-        .get(&(unit.to_owned(), module.to_owned()))
+        .lookup(&(unit.to_owned(), module.to_owned()))
         .ok_or(CertificationError::Mismatch("package interface witness"))?;
-    if witness.sha256 != *interface_digest || !witness.selected_path.is_absolute() {
+    if witness.sha256() != interface_digest {
         return Err(CertificationError::Mismatch("package interface witness"));
     }
     Ok(witness)
@@ -12968,20 +13004,15 @@ fn validate_owned_originals_with_validation(
                                 "home owner downgraded to package",
                             ));
                         }
-                        let package = package_owner_witness(
+                        validate_package_owner(
                             unit,
                             module,
                             binder,
                             interface_digest,
                             &sources,
-                            &witness.packages,
-                        )?;
-                        witness.package_interfaces.bind_witness(
-                            &(unit.clone(), module.clone()),
-                            package,
+                            &witness.package_interfaces,
                             validation,
                         )?;
-                        verify_package_interface(validation, package)?;
                     }
                     PendingImportOwner::Retained { .. } => {}
                 }
@@ -13796,20 +13827,15 @@ impl<'a> OriginalValidationInventory<'a> {
                             "home owner downgraded to package",
                         ));
                     }
-                    let package = package_owner_witness(
+                    validate_package_owner(
                         unit,
                         module,
                         binder,
                         interface_digest,
                         &package_sources,
-                        &witness.packages,
-                    )?;
-                    witness.package_interfaces.bind_witness(
-                        &(unit.clone(), module.clone()),
-                        package,
+                        &witness.package_interfaces,
                         validation,
                     )?;
-                    verify_package_interface(validation, package)?;
                     if let Some(resolved) = &mut resolved {
                         charge_symbol(&validation.inventory, binder)?;
                         resolved.push(SelectedNativeImport::Package {

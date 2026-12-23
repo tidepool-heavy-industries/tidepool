@@ -3315,13 +3315,14 @@ struct PackageInterfaceCatalog<'a> {
 }
 
 impl certified_products::PackageInterfaceLookup for PackageInterfaceCatalog<'_> {
-    fn get(
+    fn lookup(
         &self,
         owner: &(String, String),
-    ) -> Option<&certified_products::PackageInterfaceWitness> {
+    ) -> Option<certified_products::PackageInterfaceRef<'_>> {
         self.current
             .get(owner)
             .or_else(|| self.interfaces.get(owner))
+            .map(certified_products::PackageInterfaceRef::Observed)
     }
 }
 

@@ -1017,11 +1017,11 @@ impl CertifiedPackageCodeProduct {
             )?;
             let captured = interfaces
                 .get(&(global.identity.unit.clone(), global.identity.module.clone()))
-                .filter(|token| token.sha256() == &witness.sha256)
+                .filter(|token| token.sha256() == witness.sha256())
                 .cloned()
                 .ok_or(CertificationError::Mismatch("package code import custody"))?;
             import_interface_witnesses.push(captured);
-            import_interfaces.push(witness.sha256);
+            import_interfaces.push(*witness.sha256());
         }
         // Import seals are part of product identity. Exact dependency binding
         // choices belong to the separately issued selected graph.
