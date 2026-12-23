@@ -25274,8 +25274,8 @@ pub(crate) mod tests {
                 );
                 }
             }
-            // Two actual selected decision owners conflict; broader offer custody alone
-            // does not create a second selected choice.
+            // Ordered composition selects the receiver's exact occurrence.
+            // Only a fresh, unqualified read of shared custody is ambiguous.
             let input_b = support
                 .native_offers()
                 .iter()
@@ -25297,23 +25297,31 @@ pub(crate) mod tests {
                 &mut offer_validation,
             )
             .unwrap();
-            let joined = left_support.merge(&support);
+            let joined = left_support.merge(&support).unwrap();
+            assert_eq!(exact_groups(joined.artifacts()), a_groups);
+            assert_eq!(
+                joined.artifacts().capture_graph_selection().namespace,
+                left_support.artifacts().capture_graph_selection().namespace
+            );
+            assert_eq!(
+                joined.input_decisions().recorded_facts(),
+                left_support.input_decisions().recorded_facts()
+            );
+            assert_retained_offer("joined-current", 6, &joined, &input_b);
             if shared_carrier {
-                assert!(matches!(joined, Err(CompileError::ArtifactInventory(error))
-                if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }
-                    if artifact == entry.descriptor.id)));
-            } else {
-                let joined = joined.unwrap();
-                assert_eq!(exact_groups(joined.artifacts()), a_groups);
-                assert_eq!(
-                    joined.artifacts().capture_graph_selection().namespace,
-                    left_support.artifacts().capture_graph_selection().namespace
+                let canonical = ArtifactEntry::canonical(native.module_interface().clone())
+                    .descriptor
+                    .id;
+                let unqualified = NativeOriginalRequirement::from_issued_group_custody(
+                    entry.descriptor.id,
+                    canonical,
+                    joined.artifacts(),
                 );
-                assert_eq!(
-                    joined.input_decisions().recorded_facts(),
-                    left_support.input_decisions().recorded_facts()
+                assert!(
+                    matches!(unqualified, Err(CompileError::ArtifactInventory(error))
+                    if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }
+                        if artifact == entry.descriptor.id))
                 );
-                assert_retained_offer("joined-current", 6, &joined, &input_b);
             }
             assert_eq!(
                 right
@@ -25376,28 +25384,22 @@ pub(crate) mod tests {
                         None,
                         Some(right.clone()),
                     );
-                if shared_carrier {
-                    assert!(
-                        matches!(result, Err(CompileError::ArtifactInventory(error))
-                    if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }
-                        if artifact == entry.descriptor.id)),
-                        "two choices over one selected carrier must refuse in either order"
-                    );
-                } else {
-                    let request = result.unwrap();
-                    assert_eq!(
-                        exact_groups(request.compiler_inputs().artifacts()),
-                        exact_groups(left.issued_artifacts())
-                    );
-                    assert_eq!(
-                        request
-                            .compiler_inputs()
-                            .artifacts()
-                            .capture_graph_selection()
-                            .namespace,
-                        left.issued_artifacts().capture_graph_selection().namespace
-                    );
-                }
+                let request = result.unwrap();
+                let issued = request.compiler_inputs().artifacts();
+                assert_eq!(exact_groups(issued), exact_groups(left.issued_artifacts()));
+                assert_eq!(
+                    issued.capture_graph_selection().namespace,
+                    left.issued_artifacts().capture_graph_selection().namespace
+                );
+                assert_eq!(
+                    NativeOriginalRequirement::from_selected_view(entry.descriptor.id, issued)
+                        .unwrap(),
+                    NativeOriginalRequirement::from_selected_view(
+                        entry.descriptor.id,
+                        left.issued_artifacts()
+                    )
+                    .unwrap(),
+                );
             }
         }
     }
