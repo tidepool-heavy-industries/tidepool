@@ -6228,6 +6228,15 @@ impl NativeCompilerTransport {
             entries: inputs.metadata.entries.clone(),
         };
         for (owner, id) in advertised.0.iter() {
+            // Only a supplemental advertisement needs a physical overlay.
+            // Its representative may differ from a selected Original with the same ID.
+            if metadata
+                .entries
+                .get(owner)
+                .is_some_and(|entry| entry.descriptor.id == *id)
+            {
+                continue;
+            }
             metadata.entries.insert(
                 owner.clone(),
                 Arc::clone(&inputs.native_selection.availability.0[id].original),

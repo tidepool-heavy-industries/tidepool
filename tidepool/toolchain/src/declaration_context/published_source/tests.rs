@@ -1782,6 +1782,28 @@ impl ExactDeclarationContext {
         // Cold capture installs the request's selected input in its World context.
         assert_empty_request_choice(world.context().compiler_source_support());
         assert_empty_request_choice(world.inputs().compiler_source_support());
+        // An equal retained advertisement may have arrived before the
+        // explicit Original. Lowering must keep the selected acquisition.
+        let crossed = incoming
+            .for_source_owners(&BTreeSet::new())
+            .unwrap()
+            .merge(support)
+            .unwrap();
+        let crossed_context = Arc::new(
+            self.clone()
+                .rebuild(|facts| facts.compiler_support = crossed)
+                .finish()
+                .unwrap(),
+        );
+        let crossed_inputs = crossed_context.fixture_compiler_inputs().unwrap();
+        let choice = &crossed_inputs.metadata().entries[owner];
+        assert!(Arc::ptr_eq(choice, expected));
+        let transport = NativeCompilerTransport::lower_metadata(&crossed_inputs).unwrap();
+        assert!(
+            Arc::ptr_eq(&transport.entries[owner], choice),
+            "lowering an advertised Original replaced its selected acquisition"
+        );
+
         let context_metadata = context.compiler_metadata_snapshot().unwrap();
         assert_eq!(
             [
