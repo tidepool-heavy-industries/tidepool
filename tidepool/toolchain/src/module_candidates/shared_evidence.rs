@@ -37,13 +37,15 @@ impl Serialize for SharedEvidence {
     }
 }
 
-impl<'de> Deserialize<'de> for SharedEvidence {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        DependencyEvidence::deserialize(deserializer).map(Self::from)
-    }
-}
-
 impl SharedEvidence {
+    fn captured(evidence: DependencyEvidence, reference: EvidenceRef) -> Self {
+        Self(Arc::new(SharedProof {
+            evidence,
+            reference: std::sync::OnceLock::from(Some(reference)),
+            json_sha256: std::sync::OnceLock::new(),
+        }))
+    }
+
     /// The receipt hashes the original JSON representation. This immutable
     /// digest is reusable independently of current source freshness.
     pub(crate) fn json_sha256(&self) -> Option<[u8; 32]> {
@@ -101,11 +103,7 @@ impl<'a> PublicationCohort<'a> {
     pub(super) fn capture(&mut self) -> Option<()> {
         if let PublicationCohortState::Uncaptured(evidence) = &self.0 {
             let (reference, bytes) = encode_evidence(evidence)?;
-            let shared = SharedEvidence(Arc::new(SharedProof {
-                evidence: (*evidence).clone(),
-                reference: std::sync::OnceLock::from(Some(reference)),
-                json_sha256: std::sync::OnceLock::new(),
-            }));
+            let shared = SharedEvidence::captured((*evidence).clone(), reference);
             self.0 = PublicationCohortState::Captured {
                 shared,
                 bytes,
@@ -329,33 +327,49 @@ pub(super) fn encode_record(record: &Record) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-#[derive(Default)]
 pub(super) struct ReadBudget {
-    bytes: u64,
-    pub(super) exhausted: bool,
+    limit: u64,
+    pub(super) bytes: u64,
     pub(super) evidence_bytes: u64,
     evidence: BTreeMap<String, (u64, SharedEvidence)>,
 }
 
+impl Default for ReadBudget {
+    fn default() -> Self {
+        Self::new(PAYLOAD_LIMIT as u64)
+    }
+}
+
 impl ReadBudget {
-    pub(super) fn charge(&mut self, bytes: u64) -> Option<()> {
-        let Some(total) = self
+    pub(super) fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            bytes: 0,
+            evidence_bytes: 0,
+            evidence: BTreeMap::new(),
+        }
+    }
+
+    /// A refusal leaves space for a smaller row. Completed reads and
+    /// reservations stay charged, including those followed by a bad proof.
+    pub(super) fn charge(&mut self, bytes: u64) -> Result<(), CacheOfferOmission> {
+        self.bytes = self
             .bytes
             .checked_add(bytes)
-            .filter(|total| *total <= PAYLOAD_LIMIT as u64)
-        else {
-            self.exhausted = true;
-            return None;
-        };
-        self.bytes = total;
-        Some(())
+            .filter(|total| *total <= self.limit)
+            .ok_or(CacheOfferOmission::ReadBudget)?;
+        Ok(())
     }
 
     pub(super) fn evidence_count(&self) -> usize {
         self.evidence.len()
     }
 
-    fn resolve(&mut self, root: &Path, reference: &EvidenceRef) -> Option<SharedEvidence> {
+    fn resolve(
+        &mut self,
+        root: &Path,
+        reference: &EvidenceRef,
+    ) -> Result<SharedEvidence, CacheOfferOmission> {
         if reference.sha256.len() != 64
             || !reference
                 .sha256
@@ -363,43 +377,53 @@ impl ReadBudget {
                 .all(|byte| byte.is_ascii_hexdigit())
             || reference.encoded_len > RECORD_LIMIT as u64
         {
-            return None;
+            return Err(CacheOfferOmission::InvalidRecord);
         }
         if let Some((len, evidence)) = self.evidence.get(&reference.sha256) {
-            return (*len == reference.encoded_len).then(|| evidence.clone());
+            return (*len == reference.encoded_len)
+                .then(|| evidence.clone())
+                .ok_or(CacheOfferOmission::InvalidRecord);
         }
         let mut file = fs::File::open(evidence_path(root, &reference.sha256))
             .inspect_err(|_error| {
                 #[cfg(test)]
                 eprintln!("candidate record dependency proof open refused: {_error}");
             })
-            .ok()?;
-        if file.metadata().ok()?.len() != reference.encoded_len {
-            return None;
+            .map_err(|_| CacheOfferOmission::InvalidRecord)?;
+        if file
+            .metadata()
+            .map_err(|_| CacheOfferOmission::InvalidRecord)?
+            .len()
+            != reference.encoded_len
+        {
+            return Err(CacheOfferOmission::InvalidRecord);
         }
         self.charge(reference.encoded_len)?;
         let mut bytes = Vec::new();
         crate::host_work::read_to_end(&mut (&mut file).take(reference.encoded_len + 1), &mut bytes)
-            .ok()?;
+            .map_err(|_| CacheOfferOmission::InvalidRecord)?;
         if bytes.len() as u64 != reference.encoded_len || sha(&bytes) != reference.sha256 {
-            return None;
+            return Err(CacheOfferOmission::InvalidRecord);
         }
         let mut cursor = Cursor::new(bytes.as_slice());
-        let evidence: SharedEvidence = ciborium::de::from_reader(&mut cursor)
+        let evidence: DependencyEvidence = ciborium::de::from_reader(&mut cursor)
             .inspect_err(|_error| {
                 #[cfg(test)]
                 eprintln!("candidate record dependency proof decode refused: {_error}");
             })
-            .ok()?;
+            .map_err(|_| CacheOfferOmission::InvalidRecord)?;
         if cursor.position() != reference.encoded_len {
-            return None;
+            return Err(CacheOfferOmission::InvalidRecord);
         }
+        // This reference was authenticated against exactly these bytes. Keep
+        // it with the decoded proof instead of reconstructing it on reoffer.
+        let evidence = SharedEvidence::captured(evidence, reference.clone());
         self.evidence_bytes += reference.encoded_len;
         self.evidence.insert(
             reference.sha256.clone(),
             (reference.encoded_len, evidence.clone()),
         );
-        Some(evidence)
+        Ok(evidence)
     }
 }
 
@@ -408,9 +432,9 @@ pub(super) fn decode_record(
     header: &RecordHeader,
     root: &Path,
     budget: &mut ReadBudget,
-) -> Option<Record> {
+) -> Result<Record, CacheOfferOmission> {
     if payload.len() > RECORD_LIMIT || payload.len() as u64 != header.payload_len {
-        return None;
+        return Err(CacheOfferOmission::InvalidRecord);
     }
     let mut cursor = Cursor::new(payload);
     let data: RecordData = ciborium::de::from_reader(&mut cursor)
@@ -418,7 +442,7 @@ pub(super) fn decode_record(
             #[cfg(test)]
             eprintln!("candidate record body decode refused: {_error}");
         })
-        .ok()?;
+        .map_err(|_| CacheOfferOmission::InvalidRecord)?;
     if cursor.position() != payload.len() as u64
         || data.tag != "TPMCAN"
         || data.version != RECORD_VERSION
@@ -427,19 +451,22 @@ pub(super) fn decode_record(
         || data.original.interface().module != data.recipe.module
         || data.original.interface().toolchain_identity_sha256 != data.recipe.producer()
     {
-        return None;
+        return Err(CacheOfferOmission::InvalidRecord);
     }
     // Moving payloads into shared custody cannot evade the aggregate read
     // budget. Recovery preflights the same lengths against the actual files.
     let original = &data.original;
     let bytes = original
         .product_bytes
-        .checked_add(original.certification_bytes)?
-        .checked_add(original.interface().interface_bytes)?
-        .checked_add(original.interface().package_imports_bytes)?;
+        .checked_add(original.certification_bytes)
+        .ok_or(CacheOfferOmission::ReadBudget)?
+        .checked_add(original.interface().interface_bytes)
+        .ok_or(CacheOfferOmission::ReadBudget)?
+        .checked_add(original.interface().package_imports_bytes)
+        .ok_or(CacheOfferOmission::ReadBudget)?;
     budget.charge(bytes)?;
     let evidence = budget.resolve(root, &data.evidence)?;
-    Some(Record {
+    Ok(Record {
         root: root.to_owned(),
         data,
         evidence,
@@ -472,7 +499,7 @@ mod tests {
         record: &Record,
         root: &Path,
         budget: &mut ReadBudget,
-    ) -> Option<Record> {
+    ) -> Result<Record, CacheOfferOmission> {
         budget.charge(payload.len() as u64)?;
         decode_record(
             payload,
@@ -743,7 +770,7 @@ mod tests {
             let mut payload = Vec::new();
             ciborium::ser::into_writer(&Value::Map(fields), &mut payload).unwrap();
             let mut budget = ReadBudget::default();
-            assert!(decode(&payload, &record, root.path(), &mut budget).is_none());
+            assert!(decode(&payload, &record, root.path(), &mut budget).is_err());
             assert_eq!(budget.evidence_count(), 0);
         }
     }
@@ -758,7 +785,7 @@ mod tests {
         let mut payload = Vec::new();
         ciborium::ser::into_writer(&Value::Map(fields), &mut payload).unwrap();
         let mut budget = ReadBudget::default();
-        assert!(decode(&payload, &record, root.path(), &mut budget).is_none());
+        assert!(decode(&payload, &record, root.path(), &mut budget).is_err());
         assert_eq!(budget.evidence_count(), 0);
         assert_eq!(budget.evidence_bytes, 0);
     }
@@ -776,10 +803,10 @@ mod tests {
             .unwrap()
             .1 = Value::serialized(&record.evidence).unwrap();
         ciborium::ser::into_writer(&Value::Map(fields), &mut inline).unwrap();
-        assert!(decode(&inline, &record, root.path(), &mut ReadBudget::default()).is_none());
+        assert!(decode(&inline, &record, root.path(), &mut ReadBudget::default()).is_err());
         record.data.version = RECORD_VERSION - 1;
         let previous = encode_record(&record).unwrap();
-        assert!(decode(&previous, &record, root.path(), &mut ReadBudget::default()).is_none());
+        assert!(decode(&previous, &record, root.path(), &mut ReadBudget::default()).is_err());
     }
 
     #[test]
@@ -808,8 +835,10 @@ mod tests {
         decode(&payload, &record, root.path(), &mut budget).unwrap();
         budget.bytes =
             PAYLOAD_LIMIT as u64 - second_payload.len() as u64 - delivery_bytes(&different);
-        assert!(decode(&second_payload, &different, root.path(), &mut budget).is_none());
-        assert!(budget.exhausted);
+        assert_eq!(
+            decode(&second_payload, &different, root.path(), &mut budget).unwrap_err(),
+            CacheOfferOmission::ReadBudget
+        );
     }
 
     #[test]
@@ -818,10 +847,10 @@ mod tests {
         let (reference, mut proof) = encode_evidence(&record.evidence).unwrap();
         let path = evidence_path(root.path(), &reference.sha256);
         fs::remove_file(&path).unwrap();
-        assert!(decode(&payload, &record, root.path(), &mut ReadBudget::default()).is_none());
+        assert!(decode(&payload, &record, root.path(), &mut ReadBudget::default()).is_err());
         *proof.last_mut().unwrap() ^= 1;
         fs::write(&path, &proof).unwrap();
-        assert!(decode(&payload, &record, root.path(), &mut ReadBudget::default()).is_none());
+        assert!(decode(&payload, &record, root.path(), &mut ReadBudget::default()).is_err());
 
         let (_, mut proof) = encode_evidence(&record.evidence).unwrap();
         proof.push(0);
@@ -834,7 +863,7 @@ mod tests {
         let mut altered_data = record.data.clone();
         altered_data.evidence = trailing;
         ciborium::ser::into_writer(&altered_data, &mut changed).unwrap();
-        assert!(decode(&changed, &record, root.path(), &mut ReadBudget::default()).is_none());
+        assert!(decode(&changed, &record, root.path(), &mut ReadBudget::default()).is_err());
     }
 
     #[test]
@@ -859,20 +888,20 @@ mod tests {
             let mut altered_data = record.data.clone();
             altered_data.evidence = altered;
             ciborium::ser::into_writer(&altered_data, &mut changed).unwrap();
-            assert!(decode(&changed, &record, root.path(), &mut ReadBudget::default()).is_none());
+            assert!(decode(&changed, &record, root.path(), &mut ReadBudget::default()).is_err());
         }
         let mut budget = ReadBudget {
             bytes: PAYLOAD_LIMIT as u64 - payload.len() as u64 - delivery_bytes(&record),
             ..Default::default()
         };
-        assert!(decode(&payload, &record, root.path(), &mut budget).is_none());
-        assert!(
-            budget.exhausted,
+        assert_eq!(
+            decode(&payload, &record, root.path(), &mut budget).unwrap_err(),
+            CacheOfferOmission::ReadBudget,
             "the unique proof is charged to the aggregate input"
         );
 
         let mut trailing = payload;
         trailing.push(0);
-        assert!(decode(&trailing, &record, root.path(), &mut ReadBudget::default()).is_none());
+        assert!(decode(&trailing, &record, root.path(), &mut ReadBudget::default()).is_err());
     }
 }

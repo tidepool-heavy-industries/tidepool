@@ -78,7 +78,9 @@ use tidepool_repr::execution_schema::{
     ResultContract, RuntimeRep, Signature, SymbolIdentity,
 };
 
-use crate::cache::{DependencyEvidence, ProductAvailability};
+use crate::cache::DependencyEvidence;
+#[cfg(test)]
+use crate::cache::ProductAvailability;
 use crate::certified_products::CurrentProducts;
 use crate::recovery_artifacts::{
     CertifiedRecoveryProduct, PackageInterfaceValidation, RecoveryArtifactError,
@@ -925,18 +927,23 @@ fn read_record(
     header: &RecordHeader,
     producer_dir: &Path,
     budget: &mut shared_evidence::ReadBudget,
-) -> Option<Record> {
+) -> Result<Record, CacheOfferOmission> {
     budget.charge(header.payload_len)?;
-    let mut payload = vec![0; usize::try_from(header.payload_len).ok()?];
+    let mut payload = vec![
+        0;
+        usize::try_from(header.payload_len)
+            .map_err(|_| CacheOfferOmission::InvalidRecord)?
+    ];
     let mut remaining = payload.as_mut_slice();
     while !remaining.is_empty() {
-        crate::host_work::checkpoint().ok()?;
+        crate::host_work::checkpoint().map_err(|_| CacheOfferOmission::InvalidRecord)?;
         let count = remaining.len().min(64 * 1024);
-        file.read_exact(&mut remaining[..count]).ok()?;
+        file.read_exact(&mut remaining[..count])
+            .map_err(|_| CacheOfferOmission::InvalidRecord)?;
         remaining = &mut remaining[count..];
     }
     if sha(&payload) != header.payload_sha256 {
-        return None;
+        return Err(CacheOfferOmission::InvalidRecord);
     }
     shared_evidence::decode_record(&payload, header, producer_dir, budget)
 }
@@ -954,13 +961,13 @@ fn read_record_path(path: &Path) -> Option<Record> {
         path.parent()?.parent()?,
         &mut shared_evidence::ReadBudget::default(),
     )
-    .or_else(|| {
+    .inspect_err(|error| {
         eprintln!(
-            "candidate fixture record body or shared proof refused: {}",
+            "candidate fixture record body or shared proof refused: {} {error:?}",
             path.display()
         );
-        None
     })
+    .ok()
 }
 
 /// Conservative discovery filter for ordinary .hs/.lhs source owners. GHC
@@ -1176,71 +1183,21 @@ fn eligible_records_with_report(
             );
             continue;
         }
-        let matching: Vec<_> = evidence
-            .modules
-            .iter()
-            .filter(|m| {
-                m.unit == product.unit
-                    && m.module == product.module
-                    && !m.boot
-                    && m.product == ProductAvailability::Ready
-            })
-            .collect();
-        if matching.len() != 1 {
-            report(
-                product,
-                original_bytes,
-                PublicationDisposition::ModuleEvidenceRejected,
-            );
-            continue;
-        }
-        let source = &matching[0].source;
-        let (source, source_sha256) = if source == Path::new("@generated-source") {
-            report(
-                product,
-                original_bytes,
-                PublicationDisposition::GeneratedRequestTarget,
-            );
-            continue;
-        } else {
-            let Some(path) = absolute(source) else {
-                report(
-                    product,
-                    original_bytes,
-                    PublicationDisposition::SourceUnavailable,
-                );
+        let selected = match CandidateSource::resolve(evidence, &product.unit, &product.module) {
+            Ok(source) => source,
+            Err(reason) => {
+                report(product, original_bytes, reason);
                 continue;
-            };
-            let Ok(bytes) = fs::read(&path) else {
-                report(
-                    product,
-                    original_bytes,
-                    PublicationDisposition::SourceUnavailable,
-                );
-                continue;
-            };
-            (path, sha(&bytes))
+            }
         };
-        if !evidence
-            .sources
-            .iter()
-            .any(|s| absolute(&s.path).as_ref() == Some(&source) && s.sha256 == source_sha256)
-        {
-            report(
-                product,
-                original_bytes,
-                PublicationDisposition::SourceEvidenceRejected,
-            );
-            continue;
-        }
         if !cohort.issue_record(
             CandidateRecipe {
                 endpoint: endpoint_identity.to_vec(),
                 include: include.clone(),
                 unit: product.unit.clone(),
                 module: product.module.clone(),
-                source,
-                source_sha256,
+                source: selected.path,
+                source_sha256: selected.sha256.to_owned(),
                 target_source: target_source.to_owned(),
                 version_origin: version_origin.clone(),
             },
@@ -1654,20 +1611,13 @@ fn ordinary_records_with_limits(
         }
     }
     let mut record_bytes = 0_u64;
-    let mut budget = shared_evidence::ReadBudget::default();
+    let mut budget = shared_evidence::ReadBudget::new(limits.payload_bytes);
     for (owner, (header, mut file, _)) in selected {
         crate::host_work::checkpoint().ok()?;
         if offer.records.len() >= limits.owners {
             offer.omit(&owner, CacheOfferOmission::OwnerLimit);
             continue;
         }
-        let Some(next_record_bytes) = record_bytes
-            .checked_add(header.payload_len)
-            .filter(|bytes| *bytes <= limits.payload_bytes)
-        else {
-            offer.omit(&owner, CacheOfferOmission::ReadBudget);
-            continue;
-        };
         // The header was authenticated against the file length by read_header;
         // recheck before allocating the payload in case the file changed.
         let metadata_len = match file.metadata() {
@@ -1688,22 +1638,18 @@ fn ordinary_records_with_limits(
             offer.omit(&owner, CacheOfferOmission::InvalidRecord);
             continue;
         }
-        if let Some(record) = read_record(&mut file, &header, &producer_dir, &mut budget) {
-            record_bytes = next_record_bytes;
-            offer.records.push(record);
-        } else if budget.exhausted {
-            // A failed charge does not consume bytes. Earlier successful
-            // payload/proof charges remain in the shared budget, while a
-            // smaller later record can still fit.
-            budget.exhausted = false;
-            offer.omit(&owner, CacheOfferOmission::ReadBudget);
-        } else {
-            offer.omit(&owner, CacheOfferOmission::InvalidRecord);
+        match read_record(&mut file, &header, &producer_dir, &mut budget) {
+            Ok(record) => {
+                record_bytes += header.payload_len;
+                offer.records.push(record);
+            }
+            Err(reason) => offer.omit(&owner, reason),
         }
     }
     tracing::info!(target: "tidepool_toolchain::module_candidates",
         phase = "candidate_record_read_decode", elapsed_ms = started.elapsed().as_millis() as u64,
         active_roots = roots.len(), headers_read, header_bytes, record_bytes,
+        charged_bytes = budget.bytes, limit = limits.payload_bytes,
         evidence_bytes = budget.evidence_bytes, unique_evidence = budget.evidence_count(),
         decoded_records = offer.records.len(), owner_limit_omitted = offer.diagnostics.count(CacheOfferOmission::OwnerLimit),
         read_budget_omitted = offer.diagnostics.count(CacheOfferOmission::ReadBudget),
@@ -1889,12 +1835,12 @@ fn select_records_inner_with_transport(
     .flatten()
 }
 
-/// The recovery reader verifies and shares graph contents. Reserve the
-/// aggregate graph budget once per digest before it performs any I/O.
+/// Reserve once per distinct claim before recovery checks the file. An
+/// unverified size cannot determine the size of another owner's proof.
 #[derive(Default)]
 struct GraphBudget {
     bytes: u64,
-    sizes: BTreeMap<[u8; 32], u64>,
+    claims: BTreeSet<([u8; 32], u64)>,
 }
 
 impl GraphBudget {
@@ -1906,10 +1852,9 @@ impl GraphBudget {
         let Some(graph) = &original.execution_source else {
             return Ok(());
         };
-        if let Some(size) = self.sizes.get(&graph.sha256) {
-            return (*size == graph.bytes)
-                .then_some(())
-                .ok_or(CacheOfferOmission::InvalidRecord);
+        let claim = (graph.sha256, graph.bytes);
+        if self.claims.contains(&claim) {
+            return Ok(());
         }
         let bytes = self
             .bytes
@@ -1917,7 +1862,7 @@ impl GraphBudget {
             .filter(|&total| total <= crate::execution_source::GRAPH_BYTES_LIMIT as u64)
             .ok_or(CacheOfferOmission::ReadBudget)?;
         validation.inventory.charge(graph.bytes as usize)?;
-        self.sizes.insert(graph.sha256, graph.bytes);
+        self.claims.insert(claim);
         self.bytes = bytes;
         Ok(())
     }
@@ -1977,6 +1922,46 @@ impl CandidateValidation {
     }
 }
 
+/// The same exact authored source must back publication and every reoffer.
+/// Join the selected module to its witness before normalizing the path. The
+/// generated target is a distinct input, even if a path has the same spelling.
+struct CandidateSource<'a> {
+    path: PathBuf,
+    sha256: &'a str,
+}
+
+impl<'a> CandidateSource<'a> {
+    fn resolve(
+        evidence: &'a DependencyEvidence,
+        unit: &str,
+        module: &str,
+    ) -> Result<Self, PublicationDisposition> {
+        let mut candidates = evidence.modules.iter().filter(|row| {
+            row.unit == unit
+                && row.module == module
+                && !row.boot
+                && row.product.has_native_product()
+        });
+        let row = candidates
+            .next()
+            .filter(|_| candidates.next().is_none())
+            .ok_or(PublicationDisposition::ModuleEvidenceRejected)?;
+        if row.source == Path::new(crate::cache::GENERATED_SOURCE) {
+            return Err(PublicationDisposition::GeneratedRequestTarget);
+        }
+        let path = absolute(&row.source).ok_or(PublicationDisposition::SourceUnavailable)?;
+        let source = evidence
+            .sources
+            .iter()
+            .find(|source| source.path == row.source)
+            .ok_or(PublicationDisposition::SourceEvidenceRejected)?;
+        Ok(Self {
+            path,
+            sha256: &source.sha256,
+        })
+    }
+}
+
 impl Record {
     fn validate_source(
         &self,
@@ -1985,23 +1970,9 @@ impl Record {
         if self.source.is_relative() || !self.evidence.selection_complete {
             return Err(CacheOfferOmission::InvalidRecord);
         }
-        let mut matching = self.evidence.modules.iter().filter(|module| {
-            module.unit == self.unit
-                && module.module == self.module
-                && !module.boot
-                && module.product == ProductAvailability::Ready
-        });
-        if matching
-            .next()
-            .and_then(|module| absolute(&module.source))
-            .as_ref()
-            != Some(&self.source)
-            || matching.next().is_some()
-            || !self.evidence.sources.iter().any(|source| {
-                absolute(&source.path).as_ref() == Some(&self.source)
-                    && source.sha256 == self.source_sha256
-            })
-        {
+        let selected = CandidateSource::resolve(&self.evidence, &self.unit, &self.module)
+            .map_err(|_| CacheOfferOmission::InvalidRecord)?;
+        if selected.path != self.source || selected.sha256 != self.source_sha256 {
             return Err(CacheOfferOmission::InvalidRecord);
         }
         let source = crate::certified_products::read_bounded_with_operation(
@@ -3224,14 +3195,22 @@ pub(crate) mod tests {
         assert!(matches(&graph));
         assert!(!matches(&wrong_producer));
         assert!(!matches(&wrong_semantic));
-        let validate = |record: Record| {
-            record.admit(
-                &crate::prepared_artifact::production_requirements().unwrap(),
-                &mut CandidateValidation::new(),
-            )
-        };
         let changed_semantic = record.with_graph(wrong_semantic);
         record = record.with_original_at(original, &record.root);
+        let requirements = crate::prepared_artifact::production_requirements().unwrap();
+        let mut validation = CandidateValidation::new();
+        let mut validate = |record: Record| record.admit(&requirements, &mut validation);
+        let mut truncated = record.clone();
+        truncated
+            .data
+            .original
+            .execution_source
+            .as_mut()
+            .unwrap()
+            .bytes -= 1;
+        assert!(validate(truncated.clone()).is_err());
+        // This digest can be referenced by more than one owner. A malformed
+        // size on one receipt must not reserve a different size for them all.
         assert_eq!(
             validate(record.clone())
                 .unwrap()
@@ -3240,6 +3219,9 @@ pub(crate) mod tests {
                 .digest(),
             graph.digest()
         );
+        assert!(validate(truncated).is_err());
+        let validate =
+            |record: Record| record.admit(&requirements, &mut CandidateValidation::new());
         let mut changed = record.clone();
         changed.data.original.module_version = [99; 32];
         assert!(validate(changed).is_err());
@@ -4415,19 +4397,28 @@ pub(crate) mod tests {
     fn ordinary_cache_offer_skips_an_unfittable_owner_and_admits_a_later_small_record() {
         let cache = tempfile::tempdir().unwrap();
         let sources = tempfile::tempdir().unwrap();
-        let mut large = candidate_fixture(sources.path(), "A");
-        large.target_source = "x".repeat(4096);
-        large.evidence.make_mut().sources[0].sha256 = sha(large.target_source.as_bytes());
-        large.data.evidence = large.evidence.reference().unwrap().clone();
         let small = candidate_fixture(sources.path(), "B");
-        store_fixture(cache.path(), &large, "large");
         store_fixture(cache.path(), &small, "small");
         let producer = cache.path().join(RECORD_DIR).join(sha(b"endpoint"));
         let shard = root_shard(&producer, &selected_record_root(&small).unwrap());
         let small_path = shard.join("small.cbor");
+        let small_original = small.verified();
         let small_payload = read_header(&mut fs::File::open(small_path).unwrap())
             .unwrap()
-            .payload_len;
+            .payload_len
+            + (small_original.product_bytes().len()
+                + small_original.interface_bytes().len()
+                + small_original.certification_bytes().len()
+                + small_original.package_imports_bytes().len()
+                + shared_evidence::encode_evidence(&small.evidence)
+                    .unwrap()
+                    .1
+                    .len()) as u64;
+        let mut large = candidate_fixture(sources.path(), "A");
+        large.target_source = "x".repeat(usize::try_from(small_payload).unwrap());
+        large.evidence.make_mut().sources[0].sha256 = sha(large.target_source.as_bytes());
+        large.data.evidence = large.evidence.reference().unwrap().clone();
+        store_fixture(cache.path(), &large, "large");
         assert!(
             read_header(&mut fs::File::open(shard.join("large.cbor")).unwrap())
                 .unwrap()
@@ -4450,6 +4441,18 @@ pub(crate) mod tests {
         assert_eq!(offer.records.len(), 1);
         assert_eq!(offer.records[0].module, "B");
         assert_eq!(offer.diagnostics.count(CacheOfferOmission::ReadBudget), 1);
+        let short = ordinary_records_with_limits(
+            b"endpoint",
+            &small.include,
+            false,
+            CacheOfferLimits {
+                owners: 2,
+                payload_bytes: small_payload - 1,
+            },
+        )
+        .unwrap();
+        assert!(short.records.is_empty());
+        assert_eq!(short.diagnostics.count(CacheOfferOmission::ReadBudget), 2);
     }
 
     #[test]
