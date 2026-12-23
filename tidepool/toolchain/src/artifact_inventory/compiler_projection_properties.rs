@@ -1180,11 +1180,14 @@ fn same_view_a_b_a_materialization_reuses_only_the_exact_projection() {
             .unwrap()
     ));
     assert_eq!(
-        first.groups.len(),
+        first.groups.physical_products().len(),
         MODULES * VERSIONS * ORDINALS.len(),
         "the compiler projection does not discard other exact source islands"
     );
-    assert_eq!(second.groups.len(), first.groups.len());
+    assert_eq!(
+        second.groups.physical_products().len(),
+        first.groups.physical_products().len()
+    );
     catalog.assert_target(a.artifact_view(), &[(0, 1, 11)]);
     catalog.assert_target(b.artifact_view(), &[(0, 0, 3)]);
     let owned_paths = first

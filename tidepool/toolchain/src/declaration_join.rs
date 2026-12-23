@@ -3224,6 +3224,7 @@ mod authored_tests {
         assert!(
             request
                 .groups
+                .physical_products()
                 .iter()
                 .flat_map(|group| group.imports())
                 .any(|import| {

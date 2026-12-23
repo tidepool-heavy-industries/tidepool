@@ -158,7 +158,7 @@ fn sparse_issued_interfaces_do_not_expand_to_unselected_custody() {
         assert!(request.context().interface_owners().is_empty());
         assert!(request.context().lexical_graph().is_empty());
         assert!(request.context().recovery_products().is_empty());
-        assert!(request.groups.is_empty());
+        assert!(request.groups.physical_products().is_empty());
         let effective = request.compiler_inputs();
         let expected = BTreeSet::from(["Fresh", if chosen == 1 { "Side" } else { "Other" }]);
         assert_eq!(

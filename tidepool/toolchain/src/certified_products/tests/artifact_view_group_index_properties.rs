@@ -67,7 +67,7 @@ fn check_admission_shapes(ordinals: &[u32], choices: &[(u8, u8, u8)]) {
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap();
-    assert_eq!(admitted.len(), selected.len());
+    assert_eq!(admitted.physical_products().len(), selected.len());
     // The independent physical oracle reads authenticated fixture facts. It
     // does not issue a namespace or infer scoped edges from these logical keys.
     for key in &selected {
@@ -77,6 +77,7 @@ fn check_admission_shapes(ordinals: &[u32], choices: &[(u8, u8, u8)]) {
             .group(key.original_ordinal)
             .unwrap();
         let actual = admitted
+            .physical_products()
             .iter()
             .find(|group| {
                 group.owner() == product.owner()
@@ -103,7 +104,7 @@ fn check_admission_shapes(ordinals: &[u32], choices: &[(u8, u8, u8)]) {
         ));
     }
     assert_eq!((view.artifact_ids(), view.selected_native_groups()), before);
-    let Some(first) = admitted.first() else {
+    let Some(first) = admitted.physical_products().first() else {
         return;
     };
     let duplicated = IssuedGroupCandidates::bind(

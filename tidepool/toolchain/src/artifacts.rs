@@ -3184,7 +3184,7 @@ fn admit_native_target_products(
     )?);
     let package_interfaces = package_catalog.certify_target(
         prepared,
-        selected_groups.groups(),
+        selected_groups.physical_products(),
         selected_target.imports(),
         validation,
     )?;
@@ -3212,7 +3212,7 @@ fn admit_native_target_products(
                 inherited,
                 &validation.inventory,
             )?,
-        certified_groups: Arc::clone(selected_groups.groups()),
+        certified_groups: Arc::clone(selected_groups.physical_products()),
         package_interfaces,
     })
 }
@@ -4736,7 +4736,7 @@ fn compile_invocation_inner(
                     )?);
                 target.package_interfaces = package_catalog.certify_target(
                     target.prepared.prepared_shared(),
-                    selected_groups.groups(),
+                    selected_groups.physical_products(),
                     selected_target.imports(),
                     &mut validation,
                 )?;
@@ -5452,7 +5452,10 @@ fn assemble_with_products(
             })
             .collect();
         let mut protected_groups = std::collections::HashMap::<_, BTreeMap<_, _>>::new();
-        for group in exact.into_iter().flat_map(|request| request.groups.iter()) {
+        for group in exact
+            .into_iter()
+            .flat_map(|request| request.groups.physical_products().iter())
+        {
             protected_groups
                 .entry(group.owner())
                 .or_default()

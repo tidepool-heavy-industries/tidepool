@@ -5464,7 +5464,7 @@ mod normalized_dependency_tests {
             .compiler_inputs()
             .native_availability(sibling_id)
             .is_none());
-        assert!(request.groups.is_empty());
+        assert!(request.groups.physical_products().is_empty());
 
         let parent = complete.artifacts();
         let inventory = parent.inventory();

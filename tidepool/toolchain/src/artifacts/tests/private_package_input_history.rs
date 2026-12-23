@@ -455,7 +455,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
             Some(OriginalCompilerInputs::from_issued_support(&empty_support)),
         )
         .unwrap();
-    assert!(empty_request.groups.is_empty());
+    assert!(empty_request.groups.physical_products().is_empty());
     let empty_inputs = empty_request.compiler_inputs();
     let empty_selection =
         CertifiedSourceSelection::from_compiler_inputs(empty_inputs, &target_validation.inventory)
@@ -507,7 +507,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     assert!(public.lexical_graph().is_empty());
     assert!(public.compiler_input_roles().is_empty());
     assert!(
-        request.groups.is_empty(),
+        request.groups.physical_products().is_empty(),
         "carried compiler choices do not execute their groups"
     );
     let effective = request.compiler_inputs();
@@ -590,7 +590,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     let public_request = public_original
         .prepare_compilation(&directory.path().join("public-original-inputs"), &PRODUCER)
         .unwrap();
-    assert!(public_request.groups.is_empty());
+    assert!(public_request.groups.physical_products().is_empty());
     assert!(public_original
         .artifact_view()
         .selected_native_groups()
@@ -647,14 +647,14 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         .expect("another request's Source imports cannot select an empty public choice");
     assert!(matches!(refused, CompileError::ArtifactInventory(error)
         if matches!(error.native_refusal, Some(crate::artifact_inventory::NativeAdmissionRefusal::RootChoiceExplicitEmpty { .. }))));
-    assert!(public_request.groups.is_empty());
+    assert!(public_request.groups.physical_products().is_empty());
     assert_eq!(public_inputs.artifacts(), &public_before);
     assert_eq!(public_original.semantic_sha256(), public_original_hash);
     let inherited = selected_package_closure(
         &target,
         &BTreeMap::new(),
         &issued,
-        admitted.certified_groups().as_ref(),
+        admitted.certified_groups().physical_products(),
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap();
@@ -677,7 +677,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
             &target,
             &BTreeMap::new(),
             &issued,
-            admitted.certified_groups().as_ref(),
+            admitted.certified_groups().physical_products(),
             &mut PackageInterfaceValidation::default(),
         )
         .unwrap()
@@ -695,7 +695,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         &target,
         &BTreeMap::new(),
         &issued,
-        admitted.certified_groups().as_ref(),
+        admitted.certified_groups().physical_products(),
         &mut validation,
     )
     .unwrap();
@@ -725,7 +725,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
             &target,
             &alias,
             &issued,
-            admitted.certified_groups().as_ref(),
+            admitted.certified_groups().physical_products(),
             &mut PackageInterfaceValidation::default()
         )
         .unwrap()
@@ -744,7 +744,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     )]);
     assert!(matches!(selected_package_closure(
         &target,
-        &conflicting, &issued, admitted.certified_groups().as_ref(),
+        &conflicting, &issued, admitted.certified_groups().physical_products(),
         &mut PackageInterfaceValidation::default()),
         Err(CompileError::CompilerEvidence(error)) if matches!(error.as_ref(),
             certified_products::CertificationError::Mismatch("exact inherited package selection differs from current target"))));
@@ -756,7 +756,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         &target,
         &current,
         &issued,
-        admitted.certified_groups().as_ref(),
+        admitted.certified_groups().physical_products(),
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap();
@@ -804,7 +804,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
             Some(empty_private.clone()),
         )
         .unwrap();
-    assert!(late_request.groups.is_empty());
+    assert!(late_request.groups.physical_products().is_empty());
     let late_effective = late_request.compiler_inputs();
     let mut late_validation = PackageInterfaceValidation::default();
     let late_selection =
@@ -934,11 +934,11 @@ fn private_original_package_witness_survives_sparse_literal_target() {
             &mut PackageInterfaceValidation::default(),
         )
         .unwrap();
-    assert_eq!(late_groups.len(), 1);
+    assert_eq!(late_groups.physical_products().len(), 1);
     for (groups, imports) in [
         (&[][..], &late_imports[1..]),
-        (&late_groups[..], &[][..]),
-        (&late_groups[..], late_imports),
+        (late_groups.physical_products().as_ref(), &[][..]),
+        (late_groups.physical_products().as_ref(), late_imports),
     ] {
         let selected = catalog
             .certify_target(
@@ -976,7 +976,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         &target,
         &BTreeMap::new(),
         &subset,
-        selected_groups.groups(),
+        selected_groups.physical_products(),
         selected_validation,
     )
     .unwrap();
@@ -984,7 +984,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         .interface_digest(&arbitrary_owner.0, &arbitrary_owner.1)
         .is_some());
     let subset_groups = selected_groups
-        .groups()
+        .physical_products()
         .iter()
         .filter(|group| group.group().original_ordinal() == ORDINAL)
         .cloned()
@@ -1010,7 +1010,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         &target,
         &BTreeMap::new(),
         &issued,
-        admitted.certified_groups().as_ref(),
+        admitted.certified_groups().physical_products(),
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap();

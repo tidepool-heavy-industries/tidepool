@@ -12559,7 +12559,10 @@ impl ExactCompilationRequest {
         let retained = retained_generation_inputs(
             retained_policy,
             request.retained_generations(),
-            self.groups.iter().flat_map(PendingCertifiedGroup::imports),
+            self.groups
+                .physical_products()
+                .iter()
+                .flat_map(PendingCertifiedGroup::imports),
         )?;
         let retained = match retained_policy {
             RetainedGenerationPolicy::PreserveCertifiedDemand => self
@@ -14677,7 +14680,7 @@ pub(crate) fn assert_world_repeated_source_refusals(
             let mut changed = CertifiedArtifactGroupBindings {
                 custody: groups.custody.clone(),
                 view: groups.view.clone(),
-                groups: Arc::clone(&groups.groups),
+                physical_products: Arc::clone(&groups.physical_products),
                 selected: groups.selected.clone(),
             };
             // An immutable row cannot lose its links in place. Substituting
@@ -19876,7 +19879,7 @@ pub(crate) struct CertifiedArtifactGroupBindings {
     // Selected rows and unselected custody are disjoint.
     custody:
         BTreeMap<crate::artifact_inventory::NativeGroupBinding, Arc<IssuedSelectedNativeGroup>>,
-    groups: Arc<[PendingCertifiedGroup]>,
+    physical_products: Arc<[PendingCertifiedGroup]>,
     selected:
         BTreeMap<crate::artifact_inventory::NativeGroupBinding, Arc<IssuedSelectedNativeGroup>>,
 }
@@ -19884,23 +19887,16 @@ pub(crate) struct CertifiedArtifactGroupBindings {
 impl std::fmt::Debug for CertifiedArtifactGroupBindings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CertifiedArtifactGroupBindings")
-            .field("groups", &self.groups.len())
+            .field("groups", &self.physical_products.len())
             .field("bindings", &self.selected.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl std::ops::Deref for CertifiedArtifactGroupBindings {
-    type Target = [PendingCertifiedGroup];
-    fn deref(&self) -> &Self::Target {
-        &self.groups
     }
 }
 
 impl PartialEq for CertifiedArtifactGroupBindings {
     fn eq(&self, other: &Self) -> bool {
         // Custody and the issuing view stamp do not change selected semantics.
-        self.groups == other.groups && self.selected == other.selected
+        self.physical_products == other.physical_products && self.selected == other.selected
     }
 }
 
@@ -19954,11 +19950,11 @@ impl CertifiedArtifactGroupBindings {
             }
             selected.insert(binding, row);
         }
-        let groups = physical.into_values().collect::<Vec<_>>().into();
+        let physical_products = physical.into_values().collect::<Vec<_>>().into();
         Ok(Self {
             view: active.stamp(),
             custody,
-            groups,
+            physical_products,
             selected,
         })
     }
@@ -19992,8 +19988,10 @@ impl CertifiedArtifactGroupBindings {
             .or_else(|| self.custody.get(&binding))
     }
 
-    pub(crate) fn groups(&self) -> &Arc<[PendingCertifiedGroup]> {
-        &self.groups
+    /// One representative per physical product, for package and import
+    /// inventory. Use the selected binding for exact issuance and links.
+    pub(crate) fn physical_products(&self) -> &Arc<[PendingCertifiedGroup]> {
+        &self.physical_products
     }
 
     pub(crate) fn get(
@@ -31195,7 +31193,7 @@ mod tests {
             )
             .unwrap();
             for groups in [&shared, &repeated] {
-                assert_eq!(groups.groups().len(), 1);
+                assert_eq!(groups.physical_products().len(), 1);
                 assert_eq!(groups.selected.len(), 2);
                 for (binding, row) in &expected {
                     assert!(Arc::ptr_eq(row, groups.issued_row(*binding).unwrap()));
@@ -31254,7 +31252,7 @@ mod tests {
                 &shared_rows,
             )
             .unwrap();
-            assert_eq!(shared.groups().len(), 1);
+            assert_eq!(shared.physical_products().len(), 1);
             // Repackaging a selected subset retains the remaining issued rows
             // as custody without selecting their physical groups or imports.
             let subset = CertifiedArtifactGroupBindings::from_issued_rows(
@@ -31312,7 +31310,7 @@ mod tests {
                 &rows,
             )
             .unwrap();
-            assert_eq!(rebound.groups().len(), 1);
+            assert_eq!(rebound.physical_products().len(), 1);
         }
         let weak_first = Arc::downgrade(&first_owner);
         let weak_second = Arc::downgrade(&second_owner);
@@ -31340,7 +31338,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(aliases.len(), 2);
-        assert_eq!(detached.groups().len(), 1);
+        assert_eq!(detached.physical_products().len(), 1);
         let rows = aliases
             .iter()
             .map(|binding| detached.get(*binding).unwrap())
@@ -31697,8 +31695,9 @@ mod tests {
         assert_eq!(second.semantic_sha256, semantic);
         assert_eq!(groups, second.groups);
         assert!(groups
+            .physical_products()
             .iter()
-            .zip(second.groups.iter())
+            .zip(second.groups.physical_products().iter())
             .all(|(left, right)| std::ptr::eq(left.group(), right.group())));
         let current = &second.materialization;
         assert_eq!(
@@ -32328,7 +32327,7 @@ mod tests {
             .unwrap()
             .materialize(&mut base_request_resources)
             .unwrap();
-        assert!(base_request.groups.is_empty());
+        assert!(base_request.groups.physical_products().is_empty());
         let demand = |request: &ExactCompilationRequest,
                       expected: &CertifiedRecoveryProduct|
          -> Result<CertifiedRecoveryProduct, CompileError> {
@@ -32498,7 +32497,7 @@ mod tests {
             .unwrap();
         assert_eq!(native_descriptor(&joined_request), base_descriptor);
         let joined_owner = &joined_request.materialization;
-        assert!(joined_request.groups.is_empty());
+        assert!(joined_request.groups.physical_products().is_empty());
         assert!(
             joined_owner.groups.is_empty(),
             "availability selects no compiler group"
@@ -32507,7 +32506,7 @@ mod tests {
         let base_owner = &base_request.materialization;
         for branch in [&left_request, &right_request] {
             let owner = &branch.materialization;
-            assert!(branch.groups.is_empty());
+            assert!(branch.groups.physical_products().is_empty());
             assert!(owner.groups.is_empty());
             assert_eq!(owner.rows.len(), 1);
             assert!(Arc::ptr_eq(&owner._parents[0], base_owner));
@@ -32640,7 +32639,7 @@ mod tests {
             .unwrap()
             .materialize(&mut replacement_request_resources)
             .unwrap();
-        assert!(replacement_request.groups.is_empty());
+        assert!(replacement_request.groups.physical_products().is_empty());
         let selected = demand(&replacement_request, &replacement_product).unwrap();
         assert_eq!(selected.owner().module_version.0, [10; 32]);
         assert_ne!(selected.owner(), base_native.owner());
@@ -33024,7 +33023,7 @@ mod tests {
             .materialize(&mut original_resources)
             .unwrap();
         assert!(
-            original.groups.is_empty(),
+            original.groups.physical_products().is_empty(),
             "Full availability alone selects no compiler group"
         );
         {
@@ -33280,7 +33279,7 @@ mod tests {
             .unwrap()
             .materialize(&mut cold_request_resources)
             .unwrap();
-        assert!(cold_request.groups.is_empty());
+        assert!(cold_request.groups.physical_products().is_empty());
         assert!(!cold_request.materialization.rows.is_empty());
         assert!(cold_request.materialization.payload_work.written_bytes > 0);
         assert_eq!(cold_request.artifacts.len(), original.artifacts.len());
@@ -33368,11 +33367,11 @@ mod tests {
         );
         assert_eq!(projected_owner.payload_work.written_bytes, 0);
         assert!(
-            request.groups.is_empty(),
+            request.groups.physical_products().is_empty(),
             "retained private custody is not executable demand"
         );
         assert!(
-            original.groups.is_empty(),
+            original.groups.physical_products().is_empty(),
             "lexical visibility and Full availability do not select compiler execution"
         );
         assert!(request
@@ -37860,7 +37859,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .materialize(&mut next_resources)
             .unwrap();
         assert_eq!(continued.semantic_sha256, context.semantic_sha256());
-        assert!(continued.groups.is_empty());
+        assert!(continued.groups.physical_products().is_empty());
         let lowerings = NATIVE_TRANSPORT_LOWERINGS.with(|count| count.get());
         let inputs = continued.compiler_inputs();
         assert_eq!(inputs.projection(), candidates.projection());
@@ -37955,7 +37954,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             BTreeSet::from([(entry.descriptor.id, 3), (entry.descriptor.id, 7)])
         );
         assert!(inputs.metadata.retained.selected_native_groups.is_empty());
-        assert!(continued.groups.is_empty());
+        assert!(continued.groups.physical_products().is_empty());
         assert_eq!(
             NATIVE_TRANSPORT_LOWERINGS.with(|count| count.get()),
             lowerings
@@ -38373,7 +38372,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap()
             .materialize(&mut physical_resources)
             .unwrap();
-        let [original] = &physical.groups[..] else {
+        let [original] = physical.groups.physical_products().as_ref() else {
             panic!("expected one recovered original group");
         };
         assert_eq!(original.imports(), std::slice::from_ref(&expected_import));
@@ -38396,7 +38395,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             let ProductInputGroups::Exact(groups) = facts.groups else {
                 panic!("finite products retain the exact launch groups");
             };
-            let [group] = &groups[..] else {
+            let [group] = groups.physical_products().as_ref() else {
                 panic!("expected the receipt to retain its original");
             };
             assert!(group.same_issuance(original));

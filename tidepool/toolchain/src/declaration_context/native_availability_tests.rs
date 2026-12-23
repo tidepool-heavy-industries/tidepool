@@ -2826,7 +2826,7 @@ fn optional_baseline_census_preserves_competing_exact_private_issuances() {
                 .materialize(&mut request_resources)
                 .unwrap();
             assert_eq!(wire_mode(&request, "OptionalCensus"), full_mode());
-            assert!(request.groups.is_empty());
+            assert!(request.groups.physical_products().is_empty());
             let availability = request
                 .compiler_inputs()
                 .native_availability(chosen.original())
@@ -8802,7 +8802,7 @@ fn initial_private_native_offer_reaches_wire_without_lexical_or_instance_authori
         .recorded_input_decisions();
     let pinned = &decisions[&identity("fixture", "HiddenNative")];
     assert_eq!(pinned.keys().copied().collect::<Vec<_>>(), [7, 9001]);
-    assert!(request.groups.is_empty());
+    assert!(request.groups.physical_products().is_empty());
     assert_eq!(
         request
             .compiler_inputs()
@@ -10410,7 +10410,7 @@ pub(crate) fn assert_selected_authored_private_inputs(
         assert_eq!(row.mode, NativeTransportMode::IssuedGroups);
         assert_eq!(row.issued_ordinals(), expected_ordinals);
         assert!(inputs.artifacts().selected_native_groups().is_empty());
-        assert!(request.groups.is_empty());
+        assert!(request.groups.physical_products().is_empty());
         assert!(request.context().same_authenticated_context(&before));
         let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
             inputs, &operation,
@@ -10543,7 +10543,7 @@ fn independent_original_without_issued_groups_keeps_empty_availability() {
         text("compiler-original")
     );
     assert!(inputs.artifacts().selected_native_groups().is_empty());
-    assert!(request.groups.is_empty());
+    assert!(request.groups.physical_products().is_empty());
 }
 
 #[test]

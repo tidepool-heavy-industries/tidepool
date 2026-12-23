@@ -23758,7 +23758,7 @@ pub(crate) mod tests {
                         Some(continuation),
                     )
                     .unwrap();
-                assert!(request.groups.is_empty());
+                assert!(request.groups.physical_products().is_empty());
                 assert!(request
                     .compiler_inputs()
                     .artifacts()
@@ -25575,7 +25575,7 @@ pub(crate) mod tests {
                 .unwrap();
             let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = request.materialize(&mut request_resources).unwrap();
-            assert!(request.groups.is_empty(), "{label}");
+            assert!(request.groups.physical_products().is_empty(), "{label}");
             assert!(request
                 .compiler_inputs()
                 .artifacts()
@@ -28068,7 +28068,7 @@ pub(crate) mod tests {
                     .selected_native_groups()
                     .is_empty());
                 assert!(
-                    request.groups.is_empty(),
+                    request.groups.physical_products().is_empty(),
                     "carried Full availability does not select executable groups"
                 );
             }
@@ -29026,7 +29026,7 @@ pub(crate) mod tests {
             .artifacts()
             .contains_namespace_artifact(future.descriptor.id));
         assert!(inputs.artifacts().selected_native_groups().is_empty());
-        assert!(request.groups.is_empty());
+        assert!(request.groups.physical_products().is_empty());
         let request_availability = inputs.native_availability(native.descriptor.id).unwrap();
         let request_offers = request_availability
             .offers()
@@ -31359,7 +31359,7 @@ pub(crate) mod tests {
                     &mut validation,
                 )
                 .unwrap();
-            assert_eq!(groups.len(), 2);
+            assert_eq!(groups.physical_products().len(), 2);
             let observed =
                 AuthenticatedTargetImports::issue(&target, &accepted, &validation.inventory)
                     .unwrap();
@@ -31995,27 +31995,41 @@ pub(crate) mod tests {
             )
             .unwrap(),
         );
-        assert_eq!(owner.groups().len(), 1);
+        assert_eq!(owner.physical_products().len(), 1);
         assert_eq!(
-            owner.groups()[0].origin(),
+            owner.physical_products()[0].origin(),
             original.original_native().groups[0].origin(),
             "target admission preserves its original witness origin",
         );
         let selected = admitted.artifacts().selected_native_bindings();
         let binding = *selected.first().unwrap();
         assert_eq!(selected.len(), 1);
+        // The census coalesces products. Lookup and resolution must retain
+        // the selected occurrence's exact product and ordered imports.
+        let row = owner.issued_row(binding).unwrap();
+        assert!(owner.physical_products()[0].same_issuance(row.product()));
         assert!(std::ptr::eq(
             owner.get(binding).unwrap(),
-            &owner.groups()[0]
+            row.product().as_ref()
+        ));
+        assert!(Arc::ptr_eq(
+            owner.shared_imports(binding).unwrap(),
+            row.shared_imports()
         ));
         assert!(owner.matches_view(&admitted_view));
         let target = admitted.with_certified_groups(Arc::clone(&owner)).unwrap();
         let first_rows = target.resolve_sources().unwrap();
         let second_rows = target.resolve_sources().unwrap();
-        assert!(Arc::ptr_eq(
-            first_rows.shared_group(binding).unwrap(),
-            second_rows.shared_group(binding).unwrap(),
-        ));
+        for rows in [first_rows, second_rows] {
+            assert!(Arc::ptr_eq(
+                rows.shared_group(binding).unwrap(),
+                row.product()
+            ));
+            assert!(Arc::ptr_eq(
+                rows.shared_group_imports(binding).unwrap(),
+                row.shared_imports()
+            ));
+        }
 
         // Equal selected bindings do not establish the same acquisition owner.
         let observed = AuthenticatedTargetImports::issue(
@@ -32137,7 +32151,7 @@ pub(crate) mod tests {
                 &mut validation,
             )
             .unwrap();
-        assert_eq!(joined_owner.groups().len(), 2);
+        assert_eq!(joined_owner.physical_products().len(), 2);
     }
 
     #[test]
@@ -32349,12 +32363,12 @@ pub(crate) mod tests {
                 &mut validation,
             )
             .unwrap();
-        assert_eq!(groups.len(), 1);
+        assert_eq!(groups.physical_products().len(), 1);
         assert_eq!(
-            groups[0].origin(),
+            groups.physical_products()[0].origin(),
             original.original_native().groups[0].origin()
         );
-        assert_eq!(groups[0].group().original_ordinal(), 8);
+        assert_eq!(groups.physical_products()[0].group().original_ordinal(), 8);
         assert_eq!(original.original_native().groups.len(), 2);
         let selected_entries = selected.entries();
         let retained_entry = selected_entries
@@ -37429,7 +37443,7 @@ pub(crate) mod tests {
                     &mut validation,
                 )
                 .unwrap_or_else(|error| {
-                    panic!("retained promotion iteration={index} body_tag={body_tag} operation=certify_products request_groups={}: {error:?}", request.groups.len())
+                    panic!("retained promotion iteration={index} body_tag={body_tag} operation=certify_products request_groups={}: {error:?}", request.groups.physical_products().len())
                 });
                 world_support.publish(&pending);
                 (issued, parsed.operation().work_usage().unwrap().0 - before)
@@ -38561,7 +38575,7 @@ pub(crate) mod tests {
                 .unwrap();
             let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = request.materialize(&mut request_resources).unwrap();
-            assert!(request.groups.is_empty());
+            assert!(request.groups.physical_products().is_empty());
             assert!(request
                 .compiler_inputs()
                 .metadata()
@@ -39058,7 +39072,7 @@ pub(crate) mod tests {
                 let cached_request = cached_request
                     .materialize(&mut cached_request_resources)
                     .unwrap();
-                assert!(cached_request.groups.is_empty());
+                assert!(cached_request.groups.physical_products().is_empty());
                 assert!(cached_request
                     .compiler_inputs()
                     .metadata()
