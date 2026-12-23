@@ -4,7 +4,7 @@ use crate::{
     ModelRequestLimits, ModelRequestObservationEnvelope, ModelSelectionEnvelope,
     ModelUsageEnvelope, OpenAIModel, OpenAIReasoning, Reasoning,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 fn hook() -> ModelControlStep {
     ModelControlStep::ModelHook {

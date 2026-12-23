@@ -255,7 +255,9 @@ impl ToHaskell for AgentForgetProjection {
         match self {
             Self::Forgotten => visit_core(table, visitor, "AgentForgotten", |_| Ok(())),
             Self::Running => visit_core(table, visitor, "AgentForgetRunning", |_| Ok(())),
-            Self::CleanupPending => visit_core(table, visitor, "AgentForgetCleanupPending", |_| Ok(())),
+            Self::CleanupPending => {
+                visit_core(table, visitor, "AgentForgetCleanupPending", |_| Ok(()))
+            }
             Self::Unavailable => visit_core(table, visitor, "AgentForgetUnavailable", |_| Ok(())),
             Self::OutputPending { displays } => {
                 visit_core(table, visitor, "AgentForgetOutputPending", |visitor| {

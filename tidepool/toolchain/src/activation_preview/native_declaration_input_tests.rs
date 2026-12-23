@@ -596,14 +596,12 @@ fn cold_world_preserves_issued_authored_original_selection() {
         module: "Tidepool.Session.Lib.G1".into(),
     };
     let before = original.compiler_source_support();
-    assert!(
-        before
-            .compiler_primary_input(&owner)
-            .unwrap()
-            .unwrap()
-            .original()
-            .is_none()
-    );
+    assert!(before
+        .compiler_primary_input(&owner)
+        .unwrap()
+        .unwrap()
+        .original()
+        .is_none());
     let offered = OriginalCompilerInputs::reuse_selected_authored(&original)
         .unwrap()
         .expect("fixture carries an issued authored native offer");
@@ -631,13 +629,11 @@ fn cold_world_preserves_issued_authored_original_selection() {
         let selected = support.compiler_primary_input(&owner).unwrap().unwrap();
         assert_eq!(selected.interface(), expected.interface());
         assert_eq!(selected.original(), expected.original());
-        assert!(
-            support
-                .compiler_roles()
-                .original_acquisition(&owner)
-                .unwrap()
-                .same_issuing_authority(&expected_original)
-        );
+        assert!(support
+            .compiler_roles()
+            .original_acquisition(&owner)
+            .unwrap()
+            .same_issuing_authority(&expected_original));
     }
     assert_eq!(primary.context().lexical_graph(), original.lexical_graph());
     assert_eq!(
@@ -680,11 +676,9 @@ fn cold_world_preserves_issued_authored_original_selection() {
         original.compiler_input_projection().clone(),
     )
     .unwrap();
-    assert!(
-        OriginalCompilerInputs::reuse_selected_authored(&type_only)
-            .unwrap()
-            .is_none()
-    );
+    assert!(OriginalCompilerInputs::reuse_selected_authored(&type_only)
+        .unwrap()
+        .is_none());
     let unavailable = type_only.capture_world_primary_inputs(producer).unwrap();
     assert!(
         unavailable

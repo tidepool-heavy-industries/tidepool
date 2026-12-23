@@ -55,8 +55,8 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use tidepool_repr::{Generation, SessionId};
 use tidepool_runtime::session::{
-    resident_workbench_templates, run_turn, ModuleEnv, ResidentOutcome, ResidentSession, SessionLib,
-    TurnRequest, TurnResult, TurnTemplate,
+    resident_workbench_templates, run_turn, ModuleEnv, ResidentOutcome, ResidentSession,
+    SessionLib, TurnRequest, TurnResult, TurnTemplate,
 };
 
 /// Which production route drives the two cells.
@@ -205,10 +205,7 @@ impl DiagnosticRoot {
                 root.is_absolute() && root.is_dir(),
                 "TIDEPOOL_TEST_ARTIFACT_ROOT must be an existing absolute directory"
             );
-            return Self {
-                root,
-                _owned: None,
-            };
+            return Self { root, _owned: None };
         }
         let owned = tempfile::tempdir().expect("timing diagnostic root");
         let root = owned.path().to_path_buf();
@@ -700,9 +697,10 @@ fn parse_events(bytes: &[u8]) -> CapturedEvents {
                         captured.image_live_hits += 1;
                     }
                 }
-                if let (Some(unit), Some(module)) =
-                    (fields["group_unit"].as_str(), fields["group_module"].as_str())
-                {
+                if let (Some(unit), Some(module)) = (
+                    fields["group_unit"].as_str(),
+                    fields["group_module"].as_str(),
+                ) {
                     captured
                         .image_group_units
                         .insert((unit.to_owned(), module.to_owned()));
@@ -731,9 +729,7 @@ fn drive(
         CellRoute::FiniteResident => {
             drive_finite_cell(notebook, log, diagnostics, cell, label, source)
         }
-        CellRoute::Service => {
-            drive_service_cell(notebook, log, diagnostics, cell, label, source)
-        }
+        CellRoute::Service => drive_service_cell(notebook, log, diagnostics, cell, label, source),
     }
 }
 
@@ -757,9 +753,7 @@ fn drive_finite_cell(
 
     let compile_started = Instant::now();
     let TurnResult::Bind {
-        bound,
-        compiled,
-        ..
+        bound, compiled, ..
     } = notebook.compile(source)
     else {
         panic!("{source:?} did not classify as a bind");
@@ -953,15 +947,9 @@ fn drive_finite_cell(
     };
     let compile_count = actor_compile_count.or_else(|| {
         if !events.compile_summary_wall_ms.is_empty() {
-            Some(
-                u64::try_from(events.compile_summary_wall_ms.len())
-                    .expect("event count fits u64"),
-            )
+            Some(u64::try_from(events.compile_summary_wall_ms.len()).expect("event count fits u64"))
         } else if !worker.compile_summaries.is_empty() {
-            Some(
-                u64::try_from(worker.compile_summaries.len())
-                    .expect("summary count fits u64"),
-            )
+            Some(u64::try_from(worker.compile_summaries.len()).expect("summary count fits u64"))
         } else {
             None
         }
@@ -999,14 +987,14 @@ fn drive_finite_cell(
         } else if !work_units.is_empty() {
             (work_units, miss_units, hit_units, "tidepool-reuse")
         } else if !hit_units.is_empty() {
-            (work_units, miss_units, hit_units, "tidepool-reuse(hit-only)")
-        } else {
             (
                 work_units,
                 miss_units,
                 hit_units,
-                "unavailable",
+                "tidepool-reuse(hit-only)",
             )
+        } else {
+            (work_units, miss_units, hit_units, "unavailable")
         };
 
     CellRow {

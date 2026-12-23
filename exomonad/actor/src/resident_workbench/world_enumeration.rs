@@ -48,9 +48,14 @@ impl ToHaskell for ScopeBindingsOutcome {
             |visitor| match self {
                 Self::Names(answer, provenance) => {
                     visit_core(table, visitor, "NameRefList", |visitor| {
-                        visit_structural_list(table, visitor, &answer.refs, |reference, visitor| {
-                            visit_introspection_identifier(table, visitor, reference)
-                        })?;
+                        visit_structural_list(
+                            table,
+                            visitor,
+                            &answer.refs,
+                            |reference, visitor| {
+                                visit_introspection_identifier(table, visitor, reference)
+                            },
+                        )?;
                         actor_haskell_int(answer.observed as u64, "observed binding count")?
                             .visit(table, visitor)?;
                         actor_haskell_int(answer.limit as u64, "binding list limit")?
@@ -84,7 +89,6 @@ enum ScopeBindingsSnapshot {
     /// The actor does not hold a retained source owner for this scope.
     Refused(QueryError),
 }
-
 
 /// A caller-pinned view is stale when its publication generation or content
 /// fingerprint no longer matches the view the machine currently holds.
@@ -141,7 +145,11 @@ where
                         "scopeBindings lacks retained source evidence".into(),
                     )
                 })?;
-                let original_source = context.source_dependency().source_lease()?.original_source().clone();
+                let original_source = context
+                    .source_dependency()
+                    .source_lease()?
+                    .original_source()
+                    .clone();
                 let admitted = session
                     .capture_inspection_world_in(
                         context.placement.lexical_scope,
@@ -181,9 +189,9 @@ where
                                 }
                             }
                             Ok(_) => ScopeBindingsOutcome::Names(answer, current),
-                            Err(error) => ScopeBindingsOutcome::Error(
-                                unobserved_inspection_source(error)?,
-                            ),
+                            Err(error) => {
+                                ScopeBindingsOutcome::Error(unobserved_inspection_source(error)?)
+                            }
                         }
                     }
                 };
@@ -245,8 +253,8 @@ mod tests {
     fn pinned_scope_moved_refuses_a_stale_view() {
         let current = provenance(7, "current");
         let stale = provenance(6, "current");
-        let refused = pinned_scope_moved(Some(stale.clone()), &current)
-            .expect("a moved generation is stale");
+        let refused =
+            pinned_scope_moved(Some(stale.clone()), &current).expect("a moved generation is stale");
         assert!(refused.same_view(&stale));
         assert!(pinned_scope_moved(Some(current.clone()), &current).is_none());
         assert!(pinned_scope_moved(None, &current).is_none());

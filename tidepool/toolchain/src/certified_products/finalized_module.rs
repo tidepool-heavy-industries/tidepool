@@ -944,9 +944,7 @@ impl<'a> FinalizationSource<'a> {
         source: &crate::artifacts::SourceEvidenceAdmission<'_>,
     ) -> CertResult<crate::declaration_join::ExactModuleIdentity> {
         let (Some(world), Some(exact)) = (&self.world, source.exact()) else {
-            return Err(CertificationError::Mismatch(
-                "selected World support stage",
-            ));
+            return Err(CertificationError::Mismatch("selected World support stage"));
         };
         self.validate_selected_support_stage(rows)?;
         if !exact
@@ -954,9 +952,7 @@ impl<'a> FinalizationSource<'a> {
             .matches_world_stage(world.program, world.stage.index(), source.target_source())
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
         {
-            return Err(CertificationError::Mismatch(
-                "selected World support stage",
-            ));
+            return Err(CertificationError::Mismatch("selected World support stage"));
         }
         Ok(exact.source().generated_source_owner())
     }
@@ -970,13 +966,17 @@ impl<'a> FinalizationSource<'a> {
         let mismatch = || CertificationError::Mismatch("selected World support stage");
         let world = self.world.as_ref().ok_or_else(mismatch)?;
         if !Arc::ptr_eq(rows, world.stage.module_products())
-            || world.stage.identity().original_owner().is_some_and(|owner| {
-                rows.products().iter().any(|row| {
-                    row.coverage() == ModuleProductCoverage::Selected
-                        && row.unit == owner.unit
-                        && row.module == owner.module
+            || world
+                .stage
+                .identity()
+                .original_owner()
+                .is_some_and(|owner| {
+                    rows.products().iter().any(|row| {
+                        row.coverage() == ModuleProductCoverage::Selected
+                            && row.unit == owner.unit
+                            && row.module == owner.module
+                    })
                 })
-            })
         {
             return Err(mismatch());
         }

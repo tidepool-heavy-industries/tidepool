@@ -123,7 +123,6 @@ async fn cell_compile_cost_measurement() {
                         );
                     }
                 }
-
             })
         })
         .await;

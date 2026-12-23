@@ -310,7 +310,11 @@ impl WorldProgramSegment {
             assert_eq!(prior.groups().collect::<BTreeSet<_>>(), expected);
             // The driver consumes the prior group as a dependency. Its exact
             // grant cannot promote this module into a direct compiler role.
-            assert!(inputs.support.compiler_roles().original_acquisition(&owner).is_none());
+            assert!(inputs
+                .support
+                .compiler_roles()
+                .original_acquisition(&owner)
+                .is_none());
             assert!(selection.permits_native_group(key.artifact, product.owner(), ordinal));
             for binding in expected {
                 assert!(std::ptr::eq(
