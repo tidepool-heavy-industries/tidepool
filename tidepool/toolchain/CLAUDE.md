@@ -125,16 +125,20 @@ is discarded on refusal. Once an immutable result is fully validated, a late
 stop cannot revoke its retained owner; cancelled consumers still lack publication
 permission. Checkpoints are cooperative and do not preempt a syscall or decode.
 
-## Segment original facts
+## Physical source admission
 
-`ExactProgramSegmentAdmission` owns the physical request and consumed-source
-witnesses. Its `TPCERT10` segment-original packet is read, decoded and certified
-once; native, canonical and recovery custody stays shared. Segment-item packets
-carry target global witnesses and package additions, with independent checked
-entry, selected type visibility, package demand and executable closure admission.
-Available module or site censuses cannot choose an item's execution context.
-The initial exact request and that item's selected closure retain that authority.
-Ordinary compilation uses the separate closed ordinary packet variant.
+An ordinary product and an activation preview use the physical
+`ExactCompilationRequest` that issued their inputs and native selection.
+Check every `TPEXACTCOMPILE` v4 witness. Inspection may observe separate
+projections of one source. When a product consumes that source, all matching
+witnesses must agree on its dependencies, selected owners and import roles.
+A snapshot's location and the order of receipts carry no selection authority.
+
+Only `WorldProgramContinuation` advances the checked prefix across items.
+Its `TPCWSOURCE8` witnesses bind the actual World reservation and stage.
+Each item admits its own checked entry, selected types, package demand and
+executable closure using that prefix and the original request. Available
+module and site censuses cannot select an item's execution context.
 
 Offer application consumes the prepared offer and final placed request, capturing
 its complete distinct nonzero Val-owner selection before execution. The applied

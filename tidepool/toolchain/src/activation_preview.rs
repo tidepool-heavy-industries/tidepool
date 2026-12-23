@@ -208,7 +208,7 @@ impl ActivationPreviewOffer {
     pub(crate) fn seal(
         &self,
         root: &Path,
-        request: crate::declaration_context::ExactReceiptAdmission<'_>,
+        request: &crate::declaration_context::ExactCompilationRequest,
         source: &str,
         target: &Arc<PreparedProgram>,
     ) -> Result<SealedPreviewNativeAuthority, CompileError> {
@@ -217,7 +217,7 @@ impl ActivationPreviewOffer {
         let fields = row(&receipt, 7)?;
         if string(&fields[0])? != "TPEXACTACTIVATIONRENDERER1"
             || string(&fields[1])? != "1"
-            || string(&fields[2])? != request.physical_request().request_sha256
+            || string(&fields[2])? != request.request_sha256
             || string(&fields[3])? != hex(&self.specification.original_context_digest)
             || string(&fields[4])? != hash(source.as_bytes())
         {
@@ -254,9 +254,7 @@ impl ActivationPreviewOffer {
             return Err(failure("pure activation preview emitted suspension sites"));
         }
         Ok(SealedPreviewNativeAuthority {
-            request: SealedPreviewRequest(Arc::from(
-                request.physical_request().request_sha256.as_str(),
-            )),
+            request: SealedPreviewRequest(Arc::from(request.request_sha256.as_str())),
             basis: request.compiler_inputs().shared_compiler_source_support(),
             preview: Arc::new(ExactCompiledActivationPreview {
                 prototype: self.prototype.clone(),
@@ -449,8 +447,8 @@ impl SealedPreviewRequest {
         admission: &crate::declaration_context::ExactProductAdmission<'_>,
     ) -> bool {
         admission
-            .exact_request_identity()
-            .is_ok_and(|request| request.request_sha256() == self.0.as_ref())
+            .physical_request()
+            .is_ok_and(|request| request.request_sha256 == self.0.as_ref())
     }
 }
 

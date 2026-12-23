@@ -7075,7 +7075,6 @@ impl ExactCompileContext {
         let inputs = ExactRequestInputs::issue(
             Arc::clone(&self.declarations),
             self.protected_scaffold.clone(),
-            private,
             compiler,
         );
         NativeCompilerTransport::for_purpose(inputs, purpose)?
@@ -10223,7 +10222,6 @@ pub(crate) struct ExactRequestFacts {
     pub(crate) artifacts: Vec<DeclarationArtifact>,
     pub(crate) groups: Arc<CertifiedArtifactGroupBindings>,
     materialization: Arc<RetainedArtifactMaterialization>,
-    program: ProgramSourceSupportState,
     source_search_include: Option<Arc<[PathBuf]>>,
     checked_value_imports: crate::checked_cell::CheckedValueImportAuthority,
     generated_scaffold_imports: Vec<GeneratedScaffoldImportAuthority>,
@@ -10344,19 +10342,19 @@ impl ProgramSourceSupportState {
         self.source_selected_support = selected;
         Ok(())
     }
+}
 
-    fn admit_program_support_inner(
-        &mut self,
-        request: ExactRequestIdentity<'_>,
-        context: Arc<ExactDeclarationContext>,
+impl ExactCompilationRequest {
+    /// A finite output is checked against the context that launched its
+    /// compiler. Only checked World stages can extend a same-program prefix.
+    pub(crate) fn admit_output_support(
+        &self,
         support: &ArtifactView,
         admissions: &[ExactSourceAdmission],
-        produced_types: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
-        segment_input: Option<&ExactDeclarationContext>,
         selection: &crate::certified_products::CertifiedSourceSelection,
     ) -> Result<Arc<ExactDeclarationContext>, CompileError> {
-        // Only newly supplied receipts are correlated here. Already admitted
-        // prefix rows retain their original owner and request independently.
+        let context = self.context();
+        let request = ExactRequestIdentity::from_request(self);
         SourceAdmissionBundle::check_finite_request(&request, admissions)?;
         let dependencies = CompilerDependencies::merge(admissions)?;
         let issued = selection
@@ -10365,7 +10363,6 @@ impl ProgramSourceSupportState {
         let supplied = issued
             .project_metadata(support.metadata_snapshot())?
             .entries;
-        let source_input = segment_input.unwrap_or(&context);
         let updated = context.owner.facts.compiler_support.extend_program_source(
             selection,
             support,
@@ -10384,25 +10381,27 @@ impl ProgramSourceSupportState {
                     .implementation_entry(owner)
             },
             |owner| {
-                source_input
+                context
                     .compiler_source_support()
                     .implementation_entry(owner)
             },
-            produced_types,
+            None,
         )?;
-        let roots = admission.lexical_roots().cloned().collect::<Vec<_>>();
-        let imports = admission.dependencies().adjacency();
         let extend_start = std::time::Instant::now();
-        let mut context = (*context).clone();
-        context = context.admit_producer(request.producer_sha256)?;
+        let mut context = context
+            .as_ref()
+            .clone()
+            .admit_producer(request.producer_sha256)?;
         for descriptor in support.descriptors() {
             context = context.admit_producer(descriptor.producer_sha256)?;
         }
-        context
-            .source_scope()
-            .preserve_support(context.compiler_source_support(), admission.compiler())?;
-        context = context.rebuild(|facts| facts.compiler_support = admission.compiler().clone());
-        let context = Arc::new(context.finish()?);
+        let scope = context.source_scope_from_admission(&admission, admission.compiler())?;
+        let context = context
+            .rebuild(|facts| {
+                facts.compiler_support = admission.compiler().clone();
+                facts.source_scope = scope;
+            })
+            .finish()?;
         crate::timing::record_stage(
             crate::timing::NO_NODE,
             crate::timing::NO_ROUND,
@@ -10410,105 +10409,15 @@ impl ProgramSourceSupportState {
             extend_start.elapsed(),
             0,
         );
-        if roots.is_empty() {
-            return Ok(context);
-        }
-        let mut inherited = context
-            .source_scope()
-            .rows()
-            .iter()
-            .filter(|node| !node.owner.module.starts_with("Tidepool.Session."))
-            .map(|node| (node.owner.clone(), node.imports.clone()))
-            .collect::<BTreeMap<_, _>>();
-        for node in &self.program_source_lexical {
-            if inherited
-                .insert(node.owner.clone(), node.imports.clone())
-                .is_some_and(|previous| previous != node.imports)
-            {
-                return Err(failure("program support changed its selected source graph"));
-            }
-        }
-        let implementations = context.artifact_view().retained_source_implementations();
-        let lexical_imports = roots
-            .iter()
-            .filter_map(|owner| {
-                admission
-                    .lexical_imports(owner)
-                    .map(|edges| (owner.clone(), edges))
-            })
-            .collect();
-        let program_source_lexical = crate::declaration_join::source_lexical_surface(
-            &roots,
-            &lexical_imports,
-            &inherited
-                .into_iter()
-                .map(|(owner, imports)| ExactLexicalNode { owner, imports })
-                .collect::<Vec<_>>(),
-            &implementations,
-        )?
-        .lexical;
-        let selected = context.compiler_metadata_snapshot()?.entries;
-        let entries = roots
-            .iter()
-            .filter_map(|owner| {
-                selected
-                    .get(owner)
-                    .map(|entry| (owner.clone(), entry.clone()))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let fresh = context
-            .artifact_view()
-            .select_roots(entries.values().map(|entry| entry.descriptor.id).collect())?;
-        let fresh_owners = fresh
-            .descriptors()
-            .into_iter()
-            .map(|entry| entry.owner)
-            .collect::<BTreeSet<_>>();
-        let program_support = ProgramSourceSupport::extend(
-            self.program_support.as_ref(),
-            context.owner.facts.compiler_support.select_support_roots(
-                entries.values().map(|entry| entry.descriptor.id).collect(),
-            )?,
-            imports
-                .iter()
-                .filter(|(owner, _)| fresh_owners.contains(*owner))
-                .map(|(owner, edges)| (owner.clone(), edges.clone())),
-            Arc::clone(&admission),
-        )?;
-        let program_source_lexical = self
-            .program_source_lexical
-            .replace(program_source_lexical)?;
-        let mut source_selected_support = self.source_selected_support.clone();
-        for owner in admission.selected_roots() {
-            crate::host_work::checkpoint()?;
-            if !source_selected_support.contains(owner) {
-                source_selected_support.insert(Arc::new(owner.clone()));
-            }
-        }
-        let scope = context
-            .source_scope()
-            .append_admitted(program_source_lexical.iter().cloned())?;
-        scope.validate_support(context.compiler_source_support())?;
-        let context = Arc::new(
-            (*context)
-                .clone()
-                .rebuild(|facts| facts.source_scope = scope)
-                .finish()?,
-        );
-        self.program_source_lexical = program_source_lexical;
-        self.program_support = Some(program_support);
-        self.source_selected_support = source_selected_support;
-        Ok(context)
+        Ok(Arc::new(context))
     }
 }
 
-/// One immutable request selection retains its already validated compiler view.
-/// Replacing the context or private roles issues a new input owner atomically.
+/// Private contributions have already entered this immutable compiler selection.
 pub(crate) struct ExactRequestInputs {
     context: Arc<ExactDeclarationContext>,
     protected_scaffold: ProtectedScaffoldRequirements,
-    private_compiler_input: Option<OriginalCompilerInputs>,
-    compiler: Arc<RequestCompilerInputs>,
+    compiler: RequestCompilerInputs,
 }
 
 impl ExactRequestInputs {
@@ -10522,90 +10431,13 @@ impl ExactRequestInputs {
     fn issue(
         context: Arc<ExactDeclarationContext>,
         protected_scaffold: ProtectedScaffoldRequirements,
-        private_compiler_input: Option<OriginalCompilerInputs>,
         compiler: RequestCompilerInputs,
     ) -> Arc<Self> {
         Arc::new(Self {
             context,
             protected_scaffold,
-            private_compiler_input,
-            compiler: Arc::new(compiler),
+            compiler,
         })
-    }
-
-    fn check_program_context(
-        context: &ExactDeclarationContext,
-        producer_sha256: [u8; 32],
-    ) -> Result<(), CompileError> {
-        crate::host_work::checkpoint()?;
-        if context.toolchain_identity_sha256() != producer_sha256
-            && !(context.toolchain_identity_sha256() == [0; 32]
-                && context.artifact_view().is_empty())
-        {
-            return Err(failure("program context has another producer"));
-        }
-        Ok(())
-    }
-
-    /// Check a program's semantic input growth independently of compiler transport.
-    fn admit_program_context(
-        &self,
-        context: Arc<ExactDeclarationContext>,
-        private: Option<OriginalCompilerInputs>,
-        producer_sha256: [u8; 32],
-    ) -> Result<Arc<Self>, CompileError> {
-        // Inventory custody grows by immutable artifact ID; compiler roles
-        // follow their selected owner projection. An original product can
-        // become available for an already retained canonical interface.
-        let baseline = &self.compiler.metadata;
-        let current_inputs = self
-            .protected_scaffold
-            .compiler_inputs(&context, private.as_ref())?;
-        let current = &current_inputs.metadata;
-        if current
-            .entries
-            .values()
-            .any(|entry| entry.descriptor.producer_sha256 != producer_sha256)
-        {
-            return Err(failure("private compiler input has another producer"));
-        }
-        if !context
-            .owner
-            .facts
-            .compiler_support
-            .preserves_selected_rows_from(&self.context.owner.facts.compiler_support)?
-        {
-            return Err(failure("program context removed an issued compiler role"));
-        }
-
-        let baseline_ids = baseline
-            .retained
-            .artifacts
-            .keys()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let current_ids = current
-            .retained
-            .artifacts
-            .keys()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        if !baseline_ids.is_subset(&current_ids) {
-            return Err(failure("program context removed an admitted artifact"));
-        }
-        if !baseline
-            .retained
-            .selected_native_groups
-            .is_subset(&current.retained.selected_native_groups)
-        {
-            return Err(failure("program context removed an admitted native group"));
-        }
-        Ok(Self::issue(
-            context,
-            self.protected_scaffold.clone(),
-            private,
-            current_inputs,
-        ))
     }
 }
 
@@ -10726,27 +10558,6 @@ impl ProgramSourceSupport {
                     ));
                 }
             }
-            Self::retain_imports(&mut retained, owner, requirements, Arc::clone(&admission))?;
-        }
-        Ok(Self {
-            compiler_support,
-            imports: Arc::new(retained),
-        })
-    }
-
-    fn extend(
-        previous: Option<&Self>,
-        compiler_support: crate::artifact_inventory::CompilerSourceSupport,
-        imports: impl IntoIterator<Item = (ExactModuleIdentity, Vec<ExactModuleIdentity>)>,
-        admission: Arc<SourceAdmissionBundle>,
-    ) -> Result<Self, CompileError> {
-        let compiler_support = match previous {
-            Some(previous) => previous.compiler_support.merge(&compiler_support)?,
-            None => compiler_support,
-        };
-        let mut retained =
-            previous.map_or_else(imbl::OrdMap::new, |value| value.imports.as_ref().clone());
-        for (owner, requirements) in imports {
             Self::retain_imports(&mut retained, owner, requirements, Arc::clone(&admission))?;
         }
         Ok(Self {
@@ -11301,118 +11112,6 @@ pub(crate) struct ExactSourceAdmission {
     selected_originals:
         BTreeMap<ExactModuleIdentity, crate::execution_source::SourceSelectedOriginal>,
     claims: Arc<ReceiptSourceClaims>,
-}
-
-/// One physical segment's source receipt is classified only against its
-/// immutable input selection. Native item projections may grow output custody.
-pub(crate) struct ExactProgramSegmentAdmission {
-    continuation: ProgramAdmissionContinuation,
-    admissions: Vec<ExactSourceAdmission>,
-    original_products: std::sync::OnceLock<crate::certified_products::CertifiedSegmentOriginals>,
-}
-impl ExactProgramSegmentAdmission {
-    pub(crate) fn source_input_context(&self) -> &Arc<ExactDeclarationContext> {
-        self.continuation.context()
-    }
-
-    pub(crate) fn receipt_admission(&self) -> ExactReceiptAdmission<'_> {
-        self.continuation.receipt_admission()
-    }
-
-    fn validate_request(&self, request: &ExactCompilationRequest) -> Result<(), CompileError> {
-        if ExactRequestIdentity::from_request(&self.continuation.physical)
-            != ExactRequestIdentity::from_request(request)
-        {
-            return Err(failure(
-                "segment source authority has another physical request",
-            ));
-        }
-        Ok(())
-    }
-    pub(crate) fn product_admission<'a>(
-        &'a self,
-        request: &ExactCompilationRequest,
-        path: &'a Path,
-        source: &'a str,
-        evidence: &'a [u8],
-        inventory: &'a tidepool_repr::execution_schema::InventoryOperation,
-    ) -> Result<MatchedExactProductAdmission<'a>, CompileError> {
-        self.validate_request(request)?;
-        let mut matched = self
-            .admissions
-            .iter()
-            .filter(|admission| admission.witness.matches_source(path, source));
-        let first = matched
-            .next()
-            .ok_or_else(|| failure("projected item lacks its physical segment source receipt"))?;
-        let product = self.receipt_admission().match_product(
-            first,
-            crate::artifacts::SourceObservation {
-                worker_bytes: evidence,
-                input_path: path,
-                target_source: source,
-                inventory,
-            },
-        )?;
-        // Each projection must belong to the same request and carry identical
-        // evidence. The first match already authenticated those bytes.
-        for admission in matched {
-            admission.validate_request(request)?;
-            first.require_same_product_claims(admission, inventory)?;
-        }
-        Ok(product)
-    }
-
-    pub(crate) fn physical_request(&self) -> &ExactCompilationRequest {
-        &self.continuation.physical
-    }
-
-    pub(crate) fn item_admission<'a>(
-        &'a self,
-        request: &ExactCompilationRequest,
-        path: &Path,
-        source: &str,
-    ) -> Result<ExactProductAdmission<'a>, CompileError> {
-        self.validate_request(request)?;
-        let source = self
-            .admissions
-            .iter()
-            .find(|admission| admission.witness.matches_source(path, source))
-            .ok_or_else(|| failure("item source differs from its admitted segment"))?;
-        Ok(self
-            .continuation
-            .receipt_admission()
-            .product_admission(source))
-    }
-
-    pub(crate) fn install_original_products(
-        &mut self,
-        products: crate::certified_products::CertifiedSegmentOriginals,
-    ) -> Result<(), CompileError> {
-        self.original_products
-            .set(products)
-            .map_err(|_| failure("segment originals already admitted"))
-    }
-
-    pub(crate) fn original_products(
-        &self,
-        request: &ExactCompilationRequest,
-        operation: &Arc<tidepool_repr::execution_schema::InventoryOperation>,
-    ) -> Result<&crate::certified_products::CertifiedSegmentOriginals, CompileError> {
-        self.validate_request(request)?;
-        let products = self
-            .original_products
-            .get()
-            .ok_or_else(|| failure("segment original facts not admitted"))?;
-        if !Arc::ptr_eq(products.operation(), operation) {
-            return Err(failure("segment originals have another accounting owner"));
-        }
-        Ok(products)
-    }
-
-    pub(crate) fn admissions(&self) -> &[ExactSourceAdmission] {
-        &self.admissions
-    }
 }
 
 /// Immutable product census owner, independent of admission-operation lifetime.
@@ -12013,17 +11712,6 @@ pub(crate) enum ProductCompilationBinding<'a> {
     World(&'a WorldCompilationIdentity),
 }
 
-/// A legacy exact request identity cannot describe a world preparation.
-pub(crate) struct ExactProductRequestIdentity<'a> {
-    request_sha256: &'a str,
-}
-
-impl<'a> ExactProductRequestIdentity<'a> {
-    pub(crate) fn request_sha256(&self) -> &'a str {
-        self.request_sha256
-    }
-}
-
 pub(crate) struct ExactProductAdmission<'a> {
     compilation_binding: ProductCompilationBinding<'a>,
     source: &'a ExactSourceAdmission,
@@ -12219,7 +11907,7 @@ impl ExactSourceAdmission {
         worker_bytes: &'a [u8],
         inventory: &'a tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<MatchedExactProductAdmission<'a>, CompileError> {
-        request.receipt_admission().match_product(
+        request.match_product(
             self,
             crate::artifacts::SourceObservation {
                 worker_bytes,
@@ -12354,20 +12042,6 @@ impl<'a> ExactProductAdmission<'a> {
         }
     }
 
-    pub(crate) fn exact_request_identity(
-        &self,
-    ) -> Result<ExactProductRequestIdentity<'a>, CompileError> {
-        match self.compilation_binding {
-            ProductCompilationBinding::Exact(request) => Ok(ExactProductRequestIdentity {
-                request_sha256: &request.request_sha256,
-            }),
-            ProductCompilationBinding::World(_) => {
-                Err(failure("world source has no exact request identity"))
-            }
-        }
-    }
-
-    #[cfg(test)]
     pub(crate) fn physical_request(&self) -> Result<&'a ExactCompilationRequest, CompileError> {
         match self.compilation_binding {
             ProductCompilationBinding::Exact(request) => Ok(request),
@@ -12762,33 +12436,6 @@ impl<'a> ExactProductAdmission<'a> {
 }
 
 impl ExactCompilationRequest {
-    pub(crate) fn program_admission(&self) -> ProgramAdmissionContinuation {
-        ProgramAdmissionContinuation {
-            physical: Arc::new(self.clone()),
-            readmitted: None,
-            program: self.program.clone(),
-        }
-    }
-
-    pub(crate) fn product_admission<'a>(
-        &'a self,
-        source: &'a ExactSourceAdmission,
-    ) -> ExactProductAdmission<'a> {
-        self.receipt_admission().product_admission(source)
-    }
-
-    pub(crate) fn receipt_admission(&self) -> ExactReceiptAdmission<'_> {
-        ExactReceiptAdmission::Launch(self)
-    }
-
-    /// Validate the issued request roles, including private native availability.
-    /// Persistent declarations retain their independent lexical and type roles.
-    /// The transported view owns product evidence: an advertised original
-    /// replaces the compiler's canonical role for the same owner there.
-
-    /// Original offers authenticated by this request's compiler namespace.
-    /// Full retained recovery custody is deliberately a separate inventory.
-
     /// Capture metadata from this still-live offer, never from reconstructed
     /// source or current cache state. The copy is diagnostic, not authority.
     pub(crate) fn retain_input_diagnostics(&self, destination: &Path) -> std::io::Result<()> {
@@ -12804,7 +12451,6 @@ impl ExactCompilationRequest {
             producer_sha256: String,
             selected_lexical_graph: &'a [ExactLexicalNode],
             retained_interfaces: &'a [DeclarationArtifact],
-            source_selected_support: Vec<crate::artifact_inventory::ArtifactDescriptor>,
             checked_value_imports: Vec<(&'a str, &'a str)>,
         }
         struct BoundedBytes(Vec<u8>);
@@ -12828,16 +12474,9 @@ impl ExactCompilationRequest {
         let directory = destination.join("exact-request");
         std::fs::create_dir(&directory)?;
         std::fs::write(directory.join("manifest.cbor"), &bytes)?;
-        let support = self
-            .program
-            .program_support
-            .as_ref()
-            .map(|support| support.compiler_support.artifacts().root_entries())
-            .unwrap_or_default();
         let checked_value_imports = self.checked_value_imports.owners().collect::<Vec<_>>();
         if self.artifacts.len() > EXACT_SCOPE_GRAPHS_LIMIT
             || self.context().owner.facts.lexical.len() > EXACT_SCOPE_GRAPHS_LIMIT
-            || support.len() > EXACT_SCOPE_GRAPHS_LIMIT
             || checked_value_imports.len() > EXACT_SCOPE_GRAPHS_LIMIT
         {
             return Err(std::io::Error::other(
@@ -12856,10 +12495,6 @@ impl ExactCompilationRequest {
             producer_sha256: hex(&self.producer_sha256),
             selected_lexical_graph: &self.context().owner.facts.lexical,
             retained_interfaces: &self.artifacts,
-            source_selected_support: support
-                .iter()
-                .map(|entry| entry.descriptor.clone())
-                .collect(),
             checked_value_imports,
         };
         let mut encoded = BoundedBytes(Vec::new());
@@ -12917,59 +12552,6 @@ impl ExactCompilationRequest {
         Ok(())
     }
 
-    pub(crate) fn admit_program_segment(
-        &self,
-        root: &Path,
-    ) -> Result<ExactProgramSegmentAdmission, CompileError> {
-        Ok(ExactProgramSegmentAdmission {
-            continuation: self.program_admission(),
-            admissions: self.validate_outputs(root)?,
-            original_products: std::sync::OnceLock::new(),
-        })
-    }
-    pub(crate) fn admit_program_segment_support_with_selection(
-        &mut self,
-        context: Arc<ExactDeclarationContext>,
-        support: &ArtifactView,
-        segment: &ExactProgramSegmentAdmission,
-        produced_types: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
-        selection: &crate::certified_products::CertifiedSourceSelection,
-    ) -> Result<Arc<ExactDeclarationContext>, CompileError> {
-        segment.validate_request(self)?;
-        let request = ExactRequestIdentity::from_request(self).into_owned();
-        self.program.admit_program_support_inner(
-            request,
-            context,
-            support,
-            segment.admissions(),
-            produced_types,
-            Some(segment.source_input_context()),
-            selection,
-        )
-    }
-    pub(crate) fn admit_program_support_with_selection(
-        &mut self,
-        context: Arc<ExactDeclarationContext>,
-        support: &ArtifactView,
-        admissions: &[ExactSourceAdmission],
-        produced_types: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
-        selection: &crate::certified_products::CertifiedSourceSelection,
-    ) -> Result<Arc<ExactDeclarationContext>, CompileError> {
-        let request = ExactRequestIdentity::from_request(self).into_owned();
-        self.program.admit_program_support_inner(
-            request,
-            context,
-            support,
-            admissions,
-            produced_types,
-            None,
-            selection,
-        )
-    }
-    pub(crate) fn program_source_lexical(&self) -> &[ExactLexicalNode] {
-        &self.program.program_source_lexical
-    }
-
     pub(crate) fn admit_source(
         &self,
         source_path: &Path,
@@ -12977,9 +12559,8 @@ impl ExactCompilationRequest {
         fresh_evidence: &[u8],
     ) -> Result<ExactSourceAdmission, CompileError> {
         let mut validation = PackageInterfaceValidation::default();
-        let admitted = self
-            .receipt_admission()
-            .admit_source_receipt_with_validation(source_path, source, &mut validation)?;
+        let admitted =
+            self.admit_source_receipt_with_validation(source_path, source, &mut validation)?;
         admitted.match_product(crate::artifacts::SourceObservation {
             input_path: source_path,
             target_source: source,
@@ -12993,31 +12574,7 @@ impl ExactCompilationRequest {
         &self,
         root: &Path,
     ) -> Result<Vec<ExactSourceAdmission>, CompileError> {
-        self.validate_outputs_selected(root, None, self.context())
-    }
-
-    fn validate_outputs_selected(
-        &self,
-        root: &Path,
-        planned: Option<&ExactModuleIdentity>,
-        context: &ExactDeclarationContext,
-    ) -> Result<Vec<ExactSourceAdmission>, CompileError> {
-        self.validate_outputs_selected_with_validation(
-            root,
-            planned,
-            context,
-            &mut PackageInterfaceValidation::default(),
-        )
-    }
-    fn validate_outputs_selected_with_validation(
-        &self,
-        root: &Path,
-        planned: Option<&ExactModuleIdentity>,
-        context: &ExactDeclarationContext,
-        validation: &mut PackageInterfaceValidation,
-    ) -> Result<Vec<ExactSourceAdmission>, CompileError> {
-        self.receipt_admission()
-            .validate_outputs_selected_with_validation(root, planned, context, validation)
+        self.validate_outputs_with_validation(root, &mut PackageInterfaceValidation::default())
     }
 
     #[cfg(test)]
@@ -13034,34 +12591,6 @@ impl ExactCompilationRequest {
             &mut PackageInterfaceValidation::default(),
         )
     }
-
-    fn validate_receipt_with_validation(
-        &self,
-        path: &Path,
-        planned: Option<&ExactModuleIdentity>,
-        context: &ExactDeclarationContext,
-        validation: &mut PackageInterfaceValidation,
-    ) -> Result<ExactSourceAdmission, CompileError> {
-        self.receipt_admission()
-            .validate_receipt_with_validation(path, planned, context, validation)
-    }
-}
-
-/// Host admission after a settled physical compiler transaction. Semantic growth
-/// carries issued native witnesses, but cannot create compiler transport paths.
-#[derive(Clone)]
-pub(crate) struct ProgramAdmissionContinuation {
-    physical: Arc<ExactCompilationRequest>,
-    program: ProgramSourceSupportState,
-    readmitted: Option<ReadmittedProgramInputs>,
-}
-
-/// A new declaration selection can change input permissions. Its group
-/// witnesses belong to that selection, even if some were shared at launch.
-#[derive(Clone)]
-struct ReadmittedProgramInputs {
-    inputs: Arc<ExactRequestInputs>,
-    groups: Arc<CertifiedArtifactGroupBindings>,
 }
 
 impl ExactRequestFacts {
@@ -13127,165 +12656,10 @@ impl ExactCompilationPlan {
     }
 }
 
-impl ProgramAdmissionContinuation {
-    pub(crate) fn admit_program_support_with_selection(
-        &mut self,
-        context: Arc<ExactDeclarationContext>,
-        support: &ArtifactView,
-        admissions: &[ExactSourceAdmission],
-        produced_types: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
-        selection: &crate::certified_products::CertifiedSourceSelection,
-    ) -> Result<Arc<ExactDeclarationContext>, CompileError> {
-        self.program.admit_program_support_inner(
-            ExactRequestIdentity::from_request(&self.physical),
-            context,
-            support,
-            admissions,
-            produced_types,
-            None,
-            selection,
-        )
-    }
-
-    fn inputs(&self) -> &Arc<ExactRequestInputs> {
-        self.readmitted
-            .as_ref()
-            .map_or(&self.physical.inputs, |new| &new.inputs)
-    }
-
-    fn group_bindings(&self) -> &Arc<CertifiedArtifactGroupBindings> {
-        self.readmitted
-            .as_ref()
-            .map_or(&self.physical.groups, |new| &new.groups)
-    }
-
-    pub(crate) fn context(&self) -> &Arc<ExactDeclarationContext> {
-        &self.inputs().context
-    }
-    pub(crate) fn compiler_inputs(&self) -> &RequestCompilerInputs {
-        self.inputs().compiler()
-    }
-    pub(crate) fn groups(&self) -> &[PendingCertifiedGroup] {
-        self.group_bindings()
-    }
-    pub(crate) fn program_source_lexical(&self) -> &[ExactLexicalNode] {
-        &self.program.program_source_lexical
-    }
-    pub(crate) fn receipt_admission(&self) -> ExactReceiptAdmission<'_> {
-        ExactReceiptAdmission::Program(self)
-    }
-
-    pub(crate) fn in_program_context(
-        &self,
-        context: Arc<ExactDeclarationContext>,
-    ) -> Result<Self, CompileError> {
-        ExactRequestInputs::check_program_context(&context, self.physical.producer_sha256)?;
-        // The scaffold and any private inputs stay with this exact owner.
-        // Continuing a readmitted program cannot restore its launch choices.
-        if Arc::ptr_eq(&self.context().owner, &context.owner) {
-            return Ok(self.clone());
-        }
-        self.readmit(context, self.inputs().private_compiler_input.clone())
-    }
-
-    pub(crate) fn in_program_context_with_private_input(
-        &self,
-        context: Arc<ExactDeclarationContext>,
-        input: &OriginalCompilerInputs,
-    ) -> Result<Self, CompileError> {
-        ExactRequestInputs::check_program_context(&context, self.physical.producer_sha256)?;
-        let private = match &self.inputs().private_compiler_input {
-            Some(previous) => previous.merge(input)?,
-            None => input.clone(),
-        };
-        self.readmit(context, Some(private))
-    }
-
-    fn readmit(
-        &self,
-        context: Arc<ExactDeclarationContext>,
-        private: Option<OriginalCompilerInputs>,
-    ) -> Result<Self, CompileError> {
-        let inputs =
-            self.inputs()
-                .admit_program_context(context, private, self.physical.producer_sha256)?;
-        let baseline = &self.compiler_inputs().metadata;
-        let current = &inputs.compiler.metadata;
-        if current.entries.iter().any(|(owner, entry)| {
-            baseline
-                .entries
-                .get(owner)
-                .is_some_and(|previous| previous.descriptor.id != entry.descriptor.id)
-        }) {
-            self.physical.validate_artifacts()?;
-        }
-        let prior = self.group_bindings();
-        let groups = if prior.matches_view(inputs.compiler.artifacts()) {
-            Arc::clone(prior)
-        } else {
-            Arc::new(certify_selected_artifact_view_groups_with_validation(
-                inputs.compiler.artifacts(),
-                Some(prior),
-                &mut PackageInterfaceValidation::default(),
-            )?)
-        };
-        Ok(Self {
-            physical: Arc::clone(&self.physical),
-            program: self.program.clone(),
-            readmitted: Some(ReadmittedProgramInputs { inputs, groups }),
-        })
-    }
-    pub(crate) fn admit_program_segment(
-        &self,
-        root: &Path,
-    ) -> Result<ExactProgramSegmentAdmission, CompileError> {
-        let admissions = self
-            .receipt_admission()
-            .validate_outputs_selected_with_validation(
-                root,
-                None,
-                self.context(),
-                &mut PackageInterfaceValidation::default(),
-            )?;
-        Ok(ExactProgramSegmentAdmission {
-            continuation: self.clone(),
-            admissions,
-            original_products: std::sync::OnceLock::new(),
-        })
-    }
-    pub(crate) fn admit_program_segment_support_with_selection(
-        &mut self,
-        context: Arc<ExactDeclarationContext>,
-        support: &ArtifactView,
-        segment: &ExactProgramSegmentAdmission,
-        produced_types: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
-        selection: &crate::certified_products::CertifiedSourceSelection,
-    ) -> Result<Arc<ExactDeclarationContext>, CompileError> {
-        segment.validate_request(&self.physical)?;
-        self.program.admit_program_support_inner(
-            ExactRequestIdentity::from_request(&self.physical),
-            context,
-            support,
-            segment.admissions(),
-            produced_types,
-            Some(segment.source_input_context()),
-            selection,
-        )
-    }
-}
-
-/// A receipt belongs either to the original launch or to a continuation
-/// that owns its complete semantic state, including any readmission.
-#[derive(Clone, Copy)]
-pub(crate) enum ExactReceiptAdmission<'a> {
-    Launch(&'a ExactCompilationRequest),
-    Program(&'a ProgramAdmissionContinuation),
-}
-
 /// The source and the receipt that checked it travel together through
 /// product matching. Only the source evidence survives publication.
 pub(crate) struct ExactSourceReceipt<'a> {
-    owner: ExactReceiptAdmission<'a>,
+    request: &'a ExactCompilationRequest,
     source: ExactSourceAdmission,
 }
 
@@ -13294,7 +12668,7 @@ impl ExactSourceReceipt<'_> {
         &'a self,
         observation: crate::artifacts::SourceObservation<'a>,
     ) -> Result<MatchedExactProductAdmission<'a>, CompileError> {
-        self.owner.match_product(&self.source, observation)
+        self.request.match_product(&self.source, observation)
     }
 
     pub(crate) fn into_source(self) -> ExactSourceAdmission {
@@ -13302,84 +12676,34 @@ impl ExactSourceReceipt<'_> {
     }
 }
 
-impl<'a> ExactReceiptAdmission<'a> {
-    pub(crate) fn physical_request(&self) -> &'a ExactCompilationRequest {
-        match self {
-            Self::Launch(request) => request,
-            Self::Program(program) => &program.physical,
-        }
-    }
-
-    fn inputs(&self) -> &'a ExactRequestInputs {
-        match self {
-            Self::Launch(request) => &request.inputs,
-            Self::Program(program) => program.inputs(),
-        }
-    }
-
-    pub(crate) fn context(&self) -> &'a Arc<ExactDeclarationContext> {
-        self.inputs().context()
-    }
-
-    pub(crate) fn compiler_inputs(&self) -> &'a RequestCompilerInputs {
-        self.inputs().compiler()
-    }
-
-    pub(crate) fn groups(&self) -> &'a [PendingCertifiedGroup] {
-        self.certified_groups()
-    }
-
-    pub(crate) fn certified_groups(&self) -> &'a CertifiedArtifactGroupBindings {
-        match self {
-            Self::Launch(request) => &request.groups,
-            Self::Program(program) => program.group_bindings(),
-        }
-    }
-
-    fn facts(&self) -> ProductInputFacts<'a> {
-        let request = self.physical_request();
-        let (program, compiler) = match self {
-            Self::Launch(_) => (
-                &request.program,
-                ProductCompilerInputs::from_launch(request),
-            ),
-            Self::Program(continued) => {
-                let compiler = match &continued.readmitted {
-                    None => ProductCompilerInputs::from_launch(request),
-                    Some(admitted) => {
-                        ProductCompilerInputs::from_candidates(admitted.inputs.compiler())
-                    }
-                };
-                (&continued.program, compiler)
-            }
-        };
+impl ExactCompilationRequest {
+    fn product_input_facts(&self) -> ProductInputFacts<'_> {
         ProductInputFacts {
             context: self.context(),
-            compiler,
-            groups: ProductInputGroups::Exact(self.certified_groups()),
-            program_support: program.program_support.as_ref(),
-            source_selected_support: program.source_selected_support.clone(),
-            source_search_include: request.source_search_include.as_deref(),
-            scaffold_imports: &request.generated_scaffold_imports,
-            checked_values: &request.checked_value_imports,
-            producer: request.producer_sha256,
+            compiler: ProductCompilerInputs::from_launch(self),
+            groups: ProductInputGroups::Exact(&self.groups),
+            program_support: None,
+            source_selected_support: imbl::OrdSet::new(),
+            source_search_include: self.source_search_include.as_deref(),
+            scaffold_imports: &self.generated_scaffold_imports,
+            checked_values: &self.checked_value_imports,
+            producer: self.producer_sha256,
         }
     }
+
     pub(crate) fn admit_source_receipt_with_validation(
         &self,
         source_path: &Path,
         source: &str,
         validation: &mut PackageInterfaceValidation,
-    ) -> Result<ExactSourceReceipt<'a>, CompileError> {
+    ) -> Result<ExactSourceReceipt<'_>, CompileError> {
         use sha2::Digest;
         let expected: [u8; 32] = sha2::Sha256::digest(source.as_bytes()).into();
         let mut matches = self
-            .validate_outputs_selected_with_validation(
+            .validate_outputs_with_validation(
                 source_path
                     .parent()
                     .ok_or_else(|| failure("source has no directory"))?,
-                None,
-                self.context(),
                 validation,
             )?
             .into_iter()
@@ -13394,17 +12718,17 @@ impl<'a> ExactReceiptAdmission<'a> {
             source.require_same_product_claims(&other, &validation.inventory)?;
         }
         Ok(ExactSourceReceipt {
-            owner: *self,
+            request: self,
             source,
         })
     }
 
-    fn match_product(
-        &self,
+    fn match_product<'a>(
+        &'a self,
         source_admission: &'a ExactSourceAdmission,
         observation: crate::artifacts::SourceObservation<'a>,
     ) -> Result<MatchedExactProductAdmission<'a>, CompileError> {
-        source_admission.validate_request(self.physical_request())?;
+        source_admission.validate_request(self)?;
         if !source_admission
             .witness
             .matches_source(observation.input_path, observation.target_source)
@@ -13424,33 +12748,33 @@ impl<'a> ExactReceiptAdmission<'a> {
         })
     }
 
-    fn product_admission(&self, source: &'a ExactSourceAdmission) -> ExactProductAdmission<'a> {
+    pub(crate) fn product_admission<'a>(
+        &'a self,
+        source: &'a ExactSourceAdmission,
+    ) -> ExactProductAdmission<'a> {
         ExactProductAdmission {
-            compilation_binding: ProductCompilationBinding::Exact(self.physical_request()),
+            compilation_binding: ProductCompilationBinding::Exact(self),
             source,
-            facts: self.facts(),
+            facts: self.product_input_facts(),
         }
     }
 
-    fn validate_outputs_selected_with_validation(
+    fn validate_outputs_with_validation(
         &self,
         root: &Path,
-        planned: Option<&ExactModuleIdentity>,
-        context: &ExactDeclarationContext,
         validation: &mut PackageInterfaceValidation,
     ) -> Result<Vec<ExactSourceAdmission>, CompileError> {
         let context_validate_start = std::time::Instant::now();
-        let physical = self.physical_request();
-        physical.validate_artifacts()?;
-        physical.checked_value_imports.validate()?;
+        self.validate_artifacts()?;
+        self.checked_value_imports.validate()?;
         if sha256(
             &crate::certified_products::read_bounded_with_operation(
-                &physical.manifest,
+                &self.manifest,
                 EXACT_SCOPE_BYTES_LIMIT as u64,
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?,
-        ) != physical.request_sha256
+        ) != self.request_sha256
         {
             return Err(failure("scope request changed during compilation"));
         }
@@ -13492,8 +12816,8 @@ impl<'a> ExactReceiptAdmission<'a> {
             .map(|path| {
                 self.validate_receipt_with_validation(
                     &path.join("receipt.cbor"),
-                    planned,
-                    context,
+                    None,
+                    self.context(),
                     validation,
                 )
             })
@@ -13515,14 +12839,13 @@ impl<'a> ExactReceiptAdmission<'a> {
         context: &ExactDeclarationContext,
         validation: &mut PackageInterfaceValidation,
     ) -> Result<ExactSourceAdmission, CompileError> {
-        let physical = self.physical_request();
         let decoded = decode_exact_compilation_receipt_with_operation(
             path,
-            Some((&physical.request_sha256, physical.semantic_sha256)),
+            Some((&self.request_sha256, self.semantic_sha256)),
             &validation.inventory,
         )?;
-        self.facts().admit_source_facts(
-            SourceCompilationBinding::Exact(ExactRequestIdentity::from_request(physical)),
+        self.product_input_facts().admit_source_facts(
+            SourceCompilationBinding::Exact(ExactRequestIdentity::from_request(self)),
             decoded,
             planned,
             context,
@@ -13885,13 +13208,8 @@ impl ProductInputFacts<'_> {
                     .cloned()
                     .collect::<Vec<_>>()
             } else {
-                let source_support = match self.program_support {
-                    Some(support) => context
-                        .compiler_source_support()
-                        .merge(&support.compiler_support)?,
-                    None => context.compiler_source_support().clone(),
-                };
-                source_support
+                context
+                    .compiler_source_support()
                     .selected_interfaces()?
                     .values()
                     .cloned()
@@ -14019,16 +13337,7 @@ impl ProductInputFacts<'_> {
                         SourceCompilationBinding::World(binding) => {
                             self.prior_program_source(binding, context, owner).is_some()
                         }
-                        SourceCompilationBinding::Exact(_) => self
-                            .program_support
-                            .and_then(|support| support.source_original(owner))
-                            .is_some_and(|prior| {
-                                context
-                                    .compiler_source_support()
-                                    .implementation_entry(owner)
-                                    .and_then(|entry| canonical_source_interface(entry))
-                                    == Some(prior)
-                            }),
+                        SourceCompilationBinding::Exact(_) => false,
                     }
             },
             &validation.inventory,
@@ -19632,7 +18941,7 @@ impl ExactDeclarationContext {
     ) -> Result<ExactCompilationPlan, CompileError> {
         let scaffold = ProtectedScaffoldRequirements::default();
         let compiler = scaffold.compiler_inputs(self, None)?;
-        let inputs = ExactRequestInputs::issue(self.clone(), scaffold, None, compiler);
+        let inputs = ExactRequestInputs::issue(self.clone(), scaffold, compiler);
         NativeCompilerTransport::lower(inputs)?
             .prepare(root, producer, None, RequestInputTransport::DurableFiles)?
             .into_plan()
@@ -19673,7 +18982,7 @@ impl ExactDeclarationContext {
     ) -> Result<ExactCompilationPlan, CompileError> {
         let inputs = scaffold.compiler_inputs(self, private.as_ref())?;
 
-        let inputs = ExactRequestInputs::issue(self.clone(), scaffold.clone(), private, inputs);
+        let inputs = ExactRequestInputs::issue(self.clone(), scaffold.clone(), inputs);
         NativeCompilerTransport::lower(inputs)?
             .prepare(
                 root,
@@ -19718,7 +19027,7 @@ impl ExactDeclarationContext {
             None => baseline,
         };
 
-        let inputs = ExactRequestInputs::issue(self.clone(), scaffold.clone(), private, inputs);
+        let inputs = ExactRequestInputs::issue(self.clone(), scaffold.clone(), inputs);
         NativeCompilerTransport::lower(inputs)?
             .prepare(
                 root,
@@ -20373,7 +19682,6 @@ impl PreparedNativeCompilerTransport {
                 artifacts,
                 groups,
                 materialization: retained,
-                program: ProgramSourceSupportState::default(),
                 source_search_include: None,
                 checked_value_imports: Default::default(),
                 generated_scaffold_imports,
@@ -20679,7 +19987,7 @@ impl CertifiedArtifactGroupBindings {
 }
 
 /// Keep a receiving item's already certified group rows with their exact
-/// issuing bindings. The finite initial request predates the first item.
+/// issuing bindings.
 #[derive(Clone, Copy)]
 pub(crate) enum CertifiedNativeGroupBaseline<'a> {
     Demand(&'a DemandCertifiedGroups),
@@ -20688,7 +19996,6 @@ pub(crate) enum CertifiedNativeGroupBaseline<'a> {
         stage: &'a DemandCertifiedGroups,
         prior: &'a CertifiedArtifactGroupBindings,
     },
-    InitialRequest(&'a ProgramAdmissionContinuation),
     Rows(
         &'a BTreeMap<
             crate::artifact_inventory::NativeGroupBinding,
@@ -20843,11 +20150,6 @@ fn certify_artifact_view_groups(
                 inherit_row(*binding, &row.issued)?;
             }
             for (binding, row) in &prior.selected {
-                inherit_row(*binding, row)?;
-            }
-        }
-        Some(CertifiedNativeGroupBaseline::InitialRequest(request)) => {
-            for (binding, row) in &request.group_bindings().selected {
                 inherit_row(*binding, row)?;
             }
         }
@@ -23667,38 +22969,29 @@ mod tests {
 
     impl ExactCompilationRequest {
         fn admit_fixture_support(
-            &mut self,
-            context: Arc<ExactDeclarationContext>,
+            &self,
             fixture: &CompilerSupportFixture,
             admissions: &[ExactSourceAdmission],
-            produced_types: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
         ) -> Result<Arc<ExactDeclarationContext>, CompileError> {
-            let selection = fixture.source_selection()?;
-            self.admit_program_support_with_selection(
-                context,
+            self.admit_output_support(
                 fixture.artifacts(),
                 admissions,
-                produced_types,
-                &selection,
+                &fixture.source_selection()?,
             )
         }
+    }
 
-        fn admit_fixture_segment_support(
-            &mut self,
-            context: Arc<ExactDeclarationContext>,
-            fixture: &CompilerSupportFixture,
-            segment: &ExactProgramSegmentAdmission,
-            produced_types: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
-        ) -> Result<Arc<ExactDeclarationContext>, CompileError> {
-            let selection = fixture.source_selection()?;
-            self.admit_program_segment_support_with_selection(
-                context,
-                fixture.artifacts(),
-                segment,
-                produced_types,
-                &selection,
-            )
-        }
+    // A new ordinary launch can import only explicitly selected lexical rows.
+    // A returned source scope alone is not a lexical selection.
+    fn select_fixture_source_rows(
+        context: &ExactDeclarationContext,
+    ) -> Arc<ExactDeclarationContext> {
+        Arc::new(
+            context
+                .clone()
+                .extend_lexical_joins(&[], context.source_scope().rows())
+                .unwrap(),
+        )
     }
 
     #[test]
@@ -23715,14 +23008,12 @@ mod tests {
         let product = support_product("Hidden");
         let offer = support_offer(std::slice::from_ref(&product));
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = empty
+        let request = empty
             .prepare_compilation(&directory.path().join("request-1"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
             .unwrap();
-        let native = request
-            .admit_fixture_support(empty.clone(), &offer, &[], None)
-            .unwrap();
+        let native = request.admit_fixture_support(&offer, &[]).unwrap();
         assert_eq!(native.recovery_products().len(), 1);
         assert!(native.compiler_original_products().unwrap().is_empty());
         assert!(native
@@ -23730,8 +23021,6 @@ mod tests {
             .iter()
             .all(|role| matches!(role, CompilerInputRole::InterfaceOnly { .. })));
         assert!(native.lexical_graph().is_empty());
-        assert!(request.program.program_support.is_none());
-        assert!(request.program_source_lexical().is_empty());
 
         let types = CompilerSupportFixture::RecordedRoles {
             projection: CompilerInputProjection::from_issued_entries(&[Arc::new(
@@ -23741,17 +23030,14 @@ mod tests {
             artifacts: offer.artifacts().clone(),
         };
         let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = empty
+        let request = empty
             .prepare_compilation(&directory.path().join("request-2"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources_2)
             .unwrap();
-        let retained = request
-            .admit_fixture_support(empty.clone(), &types, &[], None)
-            .unwrap();
+        let retained = request.admit_fixture_support(&types, &[]).unwrap();
         assert_eq!(retained.recovery_products().len(), 1);
         assert!(retained.compiler_original_products().unwrap().is_empty());
-        assert!(request.program.program_support.is_none());
         assert!(retained.lexical_graph().is_empty());
 
         // Authenticated source admissions select implementations independently
@@ -23761,17 +23047,15 @@ mod tests {
             support_product("InstanceRelay"),
         ]);
         let mut request_resources_3 = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = empty
+        let request = empty
             .prepare_compilation(&directory.path().join("request-3"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources_3)
             .unwrap();
         let admitted = request
             .admit_fixture_support(
-                empty.clone(),
                 &source_offer,
                 &[support_admission_for_request(directory.path(), &request)],
-                None,
             )
             .unwrap();
         assert_eq!(admitted.compiler_original_products().unwrap().len(), 2);
@@ -23779,8 +23063,7 @@ mod tests {
             admitted.compiler_input_roles(),
             source_offer.projection().roles()
         );
-        assert!(request.program.program_support.is_some());
-        assert_eq!(request.program_source_lexical().len(), 2);
+        assert_eq!(admitted.source_scope().rows().len(), 2);
         assert!(empty.artifact_view().is_empty());
 
         let uncertified = crate::recovery_artifacts::OriginalDraft::from_certification(
@@ -23798,25 +23081,19 @@ mod tests {
         )
         .unwrap();
         let mut request_resources_4 = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = empty
+        let request = empty
             .prepare_compilation(&directory.path().join("request-4"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources_4)
             .unwrap();
         let retained = request
-            .admit_fixture_support(
-                empty.clone(),
-                &recorded_role_support_offer(&[certified]),
-                &[],
-                None,
-            )
+            .admit_fixture_support(&recorded_role_support_offer(&[certified]), &[])
             .unwrap();
         assert!(retained.compiler_original_products().unwrap().is_empty());
         assert!(retained
             .compiler_input_roles()
             .iter()
             .all(|role| matches!(role, CompilerInputRole::InterfaceOnly { .. })));
-        assert!(request.program.program_support.is_none());
         assert!(empty.artifact_view().is_empty());
     }
 
@@ -23835,23 +23112,15 @@ mod tests {
         let selection = |fixture: &CompilerSupportFixture| fixture.source_selection().unwrap();
         let missing = support_offer(&[support_product("Hidden")]);
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = empty
+        let request = empty
             .prepare_compilation(&directory.path().join("request-5"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
             .unwrap();
         let refusal = request
-            .admit_program_support_with_selection(
-                empty.clone(),
-                &support_view(&[]),
-                &[],
-                None,
-                &selection(&missing),
-            )
+            .admit_output_support(&support_view(&[]), &[], &selection(&missing))
             .unwrap_err();
         assert!(matches!(refusal, CompileError::CompilerEvidence(_)));
-        assert!(request.program.program_support.is_none());
-        assert!(request.program_source_lexical().is_empty());
         assert_eq!(empty.semantic_sha256(), before);
         assert!(empty.artifact_view().is_empty());
 
@@ -23878,11 +23147,9 @@ mod tests {
             .remove(0)
             .product;
         let omitted = request
-            .admit_program_support_with_selection(
-                empty.clone(),
+            .admit_output_support(
                 &support_view(&[]),
                 std::slice::from_ref(&admission),
-                None,
                 &selection(&support_offer(&[generated.clone()])),
             )
             .unwrap();
@@ -23890,8 +23157,6 @@ mod tests {
         assert!(omitted.artifact_view().is_empty());
         assert!(omitted.compiler_original_products().unwrap().is_empty());
         assert_eq!(empty.semantic_sha256(), before);
-        assert!(request.program.program_support.is_none());
-        assert!(request.program_source_lexical().is_empty());
 
         let source_text = std::str::from_utf8(&source).unwrap();
         let hidden = support_product("Hidden");
@@ -24015,7 +23280,7 @@ mod tests {
         for (unit, module) in [("foreign", "Consumer"), ("fixture", "AnotherConsumer")] {
             let offer = support_offer(&[support_product_in_unit(unit, module)]);
             let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
-            let mut request = empty
+            let request = empty
                 .prepare_compilation(
                     &directory.path().join(format!("request-{unit}-{module}")),
                     PROGRAM_TEST_PRODUCER,
@@ -24024,16 +23289,12 @@ mod tests {
                 .materialize(&mut request_resources_2)
                 .unwrap();
             assert!(request
-                .admit_program_support_with_selection(
-                    empty.clone(),
+                .admit_output_support(
                     &support_view(&[]),
                     std::slice::from_ref(&admission),
-                    None,
-                    &selection(&offer),
+                    &selection(&offer)
                 )
                 .is_err());
-            assert!(request.program.program_support.is_none());
-            assert!(request.program_source_lexical().is_empty());
             assert_eq!(request.context().semantic_sha256(), before);
             assert_eq!(empty.semantic_sha256(), before);
             assert!(empty.artifact_view().is_empty());
@@ -29893,7 +29154,6 @@ mod tests {
             let physical = NativeCompilerTransport::lower(ExactRequestInputs::issue(
                 context.clone(),
                 ProtectedScaffoldRequirements::default(),
-                None,
                 inputs,
             ))
             .unwrap();
@@ -30127,11 +29387,8 @@ mod tests {
                 .unwrap();
         }));
         changed.normalize().unwrap();
-        let continued = physical
-            .program_admission()
-            .in_program_context(changed.clone())
-            .unwrap();
-        assert!(Arc::ptr_eq(&continued.context().owner, &changed.owner));
+        let inputs = scaffold.compiler_inputs(&changed, None).unwrap();
+        assert_eq!(inputs.projection(), changed.compiler_input_projection());
         assert!(changed.owner.observations.get().is_none());
         assert_eq!(changed.owner.semantic_issuances.load(Ordering::Relaxed), 0);
 
@@ -30767,7 +30024,6 @@ mod tests {
         let inputs = ExactRequestInputs::issue(
             context.clone(),
             scaffold.clone(),
-            None,
             scaffold.compiler_inputs(&context, None).unwrap(),
         );
         let lowered = NativeCompilerTransport::lower(inputs).unwrap();
@@ -30916,7 +30172,6 @@ mod tests {
         let inputs = ExactRequestInputs::issue(
             context.clone(),
             scaffold.clone(),
-            None,
             scaffold.compiler_inputs(&context, None).unwrap(),
         );
         let lowered = NativeCompilerTransport::lower(Arc::clone(&inputs)).unwrap();
@@ -31606,27 +30861,25 @@ mod tests {
                 .materialization_key()
         );
         let scratch = tempfile::tempdir().unwrap();
-        let prepare =
-            |name: &str, inputs: RequestCompilerInputs, private: OriginalCompilerInputs| {
-                NativeCompilerTransport::lower(ExactRequestInputs::issue(
-                    context.clone(),
-                    scaffold.clone(),
-                    Some(private),
-                    inputs,
-                ))
-                .unwrap()
-                .prepare(
-                    &scratch.path().join(name),
-                    producer,
-                    None,
-                    RequestInputTransport::OwnedArena,
-                )
-                .unwrap()
-                .into_plan()
-                .unwrap()
-            };
-        let first_request = prepare("first", first_inputs, first_private);
-        let second_request = prepare("second", second_inputs, second_private);
+        let prepare = |name: &str, inputs: RequestCompilerInputs| {
+            NativeCompilerTransport::lower(ExactRequestInputs::issue(
+                context.clone(),
+                scaffold.clone(),
+                inputs,
+            ))
+            .unwrap()
+            .prepare(
+                &scratch.path().join(name),
+                producer,
+                None,
+                RequestInputTransport::OwnedArena,
+            )
+            .unwrap()
+            .into_plan()
+            .unwrap()
+        };
+        let first_request = prepare("first", first_inputs);
+        let second_request = prepare("second", second_inputs);
         assert!(!Arc::ptr_eq(
             &first_request.materialization,
             &second_request.materialization
@@ -32112,7 +31365,6 @@ mod tests {
         let mut prepared = NativeCompilerTransport::lower(ExactRequestInputs::issue(
             context.clone(),
             scaffold,
-            None,
             inputs,
         ))
         .unwrap()
@@ -34685,20 +33937,17 @@ mod tests {
                     vec![]
                 }
             );
-            let mut receiving = request.clone();
-            receiving
+            let receiving = request
                 .admit_fixture_support(
-                    empty.clone(),
                     &support_offer(&[
                         support_product("InstanceOwner"),
                         support_product("InstanceRelay"),
                     ]),
                     &[admission],
-                    None,
                 )
                 .unwrap();
             assert_eq!(
-                receiving.program_source_lexical().len(),
+                receiving.source_scope().rows().len(),
                 if mask & 1 == 0 { 0 } else { 2 }
             );
         }
@@ -34847,9 +34096,8 @@ mod tests {
             // Metadata queries can independently observe the same source.
             assert_eq!(request.validate_outputs(directory.path()).unwrap().len(), 2);
             let mut validation = PackageInterfaceValidation::default();
-            let receipt = request
-                .receipt_admission()
-                .admit_source_receipt_with_validation(&input, &source, &mut validation)?;
+            let receipt =
+                request.admit_source_receipt_with_validation(&input, &source, &mut validation)?;
             receipt.match_product(crate::artifacts::SourceObservation {
                 worker_bytes: &evidence,
                 input_path: &input,
@@ -35573,40 +34821,18 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 None,
             )
             .unwrap();
-            let mut local = request.clone();
-            local.program.program_support = Some(
-                ProgramSourceSupport::extend(
-                    None,
-                    context.compiler_source_support().clone(),
-                    [
-                        (identity("main", "A"), vec![b.clone()]),
-                        (b.clone(), vec![]),
-                    ],
-                    bundle,
-                )
-                .unwrap(),
-            );
             let empty = ExactDeclarationContext::new(&[], &[], vec![]).unwrap();
-            let program_admitted = local
-                .validate_receipt(&receipt, None, &empty)
-                .expect("same-offer program support carries the exact selected source proof");
+            assert!(request.validate_receipt(&receipt, None, &empty).is_err());
+            assert_eq!(bundle.compiler().projection(), &roles);
+            assert_eq!(request.compiler_inputs().projection(), &roles);
             assert_eq!(
-                program_admitted.selected_originals[&b].interface(),
-                &expected
-            );
-            assert_eq!(
-                program_admitted.consumed_home_adjacency(),
-                admitted.consumed_home_adjacency()
-            );
-            assert_eq!(local.compiler_inputs().projection(), &roles);
-            assert_eq!(
-                local
+                request
                     .compiler_inputs()
                     .artifacts()
                     .capture_graph_selection(),
                 before_graph
             );
-            for availability in local
+            for availability in request
                 .compiler_inputs()
                 .native_selection
                 .availability
@@ -35627,7 +34853,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 before_graph
             );
             eprintln!(
-                "sparse source-proof history: historical={} current+program consumers completed",
+                "sparse source-proof history: historical={} current receipt and finite support checked",
                 historical_core.is_some()
             );
         }
@@ -35782,17 +35008,25 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             Err(CompileError::ExtractFailed(detail))
                 if detail == "exact declaration context: checked value instance evidence lacks its selected interface"
         ));
-        let captured_request = request
-            .program_admission()
-            .in_program_context(original.clone())
-            .unwrap();
-        // The completed context already holds Consumer's generated Original.
-        // Its earlier FreshSource receipt cannot authorize another promotion.
-        let refusal = captured_request
-            .receipt_admission()
-            .product_admission(&admission)
-            .retained_product_context_fixture(&artifacts)
-            .expect_err("an earlier FreshSource claim cannot be replayed against its Original");
+        // Replaying FreshSource after the owner entered the completed
+        // context cannot authorize a second promotion of that Original.
+        let support = original.compiler_source_support();
+        let refusal = SourceAdmissionBundle::issue(
+            SourceAdmissionBoundary::OriginalExecution,
+            Arc::new(support.clone()),
+            admission.compiler_dependencies().clone(),
+            std::iter::once(&admission),
+            admission.source_lexical_claims().filter_map(|(owner, _)| {
+                support
+                    .implementation_entry(owner)
+                    .map(|entry| (owner, entry))
+            }),
+            |owner| support.implementation_entry(owner),
+            |owner| support.implementation_entry(owner),
+            None,
+        )
+        .err()
+        .expect("FreshSource cannot be replayed against its Original");
         assert!(
             matches!(&refusal, CompileError::SourceAdmission(error)
                 if error.owner == identity("main", "Consumer")
@@ -35812,7 +35046,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
     #[test]
     fn source_selected_original_receipt_preserves_native_custody_and_requires_current_reproof() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut request, context, receipt, _source_resources) =
+        let (request, context, receipt, _source_resources) =
             source_selected_receipt(directory.path(), true, None);
         let admission = request.validate_receipt(&receipt, None, &context).unwrap();
         assert_eq!(admission.selected_originals.len(), 2);
@@ -35896,12 +35130,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 },
             );
         let effective = request
-            .admit_fixture_support(
-                Arc::clone(&context),
-                &support_offer(&products),
-                &[admission],
-                None,
-            )
+            .admit_fixture_support(&support_offer(&products), &[admission])
             .unwrap();
         let after = effective
             .artifact_view()
@@ -35916,7 +35145,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         assert!(effective.lexical_graph().is_empty());
         assert!(context.lexical_graph().is_empty());
         assert_eq!(
-            request.program_source_lexical(),
+            effective.source_scope().rows(),
             &[
                 ExactLexicalNode {
                     owner: identity("main", "A"),
@@ -35929,26 +35158,12 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             ]
         );
         let RetainedValueSourceSurface { lexical, .. } = effective
-            .retain_value_source_surface(
-                &request
-                    .program
-                    .program_support
-                    .as_ref()
-                    .unwrap()
-                    .compiler_support
-                    .artifacts(),
-                request.program_source_lexical(),
-            )
+            .retain_value_source_surface(effective.artifact_view(), effective.source_scope().rows())
             .unwrap();
-        assert_eq!(lexical, request.program_source_lexical());
+        assert_eq!(lexical, effective.source_scope().rows());
         assert_eq!(
-            request
-                .program
-                .program_support
-                .as_ref()
-                .unwrap()
-                .compiler_support
-                .artifacts()
+            effective
+                .artifact_view()
                 .root_entries()
                 .iter()
                 .map(|entry| entry.descriptor.owner.clone())
@@ -36170,7 +35385,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             },
         ));
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = context
+        let request = context
             .prepare_compilation(
                 &directory.path().join("canonical-request"),
                 SOURCE_TEST_PRODUCER,
@@ -36191,14 +35406,9 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let admission = request.validate_receipt(&receipt, None, &context).unwrap();
         assert_eq!(admission.selected_originals.len(), 2);
         let unchanged = request
-            .admit_fixture_support(
-                Arc::clone(&context),
-                &support_offer(&[]),
-                std::slice::from_ref(&admission),
-                None,
-            )
+            .admit_fixture_support(&support_offer(&[]), std::slice::from_ref(&admission))
             .unwrap();
-        assert!(request.program_source_lexical().is_empty());
+        assert!(unchanged.source_scope().rows().is_empty());
         assert!(unchanged.same_authenticated_context(&context));
         let canonical_support = CompilerSupportFixture::Complete(
             ProtectedScaffoldRequirements::default()
@@ -36206,16 +35416,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .unwrap(),
         );
         let retained = request
-            .admit_fixture_support(
-                Arc::clone(&context),
-                &canonical_support,
-                std::slice::from_ref(&admission),
-                None,
-            )
+            .admit_fixture_support(&canonical_support, std::slice::from_ref(&admission))
             .unwrap();
         assert!(original_products(&retained.artifact_view().entries()).is_empty());
         assert_eq!(
-            request.program_source_lexical(),
+            retained.source_scope().rows(),
             &[
                 ExactLexicalNode {
                     owner: identity("main", "A"),
@@ -36464,7 +35669,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = baseline
+        let request = baseline
             .prepare_compilation(&directory.path().join("request-17"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
@@ -36472,14 +35677,12 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let support = interface_only_agent_ref_offer(program_test_producer_sha256(), "main");
         let context = request
             .admit_fixture_support(
-                baseline,
                 &support,
                 &[interface_only_agent_ref_admission(
                     directory.path(),
                     &request,
                     "main",
                 )],
-                None,
             )
             .unwrap();
         let owner = identity("main", "Tidepool.Agent.Ref");
@@ -36507,9 +35710,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .get(&owner)
             .is_some_and(|role| role.original().is_none()));
         assert!(context.artifact_view().selected_native_groups().is_empty());
-        assert!(request.program.program_support.is_none());
-        assert!(request.program_source_lexical().is_empty());
-        assert!(request.program.source_selected_support.is_empty());
+        assert!(context.source_scope().rows().is_empty());
         // These are the two value-interface consumers after checked/program support.
         for context in [
             (*context)
@@ -36548,21 +35749,19 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = baseline
+        let request = baseline
             .prepare_compilation(&directory.path().join("request-18"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
             .unwrap();
         let context = request
             .admit_fixture_support(
-                baseline,
                 &interface_only_agent_ref_offer(program_test_producer_sha256(), "main"),
                 &[interface_only_agent_ref_admission(
                     directory.path(),
                     &request,
                     "main",
                 )],
-                None,
             )
             .unwrap();
         let value = receiver_value_interface();
@@ -36594,25 +35793,15 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .select_roots(vec![value.artifact_id()])
                 .unwrap(),
         };
-        let previous = request.program.clone();
         let previous_context = context.semantic_sha256();
-        assert!(previous.program_support.is_none());
         let refusal = request
-            .admit_fixture_support(context.clone(), &support, &[], None)
+            .admit_fixture_support(&support, &[])
             .expect_err("a type certificate alone cannot supply fresh source or reserved outputs");
         assert!(
             matches!(&refusal, CompileError::ExtractFailed(_)),
             "unexpected fresh-value admission refusal: {refusal:?}"
         );
-        assert!(request.program.program_support.is_none());
-        assert_eq!(
-            request.program.program_source_lexical,
-            previous.program_source_lexical
-        );
-        assert_eq!(
-            request.program.source_selected_support,
-            previous.source_selected_support
-        );
+        assert!(request.context().source_scope().rows().is_empty());
         assert_eq!(context.semantic_sha256(), previous_context);
         assert!(!context
             .artifact_view()
@@ -36647,21 +35836,19 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .unwrap_err(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = empty
+        let request = empty
             .prepare_compilation(&directory.path().join("request-19"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
             .unwrap();
         let wrong_owner = request
             .admit_fixture_support(
-                empty.clone(),
                 &interface_only_agent_ref_offer(program_test_producer_sha256(), "foreign"),
                 &[interface_only_agent_ref_admission(
                     directory.path(),
                     &request,
                     "foreign",
                 )],
-                None,
             )
             .unwrap();
         assert_missing_ref(
@@ -36672,28 +35859,22 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         );
         let support = interface_only_agent_ref_offer(program_test_producer_sha256(), "main");
         let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = empty
+        let request = empty
             .prepare_compilation(&directory.path().join("request-20"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources_2)
             .unwrap();
         let admission = interface_only_agent_ref_admission(directory.path(), &request, "main");
         let hidden = request
-            .admit_fixture_support(
-                empty.clone(),
-                &support,
-                std::slice::from_ref(&admission),
-                None,
-            )
+            .admit_fixture_support(&support, std::slice::from_ref(&admission))
             .unwrap();
-        let retained = request
-            .admit_fixture_support(
-                hidden.clone(),
-                &support,
-                std::slice::from_ref(&admission),
-                None,
-            )
+        let mut inherited_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let inherited = hidden
+            .prepare_compilation(&directory.path().join("inherited"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut inherited_resources)
             .unwrap();
+        let retained = inherited.admit_fixture_support(&support, &[]).unwrap();
         assert!(retained.lexical_graph().is_empty());
         assert!(retained.recovery_products().is_empty());
         assert!(hidden.lexical_graph().is_empty());
@@ -36707,42 +35888,35 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         // A canonical certificate without consumed source grants type custody
         // while leaving authored names and source support unselected.
         let mut request_resources_3 = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = empty
+        let request = empty
             .prepare_compilation(&directory.path().join("request-21"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources_3)
             .unwrap();
         let retained = request
             .admit_fixture_support(
-                empty.clone(),
                 &interface_only_agent_ref_offer(program_test_producer_sha256(), "main"),
                 &[],
-                None,
             )
             .unwrap();
         assert!(retained.recovery_products().is_empty());
         assert!(retained.lexical_graph().is_empty());
-        assert!(request.program.program_support.is_none());
-        assert!(request.program_source_lexical().is_empty());
         let mut foreign_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut foreign = empty
+        let foreign = empty
             .prepare_compilation(&directory.path().join("request-22"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut foreign_resources)
             .unwrap();
         assert!(foreign
             .admit_fixture_support(
-                empty.clone(),
                 &interface_only_agent_ref_offer([3; 32], "main"),
                 &[interface_only_agent_ref_admission(
                     directory.path(),
                     &foreign,
                     "main"
-                )],
-                None,
+                )]
             )
             .is_err());
-        assert!(foreign.program.program_support.is_none());
         assert!(empty.artifact_view().is_empty());
     }
 
@@ -36954,7 +36128,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         });
         let offer = support_offer(&products);
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = baseline
+        let request = baseline
             .prepare_compilation(
                 &directory.path().join("request-23"),
                 tidepool_extract_cmd::ExtractCmd::new()
@@ -36970,51 +36144,25 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
 
         let context = request
             .admit_fixture_support(
-                baseline.clone(),
                 &offer,
                 &[support_admission_for_request(directory.path(), &request)],
-                None,
             )
             .unwrap();
-        let transient = request.program.program_support.as_ref().unwrap();
-        assert_eq!(
-            transient.compiler_support.projection().roles(),
-            offer.projection().roles()
-        );
-        assert_eq!(
-            transient
-                .compiler_support
-                .artifacts()
-                .artifact_ids()
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-            offer
-                .artifacts()
-                .artifact_ids()
-                .into_iter()
-                .chain(
-                    baseline
-                        .compiler_source_support()
-                        .acquired_native_closures()
-                        .iter()
-                        .flat_map(|closure| closure.artifacts().artifact_ids())
-                )
-                .collect::<BTreeSet<_>>(),
-        );
-        assert_eq!(
-            transient
-                .compiler_support
-                .artifacts()
-                .selected_native_groups(),
-            offer.artifacts().selected_native_groups(),
-            "retaining completion bytes does not select their executable Groups",
-        );
-        assert!(!transient
-            .compiler_support
+        assert!(offer
             .projection()
             .roles()
             .iter()
-            .any(|role| role.is_published_source_original()));
+            .all(|role| context.compiler_input_roles().contains(role)));
+        assert!(offer
+            .artifacts()
+            .artifact_ids()
+            .iter()
+            .all(|id| context.artifact_view().artifact_ids().contains(id)));
+        assert_eq!(
+            context.artifact_view().selected_native_groups(),
+            offer.artifacts().selected_native_groups(),
+            "retaining completion bytes must not select unrelated executable Groups"
+        );
         assert!(context
             .compiler_input_roles()
             .iter()
@@ -37022,25 +36170,25 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         assert_eq!(baseline.semantic_sha256(), before);
         assert_eq!(baseline.artifact_view().artifact_ids(), custody);
         assert_eq!(baseline.compiler_input_roles(), roles);
-        let effective = request
-            .program_admission()
-            .in_program_context(context)
-            .unwrap();
-        let receipt = import_receipt(
-            directory.path(),
-            effective.receipt_admission().physical_request(),
-            "InstanceRelay",
-        );
-        let admission = effective
-            .receipt_admission()
-            .validate_receipt_with_validation(
-                &receipt,
-                None,
-                effective.context(),
-                &mut PackageInterfaceValidation::default(),
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let effective = select_fixture_source_rows(&context)
+            .prepare_compilation(
+                &directory.path().join("selected"),
+                tidepool_extract_cmd::ExtractCmd::new()
+                    .unwrap()
+                    .bind()
+                    .unwrap()
+                    .identity()
+                    .producer_bytes(),
             )
+            .unwrap()
+            .materialize(&mut resources)
             .unwrap();
-        let product_admission = effective.receipt_admission().product_admission(&admission);
+        let receipt = import_receipt(directory.path(), &effective, "InstanceRelay");
+        let admission = effective
+            .validate_receipt(&receipt, None, effective.context())
+            .unwrap();
+        let product_admission = effective.product_admission(&admission);
         let issued = OriginalCompilerInputs::from_issued_support(
             product_admission
                 .compiler_inputs()
@@ -37093,13 +36241,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         assert_ne!(snapshot, decoded.source_path);
         std::fs::write(&decoded.source_path, b"changed primary scratch source").unwrap();
         let reopened = effective
-            .receipt_admission()
-            .validate_receipt_with_validation(
-                &receipt,
-                None,
-                effective.context(),
-                &mut PackageInterfaceValidation::default(),
-            )
+            .validate_receipt(&receipt, None, effective.context())
             .unwrap();
         assert_eq!(
             reopened.witness.source_sha256,
@@ -37108,19 +36250,13 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         assert_eq!(std::fs::read(&snapshot).unwrap(), captured);
         std::fs::write(&snapshot, b"changed retained source snapshot").unwrap();
         assert!(matches!(
-            effective.receipt_admission().validate_receipt_with_validation(&receipt, None, effective.context(), &mut PackageInterfaceValidation::default()),
+            effective.validate_receipt(&receipt, None, effective.context()),
             Err(CompileError::ExtractFailed(detail))
                 if detail == "exact declaration context: compile source snapshot changed"
         ));
         std::fs::write(&snapshot, captured).unwrap();
         assert!(effective
-            .receipt_admission()
-            .validate_receipt_with_validation(
-                &receipt,
-                None,
-                effective.context(),
-                &mut PackageInterfaceValidation::default()
-            )
+            .validate_receipt(&receipt, None, effective.context())
             .is_ok());
         assert_eq!(baseline.semantic_sha256(), before);
     }
@@ -37147,7 +36283,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = baseline
+        let request = baseline
             .prepare_compilation(&directory.path().join("request-24"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
@@ -37155,13 +36291,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let admission = support_admission_for_request(directory.path(), &request);
         let context = request
             .admit_fixture_support(
-                baseline.clone(),
                 &support_offer(&[
                     support_product("InstanceOwner"),
                     support_product("InstanceRelay"),
                 ]),
                 &[admission],
-                None,
             )
             .unwrap();
         assert!(context.lexical_graph().is_empty());
@@ -37176,7 +36310,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .requirements
             .is_empty());
         assert_eq!(
-            request.program_source_lexical(),
+            context.source_scope().rows(),
             &[
                 ExactLexicalNode {
                     owner: identity("fixture", "InstanceOwner"),
@@ -37188,23 +36322,25 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 },
             ]
         );
-        let effective = request
-            .program_admission()
-            .in_program_context(context)
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let private = context
+            .prepare_compilation(&directory.path().join("private"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut resources)
             .unwrap();
-        let receipt = import_receipt(
-            directory.path(),
-            effective.receipt_admission().physical_request(),
-            "InstanceRelay",
-        );
+        let receipt = import_receipt(directory.path(), &private, "InstanceRelay");
+        assert!(matches!(
+            private.validate_receipt(&receipt, None, &context),
+            Err(CompileError::ExactImportWitness(_))
+        ));
+        let effective = select_fixture_source_rows(&context)
+            .prepare_compilation(&directory.path().join("selected"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut resources)
+            .unwrap();
+        let receipt = import_receipt(directory.path(), &effective, "InstanceRelay");
         let admission = effective
-            .receipt_admission()
-            .validate_receipt_with_validation(
-                &receipt,
-                None,
-                effective.context(),
-                &mut PackageInterfaceValidation::default(),
-            )
+            .validate_receipt(&receipt, None, effective.context())
             .unwrap();
         let artifacts = effective
             .context()
@@ -37212,7 +36348,6 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .merge_fixture_selections(&support_view(&[support_product("Consumer")]))
             .unwrap();
         let original = effective
-            .receipt_admission()
             .product_admission(&admission)
             .retained_product_context_fixture(&artifacts)
             .unwrap();
@@ -37233,35 +36368,30 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .lexical_graph()
             .iter()
             .any(|node| node.owner == identity("fixture", "Hidden")));
-        assert!(effective.context().lexical_graph().is_empty());
-        let mut incomplete = effective.clone();
-        Arc::make_mut(&mut incomplete.program.program_support.as_mut().unwrap().imports)
-            .remove(&identity("fixture", "InstanceOwner"));
-        let incomplete = incomplete
-            .receipt_admission()
-            .product_admission(&admission)
-            .retained_product_context_fixture(&artifacts)
+        assert!(context.lexical_graph().is_empty());
+        let mut incomplete = context.source_scope().rows().to_vec();
+        incomplete.retain(|row| row.owner != identity("fixture", "InstanceOwner"));
+        let custody = ExactDeclarationContext::new(&[], &[], vec![])
+            .unwrap()
+            .extend_issued_compiler_support(context.compiler_source_support())
             .unwrap();
+        let view = custody.artifact_view();
         assert!(
-            incomplete
-                .lexical_graph()
-                .iter()
-                .all(|row| row.owner != identity("fixture", "InstanceOwner")),
-            "retained interface custody cannot invent an absent original import row"
+            custody
+                .retain_value_source_surface(view, &incomplete)
+                .is_err(),
+            "retained interface custody cannot invent an absent source import row"
         );
-        let receipt = import_receipt(
-            directory.path(),
-            effective.receipt_admission().physical_request(),
-            "Hidden",
+        assert_eq!(
+            custody
+                .retain_value_source_surface(view, context.source_scope().rows())
+                .unwrap()
+                .lexical,
+            context.source_scope().rows()
         );
+        let receipt = import_receipt(directory.path(), &effective, "Hidden");
         assert!(effective
-            .receipt_admission()
-            .validate_receipt_with_validation(
-                &receipt,
-                None,
-                effective.context(),
-                &mut PackageInterfaceValidation::default()
-            )
+            .validate_receipt(&receipt, None, effective.context())
             .is_err());
     }
 
@@ -37287,7 +36417,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = baseline
+        let request = baseline
             .prepare_compilation(&directory.path().join("request-25"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
@@ -37297,19 +36427,14 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let before = baseline.semantic_sha256();
         let output = support_offer(&[]);
         let refusal = request
-            .admit_fixture_support(Arc::clone(&baseline), &output, &[foreign], None)
+            .admit_fixture_support(&output, &[foreign])
             .unwrap_err();
         assert!(matches!(refusal, CompileError::SourceAdmission(ref error)
             if error.reason == SourceAdmissionRefusal::WrongRequest
                 && error.boundary == SourceAdmissionBoundary::FiniteRequest));
         assert_eq!(request.context().semantic_sha256(), before);
-        assert!(request.program.program_support.is_none());
-        assert!(request.program_source_lexical().is_empty());
-        let unchanged = request
-            .admit_fixture_support(baseline, &output, &[honest], None)
-            .unwrap();
+        let unchanged = request.admit_fixture_support(&output, &[honest]).unwrap();
         assert_eq!(unchanged.semantic_sha256(), before);
-        assert!(request.program_source_lexical().is_empty());
     }
 
     #[test]
@@ -37337,7 +36462,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = (Arc::new(
+        let request = (Arc::new(
             ExactDeclarationContext::from_authenticated_interfaces(
                 program_test_producer_sha256(),
                 &ArtifactInventory::default().empty_view(),
@@ -37355,27 +36480,19 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap();
         let before = request.context().semantic_sha256();
         let refusal = request
-            .admit_fixture_support(
-                baseline.clone(),
-                &support_offer(&products),
-                &[admitted],
-                None,
-            )
+            .admit_fixture_support(&support_offer(&products), &[admitted])
             .unwrap_err();
         assert!(matches!(refusal, CompileError::SourceAdmission(ref error)
             if error.reason == SourceAdmissionRefusal::HiddenOriginalPromotion
                 && error.boundary == SourceAdmissionBoundary::FiniteRequest
                 && error.owner.unit == "fixture"));
         assert_eq!(request.context().semantic_sha256(), before);
-        assert!(request.program.program_support.is_none());
-        assert!(request.program_source_lexical().is_empty());
         // The same request can still carry these owners as dependencies.
         let baseline_before = baseline.semantic_sha256();
         let unchanged = request
-            .admit_fixture_support(baseline, &support_offer(&products), &[], None)
+            .admit_fixture_support(&support_offer(&products), &[])
             .unwrap();
         assert_eq!(unchanged.semantic_sha256(), baseline_before);
-        assert!(request.program_source_lexical().is_empty());
         let original = support_admission(directory.path());
         let mut forged = Arc::unwrap_or_clone(original.evidence).into_evidence();
         forged.modules[0].source = directory.path().join("AnotherOwner.hs");
@@ -37398,7 +36515,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = empty
+        let request = empty
             .prepare_compilation(&directory.path().join("request-27"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
@@ -37415,13 +36532,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let changed = request.validate_receipt(&receipt, None, &empty).unwrap();
         assert!(request
             .admit_fixture_support(
-                empty,
                 &support_offer(&[
                     support_product("InstanceOwner"),
                     support_product("InstanceRelay")
                 ]),
-                &[original, changed],
-                None
+                &[original, changed]
             )
             .is_err());
     }
@@ -37463,26 +36578,17 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .entries_for_owners(std::iter::once(identity("fixture", "InstanceRelay")))
             .unwrap();
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = context
+        let request = context
             .prepare_compilation(&directory.path().join("request-28"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
             .unwrap();
-        request.program.program_support = Some(ProgramSourceSupport {
-            compiler_support: context
-                .compiler_source_support()
-                .select_support_roots(vec![
-                    entries[&identity("fixture", "InstanceRelay")].descriptor.id,
-                ])
-                .unwrap(),
-            imports: Arc::new(imbl::OrdMap::new()),
-        });
-        let selected_support = &request
-            .program
-            .program_support
-            .as_ref()
-            .unwrap()
-            .compiler_support;
+        let selected_support = &context
+            .compiler_source_support()
+            .select_support_roots(vec![
+                entries[&identity("fixture", "InstanceRelay")].descriptor.id,
+            ])
+            .unwrap();
         let support = selected_support.artifacts();
         let selected_context = Arc::new(
             ExactDeclarationContext::from_authenticated_interfaces(
@@ -37540,7 +36646,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             vec![identity("fixture", "Hidden")]
         );
         let receipt = import_receipt(directory.path(), &request, "InstanceRelay");
-        assert!(request.validate_receipt(&receipt, None, &context).is_ok());
+        assert!(request.validate_receipt(&receipt, None, &context).is_err());
         let receipt = import_receipt(directory.path(), &request, "Hidden");
         assert!(request.validate_receipt(&receipt, None, &context).is_err());
         assert!(context.lexical_graph().is_empty());
@@ -37548,18 +36654,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             compiler_support: retained_support,
             lexical,
             ..
-        } = context
-            .retain_value_source_surface(
-                &request
-                    .program
-                    .program_support
-                    .as_ref()
-                    .unwrap()
-                    .compiler_support
-                    .artifacts(),
-                &[],
-            )
-            .unwrap();
+        } = context.retain_value_source_surface(support, &[]).unwrap();
         let retained = retained_support.artifacts();
         assert!(support
             .artifact_ids()
@@ -37733,20 +36828,18 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = baseline
+        let request = baseline
             .prepare_compilation(&directory.path().join("request-29"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
             .unwrap();
         let context = request
             .admit_fixture_support(
-                baseline,
                 &support_offer(&[
                     support_product("InstanceOwner"),
                     support_product("InstanceRelay"),
                 ]),
                 &[support_admission_for_request(directory.path(), &request)],
-                None,
             )
             .unwrap();
         assert!(context.lexical_graph().is_empty());
@@ -37760,7 +36853,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .select_roots(vec![entries[&owner].descriptor.id])
             .unwrap();
         let shared =
-            PreparedValueSourceSupport::new(context.clone(), request.program_source_lexical())
+            PreparedValueSourceSupport::new(context.clone(), context.source_scope().rows())
                 .unwrap();
         for roots in [
             vec![identity("fixture", "InstanceOwner")],
@@ -37805,7 +36898,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             lexical,
             ..
         } = context
-            .retain_value_source_surface(&value, request.program_source_lexical())
+            .retain_value_source_surface(&value, context.source_scope().rows())
             .unwrap();
         let view = view_support.artifacts();
         // The value's direct import keeps its selected Original implementation;
@@ -37862,7 +36955,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 },
             )
             .unwrap();
-        let mut later_support = request.program_source_lexical().to_vec();
+        let mut later_support = context.source_scope().rows().to_vec();
         later_support.push(ExactLexicalNode {
             owner: identity("fixture", "LaterSupport"),
             imports: vec![],
@@ -38015,37 +37108,23 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let context = {
             let fixture = &support_offer(&[hidden.clone(), owner.clone(), relay.clone()]);
             let selection = fixture.source_selection().unwrap();
-            request.admit_program_support_with_selection(
-                baseline,
+            request.admit_output_support(
                 fixture.artifacts(),
                 &[support_admission_for_request(directory.path(), &request)],
-                None,
                 &selection,
             )
         }
         .unwrap();
-        assert_eq!(
-            request
-                .program
-                .program_support
-                .as_ref()
-                .unwrap()
-                .compiler_support
-                .artifacts()
-                .root_entries()
-                .len(),
-            2
-        );
-        let mut request = request
-            .program_admission()
-            .in_program_context(context.clone())
+        assert_eq!(context.source_scope().rows().len(), 2);
+        let mut selected_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let request = select_fixture_source_rows(&context)
+            .prepare_compilation(&directory.path().join("selected"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut selected_resources)
             .unwrap();
         let path = directory.path().join("Additional.hs");
         std::fs::write(&path, b"module Additional where\n").unwrap();
-        let receipt = support_receipt(
-            directory.path(),
-            request.receipt_admission().physical_request(),
-        );
+        let receipt = support_receipt(directory.path(), &request);
         let mut value = read_receipt(&receipt);
         let fields = value.as_array_mut().unwrap();
         let snapshot = PathBuf::from(fields[6].as_text().unwrap());
@@ -38089,13 +37168,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap()[4] = Value::Integer(2.into());
         write_receipt(&receipt, &value);
         let later = request
-            .receipt_admission()
-            .validate_receipt_with_validation(
-                &receipt,
-                None,
-                request.context(),
-                &mut PackageInterfaceValidation::default(),
-            )
+            .validate_receipt(&receipt, None, request.context())
             .unwrap();
         let additional = support_product("Additional");
         let mut expected_roots = BTreeMap::new();
@@ -38117,69 +37190,46 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let context = {
             let fixture = &support_offer(&[hidden.clone(), owner, relay, additional]);
             let selection = fixture.source_selection().unwrap();
-            request.admit_program_support_with_selection(
-                context,
-                fixture.artifacts(),
-                &[later],
-                None,
-                &selection,
-            )
+            request.admit_output_support(fixture.artifacts(), &[later], &selection)
         }
         .unwrap();
-        let support = &request
-            .program
-            .program_support
-            .as_ref()
-            .unwrap()
-            .compiler_support;
-        // Merged support roots retain each source role's canonical interface
-        // and native original as distinct issued payloads.
-        assert_eq!(
-            support
+        let support = context.compiler_source_support();
+        for (id, expected) in expected_roots {
+            assert!(support
                 .artifacts()
-                .root_entries()
-                .into_iter()
-                .map(|entry| (entry.descriptor.id, entry.descriptor.clone()))
-                .collect::<BTreeMap<_, _>>(),
-            expected_roots
-        );
-        let actual_roles = support
+                .descriptors()
+                .iter()
+                .any(|entry| entry.id == id && *entry == expected));
+        }
+        for (owner, role) in expected_roles {
+            assert_eq!(
+                support.projection().snapshot_roles().get(&owner),
+                Some(&role)
+            );
+        }
+        assert!(support
             .projection()
             .snapshot_roles()
-            .iter()
-            .map(|(owner, role)| (owner.clone(), role.clone()))
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(actual_roles, expected_roles);
-        assert!(!actual_roles.contains_key(&identity("fixture", "Hidden")));
-        assert!(context.lexical_graph().is_empty());
-        let effective = request.in_program_context(context.clone()).unwrap();
-        let receipt = import_receipt(
-            directory.path(),
-            effective.receipt_admission().physical_request(),
-            "Additional",
-        );
+            .contains_key(&identity("fixture", "Hidden")));
+        assert!(!context
+            .source_scope()
+            .admits(&identity("fixture", "Hidden")));
+        assert!(context
+            .source_scope()
+            .admits(&identity("fixture", "Additional")));
+        assert_eq!(context.lexical_graph(), request.context().lexical_graph());
+        let effective = select_fixture_source_rows(&context)
+            .prepare_compilation(&directory.path().join("additional"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut selected_resources)
+            .unwrap();
+        let receipt = import_receipt(directory.path(), &effective, "Additional");
+        effective
+            .validate_receipt(&receipt, None, effective.context())
+            .unwrap();
+        let receipt = import_receipt(directory.path(), &effective, "Hidden");
         assert!(effective
-            .receipt_admission()
-            .validate_receipt_with_validation(
-                &receipt,
-                None,
-                &context,
-                &mut PackageInterfaceValidation::default()
-            )
-            .is_ok());
-        let receipt = import_receipt(
-            directory.path(),
-            effective.receipt_admission().physical_request(),
-            "Hidden",
-        );
-        assert!(effective
-            .receipt_admission()
-            .validate_receipt_with_validation(
-                &receipt,
-                None,
-                &context,
-                &mut PackageInterfaceValidation::default()
-            )
+            .validate_receipt(&receipt, None, effective.context())
             .is_err());
         let altered = support_product_with_interface(
             "fixture",
@@ -38189,13 +37239,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         assert!({
             let fixture = &support_offer(&[altered]);
             let selection = fixture.source_selection().unwrap();
-            request.admit_program_support_with_selection(
-                context,
-                fixture.artifacts(),
-                &[],
-                None,
-                &selection,
-            )
+            effective.admit_output_support(fixture.artifacts(), &[], &selection)
         }
         .is_err());
     }
@@ -38261,7 +37305,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = context
+        let request = context
             .prepare_compilation(&directory.path().join("request-32"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
@@ -38273,9 +37317,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         };
         let inherited_roles = context.compiler_input_roles();
         let inherited_originals = context.compiler_original_products().unwrap();
-        let retained = request
-            .admit_fixture_support(context.clone(), &support, &[], None)
-            .unwrap();
+        let retained = request.admit_fixture_support(&support, &[]).unwrap();
         assert_eq!(retained.recovery_products().len(), 2);
         assert_eq!(retained.compiler_input_roles(), inherited_roles);
         assert_eq!(
@@ -38283,13 +37325,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             inherited_originals
         );
         assert!(retained.lexical_graph().is_empty());
-        assert!(request.program.program_support.is_none());
-        assert!(request.program_source_lexical().is_empty());
         assert_eq!(context.recovery_products().len(), 1);
         let unchanged = context.recovery_products();
         let unchanged_support = support_offer(&unchanged);
         let unchanged_context = request
-            .admit_fixture_support(context.clone(), &unchanged_support, &[], None)
+            .admit_fixture_support(&unchanged_support, &[])
             .unwrap();
         assert_eq!(
             unchanged_context.recovery_products()[0].owner(),
@@ -38325,13 +37365,13 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         );
         let mut canonical_request_resources =
             tidepool_extract_cmd::CompilerInputResources::default();
-        let mut canonical_request = canonical_context
+        let canonical_request = canonical_context
             .prepare_compilation(&directory.path().join("request-33"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut canonical_request_resources)
             .unwrap();
         let promoted = canonical_request
-            .admit_fixture_support(canonical_context, &unchanged_support, &[], None)
+            .admit_fixture_support(&unchanged_support, &[])
             .unwrap();
         assert_eq!(
             promoted.recovery_products()[0].owner(),
@@ -38342,12 +37382,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .compiler_input_roles()
             .iter()
             .all(|role| matches!(role, CompilerInputRole::InterfaceOnly { .. })));
-        assert!(canonical_request.program.program_support.is_none());
         assert!(promoted.lexical_graph().is_empty());
 
         // A real validated current-source receipt cannot replace native identity
         // merely because the canonical interface agrees.
-        let (mut request, context, receipt, _source_resources) =
+        let (request, context, receipt, _source_resources) =
             source_selected_receipt(directory.path(), true, None);
         let admission = request.validate_receipt(&receipt, None, &context).unwrap();
         let products = context.recovery_products();
@@ -38365,11 +37404,9 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         );
         assert_native_refusal(
             request
-                .admit_fixture_support(context.clone(), &support, &[admission], None)
+                .admit_fixture_support(&support, &[admission])
                 .unwrap_err(),
         );
-        assert!(request.program.program_support.is_none());
-        assert!(request.program_source_lexical().is_empty());
         assert_eq!(context.recovery_products().len(), 2);
     }
 
@@ -38385,7 +37422,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = baseline
+        let request = baseline
             .prepare_compilation(&directory.path().join("request-34"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
@@ -38429,59 +37466,46 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap();
         let context = request
             .admit_fixture_support(
-                baseline,
                 &support_offer(&[support_product_in_unit("main", "Tidepool.Internal.Resume")]),
                 &[admission],
-                None,
             )
             .unwrap();
-        assert_eq!(request.program_source_lexical().len(), 1);
+        assert_eq!(context.source_scope().rows().len(), 1);
         assert_eq!(
-            request.program_source_lexical()[0].owner,
+            context.source_scope().rows()[0].owner,
             identity("main", "Tidepool.Internal.Resume")
         );
-        let native = &request
-            .program
-            .program_support
-            .as_ref()
-            .unwrap()
-            .compiler_support
-            .artifacts();
+        let native = context.artifact_view();
         assert_eq!(native.descriptors().len(), 2);
         assert_eq!(
             context
-                .retain_value_source_surface(native, request.program_source_lexical())
+                .retain_value_source_surface(native, context.source_scope().rows())
                 .unwrap()
                 .lexical,
-            request.program_source_lexical()
+            context.source_scope().rows()
         );
-        let current = request
-            .program_admission()
-            .in_program_context(context.clone())
+        let mut selected_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let current = select_fixture_source_rows(&context)
+            .prepare_compilation(&directory.path().join("selected"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut selected_resources)
             .unwrap();
         let receipt = import_receipt_owner(
             directory.path(),
-            current.receipt_admission().physical_request(),
+            &current,
             "main",
             "Tidepool.Internal.Resume",
             "none",
             false,
         );
         let admission = current
-            .receipt_admission()
-            .validate_receipt_with_validation(
-                &receipt,
-                None,
-                &context,
-                &mut PackageInterfaceValidation::default(),
-            )
+            .validate_receipt(&receipt, None, current.context())
             .unwrap();
         let artifacts = context
             .artifact_view()
             .merge_fixture_selections(&support_view(&[support_product("Consumer")]))
             .unwrap();
         let original = current
-            .receipt_admission()
             .product_admission(&admission)
             .retained_product_context_fixture(&artifacts)
             .unwrap();
@@ -38550,20 +37574,18 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         });
         let baseline = Arc::new(baseline);
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = baseline
+        let request = baseline
             .prepare_compilation(&directory.path().join("request-36"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
             .unwrap();
         let context = request
             .admit_fixture_support(
-                baseline,
                 &support_offer(&[
                     support_product("InstanceOwner"),
                     support_product("InstanceRelay"),
                 ]),
                 &[support_admission_for_request(directory.path(), &request)],
-                None,
             )
             .unwrap();
         let value = |module: &str, requirements| {
@@ -38633,7 +37655,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
     }
 
     #[test]
-    fn program_admission_keeps_semantic_growth_and_group_witnesses_without_transport_writes() {
+    fn finite_launch_preserves_group_witnesses_without_repeating_transport() {
         let directory = tempfile::tempdir().unwrap();
         let baseline = Arc::new(
             ExactDeclarationContext::from_authenticated_interfaces(
@@ -38726,24 +37748,20 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         );
         drop(hidden_output);
         let lowerings = NATIVE_TRANSPORT_LOWERINGS.with(|count| count.get());
-        let continued = physical
-            .program_admission()
-            .in_program_context(context.clone())
+        let candidates = ProtectedScaffoldRequirements::default()
+            .compiler_inputs(&context, None)
             .unwrap();
         assert_eq!(
             NATIVE_TRANSPORT_LOWERINGS.with(|count| count.get()),
-            lowerings,
-            "host continuation must not lower physical compiler transport"
+            lowerings
         );
-        assert!(continued
-            .compiler_inputs()
+        assert!(candidates
             .metadata
             .retained
             .artifacts
             .contains_key(&hidden_id));
         assert!(
-            !continued
-                .compiler_inputs()
+            !candidates
                 .metadata
                 .entries
                 .values()
@@ -38751,13 +37769,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             "broader acquired custody cannot become an admitted compiler interface"
         );
         assert!(physical.context().interface_owners().is_empty());
-        assert_eq!(
-            continued.context().semantic_sha256(),
-            context.semantic_sha256()
-        );
-        assert!(continued.groups().is_empty());
-        assert!(continued
-            .compiler_inputs()
+        assert!(candidates
             .metadata
             .retained
             .selected_native_groups
@@ -38768,63 +37780,19 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .map(|entry| entry.unwrap().file_name())
                 .collect::<BTreeSet<_>>(),
             before,
-            "semantic admission must not create compiler transport files"
+            "semantic selection must not create compiler transport files"
         );
-        let inputs = Arc::clone(continued.inputs());
-        let groups = Arc::clone(continued.group_bindings());
-        let wrong_producer = Arc::new(
-            ExactDeclarationContext::from_authenticated_interfaces(
-                CanonicalProducerIdentity::from_producer_bytes(b"foreign context producer")
-                    .sha256(),
-                &ArtifactInventory::default().empty_view(),
-                CompilerInputProjection::default(),
-            )
-            .unwrap(),
-        );
-        let refusal = continued
-            .in_program_context(wrong_producer)
-            .err()
-            .expect("another producer must be refused");
-        assert!(
-            matches!(&refusal, CompileError::ExtractFailed(detail)
-            if detail == "exact declaration context: program context has another producer"),
-            "actual_error={refusal:?}"
-        );
-        assert!(Arc::ptr_eq(continued.inputs(), &inputs));
-        assert!(Arc::ptr_eq(continued.group_bindings(), &groups));
-
-        let receipt = import_receipt(directory.path(), &physical, "Unadmitted");
-        let mut receipt = read_receipt(&receipt);
-        receipt.as_array_mut().unwrap()[8].as_array_mut().unwrap()[0]
-            .as_array_mut()
-            .unwrap()[3] = Value::Array(vec![]);
-        receipt.as_array_mut().unwrap()[10] = Value::Array(vec![]);
-        let output = directory
-            .path()
-            .join("later-segment/.exact-compilations/first");
-        std::fs::create_dir_all(&output).unwrap();
-        let snapshot = output.join("source.hs");
-        std::fs::copy(receipt.as_array().unwrap()[6].as_text().unwrap(), &snapshot).unwrap();
-        receipt.as_array_mut().unwrap()[6] = path_value(&snapshot).unwrap();
-        write_receipt(&output.join("receipt.cbor"), &receipt);
-        let segment = continued
-            .admit_program_segment(&directory.path().join("later-segment"))
+        let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let continued = context
+            .prepare_compilation(&directory.path().join("later"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut next_resources)
             .unwrap();
-        assert!(segment
-            .physical_request()
-            .context()
-            .interface_owners()
-            .is_empty());
-        assert!(
-            !segment.source_input_context().interface_owners().is_empty(),
-            "a later segment's publication decision must see the preceding declaration"
-        );
-        drop(inputs);
-        drop(groups);
-        drop(context);
-        drop(continued);
-        assert!(segment.receipt_admission().groups().is_empty());
-        let inputs = segment.receipt_admission().compiler_inputs();
+        assert_eq!(continued.semantic_sha256, context.semantic_sha256());
+        assert!(continued.groups.is_empty());
+        let lowerings = NATIVE_TRANSPORT_LOWERINGS.with(|count| count.get());
+        let inputs = continued.compiler_inputs();
+        assert_eq!(inputs.projection(), candidates.projection());
         let entry = inputs
             .metadata
             .entries
@@ -38916,7 +37884,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             BTreeSet::from([(entry.descriptor.id, 3), (entry.descriptor.id, 7)])
         );
         assert!(inputs.metadata.retained.selected_native_groups.is_empty());
-        assert!(segment.receipt_admission().groups().is_empty());
+        assert!(continued.groups.is_empty());
         assert_eq!(
             NATIVE_TRANSPORT_LOWERINGS.with(|count| count.get()),
             lowerings
@@ -38933,7 +37901,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
 
     #[test]
     #[cfg(unix)]
-    fn program_admission_rechecks_physical_inputs_manifest_and_source_observations() {
+    fn finite_admission_rechecks_physical_inputs_manifest_and_source_observations() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let producer = b"physical-admission-observation-fixture";
@@ -38966,7 +37934,6 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap()
             .materialize(&mut physical_resources)
             .unwrap();
-        let continued = physical.program_admission();
         let receipt = import_receipt(directory.path(), &physical, "Unadmitted");
         let mut receipt = read_receipt(&receipt);
         receipt.as_array_mut().unwrap()[8].as_array_mut().unwrap()[0]
@@ -38976,7 +37943,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let output = directory.path().join("segment/.exact-compilations/first");
         std::fs::create_dir_all(&output).unwrap();
         write_receipt(&output.join("receipt.cbor"), &receipt);
-        let admit = || continued.admit_program_segment(&directory.path().join("segment"));
+        let admit = || physical.validate_outputs(&directory.path().join("segment"));
         assert!(matches!(admit(), Err(CompileError::ExtractFailed(detail))
             if detail == "exact declaration context: compile source snapshot has another owner"));
         let snapshot = output.join("source.hs");
@@ -39143,7 +38110,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .expect("owned runtime input bytes are independent of an unconsumed alias");
     }
     #[test]
-    fn unchanged_program_context_reuses_exact_inputs_and_checks_other_owners() {
+    fn finite_products_retain_their_exact_launch_and_inputs() {
         let directory = tempfile::tempdir().unwrap();
         let context = Arc::new(
             ExactDeclarationContext::from_authenticated_interfaces(
@@ -39168,15 +38135,12 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap()
             .materialize(&mut physical_resources)
             .unwrap();
-        let baseline = physical.program_admission();
         REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.set(0));
         COMPILER_METADATA_SNAPSHOTS.with(|count| count.set(0));
-        let same_owner = Arc::new(context.as_ref().clone());
-        let repeated = baseline.in_program_context(same_owner).unwrap();
-        let native = |program: &ProgramAdmissionContinuation| {
-            program
-                .receipt_admission()
-                .facts()
+        let repeated = physical.clone();
+        let native = |request: &ExactCompilationRequest| {
+            request
+                .product_input_facts()
                 .compiler
                 .native_inputs()
                 .unwrap()
@@ -39185,40 +38149,40 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             matches!(native(&repeated), SelectedNativeInputs::Launched(launch)
             if Arc::ptr_eq(&launch, &physical.selected_native))
         );
-        assert!(Arc::ptr_eq(baseline.inputs(), repeated.inputs()));
-        assert!(Arc::ptr_eq(
-            &baseline.inputs().compiler,
-            &repeated.inputs().compiler
+        assert!(Arc::ptr_eq(&physical.inputs, &repeated.inputs));
+        assert!(std::ptr::eq(
+            physical.compiler_inputs(),
+            repeated.compiler_inputs()
         ));
         assert_eq!(
             REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get()),
             0
         );
         assert_eq!(COMPILER_METADATA_SNAPSHOTS.with(|count| count.get()), 0);
-        assert!(Arc::ptr_eq(
-            baseline.group_bindings(),
-            repeated.group_bindings()
-        ));
+        assert!(Arc::ptr_eq(&physical.groups, &repeated.groups));
 
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let mut launch = |context: &Arc<ExactDeclarationContext>, private| {
+            context
+                .prepare_compilation_with_private_input(
+                    directory.path(),
+                    PROGRAM_TEST_PRODUCER,
+                    None,
+                    private,
+                )
+                .and_then(|plan| plan.materialize(&mut resources))
+        };
         let independent = Arc::new(ExactDeclarationContext::from_facts(
             context.owner.facts.clone(),
         ));
         assert!(independent.same_authenticated_context(&context));
         assert!(!Arc::ptr_eq(&independent.owner, &context.owner));
-        let checked = baseline.in_program_context(independent).unwrap();
-        assert!(!Arc::ptr_eq(baseline.inputs(), checked.inputs()));
-        assert!(matches!(
-            native(&checked),
-            SelectedNativeInputs::OnDemand(_)
-        ));
-        let resumed = checked
-            .in_program_context(Arc::clone(checked.context()))
-            .unwrap();
-        assert!(Arc::ptr_eq(checked.inputs(), resumed.inputs()));
-        assert!(matches!(
-            native(&resumed),
-            SelectedNativeInputs::OnDemand(_)
-        ));
+        let checked = launch(&independent, None).unwrap();
+        assert!(!Arc::ptr_eq(&physical.inputs, &checked.inputs));
+        assert!(
+            matches!(native(&checked), SelectedNativeInputs::Launched(launch)
+            if Arc::ptr_eq(&launch, &checked.selected_native) && !Arc::ptr_eq(&launch, &physical.selected_native))
+        );
         assert_eq!(
             REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.replace(0)),
             1
@@ -39232,88 +38196,52 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 }])
                 .unwrap();
         });
-        let checked = baseline.in_program_context(Arc::new(lexical)).unwrap();
-        assert!(!Arc::ptr_eq(baseline.inputs(), checked.inputs()));
+        let checked = launch(&Arc::new(lexical), None).unwrap();
+        assert!(!Arc::ptr_eq(&physical.inputs, &checked.inputs));
         assert_eq!(
             REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.replace(0)),
             1
         );
 
-        let empty_private = (|| -> Result<OriginalCompilerInputs, CompileError> {
-            let fixture_products: &[CertifiedRecoveryProduct] = &[];
-            let entries = fixture_products
-                .iter()
-                .map(|product| {
-                    ArtifactEntry::original(program_test_producer_sha256(), product.clone())
-                        .map(Arc::new)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let inventory = ArtifactInventory::default();
-            let artifacts = inventory.admit_shared_with_demand(
-                &inventory.empty_view(),
-                entries.clone(),
-                crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
-            )?;
-            let projection = CompilerInputProjection::from_issued_entries(&entries)?;
-            let mut validation = PackageInterfaceValidation::default();
-            let selection =
-                crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-                    &projection,
-                    &artifacts.metadata_snapshot(),
-                    &validation.inventory,
-                )
-                .map_err(compiler_evidence_failure)?;
-            CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
-                .map(|stage| stage.compiler_inputs().as_ref().clone())
-        })()
-        .unwrap();
-        let private = baseline
-            .in_program_context_with_private_input(context.clone(), &empty_private)
-            .unwrap();
-        assert!(!Arc::ptr_eq(baseline.inputs(), private.inputs()));
-        assert!(matches!(
-            native(&private),
-            SelectedNativeInputs::OnDemand(_)
-        ));
+        let empty_private = OriginalCompilerInputs::from_issued_support(
+            &crate::artifact_inventory::CompilerSourceSupport::empty(),
+        );
+        let private = launch(&context, Some(empty_private.clone())).unwrap();
+        assert!(!Arc::ptr_eq(&physical.inputs, &private.inputs));
+        assert!(
+            matches!(native(&private), SelectedNativeInputs::Launched(launch)
+            if Arc::ptr_eq(&launch, &private.selected_native))
+        );
         assert_eq!(
             REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.replace(0)),
             1
         );
-        let another_private = private
-            .in_program_context_with_private_input(context.clone(), &empty_private)
-            .unwrap();
-        assert!(!Arc::ptr_eq(private.inputs(), another_private.inputs()));
+        let another_private = launch(&context, Some(empty_private)).unwrap();
+        assert!(!Arc::ptr_eq(&private.inputs, &another_private.inputs));
         assert_eq!(
             REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.replace(0)),
             1
         );
-
-        let mut wrong_producer = physical.clone();
-        wrong_producer.producer_sha256 = [3; 32];
-        assert!(wrong_producer
-            .program_admission()
-            .in_program_context(context.clone())
+        assert!(context
+            .prepare_compilation(directory.path(), b"foreign producer")
             .is_err());
-        assert_eq!(
-            REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get()),
-            0
-        );
         let cancellation = tidepool_extract_cmd::CompilerTransactionCancellation::new();
         cancellation.cancel();
         let cancelled = tidepool_extract_cmd::with_compiler_transaction_cancellable(
             cancellation,
             |_| {},
-            || baseline.in_program_context(context),
+            || launch(&context, None),
         );
         assert!(cancelled.action.is_err());
-        assert_eq!(
-            REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get()),
-            0
+        assert!(Arc::ptr_eq(&physical.inputs, &repeated.inputs));
+        assert!(
+            matches!(native(&physical), SelectedNativeInputs::Launched(launch)
+            if Arc::ptr_eq(&launch, &physical.selected_native))
         );
     }
 
     #[test]
-    fn continued_program_keeps_recovered_package_import_when_target_path_disappears() {
+    fn finite_products_keep_recovered_package_import_when_target_path_disappears() {
         use crate::certified_products::{PackageInterfaceWitness, PendingImportOwner};
         let directory = tempfile::tempdir().unwrap();
         let package_path = directory.path().join("External.hi");
@@ -39374,8 +38302,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap()
             .materialize(&mut physical_resources)
             .unwrap();
-        let baseline = physical.program_admission();
-        let [original] = baseline.groups() else {
+        let [original] = &physical.groups[..] else {
             panic!("expected one recovered original group");
         };
         assert_eq!(original.imports(), std::slice::from_ref(&expected_import));
@@ -39390,12 +38317,16 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         );
 
         std::fs::write(&package_path, b"changed package interface").unwrap();
-        let changed = baseline.in_program_context(context.clone()).unwrap();
-        std::fs::remove_file(&package_path).unwrap();
-        let missing = changed.in_program_context(context).unwrap();
-        for continued in [&changed, &missing] {
-            let [group] = continued.receipt_admission().groups() else {
-                panic!("expected the continued receipt to retain its original");
+        for remove in [false, true] {
+            if remove {
+                std::fs::remove_file(&package_path).unwrap();
+            }
+            let facts = physical.product_input_facts();
+            let ProductInputGroups::Exact(groups) = facts.groups else {
+                panic!("finite products retain the exact launch groups");
+            };
+            let [group] = &groups[..] else {
+                panic!("expected the receipt to retain its original");
             };
             assert!(group.same_issuance(original));
             assert_eq!(group.imports(), std::slice::from_ref(&expected_import));
@@ -39409,7 +38340,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
     }
 
     #[test]
-    fn program_admission_promotes_canonical_owner_without_transport_writes() {
+    fn canonical_promotion_matches_finite_compiler_inputs_without_transport_writes() {
         let producer = b"canonical-promotion-fixture";
         let producer_sha256 =
             crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(producer)
@@ -39470,9 +38401,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect::<BTreeSet<_>>();
-        let continued = physical
-            .program_admission()
-            .in_program_context(context.clone())
+        let continued = ProtectedScaffoldRequirements::default()
+            .compiler_inputs(&context, None)
             .unwrap();
         assert_eq!(
             std::fs::read_dir(directory.path())
@@ -39488,7 +38418,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .values()
             .all(|entry| !matches!(entry.payload, ArtifactPayload::Original(_))));
         assert!(matches!(
-            continued.compiler_inputs().metadata.entries[&identity("fixture", "Support")].payload,
+            continued.metadata.entries[&identity("fixture", "Support")].payload,
             ArtifactPayload::Original(_)
         ));
         let mut prepared_resources = tidepool_extract_cmd::CompilerInputResources::default();
@@ -39505,32 +38435,14 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .map(|(owner, entry)| (owner.clone(), entry.descriptor.id))
                 .collect::<BTreeMap<_, _>>()
         };
-        assert_eq!(
-            selected(continued.compiler_inputs()),
-            selected(prepared.compiler_inputs())
-        );
+        assert_eq!(selected(&continued), selected(prepared.compiler_inputs()));
         let mut duplicate = physical.clone();
         let duplicate_artifact = duplicate.artifacts[0].clone();
         duplicate.artifacts.push(duplicate_artifact);
-        assert!(duplicate
-            .program_admission()
-            .in_program_context(context.clone())
-            .is_err());
+        assert!(duplicate.validate_artifacts().is_err());
         let mut relative = physical.clone();
         relative.artifacts[0].interface.path = PathBuf::from("relative.hi");
-        assert!(relative
-            .program_admission()
-            .in_program_context(context.clone())
-            .is_err());
-        let repeated = continued.in_program_context(context).unwrap();
-        assert_eq!(
-            selected(repeated.compiler_inputs()),
-            selected(continued.compiler_inputs())
-        );
-        assert!(Arc::ptr_eq(
-            repeated.group_bindings(),
-            continued.group_bindings()
-        ));
+        assert!(relative.validate_artifacts().is_err());
     }
 
     #[test]
@@ -40097,11 +39009,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             first_request.semantic_sha256,
         );
         assert_eq!(
-            matched
-                .exact()
-                .exact_request_identity()
-                .unwrap()
-                .request_sha256(),
+            matched.exact().physical_request().unwrap().request_sha256,
             first_request.request_sha256,
         );
         assert!(std::ptr::eq(
@@ -40221,10 +39129,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
     }
 
     #[test]
-    fn program_segment_preserves_physical_source_authority_across_item_outputs() {
+    fn ordinary_output_support_and_products_require_their_original_physical_request() {
         let directory = tempfile::tempdir().unwrap();
-        let inventory =
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
         let baseline = Arc::new(
             ExactDeclarationContext::from_authenticated_interfaces(
                 program_test_producer_sha256(),
@@ -40234,7 +39140,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = baseline
+        let request = baseline
             .prepare_compilation(&directory.path().join("request-41"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
@@ -40247,7 +39153,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .as_array_mut()
             .unwrap()[3] = Value::Array(vec![]);
         receipt.as_array_mut().unwrap()[10] = Value::Array(vec![]);
-        let output = directory.path().join("outputs");
+        let output = directory.path();
         for name in ["first", "second"] {
             let root = output.join(".exact-compilations").join(name);
             std::fs::create_dir_all(&root).unwrap();
@@ -40257,8 +39163,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             projected.as_array_mut().unwrap()[6] = path_value(&snapshot).unwrap();
             write_receipt(&root.join("receipt.cbor"), &projected);
         }
-        let segment = request.admit_program_segment(&output).unwrap();
-        assert_eq!(segment.admissions().len(), 2);
+        let admissions = request.validate_outputs(output).unwrap();
+        assert_eq!(admissions.len(), 2);
         let mut evidence: crate::cache::DependencyEvidence =
             serde_json::from_str(receipt.as_array().unwrap()[7].as_text().unwrap()).unwrap();
         evidence.cache_safe = false;
@@ -40266,57 +39172,42 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let evidence = serde_json::to_vec(&evidence).unwrap();
         let support = support_offer(&[support_product("Consumer")]);
         let context = request
-            .admit_fixture_segment_support(baseline, &support, &segment, None)
+            .admit_fixture_support(&support, &admissions)
             .unwrap();
         assert!(context
             .interface_owners()
             .iter()
             .any(|interface| interface.owner == identity("fixture", "Consumer")));
 
-        // The subsequent item uses the evolved output view, while its source
-        // authority still comes from the same successful physical request.
-        let mut projected = request
-            .program_admission()
-            .in_program_context(context.clone())
+        request
+            .admit_source(&source_path, source, &evidence)
             .unwrap();
-        projected
-            .receipt_admission()
-            .physical_request()
-            .validate_artifacts()
+        let repeated = request
+            .admit_fixture_support(&support, &admissions)
             .unwrap();
-        let admission = segment
-            .product_admission(
-                projected.receipt_admission().physical_request(),
-                &source_path,
-                source,
-                &evidence,
-                &inventory,
-            )
-            .unwrap();
-        assert!(admission
-            .exact
-            .physical_request()
-            .unwrap()
-            .context()
-            .interface_owners()
-            .is_empty());
-        let repeated = {
-            let fixture = &support;
-            let selection = fixture.source_selection().unwrap();
-            projected.admit_program_segment_support_with_selection(
-                context.clone(),
-                fixture.artifacts(),
-                &segment,
-                None,
-                &selection,
-            )
-        }
-        .unwrap();
         assert_eq!(repeated.semantic_sha256(), context.semantic_sha256());
+        assert!(request.context().interface_owners().is_empty());
+        let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let projected = context
+            .prepare_compilation(&directory.path().join("next"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut next_resources)
+            .unwrap();
+        assert!(projected.validate_outputs(output).is_err());
+        assert!(
+            matches!(projected.admit_fixture_support(&support, &admissions),
+            Err(CompileError::SourceAdmission(error)) if error.owner == identity("fixture", "Consumer")
+                && error.boundary == SourceAdmissionBoundary::FiniteRequest
+                && error.reason == SourceAdmissionRefusal::WrongRequest)
+        );
+        let mut reissued = receipt.clone();
+        reissued.as_array_mut().unwrap()[2] = text(&projected.request_sha256);
+        reissued.as_array_mut().unwrap()[3] = text(hex(&projected.semantic_sha256));
+        write_receipt(&fixture, &reissued);
         let ordinary_refusal = projected
-            .admit_program_segment(&output)
+            .validate_receipt(&fixture, None, &context)
             .err()
-            .expect("a new source receipt cannot replace an admitted owner");
+            .expect("fresh source cannot replace an admitted owner");
         let assert_context_refusal = |actual: &CompileError, reason: &str| {
             let expected = failure(reason);
             assert!(
@@ -40330,28 +39221,6 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             &ordinary_refusal,
             "fresh module replaced an admitted exact owner",
         );
-        let hidden_refusal = {
-            let fixture = &support;
-            let selection = fixture.source_selection().unwrap();
-            projected.admit_program_support_with_selection(
-                context.clone(),
-                fixture.artifacts(),
-                segment.admissions(),
-                None,
-                &selection,
-            )
-        }
-        .unwrap_err();
-        assert!(
-            matches!(&hidden_refusal, CompileError::SourceAdmission(error)
-            if error.owner == identity("fixture", "Consumer")
-                && error.boundary == SourceAdmissionBoundary::FiniteRequest
-                && error.claim == Some(SourceLexicalClaim::FreshSource)
-                && error.held == Some(ArtifactKind::OriginalModule)
-                && error.reason == SourceAdmissionRefusal::HiddenOriginalPromotion),
-            "the fresh-source claim must refuse at its held Original owner: {hidden_refusal:?}"
-        );
-
         let before = projected.context().semantic_sha256();
         let changed = support_offer(&[support_product_with_interface(
             "fixture",
@@ -40359,54 +39228,25 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             b"changed canonical interface".to_vec(),
         )]);
         let owner = identity("fixture", "Consumer");
-        let existing_original = support.projection().snapshot_roles()[&owner]
-            .original()
-            .expect("the held support selects its actual Original");
-        let incoming_original = changed.projection().snapshot_roles()[&owner]
-            .original()
-            .expect("the changed support selects its actual Original");
-        assert_ne!(existing_original, incoming_original);
-        let changed_refusal = {
-            let fixture = &changed;
-            let selection = fixture.source_selection().unwrap();
-            projected.admit_program_segment_support_with_selection(
-                context,
-                fixture.artifacts(),
-                &segment,
-                None,
-                &selection,
-            )
-        }
-        .unwrap_err();
-        assert!(matches!(&changed_refusal, CompileError::ArtifactInventory(error)
-            if matches!(&error.failure,
-                ArtifactInventoryFailure::CompilerOriginalOfferConflict {
-                    owner: actual_owner,
-                    existing,
-                    incoming,
-                } if actual_owner == &owner
-                    && *existing == existing_original
-                    && *incoming == incoming_original)),
-            "replacement must refuse the exact competing Original acquisitions: {changed_refusal:?}");
+        // Without a matching source admission the conflicting output contributes
+        // only its canonical interface, even if it carries a native payload.
+        let held = &support.projection().snapshot_roles()[&owner];
+        let changed_interface = changed.projection().snapshot_roles()[&owner].interface();
+        assert_ne!(held.interface(), changed_interface);
+        let changed_refusal = projected.admit_fixture_support(&changed, &[]).unwrap_err();
+        assert!(
+            matches!(&changed_refusal, CompileError::ArtifactInventory(error)
+            if matches!(&error.failure, ArtifactInventoryFailure::OwnerConflict { owner: actual } if actual == &owner)
+                && matches!(&error.owner_conflict,
+                    Some(crate::artifact_inventory::ArtifactOwnerConflictEvidence::CompilerRole { existing, incoming })
+                    if existing == held && incoming.interface() == changed_interface && incoming.original().is_none())),
+            "replacement must refuse the competing canonical interface: {changed_refusal:?}"
+        );
         assert_eq!(projected.context().semantic_sha256(), before);
-        assert!(segment
-            .product_admission(
-                projected.receipt_admission().physical_request(),
-                &source_path,
-                "module Changed where\n",
-                &evidence,
-                &inventory
-            )
+        assert!(request
+            .admit_source(&source_path, "module Changed where\n", &evidence)
             .is_err());
-        assert!(segment
-            .product_admission(
-                projected.receipt_admission().physical_request(),
-                &source_path,
-                source,
-                b"{}",
-                &inventory
-            )
-            .is_err());
+        assert!(request.admit_source(&source_path, source, b"{}").is_err());
         for changed in 0..4 {
             let mut altered: crate::cache::DependencyEvidence =
                 serde_json::from_slice(&evidence).unwrap();
@@ -40416,14 +39256,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 2 => altered.modules[0].product = crate::cache::ProductAvailability::InterfaceOnly,
                 _ => altered.sources[0].sha256 = sha256(b"different source"),
             }
-            let refusal = segment
-                .product_admission(
-                    projected.receipt_admission().physical_request(),
-                    &source_path,
-                    source,
-                    &serde_json::to_vec(&altered).unwrap(),
-                    &inventory,
-                )
+            let refusal = request
+                .admit_source(&source_path, source, &serde_json::to_vec(&altered).unwrap())
                 .err()
                 .expect("matching source must retain its exact final evidence");
             assert_context_refusal(
@@ -40431,18 +39265,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 "source-cache-ineligible evidence differs from exact fresh proof",
             );
         }
-        for changed in 0..3 {
-            let mut foreign = projected.receipt_admission().physical_request().clone();
-            match changed {
-                0 => foreign.request_sha256 = sha256(b"another request"),
-                1 => foreign.semantic_sha256 = [9; 32],
-                _ => foreign.producer_sha256 = [9; 32],
-            }
-            assert!(segment
-                .product_admission(&foreign, &source_path, source, &evidence, &inventory)
-                .is_err());
-        }
-        assert_eq!(segment.admissions().len(), 2);
+        assert_eq!(request.validate_outputs(output).unwrap().len(), 2);
     }
 
     #[test]
@@ -40458,6 +39281,14 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let expected = identity("main", "Consumer");
         let admissions = request.validate_outputs(output).unwrap();
         assert_eq!(admissions.len(), 2);
+        let product = || {
+            request.admit_source_receipt_with_validation(
+                fixture.source_path(),
+                source,
+                &mut PackageInterfaceValidation::default(),
+            )
+        };
+        assert_eq!(product().unwrap().source.generated_source_owner(), expected);
         assert_eq!(
             ExactSourceAdmission::matching_generated_source_owner(&admissions, source).unwrap(),
             expected
@@ -40480,6 +39311,19 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let original = std::fs::read(&receipts[1]).unwrap();
         write_receipt(&receipts[1], &valid);
         assert_eq!(std::fs::read(&receipts[1]).unwrap(), original);
+        for (field, changed) in [
+            (2, Value::Null),
+            (2, text(sha256(b"another request"))),
+            (3, text(sha256(b"another declaration context"))),
+        ] {
+            let mut foreign = valid.clone();
+            foreign.as_array_mut().unwrap()[field] = changed;
+            write_receipt(&receipts[1], &foreign);
+            assert!(
+                product().is_err(),
+                "a valid first receipt cannot mask an invalid request witness"
+            );
+        }
         let mut changed_hash = valid.clone();
         changed_hash.as_array_mut().unwrap()[5] = text(sha256(b"different source"));
         write_receipt(&receipts[1], &changed_hash);
@@ -40517,6 +39361,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         write_receipt(&receipts[1], &valid);
         let restored = request.validate_outputs(output).unwrap();
         assert_eq!(restored.len(), 2);
+        assert_eq!(product().unwrap().source.generated_source_owner(), expected);
         assert_eq!(
             ExactSourceAdmission::matching_generated_source_owner(&restored, source).unwrap(),
             expected
@@ -41001,18 +39846,13 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             request.validate_receipt(receipt, None, &empty).is_err(),
             "current worker claims cannot supply absent prior custody"
         );
-        let mut local = request.clone();
-        local.program.program_support = Some(ProgramSourceSupport {
-            compiler_support: persisted.compiler_source_support().clone(),
-            imports: Arc::new(imbl::OrdMap::new()),
-        });
-        let local_admission = local.validate_receipt(receipt, None, &empty).unwrap();
+        let checked_admission = request.validate_receipt(receipt, None, &persisted).unwrap();
         assert_eq!(
-            local_admission.consumed_home_adjacency(),
+            checked_admission.consumed_home_adjacency(),
             persisted_admissions[0].consumed_home_adjacency()
         );
         assert_eq!(
-            local_admission.selected_originals.len(),
+            checked_admission.selected_originals.len(),
             persisted_admissions[0].selected_originals.len()
         );
         assert!(empty.artifact_view().is_empty());
@@ -41025,7 +39865,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .as_array_mut()
             .unwrap()[1] = text("UnadmittedOwner");
         write_receipt(receipt, &changed);
-        assert!(local.validate_receipt(receipt, None, &empty).is_err());
+        assert!(request.validate_receipt(receipt, None, &persisted).is_err());
         let mut changed = actual.clone();
         let selection = changed.as_array_mut().unwrap()[9].as_array_mut().unwrap();
         let mut evidence: crate::cache::DependencyEvidence =
@@ -41040,14 +39880,14 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             });
         selection[1] = text(serde_json::to_string(&evidence).unwrap());
         write_receipt(receipt, &changed);
-        assert!(local.validate_receipt(receipt, None, &empty).is_err());
+        assert!(request.validate_receipt(receipt, None, &persisted).is_err());
         write_receipt(receipt, &actual);
         std::fs::write(
             &support_path,
             support.replace("selected = 42", "selected = 43"),
         )
         .unwrap();
-        assert!(local.validate_receipt(receipt, None, &empty).is_err());
+        assert!(request.validate_receipt(receipt, None, &persisted).is_err());
         let conflicting_root = root.join("conflicting-issuer");
         std::fs::create_dir(&conflicting_root).unwrap();
         let changed = crate::artifacts::test_support::certify_authored_declaration(
@@ -41220,23 +40060,23 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap()
             .select_owners(vec![owner])
             .unwrap();
-        local.program.program_support = Some(ProgramSourceSupport {
-            compiler_support: changed
-                .compiler_source_support()
-                .select_support_roots(
-                    changed
-                        .compiler_input_projection()
-                        .within_view(&changed_interfaces)
-                        .roles()
-                        .iter()
-                        .map(CompilerInputRole::interface)
-                        .collect(),
-                )
-                .unwrap(),
-            imports: Arc::new(imbl::OrdMap::new()),
-        });
+        let conflicting = changed
+            .compiler_source_support()
+            .select_support_roots(
+                changed
+                    .compiler_input_projection()
+                    .within_view(&changed_interfaces)
+                    .roles()
+                    .iter()
+                    .map(CompilerInputRole::interface)
+                    .collect(),
+            )
+            .unwrap();
         assert!(
-            local.validate_receipt(receipt, None, &persisted).is_err(),
+            persisted
+                .compiler_source_support()
+                .merge(&conflicting)
+                .is_err(),
             "local custody cannot override a conflicting persisted canonical owner"
         );
     }
@@ -41316,7 +40156,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .publication_compiler_support(&BTreeSet::from([identity("main", &owner.module_name())]))
             .unwrap();
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = planned
+        let request = planned
             .prepare_compilation_with_private_input(
                 &directory.path().join("planned"),
                 producer,
@@ -41500,13 +40340,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         )
         .unwrap();
         let published = request
-            .admit_program_support_with_selection(
-                context.clone(),
-                context.artifact_view(),
-                &[],
-                None,
-                &selection,
-            )
+            .admit_output_support(context.artifact_view(), &[], &selection)
             .unwrap();
         assert_eq!(published.semantic_sha256(), persistent_semantic);
         assert!(published.lexical_graph().is_empty());

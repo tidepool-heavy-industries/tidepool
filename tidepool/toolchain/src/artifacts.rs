@@ -2788,10 +2788,7 @@ fn seal_turn_outputs_with_validation(
     validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
 ) -> Result<Option<SealedTurnProducts>, CompileError> {
     let prepared = program.prepared();
-    let request_admission = offer
-        .exact
-        .as_ref()
-        .map(|request| request.receipt_admission());
+    let request_admission = offer.exact.as_ref();
     if std::fs::read_to_string(source_path)? != source {
         return Err(CompileError::ExtractFailed(
             "turn source changed after worker compile".into(),
@@ -2849,7 +2846,6 @@ fn seal_turn_outputs_with_validation(
         None => admit_compiler_source(&inventory, &evidence_bytes, source_path, source)?,
     };
     let exact = source_admission.exact();
-    let exact_source = exact.map(|admission| admission.source());
     let evidence = source_admission.completed();
     let fresh_products = &ordinary_products;
     let needs_certificate = offer.has_candidates()
@@ -2944,7 +2940,7 @@ fn seal_turn_outputs_with_validation(
             .map_or(NativeTargetPurpose::Ordinary, |preview| {
                 NativeTargetPurpose::Preview(preview)
             }),
-        request_admission.map(|request| request.certified_groups()),
+        request_admission.map(|request| request.groups.as_ref()),
         None,
         validation,
     )?;
@@ -2993,12 +2989,10 @@ fn seal_turn_outputs_with_validation(
     let checked_span = tracing::debug_span!(target: "exomonad_harness::timing", "products.checked_proof", inclusive = true).entered();
     let preview = if let Some(preview) = preview {
         validate_activation_preview_output_context(
-            offer,
+            exact.ok_or_else(|| {
+                CompileError::ExtractFailed("checked output lacks current exact context".into())
+            })?,
             &artifact_view,
-            exact_source
-                .as_ref()
-                .expect("checked output has exact source"),
-            None,
             &certified.source_selection(),
         )?;
         Some(preview.into_preview())
@@ -3243,25 +3237,14 @@ fn program_support_artifacts(
 }
 
 fn validate_activation_preview_output_context(
-    offer: &SelectedModuleCandidateOffer,
+    admission: &crate::declaration_context::ExactProductAdmission<'_>,
     artifacts: &crate::artifact_inventory::ArtifactView,
-    source_admission: &crate::declaration_context::ExactSourceAdmission,
-    produced_types: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
     selection: &certified_products::CertifiedSourceSelection,
 ) -> Result<(), CompileError> {
-    let exact = offer.exact.as_ref().ok_or_else(|| {
-        CompileError::ExtractFailed("checked output lacks current exact context".into())
-    })?;
-    let generated = source_admission.generated_source_owner();
-    let support = program_support_artifacts(artifacts, &generated)?;
-    let mut request = exact.program_admission();
-    request.admit_program_support_with_selection(
-        exact.context().clone(),
-        &support,
-        std::slice::from_ref(source_admission),
-        produced_types,
-        selection,
-    )?;
+    let request = admission.physical_request()?;
+    let source = admission.source();
+    let support = program_support_artifacts(artifacts, &source.generated_source_owner())?;
+    request.admit_output_support(&support, std::slice::from_ref(source), selection)?;
     Ok(())
 }
 
@@ -4522,9 +4505,11 @@ fn compile_invocation_inner(
         let exact_source = exact_request
             .as_ref()
             .map(|request| {
-                request
-                    .receipt_admission()
-                    .admit_source_receipt_with_validation(&input_path, inv.source, &mut validation)
+                request.admit_source_receipt_with_validation(
+                    &input_path,
+                    inv.source,
+                    &mut validation,
+                )
             })
             .transpose()?;
         let source_admission = match &exact_source {
@@ -7414,13 +7399,12 @@ mod module_product_tests {
                 );
                 let sealed = retained_preview.seal(
                     completed.directory(),
-                    exact.receipt_admission(),
+                    &exact,
                     native.source(),
                     &native.target_owned(),
                 )?;
                 let module = extract_module_name(native.source()).unwrap();
                 let generated = exact
-                    .receipt_admission()
                     .admit_source_receipt_with_validation(
                         &completed.directory().join(format!("{module}.hs")),
                         native.source(),

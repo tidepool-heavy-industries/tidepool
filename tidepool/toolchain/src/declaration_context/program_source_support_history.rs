@@ -94,7 +94,7 @@ mod program_source_support_history {
         coverage.complete += 1;
     }
 
-    fn assert_retained_input_reads(request: &ProgramAdmissionContinuation) {
+    fn assert_retained_input_reads(request: &ExactCompilationRequest) {
         let before = REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get());
         let inputs = request.compiler_inputs();
         let captured = request.clone();
@@ -119,7 +119,7 @@ mod program_source_support_history {
     }
 
     fn assert_private_choices(
-        request: &ProgramAdmissionContinuation,
+        request: &ExactCompilationRequest,
         expected: &BTreeSet<CachedHomeOwner>,
         public: &ExactDeclarationContext,
     ) {
@@ -138,7 +138,7 @@ mod program_source_support_history {
         assert!(Arc::ptr_eq(&request.context().owner, &public.owner));
         assert!(public.compiler_original_products().unwrap().is_empty());
         assert!(public.lexical_graph().is_empty());
-        assert!(request.program_source_lexical().is_empty());
+        assert!(request.context().source_scope().rows().is_empty());
     }
 
     #[test]
@@ -223,29 +223,22 @@ mod program_source_support_history {
             assert_eq!(expected.len(), 20);
             let root = directory.path().join(format!("history-{choose_alternate}"));
             std::fs::create_dir_all(&root).unwrap();
-            let empty = Arc::new(
-                ExactDeclarationContext::from_authenticated_interfaces(
-                    program_test_producer_sha256(),
-                    &ArtifactInventory::default().empty_view(),
-                    CompilerInputProjection::default(),
-                )
-                .unwrap(),
-            );
-            let mut original_resources = tidepool_extract_cmd::CompilerInputResources::default();
-            let original = empty
-                .prepare_compilation(&root.join("request"), PROGRAM_TEST_PRODUCER)
-                .unwrap()
-                .materialize(&mut original_resources)
-                .unwrap()
-                .program_admission()
-                .in_program_context(public.clone())
-                .unwrap();
+            let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let mut launch = |context: &Arc<ExactDeclarationContext>, private| {
+                context
+                    .prepare_compilation_with_private_input(
+                        &root,
+                        PROGRAM_TEST_PRODUCER,
+                        None,
+                        private,
+                    )
+                    .and_then(|plan| plan.materialize(&mut resources))
+            };
+            let original = launch(&public, None).unwrap();
             assert_eq!(original.compiler_inputs().metadata.entries.len(), 20);
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
             let before_promotion = REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get());
-            let request = original
-                .in_program_context_with_private_input(public.clone(), &input)
-                .unwrap();
+            let request = launch(&public, Some(input.clone())).unwrap();
             assert_eq!(
                 REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get()),
                 before_promotion + 1,
@@ -268,12 +261,11 @@ mod program_source_support_history {
                     .extend_issued_compiler_support(&sparse_types)
                     .unwrap(),
             );
-            let publication = request.in_program_context(published.clone()).unwrap();
+            let publication = launch(&published, Some(input.clone())).unwrap();
             assert_private_choices(&publication, &expected, &published);
             let before_continuation = REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get());
-            let continued = publication
-                .in_program_context_with_private_input(published.clone(), &sparse_input)
-                .unwrap();
+            let combined = input.merge(&sparse_input).unwrap();
+            let continued = launch(&published, Some(combined.clone())).unwrap();
             expected.insert(sparse.owner().clone());
             assert_eq!(expected.len(), 21);
             assert_eq!(
@@ -311,19 +303,15 @@ mod program_source_support_history {
             };
             let wrong_input =
                 OriginalCompilerInputs::from_issued_support(wrong_inputs.compiler_source_support());
-            let independent = original
-                .in_program_context_with_private_input(public.clone(), &wrong_input)
-                .unwrap();
+            let independent = launch(&public, Some(wrong_input.clone())).unwrap();
             assert_private_choices(
                 &independent,
                 &BTreeSet::from([excluded.owner().clone()]),
                 &public,
             );
-            let stable_inputs = Arc::clone(&continued.inputs().compiler);
+            let captured_continuation = continued.clone();
             let stable_roles = continued.compiler_inputs().projection().roles();
-            assert!(continued
-                .in_program_context_with_private_input(published.clone(), &wrong_input)
-                .is_err());
+            assert!(combined.merge(&wrong_input).is_err());
             let wrong_view = wrong_inputs.compiler_source_support().artifacts().clone();
             assert!(recover_fixture_compiler_support(
                 projection.clone(),
@@ -345,13 +333,11 @@ mod program_source_support_history {
                 stable_roles
             );
             assert!(std::ptr::eq(
-                stable_inputs.as_ref(),
+                captured_continuation.compiler_inputs(),
                 continued.compiler_inputs()
             ));
             assert_private_choices(&continued, &expected, &published);
-            let retried = continued
-                .in_program_context_with_private_input(published.clone(), &input)
-                .unwrap();
+            let retried = launch(&published, Some(combined.merge(&input).unwrap())).unwrap();
             assert_private_choices(&retried, &expected, &published);
         }
     }

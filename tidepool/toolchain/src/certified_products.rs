@@ -19377,9 +19377,7 @@ pub(crate) mod tests {
                     .certify_target_groups(
                         &target,
                         &IssuedGroupCandidates::empty(),
-                        Some(CertifiedNativeGroupBaseline::Target(
-                            request.receipt_admission().certified_groups(),
-                        )),
+                        Some(CertifiedNativeGroupBaseline::Target(&request.groups)),
                         &mut validation,
                     )
                     .unwrap();

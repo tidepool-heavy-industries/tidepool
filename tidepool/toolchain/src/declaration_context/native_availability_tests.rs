@@ -279,7 +279,7 @@ fn inspection_resolves_direct_source_groups_only_from_its_own_launch() {
         .unwrap()
         .materialize(&mut tidepool_extract_cmd::CompilerInputResources::default())
         .unwrap();
-    let facts = request.receipt_admission().facts();
+    let facts = request.product_input_facts();
     let native = facts.compiler.native_inputs().unwrap();
     let row = native.availability().0.values().next().unwrap().as_ref();
     let resolve = |row| {
@@ -3543,8 +3543,7 @@ fn renderer_keeps_parent_group_without_issuing_its_owner_a_compiler_role() {
     let [dependency] = imports else {
         panic!("the parent must import one historical group");
     };
-    let receipt = request.receipt_admission();
-    let facts = receipt.facts();
+    let facts = request.product_input_facts();
     let selected = CertifiedSourceSelection::from_product_compiler_inputs(
         &facts.compiler,
         &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
@@ -4093,9 +4092,23 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
     let packet =
         crate::certified_products::NativeDemandPacket::decode(&demand_bytes, &validation.inventory)
             .unwrap();
-    let refused = next
-        .inputs
-        .compiler
+    // Demand packets belong to World. Its primary must retain the same
+    // availability and role distinction observed by the ordinary launch.
+    let primary = next
+        .context()
+        .capture_world_primary_inputs(producer.sha256())
+        .unwrap();
+    assert_eq!(primary.inputs().projection(), next_inputs.projection());
+    assert!(matches!(
+        primary
+            .inputs()
+            .native_availability(entry.descriptor.id)
+            .unwrap()
+            .mode,
+        NativeTransportMode::Full
+    ));
+    let refused = primary
+        .inputs()
         .resolve_native_demand(&packet, &[], &mut validation)
         .err()
         .expect("TYPE-only compiler role cannot acquire an Original reference");
@@ -4131,10 +4144,16 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
         .unwrap()
         .materialize(&mut acquisition_resources)
         .unwrap();
-    let acquisition_inputs = acquisition.compiler_inputs();
-    let acquired = acquisition
-        .inputs
-        .compiler
+    let explicit_primary = acquisition
+        .context()
+        .capture_world_primary_inputs(producer.sha256())
+        .unwrap();
+    let acquisition_inputs = explicit_primary.inputs();
+    assert_eq!(
+        acquisition_inputs.projection(),
+        acquisition.compiler_inputs().projection()
+    );
+    let acquired = acquisition_inputs
         .resolve_native_demand(&packet, &[], &mut validation)
         .expect("same exact packet uses the explicitly acquired reusable Original role");
     let bindings = crate::certified_products::OriginalBindingSelection::from_resolved(Arc::clone(
@@ -4826,17 +4845,14 @@ fn direct_and_reached_private_groups_share_one_census_without_sharing_their_gran
     assert_eq!(parent.classification, text("compiler-original"));
     assert_eq!(private.classification, text("private-native"));
     assert!(private.selected_ordinals.is_empty());
-    let receipt = request.receipt_admission();
-    let selected_parent = receipt
-        .certified_groups()
+    let selected_parent = request
+        .groups
         .selected
         .keys()
         .find(|group| group.binding.artifact() == parent.artifact && group.original_ordinal == 7)
         .expect("the advertised parent remains selected");
-    let [SelectedNativeImport::Source { binding: edge, .. }] = receipt
-        .certified_groups()
-        .imports(*selected_parent)
-        .unwrap()
+    let [SelectedNativeImport::Source { binding: edge, .. }] =
+        request.groups.imports(*selected_parent).unwrap()
     else {
         panic!("parent must retain one exact dependency");
     };
@@ -6403,8 +6419,7 @@ impl ExactCompilationRequest {
         &self,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> crate::certified_products::CertifiedSourceSelection {
-        let receipt = self.receipt_admission();
-        let facts = receipt.facts();
+        let facts = self.product_input_facts();
         crate::certified_products::CertifiedSourceSelection::from_product_compiler_inputs(
             &facts.compiler,
             operation,
@@ -6638,8 +6653,7 @@ fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
     let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
         Default::default(),
     ));
-    let receipt = request.receipt_admission();
-    let facts = receipt.facts();
+    let facts = request.product_input_facts();
     let membership = facts.compiler.exact_original_membership();
     let admitted = membership
         .entries()
@@ -6659,8 +6673,8 @@ fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
         .0
         .contains_key(&historical_ids[1]));
     assert_eq!(
-        receipt
-            .certified_groups()
+        request
+            .groups
             .selected
             .keys()
             .any(|key| key.binding.artifact() == historical_ids[1]),
@@ -6668,8 +6682,8 @@ fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
         "the fixture must distinguish selected groups from custody",
     );
     assert_eq!(admitted.contains(&historical_ids[1]), select_alternative);
-    assert!(receipt
-        .certified_groups()
+    assert!(request
+        .groups
         .selected
         .keys()
         .all(|key| admitted.contains(&key.binding.artifact())));
@@ -6700,12 +6714,8 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
     let preview_transport = |context: &ExactDeclarationContext| {
         let context = Arc::new(context.clone());
         let compiler = context.fixture_compiler_inputs().unwrap();
-        let inputs = ExactRequestInputs::issue(
-            context,
-            ProtectedScaffoldRequirements::default(),
-            None,
-            compiler,
-        );
+        let inputs =
+            ExactRequestInputs::issue(context, ProtectedScaffoldRequirements::default(), compiler);
         NativeCompilerTransport::for_purpose(inputs, FiniteCompilerPurpose::ActivationPreview(()))
             .unwrap()
     };
