@@ -461,6 +461,12 @@ impl PartialEq for CertifiedRecoveryProduct {
 impl Eq for CertifiedRecoveryProduct {}
 
 impl CertifiedRecoveryProduct {
+    /// Immutable identity of the certified original, including the source receipt.
+    /// Multiple binding scopes can refer to this same artifact.
+    pub fn artifact_id(&self) -> crate::artifact_inventory::ArtifactId {
+        self.original_native().descriptor().id
+    }
+
     pub(crate) fn same_durable_artifact(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.facts, &other.facts) || self.facts == other.facts
     }
