@@ -21,13 +21,13 @@ module Tidepool.PreparedStg
   , RecoveredModuleFailure(..)
   , prepareRecoveredModule
   , prepareRecoveredBodies
-  , PreparedBodyCache, newPreparedBodyCache, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
+  , PreparedBodyCache, newPreparedBodyCache, inheritPreparedBodyOwner, evictPreparedBodyMatching
   , HomeSharing(..), HomeOffer(..), certifyHomePreparation
   , HomeSupport, supportPlan, HomeWork(..), homeWorkFor
-  , HomeAcquirer, prepareSourceHome, newPreparedExactHome, newPreparedCanonicalHome
+  , HomeAcquirer, HomeSource(..), prepareSourceHome, newPreparedExactHome, newPreparedCanonicalHome
   , ActiveOriginals, newActiveOriginals, OriginalLowering(IndependentOriginal), shareOriginalLowering
   , OriginalReceiver, ReboundOriginal, reboundOriginalBodies, OriginalInheritance(..), inheritOriginalVersion
-  , PreparedBodySnapshot, mergePreparedBodySnapshots, preparedOriginalAllocations, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot
+  , PreparedBodySnapshot, mergePreparedBodySnapshots, preparedOriginalAllocations, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, certifiedBodySnapshot, packagePreparedBodySnapshot
   , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup
   , newPreparedBodyPreparer, newPreparedBodyTaskPreparer, PreparedBodyTask, runPreparedBodyTask
   , PreparedComponents, PreparedComponentTask, newPreparedComponentUnitsPreparer, newPreparedComponentUnitsPreparerWithPackages
@@ -695,6 +695,22 @@ restrictPreparedBodySnapshot owners (PreparedBodySnapshot exact originals homes 
   PreparedBodySnapshot (Map.restrictKeys exact owners) (Map.restrictKeys originals owners)
     (Map.restrictKeys homes owners) (Map.restrictKeys components owners)
 
+-- A canonical root owns only this version. In particular, it must never
+-- keep a lineage of per-compilation LiveHome keys alive across fresh decodes.
+certifiedBodySnapshot :: BS.ByteString -> OriginalVersion -> PreparedBodySnapshot -> Maybe PreparedBodySnapshot
+certifiedBodySnapshot domain version (PreparedBodySnapshot _ originals homes _) =
+  let whole = one (\rows -> Map.restrictKeys rows (Set.singleton version)) originals
+      selected = one (Map.filterWithKey (\(HomeKey origin _) _ ->
+        origin == CertifiedHome (Just domain) version)) homes
+  in if Map.null whole && Map.null selected then Nothing
+      else Just (PreparedBodySnapshot Map.empty whole selected Map.empty)
+  where
+    owner = originalVersionOwner version
+    one :: (Map k v -> Map k v) -> Map Module (Map k v) -> Map Module (Map k v)
+    one select rows = case select <$> Map.lookup owner rows of
+      Just entries | not (Map.null entries) -> Map.singleton owner entries
+      _ -> Map.empty
+
 -- Package retention is admitted against the actual defining-context issuer.
 -- Context-sensitive exact bodies and HOME original projections stay local.
 packagePreparedBodySnapshot :: PackagePreparationContext -> OwnerInterfaceSnapshot
@@ -889,14 +905,6 @@ lowerOriginal (SharedOriginal share) version sites siblings (PreparedModuleTask 
       Just current -> emitCount timing "world.cell.concurrent_canonical_bodies" 1 >> pure current
       Nothing -> emitCount timing "world.cell.concurrent_canonical_mismatches" 1 >> lower
 
-preparedBodyHasOriginalVersion :: PreparedBodyCache -> OriginalVersion -> IO Bool
-preparedBodyHasOriginalVersion cache version = do
-  let owner = originalVersionOwner version
-  full <- lookupOwnerEntry owner version <$> readMVar (cachedOriginalModules cache)
-  if isJust full then pure True else do
-    units <- Map.lookup owner <$> readMVar (cachedHomeUnits cache)
-    pure (any (any (canonicalVersion version) . Map.keys) units)
-
 -- The first source chooses the unit. Other checkpoints can contribute
 -- ordinals only for that very same preparation.
 mergeFatComponent :: CompletedFatComponent -> CompletedFatComponent -> CompletedFatComponent
@@ -990,10 +998,6 @@ homeProfile env
       , Opt_InfoTableMap, Opt_ExternalDynamicRefs, Opt_DistinctConstructorTables, Opt_StgStats ]
       , gopt flag flags]
 
-canonicalVersion :: OriginalVersion -> HomeKey -> Bool
-canonicalVersion version (HomeKey (CertifiedHome _ actual) _) = actual == version
-canonicalVersion _ _ = False
-
 type HomePreparations = Map Module (Map HomeKey HomePreparation)
 data HomePreparation = HomePreparation !HomePlan !(Map FatPreparationUnit PreparedOriginalAlternatives)
 
@@ -1015,18 +1019,18 @@ mergeHomePreparation (HomePreparation first previous) (HomePreparation _ incomin
 
 -- Live units obtain a portable original identity only from the writer that
 -- matched this exact finalization. Keep the same allocation for source hits.
-certifyHomePreparation :: PreparedBodyCache -> BS.ByteString -> LiveOriginal -> IO Bool
-certifyHomePreparation cache domain live = modifyMVar (cachedHomeUnits cache) $ \known -> do
+certifyHomePreparation :: PreparedBodyCache -> BS.ByteString -> LiveOriginal -> IO ()
+certifyHomePreparation cache domain live = modifyMVar_ (cachedHomeUnits cache) $ \known -> do
   let version = liveOriginalVersion live
       original = liveFinalization live
       owner = originalVersionOwner version
       entries = Map.findWithDefault Map.empty owner known
-      additions = Map.fromList
-        [(HomeKey (CertifiedHome (Just domain) version) profile, issued)
-        | (HomeKey (LiveHome key) profile,issued) <- Map.toList entries
-        , key == finalizedIdentity original]
-  if Map.null additions then pure (known,False)
-    else pure (Map.insert owner (Map.unionWith mergeHomePreparation entries additions) known,True)
+      (fresh,other) = Map.partitionWithKey (\(HomeKey origin _) _ ->
+        origin == LiveHome (finalizedIdentity original)) entries
+      certified = CertifiedHome (Just domain) version
+      additions = Map.mapKeysMonotonic (\(HomeKey _ profile) -> HomeKey certified profile) fresh
+  if Map.null additions then pure known
+    else pure (Map.insert owner (Map.unionWith mergeHomePreparation other additions) known)
 
 -- The issuing workspace supplies already committed alternatives. No donor
 -- callbacks or mutable loader state travel into a completed snapshot.
@@ -1091,25 +1095,7 @@ newPreparedHome env cache sharing versionFor recover = do
     Nothing -> pure Nothing
     Just version -> do
       let key = HomeKey (CertifiedHome (homeDomain sharing) version) <$> profile
-      case sharing of
-        PrivateHomes -> pure ()
-        SharedHomes _ _ inherit _ -> inherit version
-      current <- readMVar (cachedHomeUnits cache)
-      let at rows = key >>= \selected -> lookupOwnerEntry owner selected rows
-          local = at current
-      offered <- newIORef Nothing
-      let offers = case (sharing,key) of
-            (SharedHomes _ _ _ find,Just _) -> readIORef offered >>= \case
-              Just candidates -> pure candidates
-              Nothing -> do
-                donors <- find version
-                let candidates = [(units,accepted)
-                      | HomeOffer (PreparedBodySnapshot _ _ rows _) accepted <- donors
-                      , Just units@(HomePreparation plan _) <- [at rows]
-                      , homeCompatible env (homePlanOriginal plan)]
-                writeIORef offered (Just candidates)
-                pure candidates
-            _ -> pure []
+      HomeViews local offers <- homeViews env cache sharing owner key
       previous <- case local of
         Just (HomePreparation plan _) | homeCompatible env (homePlanOriginal plan) -> pure (Just plan)
         _ -> fmap (listToMaybe . map (\(HomePreparation plan _,_) -> plan)) offers
@@ -1129,17 +1115,51 @@ homeCompatible env original = finalizedInterfaceNameCache original == nameCacheI
   && not (isJust (homeModInfoByteCode home) || isJust (homeModInfoObject home))
   where home = finalizedHomeModInfo original
 
+data HomeSource = FreshSource !FinalizedModule | PublishedSource !LiveOriginal
+
+-- A captured source always keeps its actual compiler owner. Once the writer
+-- has tied that owner to a canonical version it can also use units prepared
+-- by earlier stages, sibling Worlds and exact previews.
 prepareSourceHome :: PreparedSiteEnvironment -> HscEnv -> ModLocation -> Map String Id
-  -> PreparedBodyCache -> HomeSharing -> FinalizedModule -> IO HomeSupport
-prepareSourceHome sites env location siblings cache sharing original = do
-  let key = HomeKey (LiveHome (finalizedIdentity original)) <$> homeProfile env
+  -> PreparedBodyCache -> HomeSharing -> HomeSource -> IO HomeSupport
+prepareSourceHome sites env location siblings cache sharing source = do
+  let (origin,original) = case source of
+        FreshSource fresh -> (LiveHome (finalizedIdentity fresh),fresh)
+        PublishedSource published ->
+          (CertifiedHome (homeDomain sharing) (liveOriginalVersion published),liveFinalization published)
       owner = cg_module (finalizedTidyGuts original)
-  existing <- readMVar (cachedHomeUnits cache)
-  let local = key >>= \selected -> lookupOwnerEntry owner selected existing
-      plan = case local of
-        Just (HomePreparation known _) -> known
-        Nothing -> homePlan original
-  prepareHomeSupport sites env location siblings cache sharing plan key local (pure [])
+      key = HomeKey origin <$> homeProfile env
+  HomeViews local offers <- homeViews env cache sharing owner key
+  let plan = case local of
+        Just (HomePreparation known _)
+          | sameFinalizedInterfaceOwner original (homePlanOriginal known) -> known
+        _ -> homePlan original
+  prepareHomeSupport sites env location siblings cache sharing plan key local offers
+
+data HomeViews = HomeViews !(Maybe HomePreparation) (IO [(HomePreparation,ReboundOriginal -> IO ())])
+
+-- Only a certified key can consult other sources. Freeze the matching
+-- offers on the first miss, shared by every component of this acquisition.
+homeViews :: HscEnv -> PreparedBodyCache -> HomeSharing -> Module -> Maybe HomeKey -> IO HomeViews
+homeViews env cache sharing owner key = do
+  search <- case (sharing,key) of
+    (SharedHomes _ _ inherit find,Just (HomeKey (CertifiedHome _ version) _)) -> do
+      inherit version
+      offered <- newIORef Nothing
+      pure $ readIORef offered >>= \case
+        Just candidates -> pure candidates
+        Nothing -> do
+          donors <- find version
+          let candidates = [(units,accepted)
+                | HomeOffer (PreparedBodySnapshot _ _ rows _) accepted <- donors
+                , Just units@(HomePreparation plan _) <- [at rows]
+                , homeCompatible env (homePlanOriginal plan)]
+          writeIORef offered (Just candidates)
+          pure candidates
+    _ -> pure (pure [])
+  current <- readMVar (cachedHomeUnits cache)
+  pure (HomeViews (at current) search)
+  where at rows = key >>= \selected -> lookupOwnerEntry owner selected rows
 
 prepareHomeSupport :: PreparedSiteEnvironment -> HscEnv -> ModLocation -> Map String Id
   -> PreparedBodyCache -> HomeSharing -> HomePlan -> Maybe HomeKey -> Maybe HomePreparation

@@ -52,7 +52,7 @@ module Tidepool.GhcPipeline
   , PendingRecoveryPublication, ClaimedRecoveryPublication, completedCompilerPublication
   , claimRecoveryTerminal
   , claimRecoveryPublication, publishRecoveryPublication, publishCompilerOnlyRecovery, publishCompilerOnlyPreparation
-  , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, acquireCompiledWorldSourceBody, acquireCompiledWorldSourceUnits, compiledWorldFinalizations, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, compiledWorldHomeSharing, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
+  , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, acquireCompiledWorldSourceBody, acquireCompiledWorldSourceUnits, compiledWorldFinalizations, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, compiledWorldHomeSharing, compiledWorldOriginal, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
   , WorldCellInputs, worldCellSingleExecutableStage, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceLength, worldCellResidentSource, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSources, worldCellTypeInterfaces, worldCellSelectedInterfaces
   , WorldCellInputReference, encodeWorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences
   , PendingWorldDependencies
@@ -239,7 +239,7 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, modifyIORef', readIORef, writeIORef)
 import Numeric (showHex)
 import System.Environment (lookupEnv)
-import System.Mem.StableName (makeStableName)
+import System.Mem.StableName (StableName, makeStableName)
 import System.FilePath (takeFileName, takeDirectory, takeExtension, dropExtension, isAbsolute, normalise, pathSeparator, (</>))
 import Data.Time.Clock (getCurrentTime)
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, doesDirectoryExist, makeAbsolute, doesFileExist, getModificationTime, getTemporaryDirectory, removeDirectoryRecursive)
@@ -259,10 +259,10 @@ import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImpo
 import Tidepool.CheckedCell (CheckedSignature, captureCheckedSignature, rewriteHostInputType, rewriteRequestTypes
   , NativeParsedModule, unannotatedModule, nativeParsedModule, nativeImportSyntax, mapNativeModule, typecheckNativeModuleWithDiagnostics, typecheckSegmentExpressionWithDiagnostics
   , ResolvedNativeSlots, resolveNativeAnnotations, annotateNativeModule)
-import Tidepool.FinalizedModule (FinalizedModule, CompletedModuleInterface, newFinalizedModule, finalizedHomeModInfo, finalizedTidyGuts, homeInterfaceUsageOwners)
+import Tidepool.FinalizedModule (FinalizedModule, sameFinalizedInterfaceOwner, CompletedModuleInterface, newFinalizedModule, finalizedHomeModInfo, finalizedTidyGuts, homeInterfaceUsageOwners)
 import Tidepool.FinalizedModule.Internal (retainCompletedModuleInterface)
 import Tidepool.FinalizedModuleArtifacts
-  ( FinalizedModuleArtifacts, FinalizedModuleCapture, detachFinalizedModuleCapture
+  ( FinalizedModuleArtifacts, FinalizedModuleCapture
   , LocalFinalizedAdmission, finalizedLocalAdmissions, localFinalizedInterface
   , localFinalizedRequirements, localFinalizedCore
   , matchesCapturedFinalization, localFinalizedPackageEvidence, finalizedInterfaceSeals )
@@ -273,7 +273,8 @@ import Tidepool.HomeProducts.Internal
 import Tidepool.HomeProducts
   ( CandidateCoreFailure(..), CanonicalOriginalInputs, CanonicalOriginalInput, captureCanonicalOriginalInputs
   , lookupCanonicalOriginalInput, canonicalOriginalHome, canonicalOriginalProof
-  , canonicalOriginalPackages, OriginalVersion, originalVersionOwner, matchLiveOriginal, liveOriginalVersion, AdmittedFinalizedOriginal
+  , canonicalOriginalPackages, OriginalVersion, originalVersionOwner, SourceReceipt, sourceCapture, sourceOriginal, matchSourceReceipt
+  , LiveOriginal, admittedLiveOriginal, liveOriginalVersion, liveFinalization, AdmittedFinalizedOriginal
   , admittedOriginalModule, admittedOriginalProof
   , materializeCanonicalOriginalView )
 import Tidepool.HomeProducts
@@ -326,11 +327,11 @@ import Tidepool.PreparedRecovery
   ( PackageExpansions, emptyPackageExpansions, PackageExpansionWork, newPackageExpansionWork
   , freezePackageExpansions, rebasePackageExpansions )
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
-  PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
+  PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, certifiedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
   , PrivateDriver, tidyPrivateDriver, privateDriverGuts, privateDriverInstanceOwners, acquirePrivateDriver
-  , HomeSharing(..), HomeOffer(..), HomeSupport, prepareSourceHome, certifyHomePreparation, pmHasOriginalRoster, pmCoverage, PreparedCoverage(..)
+  , HomeSharing(..), HomeOffer(..), HomeSupport, HomeSource(..), prepareSourceHome, certifyHomePreparation, pmHasOriginalRoster, pmCoverage, PreparedCoverage(..)
   , ActiveOriginals, newActiveOriginals, OriginalLowering(IndependentOriginal), shareOriginalLowering
-  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodySnapshots, inheritPreparedBodyOwner, OriginalReceiver, ReboundOriginal, OriginalInheritance(..), inheritOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
+  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodySnapshots, inheritPreparedBodyOwner, OriginalReceiver, ReboundOriginal, OriginalInheritance(..), inheritOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
   ( FatIfaceSnapshot, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
   , OwnerInterfaceSnapshot, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot
@@ -338,7 +339,7 @@ import Tidepool.FatIface
   , OwnerInterfaceCache, newOwnerInterfaceCache, mergeOwnerInterfaceSnapshots, evictOwnerInterfaceMatching)
 import Tidepool.PreparedBuiltins (nullaryWorkerConstructor)
 import Tidepool.ExecutionProjection
-  ( OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
+  ( OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, emptyOriginalProjectionSnapshot, issuedProjectionSnapshot
   , OriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, mergeOriginalProjectionSnapshots, inheritOriginalProjectionSnapshot, inheritReboundOriginalProjections, evictOriginalProjectionMatching
   , preparedRootIdentity )
 import Tidepool.CompilerExecution
@@ -2319,20 +2320,32 @@ mergeRecoverySnapshots :: RecoverySnapshot -> RecoverySnapshot -> RecoverySnapsh
 mergeRecoverySnapshots (RecoverySnapshot fat owners bodies raw) (RecoverySnapshot added declarations prepared projected) =
   let combined = mergePreparedBodySnapshots owners declarations bodies prepared
   in RecoverySnapshot (mergeFatIfaceSnapshots fat added) (mergeOwnerInterfaceSnapshots owners declarations)
-       combined (mergeOriginalProjectionSnapshots combined raw projected)
+       combined (mergeOriginalProjectionSnapshots raw projected)
 
-mergeHomeRecovery :: HomeRecoverySlice -> HomeRecoverySlice -> HomeRecoverySlice
-mergeHomeRecovery prior@(HomeRecoverySlice owner packages earlier) (HomeRecoverySlice incoming basis later)
+mergeHomeRecovery :: [ModuleProduct] -> HomeRecoverySlice -> HomeRecoverySlice -> HomeRecoverySlice
+mergeHomeRecovery products prior@(HomeRecoverySlice owner packages earlier) (HomeRecoverySlice incoming basis later)
   | owner == incoming && samePackagePreparationContext packages basis =
-      HomeRecoverySlice owner packages (mergeRecoverySnapshots earlier later)
+      let RecoverySnapshot fat owners bodies raw = mergeRecoverySnapshots earlier later
+      in HomeRecoverySlice owner packages (RecoverySnapshot fat owners bodies
+          (issuedProjectionSnapshot owner (map productAllocation products) bodies raw))
   | otherwise = prior
 
-selectHomeRecoverySlice :: PackagePreparationContext -> RecoverySnapshot -> Module -> HomeRecoverySlice
-selectHomeRecoverySlice packages (RecoverySnapshot fat owners bodies projections) owner =
+selectHomeRecoverySlice :: PackagePreparationContext -> RecoverySnapshot -> Module -> [ModuleProduct] -> HomeRecoverySlice
+selectHomeRecoverySlice packages (RecoverySnapshot fat owners bodies projections) owner products =
   let selected = Set.singleton owner
+      retained = restrictPreparedBodySnapshot selected bodies
   in HomeRecoverySlice owner packages (RecoverySnapshot
       (restrictFatIfaceSnapshot selected fat) (restrictOwnerInterfaceSnapshot selected owners)
-      (restrictPreparedBodySnapshot selected bodies) (restrictOriginalProjectionSnapshot selected projections))
+      retained (issuedProjectionSnapshot owner (map productAllocation products) retained projections))
+
+selectCanonicalRecoverySlice :: PackagePreparationContext -> RecoverySnapshot -> BS.ByteString
+  -> OriginalVersion -> Maybe HomeRecoverySlice
+selectCanonicalRecoverySlice packages (RecoverySnapshot fat owners bodies raw) domain version = do
+  let owner = originalVersionOwner version
+  selected <- certifiedBodySnapshot domain version bodies
+  pure (HomeRecoverySlice owner packages (RecoverySnapshot
+      (restrictFatIfaceSnapshot Set.empty fat) (restrictOwnerInterfaceSnapshot Set.empty owners)
+      selected (issuedProjectionSnapshot owner [] selected raw)))
 
 freezePackageRecovery :: RecoveryWorkspace -> RecoverySnapshot -> IO PackageRecoveryCheckpoint
 freezePackageRecovery (RecoveryWorkspace packages _ _ _ _ (PackageBranch _ issued work) _) snapshot = do
@@ -2346,7 +2359,7 @@ selectPackageSnapshot packages (RecoverySnapshot fat owners bodies projections) 
       packageOwners = selectOwnerInterfaceSnapshot keep owners
   in RecoverySnapshot (selectFatIfaceSnapshot keep fat) packageOwners
        (packagePreparedBodySnapshot packages packageOwners bodies)
-       (restrictOriginalProjectionSnapshot Set.empty projections)
+       (emptyOriginalProjectionSnapshot projections)
 
 preparePackageRecoveryPublication :: PackageRecoveryOwner -> RecoveryWorkspace -> RecoverySnapshot -> IO (IO ())
 preparePackageRecoveryPublication owner@(PackageRecoveryOwner packages destination)
@@ -2366,11 +2379,12 @@ preparePackageRecoveryPublication owner@(PackageRecoveryOwner packages destinati
 
 refreshModuleRecovery :: PackagePreparationContext -> RecoverySnapshot -> CompletedModuleVersion -> CompletedModuleVersion
 refreshModuleRecovery packages snapshot node = node
-  {completedModuleRecovery=selectHomeRecoverySlice packages snapshot (payloadOwner (gmePayload (completedModuleEntry node)))}
+  {completedModuleRecovery=selectHomeRecoverySlice packages snapshot (payloadOwner (gmePayload (completedModuleEntry node)))
+      (completedModuleProducts node)}
 
 refreshOriginalRecovery :: PackagePreparationContext -> RecoverySnapshot -> CompletedOriginalVersion -> CompletedOriginalVersion
 refreshOriginalRecovery packages snapshot node = node
-  {completedOriginalRecovery=selectHomeRecoverySlice packages snapshot (mi_module (hm_iface (completedOriginalHome node)))}
+  {completedOriginalRecovery=selectHomeRecoverySlice packages snapshot (mi_module (hm_iface (completedOriginalHome node))) []}
 
 evictCompilerRecovery :: RecoveryWorkspace -> (Module -> Bool) -> IO ()
 evictCompilerRecovery caches stale = do
@@ -2495,13 +2509,13 @@ emptyWorldCanonicalRecovery = WorldCanonicalRecovery Map.empty
 
 mergeWorldCanonicalRecovery :: WorldCanonicalRecovery -> WorldCanonicalRecovery -> WorldCanonicalRecovery
 mergeWorldCanonicalRecovery (WorldCanonicalRecovery additions) (WorldCanonicalRecovery previous) =
-  WorldCanonicalRecovery (Map.unionWith mergeHomeRecovery previous additions)
+  WorldCanonicalRecovery (Map.unionWith (mergeHomeRecovery []) previous additions)
 
 -- The first local miss snapshots published slices once for this stage. Only
 -- the live cycle or checked writer can supply the registry. No held World
 -- or mutable publication cell escapes into the pending result.
-data WorldCanonicalCandidates = WorldCanonicalCandidates !WorldCanonicalRecovery
-  !(IORef (Maybe [(Integer,WorldCanonicalRecovery)]))
+type WorldSiblingOffers = IORef (Maybe [(Integer,WorldCanonicalRecovery)])
+data WorldCanonicalCandidates = WorldCanonicalCandidates !WorldCanonicalRecovery !WorldSiblingOffers
 
 noWorldCanonicalRecovery :: OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO OriginalLowering
 noWorldCanonicalRecovery _ _ _ = pure IndependentOriginal
@@ -2547,10 +2561,17 @@ siblingQualification cache facts
 
 data WorldCompletedDependencies = WorldCompletedDependencies WorldDependencyPolicy WorldModuleVersions !WorldCanonicalRecovery
 
--- A source can keep its exact installed version and still acquire new
--- projections. Keep eligible hits private until the worklist demands them.
+-- A reused source can supply a private stage's capture without publishing
+-- an addition. Sealing products must preserve that private selection.
 data WorldDependencyAdditions = WorldDependencyAdditions
-  !WorldModuleVersions !WorldCanonicalRecovery !(Map.Map Module CompletedModuleVersion) !(Maybe SelectedWorldSupport)
+  { stagedSourceVersions :: !WorldModuleVersions
+  , stagedCanonicalRecovery :: !WorldCanonicalRecovery
+  , reusedSourceVersions :: !(Map.Map Module CompletedModuleVersion)
+  , stagedWorldSupport :: !(Maybe SelectedWorldSupport)
+  }
+
+pendingWorldVersions :: IORef (Maybe WorldDependencyAdditions) -> IO WorldDependencyAdditions
+pendingWorldVersions ref = readIORef ref >>= maybe (throwIO CheckedPurposeMismatch) pure
 
 data WorldDependencyAttempt = WorldDependencyAttempt
   String IssuedWorldRealization WorldDependencyPolicy !WS.WorldSources
@@ -2597,8 +2618,10 @@ beginHeldWorldDependencyAttempt timing universe
       | otherwise -> throwIO WorldCellCorrupt
   (versions,canonicalRecovery) <- case private of
     Nothing -> pure committed
+    -- Later stages must see the import's own HMI, even after recompiling
+    -- identical inputs. Committed versions fill only absent memo keys.
     Just (WorldPrivateCompletion _ (WorldCompletedDependencies issued selected recovery) _ _ _ _)
-      | issued == policy -> pure (mergeWorldModuleVersions selected (fst committed),
+      | issued == policy -> pure (overlayWorldModuleVersions selected (fst committed),
           mergeWorldCanonicalRecovery recovery (snd committed))
       | otherwise -> throwIO WorldCellCorrupt
   cache <- newIfaceCache
@@ -2611,7 +2634,7 @@ beginHeldWorldDependencyAttempt timing universe
   unless (samePackagePreparationContext expectedPackages actualPackages) (throwIO WorldCellCorrupt)
   recovery <- selectCompilerRecoveryFromCheckpoint timing checkpoint []
   recoveryRef <- newIORef recovery
-  siblings <- if worldInputsPrimaryIsEmpty facts then newIORef (Just []) else newIORef Nothing
+  siblings <- newIORef Nothing
   let candidates = WorldCanonicalCandidates canonicalRecovery siblings
   pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy namespace versions candidates cache memo recoveryRef (universeInterpreter universe) (universeRecovery universe) checkpoint)
 
@@ -2666,10 +2689,9 @@ stageHeldWorldDependencies executor
       (reusable,fresh) = Map.mapEither classify eligible
   additions <- Map.fromListWith Map.union <$> forM (Map.elems fresh) (\entry -> do
     let owner = payloadOwner (gmePayload entry)
-        validity = gmeValidity entry
         products = maybe [] pure (payloadProduct (gmePayload entry))
     node <- issueCompletedModuleVersion (hsc_HPT final) entry (compilerPackagePreparation recovery) recoverySnapshot epoch products
-    pure (owner,Map.singleton (memoSelectionKey validity) (Map.singleton validity node)))
+    pure (owner,singleModuleVersion node))
   evictCompilerRecovery recovery (== target)
   _ <- evaluate (Map.size additions)
   support <- case wsibSourceHeaders <$> pvWorldSources variant of
@@ -2689,7 +2711,10 @@ borrowHeldWorldDependencies executor facts reference previous
   unless (sameCompilerExecutor executor issued && identity == worldInputsIdentity facts
       && worldRealizationText realization == reference) (throwIO WorldCellCorrupt)
   requireCompilerExecutorOpen executor
-  WorldDependencyAdditions additions recovery _ _ <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
+  staged <- pendingWorldVersions pending
+  let additions = stagedSourceVersions staged
+      recovery = stagedCanonicalRecovery staged
+      reusable = reusedSourceVersions staged
   (retained,oldRecovery) <- case previous of
     Nothing -> pure (Map.empty,emptyWorldCanonicalRecovery)
     Just (WorldPrivateCompletion _ (WorldCompletedDependencies old selected known) _ _ _ _)
@@ -2698,11 +2723,15 @@ borrowHeldWorldDependencies executor facts reference previous
   snapshot <- freezeRecoverySnapshot recoveryWorkspace
   packageCheckpoint <- freezePackageRecovery recoveryWorkspace snapshot
   let refreshed = Map.map (Map.map (Map.map (refreshModuleRecovery (compilerPackagePreparation recoveryWorkspace) snapshot))) additions
+      -- A warm import can reuse a prior node without publishing an
+      -- addition. Its successor still needs that exact capture, even if
+      -- another lane changes the committed memo before the next stage.
+      selected = Map.union refreshed (Map.map singleModuleVersion reusable)
       priorOutputs = case previous of
         Nothing -> Map.empty
         Just (WorldPrivateCompletion _ _ _ known _ _) -> known
   pure (WorldPrivateCompletion completion (WorldCompletedDependencies policy
-    (mergeWorldModuleVersions refreshed retained) (mergeWorldCanonicalRecovery recovery oldRecovery))
+    (overlayWorldModuleVersions retained selected) (mergeWorldCanonicalRecovery recovery oldRecovery))
     sources (Map.union outputs priorOutputs) (case jsonOrigins of
       Just origins -> Just origins
       Nothing -> case previous of
@@ -2714,14 +2743,15 @@ borrowHeldWorldDependencies executor facts reference previous
 compiledWorldFinalizations :: CompiledWorldStage -> IO (Map.Map Module FinalizedModuleCapture)
 compiledWorldFinalizations stage = withCompiledWorldStage stage $ \_ completion -> do
   let PendingWorldDependencies _ _ _ _ _ _ _ pending = worldCompilerCompletionDependencies completion
-  WorldDependencyAdditions _ _ reusable _ <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
-  pure (Map.mapMaybe completedModuleCapture reusable)
+  reusable <- reusedSourceVersions <$> pendingWorldVersions pending
+  pure (Map.mapMaybe (fmap sourceCapture . completedModuleCapture) reusable)
 
 -- An earlier observation can have completed a source without emitting its
 -- artifacts. Upgrade that exact entry only when its first capture succeeds.
-attachWorldFinalizations :: FinalizedModuleArtifacts -> WorldModuleVersions
+attachWorldFinalizations :: String -> Map.Map (String,String) CanonicalInterfaceProof
+  -> FinalizedModuleArtifacts -> WorldModuleVersions
   -> Map.Map Module CompletedModuleVersion -> IO WorldModuleVersions
-attachWorldFinalizations artifacts additions reusable = do
+attachWorldFinalizations producer certified artifacts additions reusable = do
   let admissions = finalizedLocalAdmissions artifacts
       attach node = do
         let payload = gmePayload (completedModuleEntry node)
@@ -2729,20 +2759,16 @@ attachWorldFinalizations artifacts additions reusable = do
             key = (unitString (moduleUnit owner),moduleNameString (moduleName owner))
         case Map.lookup key admissions of
           Just proof | isNothing (completedModuleCapture node) -> do
-            matches <- matchesCapturedFinalization proof (payloadFinalized payload)
+            receipt <- matchSourceReceipt producer (Map.lookup key certified) proof (payloadFinalized payload)
               (moduleFactPackageImports (payloadFacts payload))
-            if matches then do
-              capture <- evaluate (detachFinalizedModuleCapture proof)
-              pure node {completedModuleCapture=Just capture}
-            else pure node
+            pure node {completedModuleCapture=receipt}
           _ -> pure node
   fresh <- traverse (traverse (traverse attach)) additions
   let uncaptured = Map.filter (isNothing . completedModuleCapture) (Map.difference reusable additions)
   upgrades <- traverse attach uncaptured
   let singleton node = do
         _ <- completedModuleCapture node
-        let validity = gmeValidity (completedModuleEntry node)
-        pure (Map.singleton (memoSelectionKey validity) (Map.singleton validity node))
+        pure (singleModuleVersion node)
   pure (Map.union fresh (Map.mapMaybe singleton upgrades))
 
 -- Only actual demanded canonical versions retain body acceleration. The
@@ -2751,34 +2777,24 @@ sealWorldCanonicalRecovery :: PendingWorldDependencies -> [OriginalVersion]
   -> Map.Map (String,String) CanonicalInterfaceProof -> FinalizedModuleArtifacts -> IO ()
 sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ (WorldDependencyPolicy _ producer _ domain)
     _ recovery _ pending) versions certified artifacts = do
-  WorldDependencyAdditions sources known reusable support <-
-    readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
-  captured <- attachWorldFinalizations artifacts sources reusable
+  staged <- pendingWorldVersions pending
+  captured <- attachWorldFinalizations (hexBytes producer) certified artifacts
+    (stagedSourceVersions staged) (reusedSourceVersions staged)
   let bodies = compilerPreparedBodies recovery
-      local = finalizedLocalAdmissions artifacts
-  -- Only after certification can a locally indexed finalization supply a
-  -- canonical body to a future World or preview.
-  fresh <- fmap concat $ forM (Map.toList sources) $ \(owner,bySelection) -> do
-    let key = (unitString (moduleUnit owner),moduleNameString (moduleName owner))
-    case (Map.lookup key certified,Map.lookup key local) of
-      (Just proof,Just admission) -> fmap catMaybes $
-        forM (concatMap Map.elems (Map.elems bySelection)) $ \node -> do
-          let payload = gmePayload (completedModuleEntry node)
-          matchLiveOriginal (hexBytes producer) proof admission (payloadFinalized payload)
-            (moduleFactPackageImports (payloadFacts payload)) >>= \case
-              Nothing -> pure Nothing
-              Just original -> do
-                present <- certifyHomePreparation bodies domain original
-                pure (if present then Just (liveOriginalVersion original) else Nothing)
-      _ -> pure []
-  inherited <- filterM (preparedBodyHasOriginalVersion bodies) versions
-  let selected = Set.toList (Set.fromList (fresh ++ inherited))
-  timing <- readTimingEnabled
-  emitCount timing "world.cell.canonical_recovery_roots" (fromIntegral (length selected))
+      receipts = [receipt | bySelection <- Map.elems captured, byVersion <- Map.elems bySelection
+        , node <- Map.elems byVersion
+        , Just receipt <- [completedModuleCapture node >>= sourceOriginal]]
+  mapM_ (certifyHomePreparation bodies domain) receipts
   snapshot <- freezeRecoverySnapshot recovery
-  let additions = WorldCanonicalRecovery (Map.fromList
-        [(version,selectHomeRecoverySlice (compilerPackagePreparation recovery) snapshot (originalVersionOwner version)) | version <- selected])
-  writeIORef pending (Just (WorldDependencyAdditions captured (mergeWorldCanonicalRecovery additions known) Map.empty support))
+  let requested = Set.fromList (map liveOriginalVersion receipts ++ versions)
+      issued = Map.mapMaybe id (Map.fromSet
+        (selectCanonicalRecoverySlice (compilerPackagePreparation recovery) snapshot domain) requested)
+      additions = WorldCanonicalRecovery issued
+  timing <- readTimingEnabled
+  emitCount timing "world.cell.canonical_recovery_roots" (fromIntegral (Map.size issued))
+  writeIORef pending (Just staged
+    { stagedSourceVersions=captured
+    , stagedCanonicalRecovery=mergeWorldCanonicalRecovery additions (stagedCanonicalRecovery staged) })
 
 -- Local snapshots may be thawed unchanged. Other Worlds offer individual
 -- bodies, each of which must be rebound before its projection can be offered.
@@ -2799,13 +2815,13 @@ inheritLocalOriginal current version local = do
   timing <- readTimingEnabled
   emitCount timing "world.cell.inherited_raw_projection_alternatives" (fromIntegral added)
 
-worldBodyDonors :: CompilerWorldCache -> WorldDependencyPolicy -> IssuedWorldRealization
-  -> WorldCanonicalCandidates -> OriginalVersion -> IO [(Integer,HomeRecoverySlice)]
-worldBodyDonors cache policy reference (WorldCanonicalCandidates _ siblings) version = do
+worldBodyDonors :: CompilerWorldCache -> (WorldDependencyPolicy -> Bool) -> Maybe IssuedWorldRealization
+  -> WorldSiblingOffers -> OriginalVersion -> IO [(Integer,HomeRecoverySlice)]
+worldBodyDonors cache matches current siblings version = do
   donors <- readIORef siblings >>= \case
     Just offered -> pure offered
     Nothing -> do
-      (offered,_) <- committedWorldSiblings cache (== policy) (Just reference) Nothing
+      (offered,_) <- committedWorldSiblings cache matches current Nothing
       writeIORef siblings (Just offered)
       pure offered
   pure [(rank,slice) | (rank,WorldCanonicalRecovery versions) <- donors
@@ -2824,12 +2840,12 @@ acceptRebound current version rank raw rebound = do
 
 inheritWorldCanonicalRecovery :: CompilerWorldCache -> WorldDependencyPolicy -> IssuedWorldRealization
   -> WorldCanonicalCandidates -> OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO OriginalLowering
-inheritWorldCanonicalRecovery cache policy reference candidates@(WorldCanonicalCandidates (WorldCanonicalRecovery roots) _)
+inheritWorldCanonicalRecovery cache policy reference (WorldCanonicalCandidates (WorldCanonicalRecovery roots) siblings)
     receiver current version = do
   case Map.lookup version roots of
     Just local -> inheritLocalOriginal current version local
     Nothing -> do
-      donors <- worldBodyDonors cache policy reference candidates version
+      donors <- worldBodyDonors cache (== policy) (Just reference) siblings version
       let offer (rank,slice) = do
             (prepared,raw) <- canonicalSnapshot current version slice
             pure (prepared,(rank,raw))
@@ -2847,12 +2863,12 @@ compiledWorldHomeSharing (CompiledWorldStage _ completion _ _ current guard _) =
   universe <- guard
   let cache = universeWorlds universe
       PendingWorldDependencies _ _ reference policy
-        candidates@(WorldCanonicalCandidates (WorldCanonicalRecovery roots) _) _ _ _ =
+        (WorldCanonicalCandidates (WorldCanonicalRecovery roots) siblings) _ _ _ =
           worldCompilerCompletionDependencies completion
       WorldDependencyPolicy _ _ _ domain = policy
       inherit version = forM_ (Map.lookup version roots) (inheritLocalOriginal current version)
       offers version = do
-        donors <- worldBodyDonors cache policy reference candidates version
+        donors <- worldBodyDonors cache (== policy) (Just reference) siblings version
         sibling <- forM donors $ \(rank,slice) -> do
           (bodies,raw) <- canonicalSnapshot current version slice
           pure (HomeOffer bodies (acceptRebound current version rank raw))
@@ -2877,16 +2893,30 @@ withPreviewSharing universe (Just scope) workspace@(RecoveryWorkspace packages f
             source == domain && worker == servicePackageWorkerInstance association
               && profile == servicePackageProfile association
               && hexBytes producer == scopeProducerSha256 scope
-      (donors,_) <- committedWorldSiblings (universeWorlds universe) matches Nothing Nothing
-      let offers version = forM
-            [slice | (_,WorldCanonicalRecovery versions) <- donors
-              , Just slice <- [Map.lookup version versions]] $ \slice -> do
+      siblings <- newIORef Nothing
+      let offers version = do
+            donors <- worldBodyDonors (universeWorlds universe) matches Nothing siblings version
+            forM donors $ \(_,slice) -> do
               (prepared,_) <- canonicalSnapshot workspace version slice
               pure (HomeOffer prepared (const (readTimingEnabled >>= \enabled ->
                 emitCount enabled "activation.world_component_hits" 1)))
           sharing = SharedHomes domain IndependentOriginal (const (pure ())) offers
       pure (RecoveryWorkspace packages fat owners bodies raw branch sharing)
 withPreviewSharing _ _ workspace = pure workspace
+
+singleModuleVersion :: CompletedModuleVersion -> Map.Map MemoSelectionKey (Map.Map MemoValidity CompletedModuleVersion)
+singleModuleVersion node =
+  let validity = gmeValidity (completedModuleEntry node)
+  in Map.singleton (memoSelectionKey validity) (Map.singleton validity node)
+
+-- The private transcript fixes the issuer. Its entries may gain more
+-- products from the same finalization, never a different compiler knot.
+overlayWorldModuleVersions :: WorldModuleVersions -> WorldModuleVersions -> WorldModuleVersions
+overlayWorldModuleVersions = Map.unionWith (Map.unionWith (Map.unionWith extend))
+  where
+    extend selected offer
+      | sameModuleIssuer selected offer = preferModuleVersion offer selected
+      | otherwise = selected
 
 mergeWorldModuleVersions :: WorldModuleVersions -> WorldModuleVersions -> WorldModuleVersions
 mergeWorldModuleVersions = Map.unionWith (Map.unionWith (Map.unionWith preferModuleVersion))
@@ -2903,8 +2933,10 @@ commitHeldWorldDependencies (PendingWorldDependencies _ identity reference polic
       Just (WorldCompletedDependencies selected retained recovery)
         | selected == policy -> pure (retained,recovery)
         | otherwise -> throwIO WorldCellCorrupt
-    WorldDependencyAdditions additions recovery _ support <- readIORef pending
-      >>= maybe (throwIO CheckedPurposeMismatch) pure
+    staged <- pendingWorldVersions pending
+    let additions = stagedSourceVersions staged
+        recovery = stagedCanonicalRecovery staged
+        support = stagedWorldSupport staged
     snapshot <- freezeRecoverySnapshot workspace
     publishPackages <- preparePackageRecoveryPublication packageOwner workspace snapshot
     let refreshed = Map.map (Map.map (Map.map (refreshModuleRecovery (compilerPackagePreparation workspace) snapshot))) additions
@@ -4285,10 +4317,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
               WorldCellSource _ _ prefix _ _ _ -> map ms_mod_name (worldCellPrefixOriginalSummaries prefix)
               WorldObservationSource {} -> []
         , pvWorldOriginalBindings=Map.empty
-        , pvWorldCompletedDependencies=case (privateDependencies,dependencies) of
-            (Just (WorldPrivateCompletion previous _ sources outputs jsonOrigins packageCheckpoint),WorldDependencyAttempt _ _ policy _ versions (WorldCanonicalCandidates canonicalRecovery _) _ _ _ _ _ _) ->
-              Just (WorldPrivateCompletion previous (WorldCompletedDependencies policy versions canonicalRecovery) sources outputs jsonOrigins packageCheckpoint)
-            _ -> Nothing
+        , pvWorldCompletedDependencies=privateDependencies
         , pvDependencyBasis=dependencyBasis
         , pvWorldOperand=operand
         , pvSourceRoute=CellRoute WorldSourceInputBasis
@@ -5150,7 +5179,7 @@ data CompletedModuleVersion = CompletedModuleVersion
   , completedModuleRecovery :: !HomeRecoverySlice
   , completedModuleEpoch :: Word64
   , completedModuleProducts :: [ModuleProduct]
-  , completedModuleCapture :: !(Maybe FinalizedModuleCapture)
+  , completedModuleCapture :: !(Maybe SourceReceipt)
   }
 
 data CompletedModuleFailure
@@ -5174,7 +5203,7 @@ issueCompletedModuleVersion :: HomePackageTable -> GutsMemoEntry -> PackagePrepa
   -> Word64 -> [ModuleProduct] -> IO CompletedModuleVersion
 issueCompletedModuleVersion homes entry packages snapshot epoch products = do
   home <- requireCompletedModuleHome homes entry
-  pure (CompletedModuleVersion entry home (selectHomeRecoverySlice packages snapshot (payloadOwner (gmePayload entry))) epoch products Nothing)
+  pure (CompletedModuleVersion entry home (selectHomeRecoverySlice packages snapshot (payloadOwner (gmePayload entry)) products) epoch products Nothing)
 
 requireCompletedModuleHome :: HomePackageTable -> GutsMemoEntry -> IO HomeModInfo
 requireCompletedModuleHome homes entry = do
@@ -6826,6 +6855,7 @@ data ModuleProduct = ModuleProduct
   { productFacts :: !ModuleFacts
   , productOutput :: ModuleOutput
   , productPrepared :: PreparedModule
+  , productAllocation :: !(StableName PreparedModule)
   , productAcquisition :: AcquiredOriginalProduct
   }
 
@@ -7060,12 +7090,9 @@ payloadOwner (ValidationOnly _ output _) = moduleOutputModule output
 payloadOwner (ExecutableProduct product') = moduleOutputModule (productOutput product')
 
 requireProduct :: LoadedModule -> Maybe PreparedModule -> Ghc ModuleProduct
-requireProduct loaded (Just prepared) = pure ModuleProduct
-  { productFacts = loadedFacts loaded
-  , productOutput = loadedOutput loaded
-  , productPrepared = prepared
-  , productAcquisition = loadedAcquisition loaded
-  }
+requireProduct loaded (Just prepared) = do
+  allocation <- liftIO (evaluate prepared >>= makeStableName)
+  pure (ModuleProduct (loadedFacts loaded) (loadedOutput loaded) prepared allocation (loadedAcquisition loaded))
 requireProduct _ Nothing = liftIO $ ioError $ userError
     "executable compilation produced no prepared module"
 
@@ -9614,9 +9641,14 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                           owner = ms_mod summary
                           name = ms_mod_name summary
                           deferred loaded validity whole =
-                            DeferredSourceBody validity whole $ \cache sharing ->
-                              withFrozenSource frozen siblings loaded $ \env location imported ->
-                                prepareSourceHome siteEnvironment env location imported cache sharing
+                            DeferredSourceBody validity whole $ \cache sharing receipt ->
+                              withFrozenSource frozen siblings loaded $ \env location imported original -> do
+                                source <- case receipt of
+                                  Nothing -> pure (FreshSource original)
+                                  Just live | sameFinalizedInterfaceOwner original (liveFinalization live) ->
+                                    pure (PublishedSource live)
+                                  _ -> throwIO WorldCellCorrupt
+                                prepareSourceHome siteEnvironment env location imported cache sharing source
                           fresh loaded = deferred loaded (memoValidity summary (loadedFinalized loaded)) $
                             PrepareSourceBody
                             (if bodyReuseDisabled && name `Set.member` normalReusableOwners then PreparedBodyDisabled else PreparedBodyMiss)
@@ -11191,6 +11223,10 @@ worldProductStageIdentity (WorldProductIdentity _ _ identity) = identity
 data WorldNativeCoordinates = WorldNativeCoordinates !BS.ByteString !BS.ByteString !BS.ByteString !Word64
   !WorldProductIdentity
 
+compiledWorldOriginal :: CompiledWorldStage -> AdmittedFinalizedOriginal -> Maybe LiveOriginal
+compiledWorldOriginal (CompiledWorldStage _ _ facts _ _ _ _) =
+  admittedLiveOriginal (hexBytes (worldInputsProducer facts))
+
 compiledWorldProductIdentity :: CompiledWorldStage -> IO WorldProductIdentity
 compiledWorldProductIdentity (CompiledWorldStage _ _ _ (WorldNativeCoordinates _ _ _ _ identity) _ guard _) =
   guard >> pure identity
@@ -11218,7 +11254,7 @@ issueWorldProductIdentity facts question stage completion = do
 -- Recipes share the same frozen site and sibling evidence as the scaffold.
 -- Only the issuing stage may acquire one, before dispatch to a lowering worker.
 data DeferredSourceBody = DeferredSourceBody !MemoValidity !WholeSourceBody
-  (PreparedBodyCache -> HomeSharing -> IO HomeSupport)
+  (PreparedBodyCache -> HomeSharing -> Maybe LiveOriginal -> IO HomeSupport)
 
 data WholeSourceBody
   = ReusableSourceBody PreparedModule
@@ -11230,9 +11266,8 @@ acquireCompiledWorldSourceUnits :: CompiledWorldStage -> PreparedBodyCache -> Ho
   -> Module -> IO (Maybe HomeSupport)
 acquireCompiledWorldSourceUnits stage cache sharing owner = withCompiledWorldStage stage $ \prepared completion ->
   forM (Map.lookup owner (ownedPprDeferredSources prepared)) $ \(DeferredSourceBody validity _ acquire) -> do
-    support <- acquire cache sharing
-    stageSourceVersion completion owner validity id
-    pure support
+    receipt <- stageSourceVersion completion owner validity id
+    acquire cache sharing receipt
 
 acquireCompiledWorldSourceBody :: CompiledWorldStage -> Module
   -> IO (Maybe (PreparedBodyReuse, IO (PreparedModule, IO ())))
@@ -11248,26 +11283,32 @@ acquireCompiledWorldSourceBody stage owner = withCompiledWorldStage stage $ \pre
     remember completion validity value = withCompiledWorldStage stage $ \_ _ -> do
       unless (pmModule value == owner && pmHasOriginalRoster value && pmCoverage value == CompleteSourceModule)
         (throwIO WorldCellCorrupt)
+      allocation <- evaluate value >>= makeStableName
       let promote node = case gmePayload (completedModuleEntry node) of
             ValidationOnly facts output acquisition ->
-              let product' = ModuleProduct facts output value acquisition
+              let product' = ModuleProduct facts output value allocation acquisition
                   entry = (completedModuleEntry node) {gmePayload=ExecutableProduct product'}
               in node {completedModuleEntry=entry,completedModuleProducts=[product']}
             ExecutableProduct{} -> node
-      stageSourceVersion completion owner validity promote
+      void (stageSourceVersion completion owner validity promote)
 
 stageSourceVersion :: WorldCompilerCompletion -> Module -> MemoValidity
-  -> (CompletedModuleVersion -> CompletedModuleVersion) -> IO ()
+  -> (CompletedModuleVersion -> CompletedModuleVersion) -> IO (Maybe LiveOriginal)
 stageSourceVersion completion owner validity update = do
   let PendingWorldDependencies _ _ _ _ _ _ _ pending = worldCompilerCompletionDependencies completion
-  WorldDependencyAdditions sources canonical reusable support <-
-    readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
+  staged <- pendingWorldVersions pending
   let selection = memoSelectionKey validity
-      promoted = case Map.lookup owner reusable of
+      sources = stagedSourceVersions staged
+      cached = Map.lookup owner (reusedSourceVersions staged)
+      promoted = case cached of
         Just node | gmeValidity (completedModuleEntry node) == validity ->
-          Map.insert owner (Map.singleton selection (Map.singleton validity (update node))) sources
+          Map.insert owner (singleModuleVersion (update node)) sources
         _ -> Map.adjust (Map.adjust (Map.adjust update validity) selection) owner sources
-  writeIORef pending (Just (WorldDependencyAdditions promoted canonical reusable support))
+  writeIORef pending (Just staged {stagedSourceVersions=promoted})
+  pure $ do
+    node <- cached
+    guard (gmeValidity (completedModuleEntry node) == validity)
+    completedModuleCapture node >>= sourceOriginal
 
 withCompiledWorldStage :: CompiledWorldStage -> (PreparedPipelineResult -> WorldCompilerCompletion -> IO a) -> IO a
 withCompiledWorldStage (CompiledWorldStage prepared completion _ _ _ guard _) use = guard >> use prepared completion
@@ -12284,13 +12325,12 @@ residentCompileOne guard producer selection retained universe active interpreter
     [entry | entry <- Map.elems admittedSnapshot
       , payloadOwner (gmePayload entry) /= targetOwner] (\entry -> do
         let owner = payloadOwner (gmePayload entry)
-            validity = gmeValidity entry
             products = maybe [] (\product' -> [product' | preparedSiteDependenciesEquivalent
               (productPrepared product') (productPrepared product')]) (payloadProduct (gmePayload entry))
         node <- issueCompletedModuleVersion completedHomes entry (compilerPackagePreparation recovery) recoverySnapshot epoch products
-        pure (owner,Map.singleton (memoSelectionKey validity) (Map.singleton validity node)))
+        pure (owner,singleModuleVersion node))
   let originalVersions = Map.fromList [((owner,digest,localIncarnation owner),
-          CompletedOriginalVersion home (selectHomeRecoverySlice (compilerPackagePreparation recovery) recoverySnapshot owner) epoch)
+          CompletedOriginalVersion home (selectHomeRecoverySlice (compilerPackagePreparation recovery) recoverySnapshot owner []) epoch)
         | scope <- maybe [] pure (pvExactScope variant), (artifact,_,_) <- scopeInterfaces scope
         , let owner = mkModule (stringToUnit (exactUnit artifact)) (mkModuleName (exactModule artifact))
         , Just digest <- [Map.lookup (exactUnit artifact,exactModule artifact) originals]
@@ -12320,21 +12360,25 @@ residentCompileOne guard producer selection retained universe active interpreter
         writeIORef (universeOrdinaryVersions universe) next
   pure (CompletedOrdinaryCompilerResult result recovery guard pending)
 
+sameModuleIssuer :: CompletedModuleVersion -> CompletedModuleVersion -> Bool
+sameModuleIssuer left right = completedModuleEpoch left == completedModuleEpoch right
+  && sameFinalizedInterfaceOwner (original left) (original right)
+  where original = payloadFinalized . gmePayload . completedModuleEntry
+
 -- Each key owns one immutable product. Upgrade incomplete acceleration once,
 -- retaining the original completed facts on ordinary hits across changing views.
 preferModuleVersion :: CompletedModuleVersion -> CompletedModuleVersion -> CompletedModuleVersion
-preferModuleVersion incoming previous = selected
-  {completedModuleRecovery=recovery
-  , completedModuleProducts=foldl' addProduct (completedModuleProducts previous)
-    (completedModuleProducts incoming)}
+preferModuleVersion incoming previous
+  | sameIssuer = selected
+      { completedModuleRecovery=mergeHomeRecovery products
+          (completedModuleRecovery previous) (completedModuleRecovery incoming)
+      , completedModuleProducts=products }
+  | otherwise = selected
   where
-    -- A different compiler cycle may have tied an independent details
-    -- knot. Keep that slice with its selected completion.
-    recovery
-      | completedModuleEpoch incoming == completedModuleEpoch previous
-      , gmeCycle (completedModuleEntry incoming) == gmeCycle (completedModuleEntry previous) =
-          mergeHomeRecovery (completedModuleRecovery previous) (completedModuleRecovery incoming)
-      | otherwise = completedModuleRecovery selected
+    -- Equal memo validity does not identify the HMI knot. Recovery,
+    -- executable alternatives and the capture move with their issuer.
+    sameIssuer = sameModuleIssuer incoming previous
+    products = foldl' addProduct (completedModuleProducts previous) (completedModuleProducts incoming)
     selected
       | completedModuleEpoch incoming /= completedModuleEpoch previous = incoming
       | hasCode (completedModuleHome incoming)
@@ -12342,8 +12386,7 @@ preferModuleVersion incoming previous = selected
       | isJust (payloadProduct (gmePayload (completedModuleEntry incoming)))
           && isNothing (payloadProduct (gmePayload (completedModuleEntry previous))) = incoming
       | isNothing (completedModuleCapture previous), Just capture <- completedModuleCapture incoming
-      , gmeCycle (completedModuleEntry incoming) == gmeCycle (completedModuleEntry previous) =
-          previous {completedModuleCapture=Just capture}
+      , sameIssuer = previous {completedModuleCapture=Just capture}
       | otherwise = previous
     addProduct existing product'
       | not (preparedSiteDependenciesEquivalent (productPrepared product') (productPrepared product')) = existing

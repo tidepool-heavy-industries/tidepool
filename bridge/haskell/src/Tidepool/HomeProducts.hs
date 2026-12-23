@@ -13,7 +13,8 @@ module Tidepool.HomeProducts
   , recoverCanonicalOriginalWithPrevious
   , AdmittedFinalizedOriginal, recoverAdmittedFinalizedOriginal, admitCompiledCanonicalOriginal
   , admittedOriginalModule, admittedOriginalProof, admittedOriginalInterface
-  , LiveOriginal, matchLiveOriginal, liveOriginalVersion, liveFinalization
+  , SourceReceipt, matchSourceReceipt, sourceCapture, sourceOriginal
+  , LiveOriginal, admittedLiveOriginal, liveOriginalVersion, liveFinalization
   , admittedOriginalLocation, OriginalVersion, originalVersionOwner, originalVersionInScope, originalVersionLookup, originalVersionSeal
   , OriginalRecoveryScope, admitOriginalRecoveryScope, originalVersionInRecoveryScope, recoverAdmittedFinalizedOriginalWithPrevious
   , validateCapturedAdmittedCore ) where
@@ -92,7 +93,8 @@ import Tidepool.ExactScope
 import Tidepool.FinalizedCore (FinalizedCoreFailure, attachFinalizedCore, decodeFinalizedCore, captureFinalizedCore)
 import Tidepool.FinalizedModule (FinalizedModule, finalizedHomeModInfo, captureFinalizedInterface)
 import Tidepool.FinalizedModuleArtifacts
-  ( LocalFinalizedAdmission, localFinalizedInterface, localFinalizedCore, matchesCapturedFinalization )
+  ( LocalFinalizedAdmission, localFinalizedInterface, localFinalizedCore, matchesCapturedFinalization
+  , FinalizedModuleCapture, detachFinalizedModuleCapture )
 import Tidepool.PackageWitness (PackageImportEvidence, encodePackageImports)
 import System.Directory (getModificationTime, getTemporaryDirectory, removeDirectoryRecursive)
 import System.FilePath ((</>))
@@ -308,7 +310,7 @@ admitCompiledCanonicalOriginal env metadata original packages = do
 -- Content identity includes the compiler producer, complete original Core,
 -- interface and package witness. Paths and request purposes do not identify a
 -- body. The certificate seals its source census and imported requirements.
-data OriginalVersion = OriginalVersion Module String String String String String
+data OriginalVersion = OriginalVersion !Module !String !String !String !String !String
   deriving (Eq, Ord)
 
 originalVersionOwner :: OriginalVersion -> Module
@@ -335,20 +337,37 @@ liveOriginalVersion (LiveOriginal version _) = version
 liveFinalization :: LiveOriginal -> FinalizedModule
 liveFinalization (LiveOriginal _ original) = original
 
-matchLiveOriginal :: String -> CanonicalInterfaceProof -> LocalFinalizedAdmission
-  -> FinalizedModule -> PackageImportEvidence -> IO (Maybe LiveOriginal)
-matchLiveOriginal producer proof local original packages = do
+-- Includes a prior stage's authenticated capture. Its compiler admission has
+-- already checked the defining interface, retained Core and package witness.
+admittedLiveOriginal :: String -> AdmittedFinalizedOriginal -> Maybe LiveOriginal
+admittedLiveOriginal producer admitted = do
+  let original = admittedOriginalModule admitted
+      owner = mi_module (hm_iface (finalizedHomeModInfo original))
+  version <- certifiedOriginalVersion producer owner (admittedOriginalProof admitted)
+  pure (LiveOriginal version original)
+
+-- The source memo keeps the capture even for interface-only observations.
+-- Only the exact finalization that issued it can acquire a shareable key.
+data SourceReceipt = SourceReceipt
+  { sourceCapture :: !FinalizedModuleCapture
+  , sourceOriginal :: !(Maybe LiveOriginal)
+  }
+
+matchSourceReceipt :: String -> Maybe CanonicalInterfaceProof -> LocalFinalizedAdmission
+  -> FinalizedModule -> PackageImportEvidence -> IO (Maybe SourceReceipt)
+matchSourceReceipt producer certificate local original packages = do
   same <- matchesCapturedFinalization local original packages
-  pure $ do
-    let owner = mi_module (hm_iface (finalizedHomeModInfo original))
-        (artifact,_,imports) = localFinalizedInterface local
-    unless same Nothing
-    (_,core) <- localFinalizedCore local
-    version@(OriginalVersion _ _ _ expectedCore expectedIface expectedImports) <-
-      certifiedOriginalVersion producer owner proof
-    unless (core == expectedCore && exactSha256 artifact == expectedIface
-      && imports == expectedImports) Nothing
-    pure (LiveOriginal version original)
+  pure $ if same then Just (SourceReceipt (detachFinalizedModuleCapture local) live) else Nothing
+  where
+    live = do
+      let owner = mi_module (hm_iface (finalizedHomeModInfo original))
+          (artifact,_,imports) = localFinalizedInterface local
+      (_,core) <- localFinalizedCore local
+      version@(OriginalVersion _ _ _ expectedCore expectedIface expectedImports) <-
+        certificate >>= certifiedOriginalVersion producer owner
+      unless (core == expectedCore && exactSha256 artifact == expectedIface
+        && imports == expectedImports) Nothing
+      pure $! LiveOriginal version original
 
 -- Diagnostic rendering of the same complete canonical cache identity. The
 -- length-delimited representation excludes paths and request-local identity.

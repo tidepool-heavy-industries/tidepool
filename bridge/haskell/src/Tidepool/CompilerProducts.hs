@@ -140,7 +140,7 @@ import Tidepool.GhcPipeline
   , preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageSource, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prShippedSources, prCanonicalInterfaceAdmissions
   , prInjectedSessionInterfaces, prProducedSessionInterfaces, prTargetTcGblEnv, PreparedModuleObserver(..)
   , PreparedModuleCompletionInputs(..), PreparedSourceRoute(..), preparedSourceRoute
-  , acquireCompiledWorldSourceUnits, compiledWorldHomeSharing
+  , acquireCompiledWorldSourceUnits, compiledWorldHomeSharing, compiledWorldOriginal
   , acquireCompiledWorldSourceBody, acquireWorldSourceOriginal, worldSourceOriginalFinalization, worldSourceOriginalPackages, capturePreparedSourceOriginals
   , preparedFreshDependencies, preparedExactCompilation
   , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots
@@ -161,13 +161,13 @@ import Tidepool.DependencyPlan
 import Tidepool.WorkerServer (NativeDemandExchange, requireNativeDemandOwner)
 import Tidepool.PreparedStg
   ( PreparedModule, pmModule, pmSitedSiblings, runPreparedModuleTask
-  , prepareSourceHome, resolvePreparedSiteEnvironment
+  , HomeSource(PublishedSource), prepareSourceHome, resolvePreparedSiteEnvironment
   , HomeSupport, HomeSharing, HomeWork(..), homeWorkFor, supportPlan, homePlanOwner, homePlanGroupCount
   , FatPreparationUnit(..), pmHomeUnit, newPreparedCanonicalHome, newPreparedExactHome
   , PreparedBodyCache, OriginalLowering(IndependentOriginal), PreparedBodyReuse(..), newPreparedBodyCache, newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup, acquirePreparedModule )
 import Tidepool.CompilerExecution (CompilerExecutor, withCompilerExecutor, serialCompilerExecutionGrant, runCompilerWorklistWithAttempt)
 import Tidepool.HomeProducts
-  ( OriginalVersion, CanonicalOriginalInput, CanonicalOriginalInputs, validateCanonicalOriginalInputs, canonicalOriginalInputAdditions, canonicalOriginalInputEntries, canonicalOriginalVersion, lookupCanonicalOriginalInput
+  ( OriginalVersion, CanonicalOriginalInput, CanonicalOriginalInputs, validateCanonicalOriginalInputs, canonicalOriginalInputAdditions, canonicalOriginalInputEntries, liveOriginalVersion, lookupCanonicalOriginalInput
   , AdmittedFinalizedOriginal, admittedOriginalModule, admitCompiledCanonicalOriginal, CandidateCoreFailure(..)
   , admittedOriginalProof, admittedOriginalInterface, admittedOriginalLocation, originalVersionLookup, originalVersionSeal )
 import Tidepool.FinalizedModule (finalizedHomeModInfo)
@@ -344,9 +344,10 @@ stageWorldProducts offered files interfaces directory inputs@(WorldStageInputs s
     (staged,receipt) <- writeSegmentOutputs offered files
       (importPaths (hsc_dflags (prHscEnv (pprPipelineResult prepared)))) interfaces directory prepared products
     selection <- maybe (throwIO WorldCellCorrupt) pure receipt
-    let versions = [version | owner <- Map.keys (preparedRetainedOriginals products)
-          , Just input <- [lookupStageCanonical inputs owner]
-          , Just version <- [canonicalOriginalVersion input]]
+    -- The retained admissions include sources carried from an import
+    -- prologue even when this stage has no canonical input row for them.
+    let versions = mapMaybe (fmap liveOriginalVersion . compiledWorldOriginal stage)
+          (Map.elems (preparedRetainedOriginals products))
     pure (PendingWorldProducts inputs staged versions selection)
 
 completeWorldProducts :: PendingWorldProducts -> Set.Set (SymbolIdentity,Word64)
@@ -503,10 +504,6 @@ selectStageGroupMetadata stages coordinate = maybe
 lookupStageType :: WorldStageInputs -> Module -> Maybe (ExactIfaceArtifact,ArtifactBytes)
 lookupStageType (WorldStageInputs _ prior _ current _ _ _) owner =
   Map.lookup (unitString (moduleUnit owner),moduleNameString (moduleName owner)) current <|> lookupCompletedType prior owner
-
-lookupStageCanonical :: WorldStageInputs -> Module -> Maybe CanonicalOriginalInput
-lookupStageCanonical (WorldStageInputs _ prior _ _ current _ _) owner =
-  (current >>= (\inputs -> lookupCanonicalOriginalInput inputs owner)) <|> lookupCompletedCanonical prior owner
 
 stagedOriginalEntryOrdinal :: StagedOriginalProducts -> SymbolIdentity -> IO Word32
 stagedOriginalEntryOrdinal (StagedOriginalProducts certified _ _ _ _) entry = case
@@ -1171,7 +1168,7 @@ data AcquiredSupport = AcquiredSupport !(Maybe AdmittedFinalizedOriginal) !BodyP
 -- Later edges extend the pending set or the returned projection directly.
 data UnitDemand
   = PendingUnit !(Set.Set SymbolIdentity)
-  | ProjectingUnit !PreparedModule !SupportSelection
+  | ProjectingUnit !SupportSelection
 
 data OwnerDemand
   = NoSupport
@@ -1360,7 +1357,7 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
       acquirePrior siblings owner producer missing = do
         local <- case sourceInputs of
           Nothing -> pure Nothing
-          Just inputs -> withPreparedWorldStageInputs inputs $ \prepared _ prior -> case prior of
+          Just inputs@(WorldStageInputs stage _ _ _ _ _ _) -> withPreparedWorldStageInputs inputs $ \prepared _ prior -> case prior of
             Nothing -> pure Nothing
             Just (StagedOriginalProducts certified _ _ _ _) -> case Map.lookup
                 (unitString (moduleUnit owner),moduleNameString (moduleName owner))
@@ -1370,11 +1367,12 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
                 acquired <- acquireWorldSourceOriginal prepared owner capture
                 traverse (\original -> do
                   captured <- captureRecompiledMetadata proof
-                  admitCompiledCanonicalOriginal env captured
-                    (worldSourceOriginalFinalization original) (worldSourceOriginalPackages original)) acquired
+                  admitted <- admitCompiledCanonicalOriginal env captured
+                    (worldSourceOriginalFinalization original) (worldSourceOriginalPackages original)
+                  pure (stage,admitted)) acquired
         case local of
           Nothing -> acquireExact siblings owner producer missing
-          Just original -> do
+          Just (stage,original) -> do
             -- This captured source passed the same canonical admission as
             -- current Core. A prior native owner cannot enter acquireOriginal.
             let location = admittedOriginalLocation original
@@ -1382,8 +1380,9 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
             emitCount timing "world.cell.prior_source_preparations" 1
             case demand of
               WorldExecutable sharing -> do
+                live <- maybe (throwIO WorldCellCorrupt) pure (compiledWorldOriginal stage original)
                 sites <- resolvePreparedSiteEnvironment env
-                support <- prepareSourceHome sites env location siblings cache sharing source
+                support <- prepareSourceHome sites env location siblings cache sharing (PublishedSource live)
                 pure (Just (units (original,support)))
               _ -> do
                 task <- acquirePreparedModule env location siblings source
@@ -1500,7 +1499,7 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
                 throwIO (NativeInventoryBackingFailure "overlapping HOME component binder")
               when (Map.null tops) (addSiblings body)
               let (next,imports) = extendSupportSelection wanted selection
-                  units' = Map.insert part (ProjectingUnit body next) pending
+                  units' = Map.insert part (ProjectingUnit next) pending
               modifyIORef' supportRef (Map.insert owner (Selecting support version (Map.union names tops) units'))
               ensure owner imports
           _ -> throwIO WorldCellCorrupt
@@ -1512,9 +1511,9 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
                   store part progress = Map.insert part progress current
                   revisit part (PendingUnit symbols) =
                     pure (store part (PendingUnit (Set.insert symbol symbols)),jobs,edges)
-                  revisit part (ProjectingUnit body selection) =
+                  revisit part (ProjectingUnit selection) =
                     let (next,imports) = extendSupportSelection arrival selection
-                    in pure (store part (ProjectingUnit body next),jobs,Set.union edges imports)
+                    in pure (store part (ProjectingUnit next),jobs,Set.union edges imports)
               case Map.lookup symbol tops of
                 Just part -> maybe (throwIO WorldCellCorrupt) (revisit part) (Map.lookup part current)
                 Nothing -> case homeWorkFor support symbol of
@@ -1599,7 +1598,7 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
           Selecting _ version _ pending -> do
             results <- forM (Map.elems pending) $ \unit -> case unit of
               PendingUnit{} -> throwIO WorldCellCorrupt
-              ProjectingUnit _ selection -> do
+              ProjectingUnit selection -> do
                 result@(hit,row) <- finishSupportSelection selection
                 observeRow hit row
                 pure result

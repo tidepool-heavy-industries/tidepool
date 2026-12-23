@@ -4690,8 +4690,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           let roots = "world.cell.canonical_recovery_roots"
           (partial,evidence,diagnostics) <- captureDiagnosticsWithCounters [(roots,4)] $
             issueCanonicalWith 1 compiler partialIdentity reference (rootB </> "native-partial") 126
-              ["import qualified CanonicalPartial"] "let answer = CanonicalPartial.partial (Just 7)"
-              [(0,PlannedBind 126)] (const (pure ()))
+              ["import qualified CanonicalPartial"] "answer :: Int\nanswer = CanonicalPartial.partial (Just 7)"
+              [(0,PlannedDeclaration 126)] (const (pure ()))
           either (fail . show) pure partial `onException` hPutStrLn stderr diagnostics
           retained <- observed evidence roots
           unless (retained == [1]) (fail ("unexpected partial donor roots: " ++ show retained))
@@ -4794,13 +4794,53 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                   rebuilt = "exact_scope.typechecked_interfaces"
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters [(homes,4),(rebuilt,8)] $
                 prepareSlice compiler declarationIdentity reference rootB label generation "CanonicalPartialConsumer.usePartial 7"
-              requireProducts expected result `onException` hPutStrLn stderr diagnostics
+              requireSelectedProducts expected result `onException` hPutStrLn stderr diagnostics
               (,,) <$> either (fail . show) pure result <*> observed evidence homes <*> observed evidence rebuilt
         (first,initial,cold) <- run "declared-cold" 136
         (second,borrowed,warm) <- run "declared-warm" 137
         let count = toInteger (length names)
         unless (first == second && null initial && borrowed == [count] && cold == [count] && null warm)
           (fail ("declaration repeated the canonical TYPE knot: " ++ show (initial,borrowed,cold,warm)))
+      -- Two Worlds cover disjoint components of one original. The first
+      -- donor with a matching version cannot answer every demand by itself.
+      withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> do
+        let consumer = "CanonicalPartialConsumer"
+            prepareIn world path perform = runScope (pure ()) $ \compiler -> do
+              reference <- scopedEnsureWorld compiler (ExactInputsRequest world (CompleteExactInputs path))
+                >>= requireReady
+              perform compiler reference
+            narrow = "CanonicalPartialConsumer.usePartial 7"
+            wide = "CanonicalPartialConsumer.independent 5 (" ++ narrow ++ ")"
+            lowered = "original_home_prepared_core_groups"
+        prepareIn identity packetPath $ \compiler reference -> do
+          rows <- prepareSlice compiler identity reference rootB "disjoint-first" 181 narrow
+          requireSelectedProducts expected rows
+        prepareIn partialIdentity partialPath $ \compiler reference -> do
+          rows <- issueCanonical compiler partialIdentity reference (rootB </> "disjoint-second") 182
+            ["import qualified CanonicalPartialConsumer"] "let answer = CanonicalPartialConsumer.independent 5 7"
+            [(0,PlannedBind 182)] $ \directory -> do
+              products <- readUnofferedWorldProducts (directory </> "stage-0")
+              pure [(coverage,groups)
+                | (coverage,_,TList [TString "main",TString name,_,TList groups]) <- products
+                , name == T.pack consumer]
+          case rows of
+            Right [(SelectedWorldGroups,[group])] | defines consumer "independent" group -> pure ()
+            _ -> fail "second World must publish only the disjoint helper"
+        prepareIn siblingIdentity siblingPath $ \compiler reference -> do
+          let acquire label generation ranks scans = do
+                let counters = [lowered,scanned,donorRank consumer]
+                (result,evidence,diagnostics) <- captureDiagnosticsWithCounters [(key,8) | key <- counters] $
+                  prepareSlice compiler siblingIdentity reference rootB label generation wide
+                requireSelectedProducts expected result `onException` hPutStrLn stderr diagnostics
+                work <- observed evidence lowered
+                tickets <- observed evidence scanned
+                borrowed <- sort <$> observed evidence (donorRank consumer)
+                unless (null work && tickets == scans && borrowed == ranks)
+                  (fail (label ++ " missed disjoint HOME coverage: " ++ show (work,tickets,borrowed)))
+                either (fail . show) pure result
+          joined <- acquire "disjoint-joined" 183 [1,2,2] [2]
+          repeated <- acquire "disjoint-repeated" 184 [] []
+          unless (joined == repeated) (fail "local warm products changed after joining disjoint donors")
       -- Start without any complete projection. The sibling must reissue
       -- checked groups from a partial donor under its own resolver. Reserve
       -- exactly two independent Worlds so a third admission evicts the donor.
@@ -4835,7 +4875,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             qualified = [(attempts,[1]),(shared,[toInteger (length names)])]
             decodes values = [("exact_iface_decode_reads." ++ name,values) | name <- names]
             coldWork = (retained,[]) : qualified ++ headers headerParses ++ decodes [1]
-            warmWork = [(scanned,[]),(retained,[toInteger (length names)])
+            warmWork scans = [(scanned,scans),(retained,[toInteger (length names)])
               ,("world.cell.committed_qualification_homes",[toInteger (length names)])] ++ qualified ++ headers [] ++ decodes []
             issue expectedHeaders compiler world reference label generation expression = do
               let projected = "original_support_new_groups"
@@ -4848,19 +4888,20 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                     ++ [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters counters $
                 prepareSlice compiler world reference rootB label generation expression
-              requireProducts expected result `onException` hPutStrLn stderr diagnostics
+              requireSelectedProducts expected result `onException` hPutStrLn stderr diagnostics
               noSelectedFrontends names evidence
               fresh <- observed evidence projected
               offers <- observed evidence offered
               reused <- observed evidence rebound
-              -- Both exact bodies donate their structure. Only the consumer
-              -- also offers groups. Local warm growth must use its own rows.
+              -- Each demanded component donates its structure. Only the
+              -- consumer can also lend an already normalized raw group here.
               hits <- sum <$> observed evidence structures
               bare <- sum <$> observed evidence onlyStructure
-              let expectedStructure = if null offers then (0,0) else (toInteger (length names),1)
+              let expectedStructure = if null offers then (0,0) else (3,2)
               unless ((hits,bare) == expectedStructure)
                 (fail (label ++ " unexpected sibling structure reuse: " ++ show (hits,bare,offers)))
-              unless (length fresh == 2) (fail (label ++ " missing support counts: " ++ show fresh))
+              unless (length fresh == if expression == wide then 4 else 3)
+                (fail (label ++ " unexpected component count: " ++ show fresh))
               rows <- either (fail . show) pure result
               let independent products = or [defines "CanonicalPartial" "familyValue" group
                     | TList [_,_,_,TList groups] <- Map.findWithDefault [] "CanonicalPartial" products
@@ -4873,7 +4914,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           reference <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
             >>= requireReady
           (cold,new,_,_) <- issue coldWork compiler identity reference "slice-cold" 141 narrow
-          (warm,additional,_,_) <- issue warmWork compiler identity reference "slice-warm" 151 narrow
+          (warm,additional,_,_) <- issue (warmWork []) compiler identity reference "slice-warm" 151 narrow
           unless (new == 3 && additional == 0 && cold == warm)
             (fail ("canonical warm selection changed or reprojected groups: " ++ show (new,additional)))
           -- A resident entry importing the same two exact owners is already
@@ -4898,7 +4939,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                       held <- scopedEnsureWorld peer (ExactInputsRequest identity (ResidentExactInputs reference))
                         >>= requireReady
                       unless (held == reference) (fail "concurrent demand acquired a different realization")
-                      (expanded,added,_,_) <- issue warmWork peer identity held "slice-peer" 155 wide
+                      (expanded,added,_,_) <- issue (warmWork [0]) peer identity held "slice-peer" 155 wide
                       unless (added == 1 && expanded /= cold)
                         (fail ("peer did not acquire one independent group: " ++ show added))
                       pure expanded
@@ -4913,7 +4954,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           requireHeaders "slice-resident" evidence
             [(driver,[1]),(shared,[toInteger (length names)]),(direct,[toInteger (length names)]),(inMemory,[1])]
           unless (private == cold) (fail "private driver changed the selected canonical groups")
-          (grown,added,_,_) <- issue warmWork compiler identity reference "slice-grown" 156 wide
+          (grown,added,_,_) <- issue (warmWork []) compiler identity reference "slice-grown" 156 wide
           unless (added == 0 && grown == peerRows)
             (fail ("stale narrow publication lost peer projection groups: " ++ show added))
           pure (cold,grown,reference)
@@ -4923,7 +4964,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           let siblingWork = [(scanned,[1]),(retained,[toInteger (length names)])
                 ,("world.cell.committed_qualification_homes",[])] ++ qualified ++ headers [] ++ decodes []
           (sibling,fresh,offers,reused) <- issue siblingWork compiler siblingIdentity reference "slice-sibling" 161 narrow
-          unless (fresh == 2 && offers == 2 && reused == 1 && sibling == first)
+          unless (fresh == 2 && offers == 1 && reused == 1 && sibling == first)
             (fail ("canonical sibling lost selected group evidence: " ++ show (fresh,offers,reused,sibling == first)))
           pure reference
         runScope (pure ()) $ \compiler -> do
@@ -4945,9 +4986,9 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (ResidentExactInputs receiver))
             >>= requireReady
-          -- Both relay and independent transferred, but only relay was reached.
-          -- Growing the receiver must prepare independent once under its own resolver.
-          (grown,added,_,_) <- issue warmWork compiler siblingIdentity reference "slice-sibling-grown" 166 wide
+          -- The narrower request never imported the independent component.
+          -- After eviction only the unrelated native World can be consulted.
+          (grown,added,_,_) <- issue (warmWork [1]) compiler siblingIdentity reference "slice-sibling-grown" 166 wide
           unless (added == 1 && grown == expanded)
             (fail ("canonical sibling retained unconsumed offers: " ++ show (added,grown == expanded)))
           -- A fresh direct import still requires discovery of the full graph
@@ -5137,13 +5178,17 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             _ -> fail "fresh source interface changed within one World history"
         _ -> fail "fresh source did not issue a compiled product"
       Left refusal -> fail ("fresh source refused: " ++ show refusal)
-    requireProducts expected actual = case fmap (Map.delete "FreshCanonicalBridge") actual of
+    requireProducts = checkProducts (==)
+    requireSelectedProducts = checkProducts (\actual issued -> case (actual,issued) of
+      (TBytes body,TBytes reference) -> sameGroupDefinition body reference
+      _ -> False)
+    checkProducts matches expected actual = case fmap (Map.delete "FreshCanonicalBridge") actual of
       Right products | Map.keysSet products == Map.keysSet expected ->
         forM_ (Map.toList products) $ \(name,rows) -> case Map.lookup name expected of
           Just [TList [TString "main",TString owner,TBytes iface,TList issuedGroups]] -> do
             selected <- fmap concat $ forM rows $ \row -> case row of
               TList [TString "main",TString actualOwner,TBytes actualIface,TList groups]
-                | owner == actualOwner,iface == actualIface,all (`elem` issuedGroups) groups -> pure groups
+                | owner == actualOwner,iface == actualIface,all (\group -> any (matches group) issuedGroups) groups -> pure groups
               _ -> fail "relocated native output replaced an issued interface, body, or import"
             let occurrence = if name == "CanonicalPartial" then "partial" else "usePartial"
             unless (any (defines name occurrence) selected)
@@ -5247,7 +5292,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             unless (length completed == length slots) (fail "canonical World fixture lost its ordered stages")
             let work = map preparedCompilationPhasePreparationWork completed
                 expected = case (slots,imports) of
-                  ([(_,PlannedBind _)],[_]) -> work == [PhasePreparationWork
+                  ([_],[_]) -> work == [PhasePreparationWork
                     { passiveCandidateObservations=0, passiveCanonicalObservations=canonicalCount
                     , checkedPhasePreparations=1, makePhasePreparations=0, passivePhasePreparations=0 }]
                   _ -> sum (map passiveCanonicalObservations work) > 0
@@ -6112,6 +6157,20 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
 
 -- A trailing declaration needs a previously unreached export. Its preceding
 -- executable stage supplies an independent complete inventory for comparison.
+-- A complete module and a component selection have different carriers.
+-- Re-encode the complete group at the selected ordinal and compare every
+-- byte, including the binder roster, code and ordered external references.
+sameGroupDefinition :: BS.ByteString -> BS.ByteString -> Bool
+sameGroupDefinition selected complete = case (group selected,group complete) of
+  (Just (ordinal,_),Just (_,fields)) -> selected == toStrictByteString (encodeTerm
+    (TList (TString "TPGRP":TInt 2:TInt ordinal:fields)))
+  _ -> False
+  where
+    group bytes = case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
+      Right (rest,TList (TString "TPGRP":TInt 2:TInt ordinal:fields))
+        | BL.null rest -> Just (ordinal,fields)
+      _ -> Nothing
+
 worldSelectedHomeSupport :: IO ()
 worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
   generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
@@ -6277,6 +6336,15 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
               pure (fst result)
             inspect issue
             pure results
+      recompilePrefix issue = do
+        let frontend = "world.cell.source_frontends.main:Selection"
+            run label = fst <$> issue False 0 label imported 2 1
+        ordinary <- run "same-prefix"
+        (fresh,counts,diagnostics) <- captureDiagnosticsWithCounters [(frontend,4)] $
+          withFixtureEnvironment "TIDEPOOL_DISABLE_SOURCE_REUSE" "1" (run "fresh-prefix")
+        unless (ordinary == fresh && (sum <$> capturedDiagnosticCounterValues counts frontend) == Just 1) $ do
+          hPutStrLn stderr diagnostics
+          fail ("recompiled prefix lost its source receipt or skipped Make: " ++ show (ordinary == fresh,capturedDiagnosticCounterValues counts frontend))
       checkDiagnostics issueWithPackage = do
         let issue = issueWithPackage False
             warning = [("let answer = case Selection.supportEntry True of { True -> True }",PlannedBind 41)]
@@ -6326,18 +6394,20 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3],0)]
   -- The import stage checks Selection. Its consumer uses the prior source
   -- capture. A later direct demand must promote and retain that checked body.
-  [afterImport,demanded,again] <- runHistory
+  [afterImport,afterPrologue,demanded,again] <- runHistoryChecking (const False) recompilePrefix
     [("imported-items",imported,0,[3],0)
+    ,("same-after-import",[entry],1,[0],0)
     ,("direct-demand",[("let late = Selection.laterOnly True False",PlannedBind 41)],0,[1],0)
     ,("repeat-demand",[("let again = Selection.laterOnly False True",PlannedBind 41)],1,[0],1)]
   unless (demanded == again) (fail "promoted HOME support changed between direct demands")
   [afterDeclaration] <- runHistory [("declared-items",[earlier,entry,sibling],0,[],0)]
   unless (afterDeclaration == complete)
     (fail "an earlier declaration was treated as an import prologue")
-  [first,replayed,repeated,joint,otherOnly,expanded,afterComplete] <- runHistoryChecking (const False) checkDiagnostics
+  [first,replayed,repeated,joint,otherOnly,expanded,rechecked,afterComplete] <- runHistoryChecking (const False) checkDiagnostics
     [("first",[entry],0,[2],0),("direct-replay",[entry],1,[0],2),("repeat",[repeatEntry],1,[0],1)
     ,("grow",[both],0,[1],0),("later",[sibling],1,[0],0)
-    ,("complete",[entry,sibling,later],0,[],0),("after-complete",[entry],1,[0],1)]
+    ,("complete",[entry,sibling,later],0,[],0),("repeat-complete",[entry,sibling,later],1,[],0)
+    ,("after-complete",[entry],1,[0],1)]
   [reverseFirst,reverseJoint,reverseOther] <- runHistoryWith (== 1)
     [("reverse",[sibling],0,[1],0),("reverse-grow",[both],0,[2],0),("reverse-later",[entry],1,[0],0)]
   coldProducts <- readUnofferedWorldProducts (work </> "first" </> "stage-0")
@@ -6353,8 +6423,8 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
     fail "extended World driver changed the dependency base, insertion order or target evidence"
   unless (coldProducts == warmProducts && first == replayed) $
     fail "the direct driver changed a module payload relative to cold Make"
-  unless (complete == expanded && first == repeated && first == afterComplete && first == reverseOther
-      && otherOnly == reverseFirst && joint == reverseJoint && joint == separate && joint == afterImport)
+  unless (complete == expanded && complete == rechecked && first == repeated && first == afterComplete && first == reverseOther
+      && otherOnly == reverseFirst && joint == reverseJoint && joint == separate && joint == afterImport && first == afterPrologue)
     (fail "HOME selection changed with demand order or worker history")
   let (whole,_,_) = complete
       (_,_,reached) = first
@@ -6372,13 +6442,9 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   let check names actual = do
         let wanted = [row | row@(_,binders,_) <- allRows, any (`elem` names) binders]
             ordinals = [ordinal | (ordinal,_,_) <- actual]
-            matches (ordinal,binders,body) = case
+            matches (_,binders,body) = case
                 [bytes | (_,declared,bytes) <- wanted, binders == declared] of
-              [bytes] -> case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-                Right (rest,TList (TString "TPGRP":TInt 2:TInt _:fields)) ->
-                  BL.null rest && body == toStrictByteString (encodeTerm
-                    (TList (TString "TPGRP":TInt 2:TInt ordinal:fields)))
-                _ -> False
+              [bytes] -> sameGroupDefinition body bytes
               _ -> False
         unless (sort (concat [binders | (_,binders,_) <- actual]) == sort names
             && length (nub ordinals) == length names && all matches actual)

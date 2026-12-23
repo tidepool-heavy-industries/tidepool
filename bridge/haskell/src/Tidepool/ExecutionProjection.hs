@@ -26,7 +26,7 @@ module Tidepool.ExecutionProjection
   , projectOriginalHomeModuleProductDemand, projectSelectedOriginalHomeGroups
   , ProjectedGroupEvidence, projectedGroupWire
   , RawModuleProducts, projectRawOriginalHomeModuleProducts, forceRawModuleProducts
-  , OriginalProjectionSnapshot, mergeOriginalProjectionSnapshots, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
+  , OriginalProjectionSnapshot, mergeOriginalProjectionSnapshots, issuedProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, emptyOriginalProjectionSnapshot
   , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, originalProjectionRowOwner, originalProjectionRowRetention
   , inheritOriginalProjectionSnapshot, inheritReboundOriginalProjections, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts, lookupCachedOriginalWithTops, projectCachedOriginalWithTops
@@ -561,41 +561,35 @@ freezeOriginalProjectionCache (OriginalProjectionCache store ref) = OriginalProj
 thawOriginalProjectionCache :: OriginalProjectionSnapshot -> IO OriginalProjectionCache
 thawOriginalProjectionCache (OriginalProjectionSnapshot store entries) = OriginalProjectionCache store <$> newMVar entries
 
-restrictOriginalProjectionSnapshot :: Set Module -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot
-restrictOriginalProjectionSnapshot owners (OriginalProjectionSnapshot store entries) =
-  OriginalProjectionSnapshot store (Map.mapMaybe completed (Map.restrictKeys entries owners))
-  where
-    -- Other contexts may have offered groups that the receiver never looked
-    -- up. Only its own completed alternatives belong in a retained HOME slice.
-    completed known
-      | all (all issued) known = Just known
-      | otherwise = case IntMap.mapMaybe (nonemptyBucket . Seq.filter issued) known of
-          local | IntMap.null local -> Nothing
-                | otherwise -> Just local
-    issued = not . isReboundOffer
+emptyOriginalProjectionSnapshot :: OriginalProjectionSnapshot -> OriginalProjectionSnapshot
+emptyOriginalProjectionSnapshot (OriginalProjectionSnapshot store _) = OriginalProjectionSnapshot store Map.empty
 
--- Only already issued rows reach this join. A support projection is a
--- partial map: a concurrent lane may have reached disjoint ordinals under
--- the very same allocation and projection authority. Never transfer those
--- ordinals between independent preparations of the same OriginalVersion.
-mergeOriginalProjectionSnapshots :: PreparedBodySnapshot
-  -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot
-mergeOriginalProjectionSnapshots bodies (OriginalProjectionSnapshot store known)
-    (OriginalProjectionSnapshot _ incoming) =
-  OriginalProjectionSnapshot store (Map.foldlWithKey' add known incoming)
+-- A completed source owns its whole ModuleProducts separately from prepared
+-- components. Keep only allocations the owner can actually reissue. Rebound
+-- offers are private to the current attempt until a group is consumed.
+issuedProjectionSnapshot :: Module -> [StableName PreparedModule] -> PreparedBodySnapshot
+  -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot
+issuedProjectionSnapshot owner products bodies (OriginalProjectionSnapshot store entries) =
+  OriginalProjectionSnapshot store $ case Map.lookup owner entries of
+    Just known | all (all issued) known -> Map.singleton owner known
+               | otherwise -> case IntMap.mapMaybe (nonemptyBucket . Seq.filter issued) known of
+                   retained | IntMap.null retained -> Map.empty
+                            | otherwise -> Map.singleton owner retained
+    Nothing -> Map.empty
   where
-    add retained owner rows =
-      let live = IntMap.fromListWith (++) [(hashStableName token,[token])
-            | token <- preparedOriginalAllocations bodies owner]
-          existing = Map.findWithDefault IntMap.empty owner retained
-          keep key bucket = case IntMap.lookup key live of
-            Nothing -> Nothing
-            Just tokens -> nonemptyBucket (Seq.filter (\row -> fst (entryStructure row) `elem` tokens) bucket)
-          merged = IntMap.unionWith combineRows existing rows
-          selected | IntMap.null live = merged
-                   | otherwise = IntMap.mapMaybeWithKey keep merged
-      in if IntMap.null selected then Map.delete owner retained
-           else Map.insert owner selected retained
+    allocations = products ++ preparedOriginalAllocations bodies owner
+    buckets = IntMap.fromListWith (++) [(hashStableName token,[token]) | token <- allocations]
+    issued row = not (isReboundOffer row) && token `elem` IntMap.findWithDefault [] (hashStableName token) buckets
+      where token = fst (entryStructure row)
+
+-- Thaw unions already issued slices. When the same owner joins concurrent
+-- completions, the owner reselects its surviving allocations after this join.
+mergeOriginalProjectionSnapshots :: OriginalProjectionSnapshot -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot
+mergeOriginalProjectionSnapshots (OriginalProjectionSnapshot store known) (OriginalProjectionSnapshot _ incoming) =
+  OriginalProjectionSnapshot store (Map.unionWith (IntMap.unionWith combineRows) known incoming)
+  where
+    -- Concurrent lanes may reach disjoint ordinals under the very same
+    -- allocation and projection authority. Preserve both sets of results.
     combineRows earlier later = preferProjectionBucket (foldl' append Seq.empty earlier) later
       where
         append acc row = let !issued = grow row in acc |> issued

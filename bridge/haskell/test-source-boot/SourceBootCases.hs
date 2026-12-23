@@ -179,7 +179,7 @@ import Tidepool.ExecutionProjection
   , ReferenceFact(..), preparedModuleReferenceFacts, preparedRootIdentity, projectPrepared, projectPreparedTarget
   , projectRawOriginalHomeModuleProducts, projectSelectedOriginalHomeGroups, projectedGroupWire
   , rawOriginalProductBinders, rawOriginalProductDemands, indexedOriginalRaw
-  , beginSupportSelection, extendSupportSelection, finishSupportSelection, mergeOriginalProjectionSnapshots )
+  , beginSupportSelection, extendSupportSelection, finishSupportSelection, issuedProjectionSnapshot, mergeOriginalProjectionSnapshots )
 import Tidepool.ExecutionProjection (packageTargetGroups, packageTargetLocalHomeBindings, projectedPackageModule, projectedPackageInterfaceBody)
 import Tidepool.ExecutionProjection (newOriginalProjectionCacheWithRowOwner, freezeOriginalProjectionCache, thawOriginalProjectionCache, originalProjectionRowRetention, settledModuleProductRows, encodeSettledModuleProduct)
 import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, inheritOriginalProjectionSnapshot, lookupCachedOriginalHomeModuleProducts, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
@@ -5287,8 +5287,14 @@ candidateRequestSitedSiblingsAt work = do
   rawBefore <- newOriginalProjectionCollector >>= freezeOriginalProjectionCache
   rawReceiving <- thawOriginalProjectionCache rawBefore
   firstHit <- projectB rawReceiving transferred
-  retained <- mergeBodies combined <$> freezePreparedBodyCache receiving
-  rawRetained <- mergeOriginalProjectionSnapshots retained rawBefore <$> freezeOriginalProjectionCache rawReceiving
+  incoming <- freezePreparedBodyCache receiving
+  projected <- freezeOriginalProjectionCache rawReceiving
+  let retained = mergeBodies combined incoming
+      rawRetained = issuedProjectionSnapshot requestOwner [] retained
+        (mergeOriginalProjectionSnapshots rawBefore projected)
+  discarded <- thawOriginalProjectionCache (issuedProjectionSnapshot requestOwner [] combined projected)
+  discardedHit <- projectB discarded transferred
+  when discardedHit (fail "an unretained allocation kept a usable projection")
   next <- thawPreparedBodyCache retained
   (nextIssuer,repeated) <- acquire next symbolB PreparedBodyReused
   secondB <- makeStableName repeated

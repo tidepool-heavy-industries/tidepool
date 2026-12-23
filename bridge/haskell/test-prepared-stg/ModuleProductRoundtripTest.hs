@@ -78,7 +78,7 @@ import Tidepool.GhcPipeline
   , pprProductInterfaces, pprFinalizedModules, pprFrozenSiblings
   , pprAcceptedCandidates, runPipelineSelected )
 import Tidepool.PreparedSites (SiteRejection(..))
-import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections, preparedBindingGroups, filterPreparedBindings, newPreparedBodyCache, freezePreparedBodyCache)
+import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections, preparedBindingGroups, filterPreparedBindings, newPreparedBodyCache)
 import Tidepool.PreparedStg qualified as Prepared
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
 import Tidepool.ModuleCandidates (candidateModule)
@@ -854,9 +854,8 @@ verifyOriginalProductCatalogue work = do
         freezeOriginalProjectionCache fork
   left <- branch indirect
   right <- branch independent
-  bodies <- freezePreparedBodyCache cache
   forM_ [(left,right),(right,left)] $ \(old,new) -> do
-    merged <- thawOriginalProjectionCache (mergeOriginalProjectionSnapshots bodies old new)
+    merged <- thawOriginalProjectionCache (mergeOriginalProjectionSnapshots old new)
     forM_ [independent,entry,indirect] $ \root -> do
       (hit,row) <- selectSupport merged root
       unless hit (fail "a merged support projection lost reached groups")
