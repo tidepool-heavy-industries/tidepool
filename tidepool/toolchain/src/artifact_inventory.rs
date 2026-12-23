@@ -9180,27 +9180,16 @@ impl ArtifactView {
         self.retain_projected_materializations(retained)
     }
 
-    /// Narrow compiler support to issued roles without changing native demand.
-    /// Existing custody-only groups keep their exact edges and remain private.
+    /// Narrow to the acquired pairs, preserving the distinction between direct
+    /// execution and custody for every retained group of a selected artifact.
     fn select_compiler_support(
         &self,
-        projection: &CompilerInputProjection,
+        selected: &SelectedCompilerRows,
     ) -> Result<Self, CompileError> {
-        projection.validate(self)?;
-        let ids = projection
-            .roles()
-            .into_iter()
-            .flat_map(|role| std::iter::once(role.interface()).chain(role.original()))
-            .collect::<BTreeSet<_>>();
+        let namespace = selected.source_namespace()?;
         let state = self.lease.inventory.0.lock().expect("inventory lock");
         let owned = &self.read_projection(&state).nodes;
-        let namespace = ids
-            .iter()
-            .map(|id| {
-                self.resolve_binding(*id, owned)
-                    .map(|binding| (*id, binding))
-            })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        self.validate_compiler_custody(owned, namespace.values().copied())?;
         let mut roots = namespace
             .values()
             .copied()
@@ -9208,14 +9197,14 @@ impl ArtifactView {
             .collect::<Vec<_>>();
         let issued = self.roots().iter().copied().collect::<BTreeSet<_>>();
         roots.extend(issued.iter().copied().filter(|node| {
-            matches!(node, InventoryNodeKey::Group(group) if ids.contains(&group.binding.artifact()))
+            matches!(node, InventoryNodeKey::Group(group) if namespace.contains_key(&group.binding.artifact()))
         }));
         let custody = owned
             .iter()
             .copied()
             .filter(|node| {
                 matches!(node, InventoryNodeKey::Group(group)
-                if ids.contains(&group.binding.artifact()) && !issued.contains(node))
+                if namespace.contains_key(&group.binding.artifact()) && !issued.contains(node))
             })
             .collect::<Vec<_>>();
         drop(state);
@@ -9987,8 +9976,9 @@ impl ArtifactView {
         }
         Ok(self)
     }
-    /// Narrow the compiler namespace using already-issued roles while retaining
-    /// every exact historical binding and its physical custody independently.
+    /// Raw fixture proposals still have to resolve their bindings. Production
+    /// narrowing always supplies the selected row's actual acquisition.
+    #[cfg(test)]
     fn with_compiler_projection(
         &self,
         projection: &CompilerInputProjection,
@@ -10001,9 +9991,42 @@ impl ArtifactView {
             .flat_map(|role| std::iter::once(role.interface()).chain(role.original()))
             .map(|id| self.resolve_binding(id, nodes).map(|binding| (id, binding)))
             .collect::<Result<BTreeMap<_, _>, _>>()?;
-        if namespace == self.namespace() {
+        drop(state);
+        self.with_compiler_namespace(namespace)
+    }
+
+    fn validate_compiler_custody(
+        &self,
+        owned: &imbl::OrdSet<InventoryNodeKey>,
+        bindings: impl IntoIterator<Item = ArtifactBinding>,
+    ) -> Result<(), CompileError> {
+        for binding in bindings {
+            if self
+                .lease
+                .selection
+                .namespace
+                .get(&binding.artifact)
+                .is_some_and(|prior| *prior != binding)
+                || !owned.contains(&InventoryNodeKey::Artifact(binding))
+            {
+                return Err(failure("narrowing changed an acquired namespace binding"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep historical custody while narrowing the namespace. An implicit
+    /// binding must already belong to this view even when its ID is ambiguous.
+    fn with_compiler_namespace(
+        &self,
+        namespace: BTreeMap<ArtifactId, ArtifactBinding>,
+    ) -> Result<std::borrow::Cow<'_, Self>, CompileError> {
+        if self.lease.selection.namespace.iter().eq(&namespace) {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
+        let state = self.lease.inventory.0.lock().expect("inventory lock");
+        let owned = &self.read_projection(&state).nodes;
+        self.validate_compiler_custody(owned, namespace.values().copied())?;
         let entries = namespace
             .keys()
             .map(|id| (*id, Arc::clone(&self.lease.payloads[id])))
@@ -12532,7 +12555,13 @@ mod tests {
             .copied()
             .collect::<BTreeSet<_>>();
         assert_eq!(originals.len(), 2);
-        let selected = grown.select_compiler_support(&projection).unwrap();
+        let selected = grown
+            .select_compiler_support(
+                &compiler_projection::ResolvedCompilerInputs::fixture(&projection, &grown)
+                    .unwrap()
+                    .selected,
+            )
+            .unwrap();
         let captured = selected.retain_custody(&grown).unwrap();
         let graph = captured.capture_graph_selection();
         assert!(originals.is_subset(&graph.bindings.iter().copied().collect()));
@@ -16408,7 +16437,7 @@ mod tests {
             let left = compiler_projection::ResolvedCompilerInputs::fixture(left_roles, left)?;
             let right = compiler_projection::ResolvedCompilerInputs::fixture(right_roles, right)?;
             left.merge(right)
-                .map(|merged| (merged.artifacts, merged.projection))
+                .map(|merged| (merged.artifacts, merged.selected.projection().clone()))
         };
         for (a, b) in [(&left, &empty), (&empty, &left)] {
             let (joined, projection) = join(a, &types, b, &types).unwrap();

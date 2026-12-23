@@ -4,9 +4,12 @@
 use super::*;
 use crate::exact_context::{
     RecordedCompilerRow, RecordedNativeChoices, RecordedOriginalProvenance,
-    RecordedPublicationBirth,
 };
 use crate::linked_native::NativeClosureCandidate;
+
+mod selected_rows;
+use selected_rows::ProjectionPurpose;
+pub(crate) use selected_rows::{IssuedNativeChoices, SelectedCompilerRows};
 
 #[cfg(test)]
 thread_local! {
@@ -113,44 +116,6 @@ impl PartialEq for CompilerInputRole {
 impl Eq for CompilerInputRole {}
 
 impl CompilerInputRole {
-    /// Durable facts share the birth descriptor, never its per-view acquisition.
-    fn recorded_row(&self) -> RecordedCompilerRow {
-        match self {
-            Self::InterfaceOnly { interface } => RecordedCompilerRow::InterfaceOnly {
-                interface: *interface,
-            },
-            Self::ReusableOriginal {
-                interface,
-                original,
-            } => RecordedCompilerRow::Original {
-                interface: *interface,
-                original: *original,
-                provenance: RecordedOriginalProvenance::Reusable,
-                native_choices: RecordedNativeChoices::Unissued,
-            },
-            Self::PublishedSourceOriginal {
-                interface,
-                original,
-                source_revision,
-                original_input_identity,
-                selection,
-                selection_sha256,
-                native_authority,
-            } => RecordedCompilerRow::Original {
-                interface: *interface,
-                original: *original,
-                provenance: RecordedOriginalProvenance::Published(RecordedPublicationBirth {
-                    source_revision: source_revision.clone(),
-                    original_input_identity: original_input_identity.clone(),
-                    selection: selection.clone(),
-                    selection_sha256: *selection_sha256,
-                    native_facts: Arc::clone(native_authority.facts()),
-                }),
-                native_choices: RecordedNativeChoices::Unissued,
-            },
-        }
-    }
-
     pub fn interface(&self) -> ArtifactId {
         match self {
             Self::InterfaceOnly { interface }
@@ -328,7 +293,7 @@ impl<'a> AdmittedCompilerRoles<'a> {
         owner: &ExactModuleIdentity,
     ) -> Option<(ArtifactBinding, &'a Arc<ArtifactEntry>)> {
         self.selected
-            .rows
+            .rows()
             .get(owner)?
             .original()
             .map(|(binding, entry)| (*binding, entry))
@@ -339,7 +304,7 @@ impl<'a> AdmittedCompilerRoles<'a> {
         owner: &ExactModuleIdentity,
     ) -> Option<&'a Arc<ArtifactEntry>> {
         self.selected
-            .rows
+            .rows()
             .get(owner)?
             .original()
             .map(|(_, entry)| entry)
@@ -349,11 +314,11 @@ impl<'a> AdmittedCompilerRoles<'a> {
         self,
         owner: &ExactModuleIdentity,
     ) -> Option<&'a ResolvedCompilerRole> {
-        self.selected.rows.get(owner)
+        self.selected.rows().get(owner)
     }
 
     pub(crate) fn native_decision(self, owner: &ExactModuleIdentity) -> &'a InputNativeDecision {
-        self.selected.rows.get(owner).map_or(
+        self.selected.rows().get(owner).map_or(
             &InputNativeDecision::UnissuedPolicy,
             ResolvedCompilerRole::native_decision,
         )
@@ -384,24 +349,24 @@ impl<'a> AdmittedCompilerRoles<'a> {
 
     pub fn get(self, owner: &ExactModuleIdentity) -> Option<CompilerRoleFacts<'a>> {
         self.selected
-            .rows
+            .rows()
             .get(owner)
             .map(CompilerRoleFacts::from_admitted)
     }
     pub fn iter(self) -> impl Iterator<Item = (&'a ExactModuleIdentity, CompilerRoleFacts<'a>)> {
         self.selected
-            .rows
+            .rows()
             .iter()
             .map(|(owner, row)| (owner, CompilerRoleFacts::from_admitted(row)))
     }
     pub fn keys(self) -> impl Iterator<Item = &'a ExactModuleIdentity> {
-        self.selected.rows.keys()
+        self.selected.rows().keys()
     }
     pub fn len(self) -> usize {
-        self.selected.rows.len()
+        self.selected.rows().len()
     }
     pub fn is_empty(self) -> bool {
-        self.selected.rows.is_empty()
+        self.selected.rows().is_empty()
     }
 }
 
@@ -428,24 +393,12 @@ pub(crate) enum CompilerRoleObservation<'a> {
     },
 }
 
-/// One compiler namespace selected by accepted declarations and import proofs.
-/// Availability and executable native demand remain in the retained view.
-#[derive(Clone, Debug, Default)]
+/// An assembly proposal names the roles to resolve. Only selected compiler
+/// rows own the persistent native choices for those roles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompilerInputProjection {
     roles: imbl::OrdMap<ExactModuleIdentity, CompilerInputRole>,
-    // Updated only with changed roles. Snapshots borrow this pure fact root;
-    // live roles separately retain their actual acquired publication owners.
-    recorded_roles: imbl::OrdMap<ExactModuleIdentity, RecordedCompilerRow>,
 }
-
-impl PartialEq for CompilerInputProjection {
-    fn eq(&self, other: &Self) -> bool {
-        // Assembly compares role facts only. The derived encoding index also
-        // carries native choices and cannot decide an acquired row's authority.
-        self.roles == other.roles
-    }
-}
-impl Eq for CompilerInputProjection {}
 
 /// Acquired compiler-prefix code is retained with its exact occurrence grants.
 /// Scalar records support persistence; equal records never replace live owners.
@@ -1623,7 +1576,6 @@ pub(crate) fn link_native_target(
 /// Required type interfaces do not grant lexical imports or native body demand.
 #[derive(Clone, Debug)]
 pub(crate) struct CompilerSourceSupport {
-    projection: CompilerInputProjection,
     artifacts: ArtifactView,
     native_fact_owner: Arc<crate::exact_context::PublicationNativeFacts>,
     native_offers: Arc<[IssuedNativeOffer]>,
@@ -1640,7 +1592,6 @@ pub(crate) struct CompilerSourceSupport {
 /// before the draft exists and `close` never re-folds it. The prior fact owner
 /// is carried only as the maintenance input.
 struct SupportDraft {
-    projection: CompilerInputProjection,
     artifacts: ArtifactView,
     native_fact_owner: Option<Arc<crate::exact_context::PublicationNativeFacts>>,
     native_offers: Arc<[IssuedNativeOffer]>,
@@ -1657,7 +1608,6 @@ fn same_native_issuances(left: &[IssuedNativeOffer], right: &[IssuedNativeOffer]
 impl SupportDraft {
     fn compiler_inputs(&self) -> ResolvedCompilerInputs {
         ResolvedCompilerInputs {
-            projection: self.projection.clone(),
             artifacts: self.artifacts.clone(),
             selected: self.selected.as_ref().clone(),
         }
@@ -1671,7 +1621,6 @@ impl SupportDraft {
         );
         let ResolvedCompilerInputs {
             artifacts,
-            projection,
             selected,
         } = self.compiler_inputs().merge(other.compiler_inputs())?;
         timing.advance("validate_carried_associations");
@@ -1686,7 +1635,6 @@ impl SupportDraft {
         let support = CompilerSourceSupport::complete_retained(
             ResolvedCompilerInputs {
                 artifacts,
-                projection,
                 selected,
             },
             self.native_offers
@@ -1765,53 +1713,23 @@ impl SupportDraft {
         crate::host_work::record_host_work(crate::host_work::HostWorkCounter::SupportClose, 1);
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "exact.compiler_support.close",
-            "project_selected_rows",
+            "retain_publication_births",
         );
         let result = (|| {
             let SupportDraft {
-                mut projection,
                 artifacts,
                 native_fact_owner,
                 native_offers,
                 native_closures,
                 native_offer_facts,
                 native_availability,
-                mut selected,
+                selected,
             } = self;
-            if !selected.changed_owners.is_empty() {
-                let selected = Arc::make_mut(&mut selected);
-                for owner in std::mem::take(&mut selected.changed_owners) {
-                    let row = selected.rows.get(&owner);
-                    if row.and_then(ResolvedCompilerRole::publication).is_some() {
-                        selected.publication_owners.insert(owner.clone());
-                    } else {
-                        selected.publication_owners.remove(&owner);
-                    }
-                    if row.is_some_and(|row| {
-                        row.original().is_some()
-                            && matches!(row.native_decision(), InputNativeDecision::UnissuedPolicy)
-                    }) {
-                        selected.unresolved_original_owners.insert(owner.clone());
-                    } else {
-                        selected.unresolved_original_owners.remove(&owner);
-                    }
-                    match row {
-                        Some(row) => {
-                            projection.roles.insert(owner.clone(), row.assembly_role());
-                            projection.recorded_roles.insert(owner, row.recorded_row());
-                        }
-                        None => {
-                            projection.roles.remove(&owner);
-                            projection.recorded_roles.remove(&owner);
-                        }
-                    }
-                }
-            }
             // Narrowing can change custody even for unchanged publications.
             // Recheck every birth, without visiting unrelated compiler rows.
             let artifacts =
                 selected
-                    .publication_owners
+                    .publication_owners()
                     .iter()
                     .try_fold(artifacts, |retained, owner| {
                         let publication = selected[owner]
@@ -1824,7 +1742,7 @@ impl SupportDraft {
                 crate::exact_context::PublicationNativeFacts::maintain_with_contribution_donor(
                     native_fact_owner.as_ref(),
                     crate::exact_context::PublicationNativeMaps {
-                        roles: projection.recorded_roles.clone(),
+                        roles: selected.recorded().clone(),
                         offers: native_offer_facts.clone(),
                         native_availability: native_availability.persistent_facts().clone(),
                     },
@@ -1838,7 +1756,6 @@ impl SupportDraft {
                 })?;
             timing.advance("assemble_support");
             Ok(CompilerSourceSupport {
-                projection,
                 artifacts,
                 native_fact_owner,
                 native_offers,
@@ -2074,7 +1991,7 @@ impl CheckedProgramExtension<'_> {
         let mut selected = receiving.selected.as_ref().clone();
         let mut changed_owners = Vec::with_capacity(elected.len());
         for (owner, row) in elected {
-            selected.insert_incoming(owner.clone(), row.clone());
+            selected.insert_incoming(owner.clone(), row.clone())?;
             changed_owners.push(owner.clone());
         }
         if promotion {
@@ -2083,7 +2000,6 @@ impl CheckedProgramExtension<'_> {
         }
         Ok(ProgramSupportDelta {
             support: SupportDraft {
-                projection: receiving.projection.clone(),
                 artifacts,
                 native_fact_owner: Some(Arc::clone(&receiving.native_fact_owner)),
                 native_offers: offers.into(),
@@ -2104,9 +2020,7 @@ impl CheckedProgramExtension<'_> {
 pub(crate) struct DemandCompilerProjection {
     selected: Arc<SelectedCompilerRows>,
     source_support: Arc<CompilerSourceSupport>,
-    projection: CompilerInputProjection,
     metadata: CompilerArtifactMetadata,
-    owners: BTreeSet<ExactModuleIdentity>,
     work: DemandCompilerProjectionWork,
 }
 
@@ -2129,16 +2043,13 @@ impl DemandCompilerProjection {
         &self.source_support
     }
 
+    #[cfg(test)]
     pub(crate) fn projection(&self) -> &CompilerInputProjection {
-        &self.projection
+        self.selected.projection()
     }
 
     pub(crate) fn metadata(&self) -> &CompilerArtifactMetadata {
         &self.metadata
-    }
-
-    pub(crate) fn owners(&self) -> &BTreeSet<ExactModuleIdentity> {
-        &self.owners
     }
 
     pub(crate) fn work(&self) -> DemandCompilerProjectionWork {
@@ -2148,11 +2059,11 @@ impl DemandCompilerProjection {
 
 impl CompilerSourceSupport {
     pub(crate) fn same_selected_acquisitions(&self, other: &Self) -> bool {
-        self.selected.rows.len() == other.selected.rows.len()
-            && self.selected.rows.iter().all(|(owner, row)| {
+        self.selected.rows().len() == other.selected.rows().len()
+            && self.selected.rows().iter().all(|(owner, row)| {
                 other
                     .selected
-                    .rows
+                    .rows()
                     .get(owner)
                     .is_some_and(|other| row.same_selected_acquisition(other))
             })
@@ -2162,8 +2073,7 @@ impl CompilerSourceSupport {
         // Offers are the exact identity/mode/proof/custody set persisted by the
         // existing typed map. Live insertion order is not part of that contract.
         // Borrow its maintained root; comparison never sorts or re-encodes it.
-        self.projection == other.projection
-            && self.artifacts == other.artifacts
+        self.artifacts == other.artifacts
             && self.native_fact_owner == other.native_fact_owner
             && self.native_closures == other.native_closures
             && self.native_offer_facts == other.native_offer_facts
@@ -2319,40 +2229,6 @@ impl NativeCarrierChoice {
     }
 }
 
-/// An explicit empty selection withholds every group. Each selected ordinal
-/// carries one binding and the evidence from that same choice.
-#[derive(Clone, Debug)]
-pub(crate) struct IssuedNativeChoices(imbl::OrdMap<u32, SelectedNativeGroup>);
-
-impl IssuedNativeChoices {
-    pub(crate) fn binding(&self, ordinal: u32) -> Option<NativeGroupBinding> {
-        self.selected(ordinal).map(SelectedNativeGroup::binding)
-    }
-
-    pub(super) fn selected(&self, ordinal: u32) -> Option<&SelectedNativeGroup> {
-        self.0.get(&ordinal)
-    }
-
-    pub(crate) fn bindings(&self) -> impl Iterator<Item = NativeGroupBinding> + '_ {
-        self.0.values().map(SelectedNativeGroup::binding)
-    }
-
-    pub(crate) fn recorded(&self) -> imbl::OrdMap<u32, NativeGroupBinding> {
-        self.bindings()
-            .map(|group| (group.original_ordinal, group))
-            .collect()
-    }
-
-    fn same_acquisitions(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self
-                .0
-                .values()
-                .zip(other.0.values())
-                .all(|(a, b)| a.same_acquisition(b))
-    }
-}
-
 /// The private checked relation between one selected Original and its birth.
 #[derive(Clone, Debug)]
 struct PublishedOriginal {
@@ -2463,17 +2339,45 @@ impl ResolvedCompilerRole {
         }
     }
 
+    /// Only an acquired row owns both the birth and the issued native decision.
     fn recorded_row(&self) -> RecordedCompilerRow {
-        let mut row = self.assembly_role().recorded_row();
-        if let RecordedCompilerRow::Original { native_choices, .. } = &mut row {
-            *native_choices = match self.native_decision() {
-                InputNativeDecision::UnissuedPolicy => RecordedNativeChoices::Unissued,
-                InputNativeDecision::IssuedChoices(groups) => RecordedNativeChoices::Issued {
-                    groups: groups.recorded(),
+        let interface = self.interface().0.artifact;
+        match &self.0 {
+            SelectedCompilerRow::InterfaceOnly { .. } => {
+                RecordedCompilerRow::InterfaceOnly { interface }
+            }
+            SelectedCompilerRow::Original {
+                original,
+                provenance,
+                native_choice,
+                ..
+            } => RecordedCompilerRow::Original {
+                interface,
+                original: original.0.artifact,
+                provenance: match provenance {
+                    OriginalProvenance::Reusable => RecordedOriginalProvenance::Reusable,
+                    OriginalProvenance::Published(birth) => {
+                        RecordedOriginalProvenance::Published(birth.facts.clone())
+                    }
                 },
-            };
+                native_choices: match native_choice {
+                    InputNativeDecision::UnissuedPolicy => RecordedNativeChoices::Unissued,
+                    InputNativeDecision::IssuedChoices(choices) => RecordedNativeChoices::Issued {
+                        groups: choices.recorded(),
+                    },
+                },
+            },
         }
-        row
+    }
+
+    fn needs_native_policy(&self) -> bool {
+        matches!(
+            self.0,
+            SelectedCompilerRow::Original {
+                native_choice: InputNativeDecision::UnissuedPolicy,
+                ..
+            }
+        )
     }
 
     pub(crate) fn same_recorded_facts(&self, other: &Self) -> bool {
@@ -2505,9 +2409,7 @@ impl ResolvedCompilerRole {
     }
     fn with_issued_provenance(mut self, role: &CompilerInputRole) -> Result<Self, CompileError> {
         if role.is_published_source_original() {
-            if self.publication().is_none()
-                || role.recorded_row() != self.assembly_role().recorded_row()
-            {
+            if *role != self.assembly_role() {
                 return Err(failure(
                     "assembly publication facts cannot replace the selected birth",
                 ));
@@ -2534,7 +2436,6 @@ impl Clone for ResolvedCompilerRole {
 /// execution and custody, while the chosen row alone carries input policy.
 pub(super) struct ResolvedCompilerInputs {
     pub(super) artifacts: ArtifactView,
-    pub(super) projection: CompilerInputProjection,
     pub(super) selected: SelectedCompilerRows,
 }
 
@@ -2568,7 +2469,7 @@ impl ArtifactView {
             Ok::<_, CompileError>(inputs)
         };
         let result = acquire(projection, self)?.merge(acquire(incoming, other)?)?;
-        Ok((result.artifacts, result.projection))
+        Ok((result.artifacts, result.selected.projection().clone()))
     }
 }
 
@@ -2579,10 +2480,9 @@ impl ResolvedCompilerInputs {
         view: &ArtifactView,
     ) -> Result<Self, CompileError> {
         projection.validate(view)?;
-        let selected = SelectedCompilerRows::from_admitted(projection.resolve_associations(view)?);
+        let selected = SelectedCompilerRows::from_admitted(projection.resolve_associations(view)?)?;
         Ok(Self {
             artifacts: view.clone(),
-            projection: projection.clone(),
             selected,
         })
     }
@@ -2592,21 +2492,21 @@ impl ResolvedCompilerInputs {
             "exact.compiler_input_merge",
             "merge_projection",
         );
-        let mut projection = self.projection.clone();
         let mut selected = self.selected;
         let mut incoming_owners = BTreeSet::new();
-        for decision in self.projection.merged_roles(&incoming.projection) {
-            let decision = decision?;
-            if decision.issuer == CompilerRoleIssuer::Incoming {
-                let owner = decision.owner;
-                let row = incoming
-                    .selected
-                    .get(owner)
-                    .ok_or_else(|| failure("chosen compiler issuer lacks its admitted row"))?;
-                selected.insert_incoming(owner.clone(), row.clone());
-                projection.retain_role_selection(&decision);
-                incoming_owners.insert(owner);
+        // The receiving rows are already selected. Only incoming owners can
+        // change that selection, and ties retain the original acquisition.
+        for (owner, row) in incoming.selected.iter() {
+            if let Some(previous) = selected.projection().roles.get(owner) {
+                let next = &incoming.selected.projection().roles[owner];
+                if CompilerInputProjection::choose_role(owner, previous, next)?
+                    == CompilerRoleIssuer::Receiving
+                {
+                    continue;
+                }
             }
+            selected.insert_incoming(owner.clone(), row.clone())?;
+            incoming_owners.insert(owner);
         }
         timing.advance("resolve_namespace_and_native_choices");
         let groups = selected.execution_groups(
@@ -2632,13 +2532,19 @@ impl ResolvedCompilerInputs {
         timing.finish(true);
         Ok(Self {
             artifacts,
-            projection,
             selected,
         })
     }
 }
 
 impl SelectedCompilerRows {
+    pub(super) fn source_namespace(
+        &self,
+    ) -> Result<BTreeMap<ArtifactId, ArtifactBinding>, CompileError> {
+        self.validate_dependencies()?;
+        Ok(self.compiler_namespace())
+    }
+
     fn compiler_namespace(&self) -> BTreeMap<ArtifactId, ArtifactBinding> {
         self.values()
             .flat_map(ResolvedCompilerRole::selected_bindings)
@@ -2722,12 +2628,6 @@ pub(super) enum CompilerRoleIssuer {
     Incoming,
 }
 
-struct SelectedCompilerRole<'a> {
-    owner: &'a ExactModuleIdentity,
-    role: &'a CompilerInputRole,
-    issuer: CompilerRoleIssuer,
-}
-
 impl ResolvedCompilerRole {
     fn from_issued_bindings(
         interface: AcquiredCompilerBinding,
@@ -2784,38 +2684,12 @@ impl ResolvedCompilerRole {
                 "interface-only compiler row cannot select native groups",
             ));
         };
-        let mut selected = imbl::OrdMap::<u32, SelectedNativeGroup>::new();
-        for group in groups {
-            let group = group?;
-            let binding = group.binding();
-            if binding.binding.artifact() != original.0.artifact {
-                return Err(failure("input decision group differs from its original"));
-            }
-            native_availability::validate_input_carrier(custody, binding, original.0, interface.0)?;
-            if let Some(acquired) = group.acquired() {
-                if !acquired
-                    .offer()
-                    .original_acquisition()
-                    .same_issuing_authority(&original.1)
-                {
-                    return Err(failure(
-                        "selected original closure crossed acquired output owners",
-                    ));
-                }
-            }
-            if let Some(prior) = selected.get(&binding.original_ordinal) {
-                if !prior.same_acquisition(&group) {
-                    return Err(admission_failure(
-                        ArtifactInventoryFailure::BindingAmbiguity {
-                            artifact: original.0.artifact,
-                        },
-                    ));
-                }
-            } else {
-                selected.insert(binding.original_ordinal, group);
-            }
-        }
-        *native_choice = InputNativeDecision::IssuedChoices(IssuedNativeChoices(selected));
+        *native_choice = InputNativeDecision::IssuedChoices(IssuedNativeChoices::issue(
+            custody,
+            interface.0,
+            original,
+            groups,
+        )?);
         Ok(self)
     }
 
@@ -3013,82 +2887,6 @@ impl CarriedCompilerSelection {
     }
 }
 
-/// Canonical classification belongs to the exact admitted rows. A raw role
-/// projection cannot supply home units independently of those interfaces.
-/// Persistent rows let a publication share unchanged exact bindings with forks.
-#[derive(Clone, Debug)]
-pub(crate) struct SelectedCompilerRows {
-    rows: imbl::OrdMap<ExactModuleIdentity, ResolvedCompilerRole>,
-    home_units: Arc<imbl::OrdSet<String>>,
-    changed_owners: BTreeSet<ExactModuleIdentity>,
-    // Derived with the recorded roles at close. New selections mark every
-    // owner changed, while forks carry these sets with their persistent rows.
-    publication_owners: imbl::OrdSet<ExactModuleIdentity>,
-    unresolved_original_owners: imbl::OrdSet<ExactModuleIdentity>,
-}
-
-impl SelectedCompilerRows {
-    pub(crate) fn empty() -> Self {
-        Self::from_admitted(BTreeMap::new())
-    }
-
-    pub(crate) fn admitted_roles(&self) -> AdmittedCompilerRoles<'_> {
-        AdmittedCompilerRoles { selected: self }
-    }
-
-    // Role choice requires the same canonical interface/certificate for a
-    // replacement, so its home units stay equal. Only new owners grow this
-    // index; narrowing rebuilds the exact demanded set.
-    pub(super) fn insert_incoming(
-        &mut self,
-        owner: ExactModuleIdentity,
-        row: ResolvedCompilerRole,
-    ) {
-        if let ArtifactPayload::Canonical(interface) = &row.interface().1.payload {
-            let missing = interface
-                .home_units()
-                .iter()
-                .filter(|unit| !self.home_units.contains(*unit))
-                .cloned()
-                .collect::<Vec<_>>();
-            if !missing.is_empty() {
-                Arc::make_mut(&mut self.home_units).extend(missing);
-            }
-        }
-        self.changed_owners.insert(owner.clone());
-        self.rows.insert(owner, row);
-    }
-
-    fn same_recorded_facts(&self, other: &Self) -> bool {
-        self.home_units == other.home_units
-            && self.rows.len() == other.rows.len()
-            && self.rows.iter().all(|(owner, row)| {
-                other
-                    .rows
-                    .get(owner)
-                    .is_some_and(|other| row.same_recorded_facts(other))
-            })
-    }
-
-    fn from_admitted(rows: BTreeMap<ExactModuleIdentity, ResolvedCompilerRole>) -> Self {
-        let mut home_units = BTreeSet::new();
-        for row in rows.values() {
-            #[cfg(test)]
-            type_query_work::census_row();
-            if let ArtifactPayload::Canonical(interface) = &row.interface().1.payload {
-                home_units.extend(interface.home_units().iter().cloned());
-            }
-        }
-        Self {
-            changed_owners: rows.keys().cloned().collect(),
-            publication_owners: Default::default(),
-            unresolved_original_owners: Default::default(),
-            rows: rows.into_iter().collect(),
-            home_units: Arc::new(home_units.into_iter().collect()),
-        }
-    }
-}
-
 /// Check each edge against the interface actually selected for its target.
 /// Acquired rows and raw projection admission provide their own lookup.
 fn validate_requirements<'a>(
@@ -3120,57 +2918,6 @@ fn validate_requirements<'a>(
         }
     }
     Ok(())
-}
-
-impl SelectedCompilerRows {
-    pub(super) fn get(&self, owner: &ExactModuleIdentity) -> Option<&ResolvedCompilerRole> {
-        #[cfg(test)]
-        type_query_work::lookup();
-        self.rows.get(owner)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&ExactModuleIdentity, &ResolvedCompilerRole)> {
-        self.rows.iter().inspect(|_| {
-            #[cfg(test)]
-            type_query_work::iterated_row();
-        })
-    }
-
-    fn values(&self) -> impl Iterator<Item = &ResolvedCompilerRole> {
-        self.iter().map(|(_, row)| row)
-    }
-
-    fn compiler_entries(
-        &self,
-    ) -> impl Iterator<Item = (&ExactModuleIdentity, &Arc<ArtifactEntry>)> {
-        self.iter()
-            .map(|(owner, row)| (owner, &row.compiler_binding().1))
-    }
-
-    fn metadata(&self, artifacts: &ArtifactView) -> CompilerArtifactMetadata {
-        CompilerArtifactMetadata {
-            entries: self
-                .compiler_entries()
-                .map(|(owner, entry)| (owner.clone(), Arc::clone(entry)))
-                .collect(),
-            retained: artifacts.metadata_snapshot(),
-        }
-    }
-
-    fn validate_dependencies(&self) -> Result<(), CompileError> {
-        validate_requirements(
-            self.compiler_entries().map(|(_, entry)| entry.as_ref()),
-            |owner| self.get(owner).map(|row| row.interface().1.as_ref()),
-        )
-    }
-}
-
-impl std::ops::Index<&ExactModuleIdentity> for SelectedCompilerRows {
-    type Output = ResolvedCompilerRole;
-
-    fn index(&self, owner: &ExactModuleIdentity) -> &Self::Output {
-        self.get(owner).expect("admitted compiler role")
-    }
 }
 
 /// The acquired pairs chosen by one issued primary role. Equal image bytes
@@ -3250,7 +2997,7 @@ impl<'a> CheckedTypeImport<'a> {
             for (owner, row) in source.selected.iter() {
                 crate::host_work::checkpoint()?;
                 let (binding, entry) = row.interface();
-                let role = &source.projection.roles[owner];
+                let role = &source.projection().roles[owner];
                 if row.original().is_some() || entry.descriptor.producer_sha256 != producer {
                     return Err(failure(
                         "TYPE import requires a selected interface-only row",
@@ -3259,7 +3006,7 @@ impl<'a> CheckedTypeImport<'a> {
                 if let Some(held) = receiver.selected.get(owner) {
                     CompilerInputProjection::choose_role(
                         owner,
-                        &receiver.projection.roles[owner],
+                        &receiver.projection().roles[owner],
                         role,
                     )?;
                     ArtifactEntry::retain_identical(&held.interface().1, entry)?;
@@ -3355,7 +3102,7 @@ impl<'a> CheckedTypeImport<'a> {
             selected.insert_incoming(
                 owner.clone(),
                 ResolvedCompilerRole::from_issued_bindings((*binding, Arc::clone(entry)), None),
-            );
+            )?;
             owners.push(owner);
         }
         Ok((draft.close()?, owners))
@@ -3570,7 +3317,7 @@ impl SelectedCompilerInterfaces<'_> {
     }
 
     pub(crate) fn is_home_unit(&self, unit: &str) -> bool {
-        self.selected.home_units.contains(unit)
+        self.selected.home_units().contains(unit)
     }
 
     pub(crate) fn support_for_owners(
@@ -3655,13 +3402,12 @@ impl SelectedCompilerInterfaces<'_> {
         };
         Ok(SupportDraft {
             native_availability: Default::default(),
-            projection,
             artifacts,
             native_offers: Arc::from([]),
             native_fact_owner: None,
             native_offer_facts: Default::default(),
             native_closures: AcquiredNativeClosures::default(),
-            selected: Arc::new(SelectedCompilerRows::from_admitted(selected)),
+            selected: Arc::new(SelectedCompilerRows::from_admitted(selected)?),
         })
     }
 
@@ -3931,7 +3677,6 @@ impl crate::declaration_context::RequestCompilerInputs {
         // Pending edges borrow immutable owners. Reserve twice the slots to
         // cover the vector's capacity growth before copying any references.
         charge(operation.reserve::<(&ExactModuleIdentity, &ExactModuleIdentity)>(roots.len()))?;
-        let mut projection = CompilerInputProjection::default();
         // Borrow the exact rows until the closure is complete. The dependency
         // checks below see all selected peers, including cycles.
         let mut reached = BTreeMap::new();
@@ -3943,54 +3688,34 @@ impl crate::declaration_context::RequestCompilerInputs {
             if reached.contains_key(owner) {
                 continue;
             }
-            work.owner_lookups += 2;
-            let role = source
-                .projection
-                .roles
-                .get(owner)
-                .ok_or_else(|| failure("demanded compiler owner lacks its issued role"))?;
+            work.owner_lookups += 1;
             let row = source
                 .selected
                 .get(owner)
                 .ok_or_else(|| failure("demanded compiler owner lacks its admitted row"))?;
-            if row.interface().0.artifact != role.interface()
-                || &row.interface().1.descriptor.owner != owner
-                || !row.interface().1.is_compiler_interface()
-                || row.original().map(|(binding, _)| binding.artifact) != role.original()
-                || row.original().is_some_and(|(_, entry)| {
-                    &entry.descriptor.owner != owner || !entry.is_native()
-                })
-            {
-                return Err(failure(
-                    "demanded compiler role differs from its admitted row",
-                ));
-            }
-            // Borrowed closure, owner and change sets, plus the four map keys
-            // for roles, recorded facts, acquired rows and metadata.
+            // The closure borrows its keys. The row, two read indexes and
+            // metadata each own a key. A published Original can also await
+            // its native policy during recovery.
+            let sparse_keys =
+                usize::from(row.publication().is_some()) + usize::from(row.needs_native_policy());
             charge(
                 operation.reserve::<(&ExactModuleIdentity, &ResolvedCompilerRole, [usize; 4])>(1),
             )?;
-            charge(operation.reserve::<(ExactModuleIdentity, [usize; 4])>(2))?;
+            charge(operation.reserve::<(ExactModuleIdentity, [usize; 4])>(sparse_keys))?;
             charge(
                 operation.reserve::<(ExactModuleIdentity, ResolvedCompilerRole, [usize; 8])>(1),
             )?;
             charge(operation.reserve::<(ExactModuleIdentity, CompilerInputRole, [usize; 8])>(1))?;
             charge(operation.reserve::<(ExactModuleIdentity, RecordedCompilerRow, [usize; 8])>(1))?;
             charge(operation.reserve::<(ExactModuleIdentity, Arc<ArtifactEntry>, [usize; 4])>(1))?;
-            for _ in 0..6 {
+            for _ in 0..(4 + sparse_keys) {
                 charge(operation.charge(owner.unit.len()))?;
                 charge(operation.charge(owner.module.len()))?;
             }
-            if let CompilerInputRole::PublishedSourceOriginal {
-                source_revision,
-                original_input_identity,
-                ..
-            } = role
-            {
-                // Admission retains the live role and its closed recorded fact.
+            if let Some(birth) = row.publication() {
                 for _ in 0..2 {
-                    charge(operation.charge(source_revision.len()))?;
-                    charge(operation.charge(original_input_identity.len()))?;
+                    charge(operation.charge(birth.facts.source_revision.len()))?;
+                    charge(operation.charge(birth.facts.original_input_identity.len()))?;
                 }
             }
             for (original, (binding, entry)) in std::iter::once((false, row.interface()))
@@ -4037,15 +3762,13 @@ impl crate::declaration_context::RequestCompilerInputs {
                     .expect("inventory lock");
                 ResolvedCompilerRole::validate_original_pair(&state, row.interface().0, *carrier)?;
             }
-            projection.admit_role(owner.clone(), role.clone())?;
             reached.insert(owner, row);
         }
         // The exact row and acquired payload handles already own canonical/native
         // admission. Rebuilding their descriptors would repeat certificate
         // hashing and encoding without acquiring any additional authority.
         let mut selected = SelectedCompilerRows::empty();
-        let mut owners = BTreeSet::new();
-        let mut entries = BTreeMap::new();
+        let mut entries = imbl::OrdMap::new();
         for (&owner, &row) in &reached {
             crate::host_work::checkpoint()?;
             // Canonical requirements remain obligations even when this owner's
@@ -4054,21 +3777,27 @@ impl crate::declaration_context::RequestCompilerInputs {
                 row.bindings().map(|(_, entry)| entry.as_ref()),
                 |required| reached.get(required).map(|row| row.interface().1.as_ref()),
             )?;
-            selected.insert_incoming(owner.clone(), row.clone());
-            owners.insert(owner.clone());
+            // Charge the HOME union before copying a new unit into this selection.
+            if let ArtifactPayload::Canonical(canonical) = &row.interface().1.payload {
+                for unit in canonical.home_units() {
+                    if !selected.home_units().contains(unit) {
+                        charge(operation.reserve::<(String, [usize; 4])>(1))?;
+                        charge(operation.charge(unit.len()))?;
+                    }
+                }
+            }
+            selected.insert_incoming(owner.clone(), row.clone())?;
             entries.insert(owner.clone(), Arc::clone(&row.compiler_binding().1));
         }
-        work.selected_rows = selected.rows.len();
+        work.selected_rows = selected.rows().len();
         work.metadata_entries = entries.len();
         Ok(DemandCompilerProjection {
             selected: Arc::new(selected),
             source_support: source,
-            projection,
             metadata: CompilerArtifactMetadata {
-                entries: entries.into_iter().collect(),
+                entries,
                 retained: Arc::clone(retained),
             },
-            owners,
             work,
         })
     }
@@ -4077,7 +3806,7 @@ impl crate::declaration_context::RequestCompilerInputs {
 impl CompilerSourceSupport {
     pub(crate) fn publication_birth(&self, owner: &ExactModuleIdentity) -> Option<&Arc<Self>> {
         self.selected
-            .rows
+            .rows()
             .get(owner)?
             .publication()
             .map(|publication| &publication.birth)
@@ -4198,7 +3927,7 @@ impl CompilerSourceSupport {
                 None => CompilerRoleIssuer::Incoming,
             };
             if matches!(issuer, CompilerRoleIssuer::Incoming) {
-                selected.insert_incoming(owner.clone(), row);
+                selected.insert_incoming(owner.clone(), row)?;
             }
         }
         Ok(CarriedCompilerSelection {
@@ -4209,7 +3938,6 @@ impl CompilerSourceSupport {
 
     fn compiler_inputs(&self) -> ResolvedCompilerInputs {
         ResolvedCompilerInputs {
-            projection: self.projection.clone(),
             artifacts: self.artifacts.clone(),
             selected: self.selected.as_ref().clone(),
         }
@@ -4257,12 +3985,9 @@ impl CompilerSourceSupport {
         let desired = selection
             .compiler_projection(artifacts)
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
-        let selected = Self::project_completed_output_visibility(selection, &desired)?;
-        let projection = selection
-            .current_compiler_selection()
-            .base
-            .projection
-            .clone();
+        let selected = selection
+            .selected_compiler_rows()
+            .project(&desired, ProjectionPurpose::OutputVisibility)?;
         let availability = crate::declaration_context::RequestNativeAvailability::from_issued_rows(
             selection.issued_native_availability().cloned(),
         )?;
@@ -4296,7 +4021,6 @@ impl CompilerSourceSupport {
         let mut draft = Self::complete_resolved(
             ResolvedCompilerInputs {
                 artifacts: artifacts.clone(),
-                projection,
                 selected,
             },
             offers,
@@ -4313,86 +4037,6 @@ impl CompilerSourceSupport {
         let result = draft.close();
         timing.finish(result.is_ok());
         result
-    }
-
-    fn project_completed_output_visibility(
-        selection: &crate::certified_products::CertifiedSourceSelection,
-        projection: &CompilerInputProjection,
-    ) -> Result<SelectedCompilerRows, CompileError> {
-        Self::project_compiler_row_bindings(selection.selected_compiler_rows(), projection)
-    }
-
-    fn source_import_rows(
-        supplied: &SelectedCompilerRows,
-        projection: &CompilerInputProjection,
-    ) -> Result<SelectedCompilerRows, CompileError> {
-        let mut selected = supplied.clone();
-        for (owner, role) in projection.snapshot_roles() {
-            let row = &selected.rows[owner];
-            let mut projected = row.clone();
-            if role.original().is_none() {
-                projected.select_type_only();
-            }
-            let projected = projected.with_issued_provenance(role)?;
-            if !projected.same_recorded_facts(row) {
-                selected.rows.insert(owner.clone(), projected);
-                selected.changed_owners.insert(owner.clone());
-            }
-        }
-        Ok(selected)
-    }
-
-    fn project_compiler_row_bindings(
-        rows: &SelectedCompilerRows,
-        projection: &CompilerInputProjection,
-    ) -> Result<SelectedCompilerRows, CompileError> {
-        let mut selected = rows.clone();
-        let removed = selected
-            .rows
-            .keys()
-            .filter(|owner| !projection.roles.contains_key(*owner))
-            .cloned()
-            .collect::<Vec<_>>();
-        for owner in &removed {
-            selected.rows.remove(owner);
-            selected.changed_owners.insert(owner.clone());
-        }
-        for (owner, role) in projection.snapshot_roles() {
-            let row = selected
-                .rows
-                .get(owner)
-                .ok_or_else(|| failure("compiler output lacks its captured selected row"))?;
-            if row.interface().0.artifact != role.interface()
-                || role.original().is_some_and(|original| {
-                    row.original()
-                        .is_none_or(|(binding, _)| binding.artifact != original)
-                })
-            {
-                return Err(failure(
-                    "compiler output differs from its captured whole row",
-                ));
-            }
-            if role.original().is_none() && row.original().is_some() {
-                let mut row = row.clone();
-                row.select_type_only();
-                selected.rows.insert(owner.clone(), row);
-                selected.changed_owners.insert(owner.clone());
-            }
-        }
-        if !removed.is_empty() {
-            let units = selected
-                .rows
-                .values()
-                .filter_map(|row| match &row.interface().1.payload {
-                    ArtifactPayload::Canonical(interface) => Some(interface.home_units()),
-                    _ => None,
-                })
-                .flatten()
-                .cloned()
-                .collect();
-            selected.home_units = Arc::new(units);
-        }
-        Ok(selected)
     }
 
     /// Join authenticated fragments without asserting that either supplies the
@@ -4423,13 +4067,13 @@ impl CompilerSourceSupport {
         result
     }
 
+    #[cfg(test)]
     pub(crate) fn for_output_continuation(
         &self,
         support: &ArtifactView,
         generated: &ExactModuleIdentity,
     ) -> Result<Self, CompileError> {
         let mut selected = self.selected.as_ref().clone();
-        let mut projection = self.projection.clone();
         {
             let state = support.lease.inventory.0.lock().expect("inventory lock");
             let owned = &support.read_projection(&state).nodes;
@@ -4445,22 +4089,18 @@ impl CompilerSourceSupport {
                         "private compiler continuation omitted an acquired original",
                     ));
                 }
-                selected.changed_owners.insert(owner.clone());
-                selected.rows.remove(owner);
-                projection.roles.remove(owner);
-                projection.recorded_roles.remove(owner);
+                selected.remove_owners([owner]);
             }
         }
         let (offers, availability) = self.native_availability.within_assembly(
             &self.native_offers,
-            projection.role_view(),
+            selected.projection().role_view(),
             support,
         )?;
         let artifacts = support.retain_issued_offer_custody(offers.iter().cloned())?;
         let availability =
             availability.for_compiler_roles(selected.admitted_roles(), &artifacts)?;
         let mut draft = self.reopen();
-        draft.projection = projection;
         draft.selected = Arc::new(selected);
         draft.artifacts = artifacts;
         draft.native_availability = availability;
@@ -4487,7 +4127,7 @@ impl CompilerSourceSupport {
             let Some(current) = context.compiler_roles().get(owner) else {
                 continue;
             };
-            let Some(row) = selected.rows.get(owner) else {
+            let Some(row) = selected.rows().get(owner) else {
                 continue;
             };
             let canonical = row.interface().clone();
@@ -4554,16 +4194,16 @@ impl CompilerSourceSupport {
                     },
                 ));
             }
-            let role = CompilerInputRole::ReusableOriginal {
-                interface: canonical.0.artifact,
-                original: carrier.artifact,
-            };
-            selected.changed_owners.insert(owner.clone());
-            selected.rows.insert(
-                owner.clone(),
-                ResolvedCompilerRole::from_issued_bindings(canonical, Some((carrier, original))),
-            );
-            draft.projection.admit_role(owner.clone(), role)?;
+            let promoted =
+                ResolvedCompilerRole::from_issued_bindings(canonical, Some((carrier, original)));
+            if CompilerInputProjection::choose_role(
+                owner,
+                &selected.projection().roles[owner],
+                &promoted.assembly_role(),
+            )? == CompilerRoleIssuer::Incoming
+            {
+                selected.insert_incoming(owner.clone(), promoted)?;
+            }
         }
         draft.native_availability = self
             .native_availability
@@ -4576,7 +4216,6 @@ impl CompilerSourceSupport {
     /// The mutation must return through [`SupportDraft::close`].
     fn reopen(&self) -> SupportDraft {
         SupportDraft {
-            projection: self.projection.clone(),
             artifacts: self.artifacts.clone(),
             native_fact_owner: Some(Arc::clone(&self.native_fact_owner)),
             native_offers: Arc::clone(&self.native_offers),
@@ -4628,11 +4267,8 @@ impl CompilerSourceSupport {
                 1,
             );
             charge(operation.charge(1))?;
-            // Projected fact keys and the changed-owner set detached at close.
-            charge(operation.reserve::<(ExactModuleIdentity, [usize; 4])>(2))?;
-            for _ in 0..2 {
-                charge(operation.charge(owner.unit.len().saturating_add(owner.module.len())))?;
-            }
+            charge(operation.reserve::<(ExactModuleIdentity, [usize; 4])>(1))?;
+            charge(operation.charge(owner.unit.len().saturating_add(owner.module.len())))?;
             keys.roles.insert(owner.clone());
             for (binding, _) in row.bindings() {
                 if namespace
@@ -4752,7 +4388,6 @@ impl CompilerSourceSupport {
         charge(operation.reserve::<IssuedNativeOffer>(offers.len()))?;
         timing.advance("assemble");
         let draft = SupportDraft {
-            projection: demand.projection().clone(),
             artifacts,
             native_offers: offers.into_values().collect::<Vec<_>>().into(),
             native_availability: availability.clone(),
@@ -4938,7 +4573,7 @@ impl CompilerSourceSupport {
                 .type_interfaces_for_owners(owners)?;
             charge(
                 operation
-                    .reserve::<(ArtifactView, ResolvedCompilerRole)>(anchors.selected.rows.len()),
+                    .reserve::<(ArtifactView, ResolvedCompilerRole)>(anchors.selected.rows().len()),
             )?;
             let additions = anchors
                 .selected
@@ -4977,7 +4612,6 @@ impl CompilerSourceSupport {
         }
         let selected = projection.resolve_associations(&artifacts)?;
         Self::from_authenticated_rows(
-            projection,
             artifacts,
             selected,
             native_offers,
@@ -4988,7 +4622,6 @@ impl CompilerSourceSupport {
     }
 
     fn from_authenticated_rows(
-        projection: CompilerInputProjection,
         artifacts: ArtifactView,
         selected: BTreeMap<ExactModuleIdentity, ResolvedCompilerRole>,
         native_offers: impl IntoIterator<Item = IssuedNativeOffer>,
@@ -5004,8 +4637,7 @@ impl CompilerSourceSupport {
         let support = Self::complete_resolved(
             ResolvedCompilerInputs {
                 artifacts,
-                projection,
-                selected: SelectedCompilerRows::from_admitted(selected),
+                selected: SelectedCompilerRows::from_admitted(selected)?,
             },
             native_offers,
             native_availability,
@@ -5027,7 +4659,6 @@ impl CompilerSourceSupport {
     ) -> Result<SupportDraft, CompileError> {
         let ResolvedCompilerInputs {
             artifacts,
-            projection,
             selected,
         } = inputs;
         let mut ownership = artifacts
@@ -5054,7 +4685,6 @@ impl CompilerSourceSupport {
         let result = Self::complete_retained(
             ResolvedCompilerInputs {
                 artifacts,
-                projection,
                 selected,
             },
             native_offers,
@@ -5079,7 +4709,6 @@ impl CompilerSourceSupport {
     ) -> Result<SupportDraft, CompileError> {
         let ResolvedCompilerInputs {
             artifacts,
-            projection,
             selected,
         } = inputs;
         timing.advance("retain_issued_offer_custody");
@@ -5135,7 +4764,6 @@ impl CompilerSourceSupport {
         timing.advance("assemble_support");
         let support = SupportDraft {
             native_availability,
-            projection,
             artifacts: retained,
             native_fact_owner: prior.cloned(),
             native_offer_facts,
@@ -5146,15 +4774,6 @@ impl CompilerSourceSupport {
         Ok(support)
     }
 
-    fn rebuild(
-        &self,
-        projection: CompilerInputProjection,
-        artifacts: ArtifactView,
-        offers: impl IntoIterator<Item = IssuedNativeOffer>,
-    ) -> Result<Self, CompileError> {
-        self.project_acquired_rows(projection, artifacts, offers)
-    }
-
     /// Project compiler roles and retained topology without changing the
     /// exact native choices/acquisitions of a surviving Original row.
     fn project_acquired_rows(
@@ -5163,45 +4782,28 @@ impl CompilerSourceSupport {
         artifacts: ArtifactView,
         offers: impl IntoIterator<Item = IssuedNativeOffer>,
     ) -> Result<Self, CompileError> {
-        let selected = projection
-            .roles
-            .iter()
-            .map(|(owner, role)| {
-                let mut row =
-                    self.selected.get(owner).cloned().ok_or_else(|| {
-                        failure("narrowed compiler role lacks its acquired owner")
-                    })?;
-                if row.interface().0.artifact != role.interface() {
-                    return Err(failure("narrowing changed the acquired canonical binding"));
-                }
-                match (role.original(), row.original()) {
-                    (None, _) => row.select_type_only(),
-                    (Some(id), Some((binding, _))) if id == binding.artifact => {}
-                    _ => return Err(failure("narrowing changed the acquired original binding")),
-                }
-                let row = row.with_issued_provenance(role)?;
-                Ok((owner.clone(), row))
-            })
-            .collect::<Result<BTreeMap<_, _>, CompileError>>()?;
+        let selected = self
+            .selected
+            .project(&projection, ProjectionPurpose::IssuedRoles)?;
         {
             let state = artifacts.lease.inventory.0.lock().expect("inventory lock");
             let owned = &artifacts.read_projection(&state).nodes;
-            for row in selected.values() {
-                for (binding, _) in row.bindings() {
-                    if artifacts
-                        .lease
-                        .selection
-                        .namespace
-                        .get(&binding.artifact)
-                        .is_some_and(|selected| selected != binding)
-                        || !owned.contains(&InventoryNodeKey::Artifact(*binding))
-                    {
-                        return Err(failure("narrowing changed an acquired namespace binding"));
-                    }
-                }
-            }
+            artifacts.validate_compiler_custody(
+                owned,
+                selected
+                    .values()
+                    .flat_map(ResolvedCompilerRole::selected_bindings),
+            )?;
         }
-        let selected = SelectedCompilerRows::from_admitted(selected);
+        self.close_projected_rows(selected, artifacts, offers)
+    }
+
+    fn close_projected_rows(
+        &self,
+        selected: SelectedCompilerRows,
+        artifacts: ArtifactView,
+        offers: impl IntoIterator<Item = IssuedNativeOffer>,
+    ) -> Result<Self, CompileError> {
         selected.validate_dependencies()?;
         let offered = offers.into_iter().collect::<Vec<_>>();
         let (offers, native_availability) = self.native_availability.for_support_roles(
@@ -5215,7 +4817,6 @@ impl CompilerSourceSupport {
         );
         let result = Self::complete_resolved(
             ResolvedCompilerInputs {
-                projection,
                 artifacts,
                 selected,
             },
@@ -5231,11 +4832,11 @@ impl CompilerSourceSupport {
     }
 
     fn resolve_input_policy(&self) -> Result<Self, CompileError> {
-        if self.selected.unresolved_original_owners.is_empty() {
+        if self.selected.unresolved_original_owners().is_empty() {
             return Ok(self.clone());
         }
         let mut selected = self.selected.as_ref().clone();
-        for owner in &self.selected.unresolved_original_owners {
+        for owner in self.selected.unresolved_original_owners() {
             let row = &self.selected[owner];
             let original = row.original().expect("unissued Original");
             let held = &self.artifacts.lease.selection;
@@ -5277,8 +4878,7 @@ impl CompilerSourceSupport {
             let row = row
                 .clone()
                 .with_native_choices(&self.artifacts.lease, choices)?;
-            selected.changed_owners.insert(owner.clone());
-            selected.rows.insert(owner.clone(), row);
+            selected.insert_incoming(owner.clone(), row)?;
         }
         let mut draft = self.reopen();
         let source = CompilerRoleIssuer::Receiving;
@@ -5328,7 +4928,7 @@ impl CompilerSourceSupport {
                 offers.push(offer);
             }
         }
-        let selected = SelectedCompilerRows::from_admitted(selected);
+        let selected = SelectedCompilerRows::from_admitted(selected)?;
         let metadata = selected.metadata(&artifacts);
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "exact.compiler_support.issue",
@@ -5337,7 +4937,6 @@ impl CompilerSourceSupport {
         let mut draft = Self::complete_resolved(
             ResolvedCompilerInputs {
                 artifacts,
-                projection,
                 selected,
             },
             offers,
@@ -5395,7 +4994,7 @@ impl CompilerSourceSupport {
         owner: &ExactModuleIdentity,
     ) -> Result<Option<CompilerPrimaryInput<'_>>, CompileError> {
         self.selected
-            .rows
+            .rows()
             .get_key_value(owner)
             .map(|(owner, row)| self.issue_compiler_primary_input(owner, row))
             .transpose()
@@ -5463,7 +5062,7 @@ impl CompilerSourceSupport {
     ) -> Option<WorldPrimaryTypeRow<'_>> {
         #[cfg(test)]
         type_query_work::lookup();
-        let (owner, row) = self.selected.rows.get_key_value(owner)?;
+        let (owner, row) = self.selected.rows().get_key_value(owner)?;
         let transport = row.compiler_binding();
         Some(WorldPrimaryTypeRow {
             owner,
@@ -5495,9 +5094,7 @@ impl CompilerSourceSupport {
             "exact.compiler_support.extend_interfaces",
             "check_type_rows",
         );
-        let mut projection = self.projection.clone();
         let mut selected = self.selected.as_ref().clone();
-        let mut home_units = self.selected.home_units.as_ref().clone();
         let mut additions = BTreeMap::new();
         for support in incoming {
             for (owner, row) in support.selected.iter() {
@@ -5507,7 +5104,7 @@ impl CompilerSourceSupport {
                         "type-interface row differs from the primary compiler producer",
                     ));
                 }
-                let role = &support.projection.roles[owner];
+                let role = &support.projection().roles[owner];
                 if !matches!(role, CompilerInputRole::InterfaceOnly { .. })
                     || row.original().is_some()
                 {
@@ -5522,7 +5119,11 @@ impl CompilerSourceSupport {
                 if let Some(prior) = selected.get(owner) {
                     // Equal interface bytes may have different outgoing edges.
                     // An issued TYPE closure transfers all its bindings or none.
-                    CompilerInputProjection::choose_role(owner, &projection.roles[owner], role)?;
+                    CompilerInputProjection::choose_role(
+                        owner,
+                        &selected.projection().roles[owner],
+                        role,
+                    )?;
                     if prior.interface().0 != row.interface().0 {
                         return Err(admission_failure(
                             ArtifactInventoryFailure::BindingAmbiguity {
@@ -5533,12 +5134,7 @@ impl CompilerSourceSupport {
                     ArtifactEntry::retain_identical(&prior.interface().1, &row.interface().1)?;
                     continue;
                 }
-                projection.admit_role(owner.clone(), role.clone())?;
-                if let ArtifactPayload::Canonical(interface) = &row.interface().1.payload {
-                    home_units.extend(interface.home_units().iter().cloned());
-                }
-                selected.changed_owners.insert(owner.clone());
-                selected.rows.insert(owner.clone(), row.clone());
+                selected.insert_incoming(owner.clone(), row.clone())?;
                 additions.insert(owner.clone(), (support.artifacts.clone(), row.clone()));
             }
         }
@@ -5559,11 +5155,9 @@ impl CompilerSourceSupport {
             )?;
         }
         timing.advance("assemble_support");
-        selected.home_units = Arc::new(home_units);
         let artifacts = self.artifacts.append_type_interfaces(additions.values())?;
         let changed = additions.into_keys().collect();
         let mut draft = self.reopen();
-        draft.projection = projection;
         draft.selected = Arc::new(selected);
         draft.artifacts = artifacts;
         let support = draft.close()?;
@@ -5610,7 +5204,7 @@ impl CompilerSourceSupport {
         let mut promotion = false;
         for (owner, row) in incoming.selected.iter() {
             crate::host_work::checkpoint()?;
-            let role = &incoming.projection.roles[owner];
+            let role = &incoming.projection().roles[owner];
             if let Some(previous) = self.selected.get(owner) {
                 promotion |= previous.original().is_none() && row.original().is_some();
                 if previous.interface().0.artifact != row.interface().0.artifact {
@@ -5649,7 +5243,7 @@ impl CompilerSourceSupport {
                     }
                 }
             }
-            let issuer = match self.projection.roles.get(owner) {
+            let issuer = match self.projection().roles.get(owner) {
                 Some(previous) => CompilerInputProjection::choose_role(owner, previous, role)?,
                 None => CompilerRoleIssuer::Incoming,
             };
@@ -5928,31 +5522,13 @@ impl CompilerSourceSupport {
             unit: native_owner.unit.clone(),
             module: native_owner.module.clone(),
         };
-        let Some(role) = self.projection.roles.get(&owner) else {
+        let Some(admitted) = self.selected.get(&owner) else {
             return Ok(&InputNativeDecision::UnissuedPolicy);
         };
-        let Some(selected_original) = role.original() else {
+        let Some((binding, entry)) = admitted.original() else {
             return Ok(&InputNativeDecision::UnissuedPolicy);
         };
-        let admitted = self.selected.get(&owner).ok_or_else(|| {
-            InputDecisionRefusal::ArtifactIdentityMismatch(ArtifactIdentityMismatch {
-                expected_original: Some(original),
-                expected_canonical: Some(canonical),
-                ..ArtifactIdentityMismatch::refused(ArtifactIdentityStage::MissingSelectedRow)
-            })
-        })?;
-        let (_, entry) = admitted.original().ok_or_else(|| {
-            InputDecisionRefusal::ArtifactIdentityMismatch(ArtifactIdentityMismatch {
-                expected_original: Some(original),
-                expected_canonical: Some(canonical),
-                ..ArtifactIdentityMismatch::refused(ArtifactIdentityStage::MissingOriginalSlot)
-            })
-        })?;
-        if selected_original != original
-            || entry.descriptor.id != original
-            || role.interface() != canonical
-            || admitted.interface().1.descriptor.id != canonical
-        {
+        if binding.artifact != original || admitted.interface().0.artifact != canonical {
             return Err(InputDecisionRefusal::ArtifactIdentityMismatch(
                 ArtifactIdentityMismatch {
                     stage: ArtifactIdentityStage::RequestedIdentityDiffers,
@@ -6166,8 +5742,8 @@ impl CompilerSourceSupport {
             Some(fragment) => self.merge_output_fragments(fragment.compiler_source_support())?,
             None => self.clone(),
         };
-        let projection = support.projection.merge(protected.role_requirements())?;
-        if projection == support.projection {
+        let projection = support.projection().merge(protected.role_requirements())?;
+        if &projection == support.projection() {
             // The closed owner already holds these exact roles and their physical
             // cache. Reopening it would put request outputs in a temporary view.
             return support.resolve_input_policy();
@@ -6297,7 +5873,6 @@ impl CompilerSourceSupport {
             }
         }
         let acquired = Self::from_authenticated_rows(
-            projection,
             artifacts,
             selected,
             [],
@@ -6330,21 +5905,22 @@ impl CompilerSourceSupport {
         >,
         validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
     ) -> Result<Self, CompileError> {
-        if self.projection.roles.len() != roles.len() {
+        if self.selected.rows().len() != roles.len() {
             return Err(failure(
                 "recovered availability has another compiler row domain",
             ));
         }
         for (owner, record) in roles {
-            let role =
-                self.projection.roles.get(owner).ok_or_else(|| {
-                    failure("recovered availability lost its acquired compiler row")
-                })?;
-            let mut identity = record.clone();
-            if let RecordedCompilerRow::Original { native_choices, .. } = &mut identity {
-                *native_choices = RecordedNativeChoices::Unissued;
-            }
-            if role.recorded_row() != identity {
+            // Native choices are authenticated against the restored offers
+            // below. Check the acquired pair and publication birth here.
+            let acquired = self
+                .selected
+                .get(owner)
+                .ok_or_else(|| failure("recovered availability lost its acquired compiler row"))?;
+            if acquired.interface().0.artifact != record.interface()
+                || acquired.original().map(|(binding, _)| binding.artifact) != record.original()
+                || acquired.publication().map(|birth| &birth.facts) != record.publication()
+            {
                 return Err(failure(
                     "recovered availability row differs from its acquired context",
                 ));
@@ -6396,7 +5972,7 @@ impl CompilerSourceSupport {
                 continue;
             };
             let row = selected
-                .rows
+                .rows()
                 .get(owner)
                 .expect("authenticated recorded role");
             let original = row
@@ -6433,8 +6009,7 @@ impl CompilerSourceSupport {
                     })
                 }),
             )?;
-            selected.changed_owners.insert(owner.clone());
-            selected.rows.insert(owner.clone(), row);
+            selected.insert_incoming(owner.clone(), row)?;
         }
         drop(state);
         let mut draft = restored.reopen();
@@ -6469,7 +6044,7 @@ impl CompilerSourceSupport {
         output: &crate::declaration_context::OriginalCompilerInputs,
     ) -> Result<Self, CompileError> {
         let retained = compiler.project_acquired_rows(
-            compiler.projection.within_view(output.issued_artifacts()),
+            compiler.projection().within_view(output.issued_artifacts()),
             output.issued_artifacts().clone(),
             parent.native_offers().iter().cloned(),
         )?;
@@ -6585,7 +6160,7 @@ impl CompilerSourceSupport {
                 .flat_map(|row| row.bindings().map(|(_, entry)| entry.as_ref())),
             |owner| selected.get(owner).map(|row| row.interface().1.as_ref()),
         )?;
-        let selected = Arc::new(SelectedCompilerRows::from_admitted(selected));
+        let selected = Arc::new(SelectedCompilerRows::from_admitted(selected)?);
         let native_availability = inputs
             .native_availability()
             .for_compiler_roles(selected.admitted_roles(), artifacts)?;
@@ -6609,7 +6184,6 @@ impl CompilerSourceSupport {
         // Artifacts and completion owners come from the same closed support.
         // Selecting compiler roles does not narrow its physical custody.
         SupportDraft {
-            projection,
             artifacts: artifacts.clone(),
             native_fact_owner: inputs.native_fact_base().cloned(),
             native_offers: offers.into(),
@@ -6628,10 +6202,12 @@ impl CompilerSourceSupport {
         issued: &CompilerInputProjection,
         dependencies: &crate::declaration_context::CompilerDependencies,
     ) -> Result<FiniteSourceExtension, CompileError> {
-        let supplied = Self::project_completed_output_visibility(selection, issued)?;
+        let supplied = selection
+            .selected_compiler_rows()
+            .project(issued, ProjectionPurpose::OutputVisibility)?;
         supplied.validate_dependencies()?;
         let incoming = issued.for_source_owners(&dependencies.owners());
-        let selected = Self::source_import_rows(&supplied, &incoming)?;
+        let selected = supplied.project(&incoming, ProjectionPurpose::IssuedRoles)?;
         let availability = crate::declaration_context::RequestNativeAvailability::from_issued_rows(
             selection.issued_native_availability().cloned(),
         )?;
@@ -6642,7 +6218,6 @@ impl CompilerSourceSupport {
         );
         let fragment = Self::complete_resolved(
             ResolvedCompilerInputs {
-                projection: base.projection.clone(),
                 artifacts: artifacts.clone(),
                 selected,
             },
@@ -6679,7 +6254,6 @@ impl CompilerSourceSupport {
         // Custody attachment preserves the exact namespace and executable
         // roots and the actual selected acquisition owners.
         SupportDraft {
-            projection: self.projection.clone(),
             artifacts,
             native_offers: Arc::clone(&self.native_offers),
             native_fact_owner: Some(Arc::clone(&self.native_fact_owner)),
@@ -6733,7 +6307,6 @@ impl CompilerSourceSupport {
         // Raw offers add checked custody only. They cannot change the admitted
         // namespace, normalized permissions or recorded execution decisions.
         SupportDraft {
-            projection: self.projection.clone(),
             artifacts,
             native_fact_owner: Some(Arc::clone(&self.native_fact_owner)),
             native_offer_facts,
@@ -6749,22 +6322,27 @@ impl CompilerSourceSupport {
         &self,
         snapshot: &crate::exact_context::ExactContextSnapshot,
     ) -> Result<Self, CompileError> {
-        let mut projection = self.projection.clone();
-        projection.bind_snapshot_roles(snapshot.recorded_rows())?;
+        if self.recorded_rows() != snapshot.recorded_rows() {
+            return Err(failure(
+                "restored compiler roles differ from exact snapshot",
+            ));
+        }
         let mut artifacts = self.artifacts.clone();
         artifacts.bind_selection_snapshot_baseline(snapshot.selection().clone())?;
         let mut draft = self.reopen();
-        draft.projection = projection;
         draft.artifacts = artifacts;
         draft.native_closures = self.native_closures.bind_record_baseline(snapshot)?;
         draft.close()
     }
 
     pub(crate) fn finalize_namespace(&self) -> Result<Self, CompileError> {
-        match self.artifacts.with_compiler_projection(&self.projection)? {
+        match self
+            .artifacts
+            .with_compiler_namespace(self.selected.compiler_namespace())?
+        {
             std::borrow::Cow::Borrowed(_) => Ok(self.clone()),
-            std::borrow::Cow::Owned(artifacts) => self.rebuild(
-                self.projection.clone(),
+            std::borrow::Cow::Owned(artifacts) => self.close_projected_rows(
+                self.selected.as_ref().clone(),
                 artifacts,
                 self.native_offers.iter().cloned(),
             ),
@@ -6775,45 +6353,16 @@ impl CompilerSourceSupport {
         &self,
         owners: &BTreeSet<ExactModuleIdentity>,
     ) -> Result<Self, CompileError> {
-        let projection = self.projection.for_source_owners(owners);
-        if projection == self.projection {
+        let projection = self.projection().for_source_owners(owners);
+        if &projection == self.projection() {
             return Ok(self.clone());
         }
-        let mut entries = BTreeMap::new();
-        for row in self.selected.values() {
-            for (_, entry) in row.bindings() {
-                entries.insert(entry.descriptor.id, Arc::clone(entry));
-            }
-        }
-        // This operation changes policy over existing selected bindings only.
-        // Canonical requirements may differ from an original's requirements,
-        // so validate the resulting actual dependency/seal relationships.
-        projection.entries_from_artifacts(&entries)?;
-        let mut selected = self.selected.rows.clone();
-        for (owner, role) in &projection.roles {
-            let row = selected.get_mut(owner).expect("existing compiler role");
-            if row.interface().0.artifact != role.interface() {
-                return Err(failure(
-                    "source policy changed its admitted canonical binding",
-                ));
-            }
-            match (role.original(), row.original()) {
-                (None, _) => row.select_type_only(),
-                (Some(id), Some((binding, _))) if id == binding.artifact => {}
-                _ => {
-                    return Err(failure(
-                        "source policy changed its admitted original binding",
-                    ));
-                }
-            }
-        }
-        let selected = Arc::new(SelectedCompilerRows {
-            rows: selected,
-            home_units: Arc::clone(&self.selected.home_units),
-            changed_owners: projection.roles.keys().cloned().collect(),
-            publication_owners: Default::default(),
-            unresolved_original_owners: Default::default(),
-        });
+        let selected = Arc::new(
+            self.selected
+                .project(&projection, ProjectionPurpose::IssuedRoles)?,
+        );
+        // Replacing an Original by its interface can change its requirements.
+        selected.validate_dependencies()?;
         let (offers, native_availability) = self.native_availability.for_support_roles(
             &self.native_offers,
             selected.admitted_roles(),
@@ -6821,7 +6370,6 @@ impl CompilerSourceSupport {
         )?;
         SupportDraft {
             native_availability,
-            projection,
             selected,
             ..self.reopen()
         }
@@ -6862,7 +6410,6 @@ impl CompilerSourceSupport {
                 InputNativeDecision::UnissuedPolicy => projected.select_type_only(),
                 InputNativeDecision::IssuedChoices(groups) => {
                     let mut selected_groups = groups
-                        .0
                         .iter()
                         .filter_map(|(ordinal, group)| {
                             witness
@@ -6874,7 +6421,7 @@ impl CompilerSourceSupport {
                                         .iter()
                                         .any(|binder| names.contains(binder))
                                 })
-                                .then_some(Ok(group.clone()))
+                                .then(|| Ok(group.clone()))
                         })
                         .peekable();
                     if selected_groups.peek().is_none() {
@@ -6885,8 +6432,7 @@ impl CompilerSourceSupport {
                     }
                 }
             }
-            selected.rows.insert(owner.clone(), projected);
-            selected.changed_owners.insert(owner.clone());
+            selected.insert_incoming(owner.clone(), projected)?;
         }
         let mut draft = self.reopen();
         draft.native_availability = self.native_availability.for_facade_implementations(
@@ -6956,8 +6502,7 @@ impl CompilerSourceSupport {
                 })
                 .map(|group| acquire(group).map(SelectedNativeGroup::Acquired));
             let row = row.clone().with_native_choices(&native.lease, choices)?;
-            selected.changed_owners.insert(owner.clone());
-            selected.rows.insert(owner.clone(), row);
+            selected.insert_incoming(owner.clone(), row)?;
         }
         let mut draft = self.reopen();
         draft.artifacts = self.artifacts.retain_custody(&native)?;
@@ -7016,7 +6561,7 @@ impl CompilerSourceSupport {
             selected.insert_incoming(
                 owner,
                 ResolvedCompilerRole::from_issued_bindings(interface, None),
-            );
+            )?;
         }
         timing.advance("close_interface_rows");
         let result = draft.close();
@@ -7029,11 +6574,11 @@ impl CompilerSourceSupport {
         excluded: &BTreeSet<ArtifactId>,
     ) -> Result<Self, CompileError> {
         let artifacts = self.artifacts.without_value_interface_roots(excluded)?;
-        let projection = self.projection.within_view(&artifacts);
-        if excluded.is_empty() && projection == self.projection {
+        let projection = self.projection().within_view(&artifacts);
+        if excluded.is_empty() && &projection == self.projection() {
             return Ok(self.clone());
         }
-        self.rebuild(projection, artifacts, self.native_offers.iter().cloned())
+        self.project_acquired_rows(projection, artifacts, self.native_offers.iter().cloned())
     }
 
     /// A renderer may ask for binders absent from the execution's partial
@@ -7043,7 +6588,7 @@ impl CompilerSourceSupport {
         self,
         execution: &crate::declaration_context::OriginalExecutionEvidence,
     ) -> Result<Self, CompileError> {
-        let projection = self.projection.project_roles(|owner, role| {
+        let projection = self.projection().project_roles(|owner, role| {
             let source = role
                 .original()
                 .and_then(|original| execution.preview_source_issuer(original))
@@ -7060,14 +6605,24 @@ impl CompilerSourceSupport {
                 },
             )
         });
-        if projection == self.projection {
+        if &projection == self.projection() {
             return Ok(self);
         }
-        let artifacts = self
-            .artifacts
-            .with_compiler_projection(&projection)?
+        self.project_namespace(&projection, &self.artifacts)
+    }
+
+    fn project_namespace(
+        &self,
+        projection: &CompilerInputProjection,
+        view: &ArtifactView,
+    ) -> Result<Self, CompileError> {
+        let selected = self
+            .selected
+            .project(projection, ProjectionPurpose::IssuedRoles)?;
+        let artifacts = view
+            .with_compiler_namespace(selected.compiler_namespace())?
             .into_owned();
-        self.rebuild(projection, artifacts, self.native_offers.iter().cloned())
+        self.close_projected_rows(selected, artifacts, self.native_offers.iter().cloned())
     }
 
     /// Initialize one stage's compiler prefix. Future value rows can remain
@@ -7078,12 +6633,9 @@ impl CompilerSourceSupport {
     ) -> Result<Self, CompileError> {
         let artifacts = self.artifacts.without_value_interface_roots(excluded)?;
         let projection = self
-            .projection
+            .projection()
             .project_roles(|_, role| (!excluded.contains(&role.interface())).then(|| role.clone()));
-        let artifacts = artifacts
-            .with_compiler_projection(&projection)?
-            .into_owned();
-        self.rebuild(projection, artifacts, self.native_offers.iter().cloned())
+        self.project_namespace(&projection, &artifacts)
     }
 
     /// The freshly checked value certificate selects its exact canonical role;
@@ -7136,7 +6688,7 @@ impl CompilerSourceSupport {
         owners: &BTreeSet<ExactModuleIdentity>,
     ) -> Result<Self, CompileError> {
         let role = self
-            .projection
+            .projection()
             .snapshot_roles()
             .get(root)
             .ok_or_else(|| failure("published root lacks its issued role"))?;
@@ -7163,7 +6715,7 @@ impl CompilerSourceSupport {
             return self.source_support(owners);
         }
         let artifacts = self.artifacts.select_publication_roots(original, roots)?;
-        let projection = self.projection.project_roles(|_, role| {
+        let projection = self.projection().project_roles(|_, role| {
             artifacts
                 .contains_namespace_artifact(role.interface())
                 .then(|| {
@@ -7191,7 +6743,7 @@ impl CompilerSourceSupport {
     ) -> Result<&CompilerInputRole, CompileError> {
         let role = endorsement.role();
         let previous = self
-            .projection
+            .projection()
             .snapshot_roles()
             .get(endorsement.owner())
             .ok_or_else(|| failure("publication lacks its issued compiler role"))?;
@@ -7243,17 +6795,17 @@ impl CompilerSourceSupport {
         self.validate_publication_endorsement(endorsement)?;
         let role = endorsement.role();
         let mut selected = self.selected.as_ref().clone();
-        selected.changed_owners.insert(endorsement.owner().clone());
-        let row = selected
-            .rows
-            .get_mut(endorsement.owner())
-            .expect("checked publication owner");
+        let mut row = selected
+            .get(endorsement.owner())
+            .expect("checked publication owner")
+            .clone();
         let birth =
             PublishedOriginal::from_endorsement(endorsement.owner(), role, endorsement.birth())?
                 .ok_or_else(|| failure("publication endorsement lacks its birth"))?;
         if let SelectedCompilerRow::Original { provenance, .. } = &mut row.0 {
             *provenance = OriginalProvenance::Published(birth);
         }
+        selected.insert_incoming(endorsement.owner().clone(), row)?;
 
         let mut draft = self.reopen();
         draft.selected = Arc::new(selected);
@@ -7265,7 +6817,7 @@ impl CompilerSourceSupport {
         roots: Vec<ArtifactId>,
     ) -> Result<Self, CompileError> {
         let artifacts = self.artifacts.select_roots(roots)?;
-        let projection = self.projection.for_selected_support(&artifacts);
+        let projection = self.projection().for_selected_support(&artifacts);
         self.project_acquired_rows(projection, artifacts, self.native_offers.iter().cloned())
     }
 
@@ -7300,66 +6852,42 @@ impl CompilerSourceSupport {
         &self,
         owners: &BTreeSet<ExactModuleIdentity>,
     ) -> Result<SupportDraft, CompileError> {
-        let mut projection = CompilerInputProjection::default();
-        let mut selected = BTreeMap::new();
-        let mut pending = owners
-            .iter()
-            .filter(|owner| self.compiler_roles().get(owner).is_some())
-            .cloned()
-            .collect::<Vec<_>>();
-        while let Some(owner) = pending.pop() {
-            if projection.roles.contains_key(&owner) {
+        let mut selected = SelectedCompilerRows::empty();
+        let mut pending: Vec<&ExactModuleIdentity> = Vec::new();
+        for owner in owners {
+            let Some(row) = self.selected.get(owner) else {
                 continue;
-            }
-            let previous = self
-                .projection
-                .roles
-                .get(&owner)
-                .ok_or_else(|| failure("source compiler dependency lacks its issued role"))?;
-            let role = if owners.contains(&owner) {
-                previous.clone()
-            } else {
-                CompilerInputRole::InterfaceOnly {
-                    interface: previous.interface(),
-                }
             };
-            let mut row = self.selected[&owner].clone();
-            if role.original().is_none() {
-                row.select_type_only();
-            }
-            let entry = row.compiler_binding();
-            pending.extend(entry.1.requirements.iter().cloned());
-            selected.insert(owner.clone(), row);
-            projection.admit_role(owner, role)?;
+            pending.extend(&row.compiler_binding().1.requirements);
+            selected.insert_incoming(owner.clone(), row.clone())?;
         }
-        let entries = selected
-            .values()
-            .flat_map(|row| row.bindings())
-            .map(|(binding, entry)| (binding.artifact, Arc::clone(entry)))
-            .collect();
-        projection.entries_from_artifacts(&entries)?;
-        // Keep the existing topology/custody transition. Only its already
-        // authenticated role rows bypass metadata reconstruction afterward.
-        let artifacts = self.artifacts.select_compiler_support(&projection)?;
-        // Dependency TYPE rows retain their exact interfaces, but only the
-        // requested source owners remain direct native availability roots.
-        let source_roots = SelectedCompilerRows::from_admitted(
-            selected
-                .iter()
-                .filter(|(owner, _)| owners.contains(*owner))
-                .map(|(owner, row)| (owner.clone(), row.clone()))
-                .collect(),
-        );
-        let selected = Arc::new(SelectedCompilerRows::from_admitted(selected));
+        // Qualify offers against direct sources only. A dependency may also
+        // be a requested source, in which case its whole row already won.
         let (offers, native_availability) = self.native_availability.for_support_roles(
             &self.native_offers,
-            source_roots.admitted_roles(),
+            selected.admitted_roles(),
             &self.artifacts,
         )?;
+        while let Some(owner) = pending.pop() {
+            if selected.rows().contains_key(owner) {
+                continue;
+            }
+            let interface = self
+                .selected
+                .get(owner)
+                .ok_or_else(|| failure("source compiler dependency lacks its issued role"))?
+                .interface();
+            pending.extend(&interface.1.requirements);
+            selected.insert_incoming(
+                owner.clone(),
+                ResolvedCompilerRole::from_issued_bindings(interface.clone(), None),
+            )?;
+        }
+        let artifacts = self.artifacts.select_compiler_support(&selected)?;
+        let selected = Arc::new(selected);
         let artifacts = artifacts.retain_issued_offer_custody(offers.iter().cloned())?;
         SupportDraft {
             native_availability,
-            projection,
             artifacts,
             selected,
             ..self.reopen()
@@ -7371,7 +6899,7 @@ impl CompilerSourceSupport {
     #[tracing::instrument(
         target = "exomonad_harness::timing", name = "exact.compiler_support.merge",
         level = "debug", skip_all,
-        fields(inclusive = true, left_roles = self.projection.roles.len(), right_roles = other.projection.roles.len(),
+        fields(inclusive = true, left_roles = self.projection().roles.len(), right_roles = other.projection().roles.len(),
             left_offers = self.native_offers.len(), right_offers = other.native_offers.len())
     )]
     pub(crate) fn merge(&self, other: &Self) -> Result<Self, CompileError> {
@@ -7398,7 +6926,7 @@ impl CompilerSourceSupport {
     }
 
     pub(crate) fn projection(&self) -> &CompilerInputProjection {
-        &self.projection
+        self.selected.projection()
     }
 
     pub(crate) fn artifacts(&self) -> &ArtifactView {
@@ -7466,27 +6994,13 @@ impl CompilerInputProjection {
             pending.extend(entry.requirements.iter().cloned());
             projection.admit_role(owner, role)?;
         }
-        let artifacts = view.select_compiler_support(&projection)?;
+        let inputs = ResolvedCompilerInputs::fixture(&projection, view)?;
+        let artifacts = view.select_compiler_support(&inputs.selected)?;
         Ok((projection, artifacts))
     }
 
     pub(crate) fn snapshot_roles(&self) -> &imbl::OrdMap<ExactModuleIdentity, CompilerInputRole> {
         &self.roles
-    }
-    pub(crate) fn recorded_roles(&self) -> &imbl::OrdMap<ExactModuleIdentity, RecordedCompilerRow> {
-        &self.recorded_roles
-    }
-    pub(crate) fn bind_snapshot_roles(
-        &mut self,
-        roles: &imbl::OrdMap<ExactModuleIdentity, RecordedCompilerRow>,
-    ) -> Result<(), CompileError> {
-        if &self.recorded_roles != roles {
-            return Err(failure(
-                "restored compiler roles differ from exact snapshot",
-            ));
-        }
-        // Equality checks logical facts; retain per-context acquired role owners.
-        Ok(())
     }
     pub fn roles(&self) -> Vec<CompilerInputRole> {
         self.roles.values().cloned().collect()
@@ -7510,14 +7024,10 @@ impl CompilerInputProjection {
             match select(owner, previous) {
                 Some(role) if &role == previous => {}
                 Some(role) => {
-                    projected
-                        .recorded_roles
-                        .insert(owner.clone(), role.recorded_row());
                     projected.roles.insert(owner.clone(), role);
                 }
                 None => {
                     projected.roles.remove(owner);
-                    projected.recorded_roles.remove(owner);
                 }
             }
         }
@@ -7663,68 +7173,8 @@ impl CompilerInputProjection {
                 return Ok(());
             }
         }
-        self.recorded_roles
-            .insert(owner.clone(), incoming.recorded_row());
         self.roles.insert(owner, incoming);
         Ok(())
-    }
-
-    fn retain_role_selection(&mut self, selected: &SelectedCompilerRole<'_>) {
-        if matches!(selected.issuer, CompilerRoleIssuer::Incoming) {
-            self.recorded_roles
-                .insert(selected.owner.clone(), selected.role.recorded_row());
-            self.roles
-                .insert(selected.owner.clone(), selected.role.clone());
-        }
-    }
-
-    /// Select each role and its issuer in one decision. Equal roles preserve
-    /// receiving precedence without asking equality to recover ownership later.
-    fn merged_roles<'a>(
-        &'a self,
-        incoming: &'a Self,
-    ) -> impl Iterator<Item = Result<SelectedCompilerRole<'a>, CompileError>> + 'a {
-        let mut receiving = self.roles.iter().peekable();
-        let mut incoming = incoming.roles.iter().peekable();
-        std::iter::from_fn(move || {
-            use std::cmp::Ordering;
-            let ordering = match (receiving.peek(), incoming.peek()) {
-                (Some((left, _)), Some((right, _))) => left.cmp(right),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => return None,
-            };
-            Some(match ordering {
-                Ordering::Less => {
-                    let (owner, role) = receiving.next().expect("receiving role");
-                    Ok(SelectedCompilerRole {
-                        owner,
-                        role,
-                        issuer: CompilerRoleIssuer::Receiving,
-                    })
-                }
-                Ordering::Greater => {
-                    let (owner, role) = incoming.next().expect("incoming role");
-                    Ok(SelectedCompilerRole {
-                        owner,
-                        role,
-                        issuer: CompilerRoleIssuer::Incoming,
-                    })
-                }
-                Ordering::Equal => {
-                    let (owner, previous) = receiving.next().expect("receiving role");
-                    let (_, next) = incoming.next().expect("incoming role");
-                    Self::choose_role(owner, previous, next).map(|issuer| SelectedCompilerRole {
-                        owner,
-                        role: match issuer {
-                            CompilerRoleIssuer::Receiving => previous,
-                            CompilerRoleIssuer::Incoming => next,
-                        },
-                        issuer,
-                    })
-                }
-            })
-        })
     }
 
     pub(crate) fn merge(&self, other: &Self) -> Result<Self, CompileError> {
@@ -8001,7 +7451,12 @@ impl CompilerSourceSupport {
         // Observe the received World before any narrowing operation can restore
         // its completion custody. Transfer must already retain materialization.
         Self::assert_support_recovery_round_trip(context);
-        let owners = source.projection.snapshot_roles().keys().cloned().collect();
+        let owners = source
+            .projection()
+            .snapshot_roles()
+            .keys()
+            .cloned()
+            .collect();
         let appended = source
             .checked_program_extension(source)
             .unwrap()
@@ -8071,6 +7526,10 @@ impl CompilerSourceSupport {
             .unwrap()
             .context_for_expected_snapshot(published.root(), &restored)
             .unwrap();
+        context.compiler_source_support().assert_selected_indexes();
+        recovered
+            .compiler_source_support()
+            .assert_selected_indexes();
         assert_eq!(
             recovered.artifact_view().capture_graph_selection(),
             context.artifact_view().capture_graph_selection()
@@ -8194,8 +7653,8 @@ mod tests {
                         .unwrap();
                     let support = source
                         .support
-                        .rebuild(
-                            source.support.projection.clone(),
+                        .project_acquired_rows(
+                            source.support.projection().clone(),
                             view,
                             source.support.native_offers.iter().cloned(),
                         )
@@ -8657,7 +8116,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let issued = CompilerInputProjection::from_issued_entries(&entries)?;
-        let projection = source.projection.merge(&issued)?;
+        let projection = source.projection().merge(&issued)?;
         let artifacts = source
             .artifacts
             .inventory()
@@ -8726,7 +8185,7 @@ mod tests {
             .is_err());
         assert_eq!(
             first.compiler_primary_inputs().count(),
-            first.selected.rows.len()
+            first.selected.rows().len()
         );
     }
 
@@ -8781,7 +8240,7 @@ mod tests {
                 .inputs()
                 .clone();
             let support = inputs.shared_compiler_source_support();
-            assert_eq!(support.selected.home_units.len(), unrelated + 2);
+            assert_eq!(support.selected.home_units().len(), unrelated + 2);
             let roots = BTreeSet::from([seed.descriptor.owner.clone()]);
             let retained = Arc::clone(&inputs.metadata().retained);
             let operation =
@@ -8796,23 +8255,19 @@ mod tests {
             assert_eq!(
                 demanded
                     .selected
-                    .home_units
+                    .home_units()
                     .iter()
                     .map(String::as_str)
                     .collect::<BTreeSet<_>>(),
                 BTreeSet::from(["unit", "leaf_unit"]),
             );
-            assert_eq!(&demanded.selected.changed_owners, demanded.owners());
+            assert!(demanded.compiler_roles().keys().eq(expected.keys()));
             assert_eq!(
                 demanded.metadata().entries,
                 expected
                     .iter()
                     .map(|(k, v)| (k.clone(), Arc::clone(v)))
                     .collect()
-            );
-            assert_eq!(
-                demanded.owners(),
-                &expected.keys().cloned().collect::<BTreeSet<_>>()
             );
             assert!(Arc::ptr_eq(demanded.source_support(), &support));
             assert!(Arc::ptr_eq(&demanded.metadata().retained, &retained));
@@ -8826,7 +8281,7 @@ mod tests {
                     support.projection().snapshot_roles().get(owner)
                 );
             }
-            assert_eq!(demanded.work().owner_lookups, 6);
+            assert_eq!(demanded.work().owner_lookups, 3);
             assert_eq!(demanded.work().payload_lookups, 3);
             assert_eq!(demanded.work().canonical_requirement_edges, 2);
             assert_eq!(demanded.work().original_requirement_edges, 0);
@@ -8857,7 +8312,7 @@ mod tests {
                 .unwrap();
             assert_eq!(empty.work(), DemandCompilerProjectionWork::default());
             assert!(empty.metadata().entries.is_empty());
-            assert!(empty.owners().is_empty());
+            assert!(empty.compiler_roles().is_empty());
             assert_eq!(type_query_work::take(), type_query_work::Counts::default());
             assert_eq!(empty_operation.work_usage().unwrap(), (0, 0));
 
@@ -8942,7 +8397,7 @@ mod tests {
                 .inputs()
                 .demanded_compiler_projection(&BTreeSet::new(), &empty_budget)
                 .unwrap();
-            assert!(empty.owners().is_empty());
+            assert!(empty.compiler_roles().is_empty());
             assert_eq!(empty.work(), DemandCompilerProjectionWork::default());
             let empty_native = changed
                 .primary
@@ -8960,7 +8415,7 @@ mod tests {
                 .inputs()
                 .demanded_compiler_projection(&BTreeSet::from([owner.clone()]), &operation)
                 .unwrap();
-            assert_eq!(demanded.owners(), &BTreeSet::from([owner]));
+            assert!(demanded.compiler_roles().keys().eq([&owner]));
             assert_eq!(demanded.work().selected_rows, 1);
             assert_eq!(demanded.work().payload_lookups, 1);
             assert!(Arc::ptr_eq(
@@ -9046,7 +8501,10 @@ mod tests {
             // Positive control: the original validation path really rebuilds
             // descriptors, so zero below cannot be a disconnected observation.
             type_query_work::take();
-            support.projection.entries_from_metadata(&retained).unwrap();
+            support
+                .projection()
+                .entries_from_metadata(&retained)
+                .unwrap();
             let repeated = type_query_work::take();
             assert!(repeated.certificate_hashes > 0);
             assert!(repeated.descriptor_serializations > 0);
@@ -9136,7 +8594,7 @@ mod tests {
                     proptest::prop_assert_eq!(selected.iter().map(|(owner, entry)| {
                         (owner.clone(), entry.descriptor.id)
                     }).collect::<BTreeMap<_, _>>(), expected.clone());
-                    proptest::prop_assert_eq!(world.projection.snapshot_roles().len(), expected.len());
+                    proptest::prop_assert_eq!(world.projection().snapshot_roles().len(), expected.len());
                     proptest::prop_assert!(world.artifacts.selected_native_groups().is_empty());
                     proptest::prop_assert_eq!(world.native_availability.rows().count(), 0);
                 }
@@ -9264,12 +8722,12 @@ mod tests {
                 source.recorded_input_decisions()
             );
             assert!(Arc::ptr_eq(
-                &actual.selected.home_units,
-                &source.selected.home_units
+                actual.selected.home_units(),
+                source.selected.home_units()
             ));
             let (projection, artifacts) =
                 recompute_value_admission(&source, std::slice::from_ref(&value)).unwrap();
-            assert_eq!(actual.projection, projection);
+            assert_eq!(actual.projection(), &projection);
             assert_eq!(
                 graph.native_groups,
                 artifacts.capture_graph_selection().native_groups
@@ -9567,7 +9025,7 @@ mod tests {
         let batch = [left.clone(), right.clone()];
         let actual = source.admit_value_interfaces(&batch).unwrap();
         let (projection, artifacts) = recompute_value_admission(&source, &batch).unwrap();
-        assert_eq!(actual.projection, projection);
+        assert_eq!(actual.projection(), &projection);
         assert_eq!(
             actual.artifacts.capture_graph_selection(),
             artifacts.capture_graph_selection()
@@ -9851,7 +9309,7 @@ mod tests {
         let inventory = ArtifactInventory::default();
         // Same issued leaf, independently acquired dependencies.
         let crossed = CompilerSourceSupport::new(
-            right.projection.clone(),
+            right.projection().clone(),
             inventory
                 .admit_shared(
                     &inventory.empty_view(),
@@ -10086,8 +9544,8 @@ mod tests {
             .scopes
             .contains_key(&selected_binding.selection));
         Arc::make_mut(&mut crossed.selected)
-            .rows
-            .insert(owner.clone(), other.selected[&owner].clone());
+            .insert_incoming(owner.clone(), other.selected[&owner].clone())
+            .unwrap();
         let mut namespace = crossed.artifacts.namespace().clone();
         namespace.insert(selected_binding.artifact, selected_binding);
         crossed.artifacts.replace_namespace(&namespace);
@@ -10164,7 +9622,7 @@ mod tests {
             let support = CompilerSourceSupport::new(projection.clone(), view.clone(), [], Default::default()).unwrap();
             let admission_work = type_query_work::take();
             proptest::prop_assert_eq!(admission_work.census_rows, entries.len());
-            proptest::prop_assert_eq!(support.selected.home_units.iter().cloned().collect::<BTreeSet<_>>(), expected_home_units);
+            proptest::prop_assert_eq!(support.selected.home_units().iter().cloned().collect::<BTreeSet<_>>(), expected_home_units);
             let context = Arc::new(ExactDeclarationContext::from_authenticated_interfaces([2; 32], &view, projection).unwrap());
             let signature = type_signature("unit", "Selected");
             type_query_work::take();
@@ -10193,7 +9651,7 @@ mod tests {
                 let actual = result.compiler_source_support();
                 proptest::prop_assert!(actual.selected.same_recorded_facts(&oracle.selected));
                 proptest::prop_assert_eq!(actual.artifacts.selection_snapshot(), oracle.artifacts.selection_snapshot());
-                proptest::prop_assert_eq!(actual.selected.home_units.iter().cloned().collect::<BTreeSet<_>>(), BTreeSet::from(["unit".to_owned()]));
+                proptest::prop_assert_eq!(actual.selected.home_units().iter().cloned().collect::<BTreeSet<_>>(), BTreeSet::from(["unit".to_owned()]));
                 for (owner, original) in &expected {
                     proptest::prop_assert_eq!(&actual.selected[owner].interface().1, original);
                 }
@@ -10341,13 +9799,13 @@ mod tests {
             let owners = BTreeSet::from([owner]);
             let source = support.source_support(&owners).unwrap();
             let recomputed = support
-                .projection
+                .projection()
                 .source_support_facts(&support.artifacts, &owners)
                 .unwrap();
             let recomputed = support
                 .project_acquired_rows(recomputed.0, recomputed.1, [])
                 .unwrap();
-            assert_eq!(source.projection, recomputed.projection);
+            assert_eq!(source.projection(), recomputed.projection());
             assert!(source.selected.same_recorded_facts(&recomputed.selected));
             assert_eq!(
                 source.artifacts.selection_snapshot(),
@@ -10497,7 +9955,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 selected_support
-                    .projection
+                    .projection()
                     .snapshot_roles()
                     .keys()
                     .cloned()
@@ -10529,17 +9987,17 @@ mod tests {
             let interface_only = reusable.for_source_owners(&BTreeSet::new()).unwrap();
             assert_eq!(type_query_work::take().census_rows, 0);
             assert!(Arc::ptr_eq(
-                &reusable.selected.home_units,
-                &interface_only.selected.home_units
+                reusable.selected.home_units(),
+                interface_only.selected.home_units()
             ));
             assert!(interface_only
-                .projection
+                .projection()
                 .roles()
                 .iter()
                 .all(|role| role.original().is_none()));
             assert_eq!(
                 interface_only
-                    .projection
+                    .projection()
                     .snapshot_roles()
                     .keys()
                     .cloned()
@@ -10574,14 +10032,14 @@ mod tests {
                 &narrowed.native_offers
             ));
             let legacy = reusable
-                .projection
+                .projection()
                 .source_support_facts(&reusable.artifacts, &owners)
                 .unwrap();
             let legacy = reusable
                 .project_acquired_rows(legacy.0, legacy.1, reusable.native_offers.iter().cloned())
                 .unwrap();
             assert!(narrowed.selected.same_recorded_facts(&legacy.selected));
-            assert_eq!(narrowed.projection, legacy.projection);
+            assert_eq!(narrowed.projection(), legacy.projection());
             assert_eq!(
                 narrowed.recorded_input_decisions(),
                 legacy.recorded_input_decisions()
@@ -10695,8 +10153,8 @@ mod tests {
         let source = SupportFixture::affinity().support;
         assert!(source.native_offers.len() > 1);
         let reversed = source
-            .rebuild(
-                source.projection.clone(),
+            .project_acquired_rows(
+                source.projection().clone(),
                 source.artifacts.clone(),
                 source.native_offers.iter().rev().cloned(),
             )
@@ -10707,7 +10165,7 @@ mod tests {
             .zip(reversed.native_offers.iter())
             .all(|(left, right)| left.same_issuance(right)));
         assert_eq!(source.native_offer_facts, reversed.native_offer_facts);
-        assert_eq!(source.projection, reversed.projection);
+        assert_eq!(source.projection(), reversed.projection());
         assert_eq!(source.artifacts, reversed.artifacts);
         assert!(source
             .native_availability
@@ -10758,7 +10216,7 @@ mod tests {
         let maintained = crate::exact_context::PublicationNativeFacts::maintain(
             None,
             crate::exact_context::PublicationNativeMaps {
-                roles: rebuilt.projection.recorded_roles.clone(),
+                roles: rebuilt.selected.recorded().clone(),
                 offers: rebuilt.native_offer_facts.clone(),
                 native_availability: rebuilt.native_availability.persistent_facts().clone(),
             },
@@ -10806,7 +10264,12 @@ mod tests {
         )
         .unwrap();
         assert!(!source.native_offers.is_empty());
-        let owners = source.projection.roles.keys().cloned().collect::<Vec<_>>();
+        let owners = source
+            .projection()
+            .roles
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
         let interfaces = source
             .selected_interfaces()
             .unwrap()
@@ -10825,7 +10288,7 @@ mod tests {
         let cold = PublicationNativeFacts::maintain(
             None,
             PublicationNativeMaps {
-                roles: retained.projection.recorded_roles.clone(),
+                roles: retained.selected.recorded().clone(),
                 offers: retained.native_offer_facts.clone(),
                 native_availability: retained.native_availability.persistent_facts().clone(),
             },
@@ -10843,7 +10306,7 @@ mod tests {
             "carried original blocks must avoid cold offer serialization: incremental={incremental:?}, cold={cold_work:?}");
         assert!(incremental.changed_entries < cold_work.changed_entries,
             "unchanged offer graphs are not map edits: incremental={incremental:?}, cold={cold_work:?}");
-        assert_eq!(retained.projection, interfaces.projection);
+        assert_eq!(retained.projection(), interfaces.projection());
         assert_eq!(
             retained.artifacts.capture_graph_selection().namespace,
             before.namespace
@@ -10873,7 +10336,7 @@ mod tests {
             .unwrap()
             .support_for_owners(vec![entries[0].descriptor.owner.clone()])
             .unwrap();
-        assert!(subset.selected.rows.len() < source.selected.rows.len());
+        assert!(subset.selected.rows().len() < source.selected.rows().len());
         let narrowed = subset
             .reopen()
             .with_template_availability(&source)
@@ -10882,7 +10345,7 @@ mod tests {
         let cold_subset = PublicationNativeFacts::maintain(
             None,
             PublicationNativeMaps {
-                roles: narrowed.projection.recorded_roles.clone(),
+                roles: narrowed.selected.recorded().clone(),
                 offers: narrowed.native_offer_facts.clone(),
                 native_availability: narrowed.native_availability.persistent_facts().clone(),
             },
@@ -10898,7 +10361,7 @@ mod tests {
             narrowed.native_fact_owner.native_availability,
             cold_subset.native_availability
         );
-        assert_eq!(narrowed.projection, subset.projection);
+        assert_eq!(narrowed.projection(), subset.projection());
         assert!(narrowed.native_fact_owner.roles.len() < source.native_fact_owner.roles.len());
         assert!(
             narrowed.native_availability.rows().count() < source.native_availability.rows().count()
@@ -10979,7 +10442,7 @@ mod tests {
             "equal payloads must have genuinely different issued bindings"
         );
         let all = source
-            .projection
+            .projection()
             .roles
             .keys()
             .cloned()
@@ -11028,7 +10491,7 @@ mod tests {
                         work.snapshot().get(HostWorkCounter::CompletionCustodyFold),
                         0
                     );
-                    assert_eq!(actual.projection, reference.projection);
+                    assert_eq!(actual.projection(), reference.projection());
                     assert_eq!(
                         actual.recorded_input_decisions(),
                         reference.recorded_input_decisions()
@@ -11047,7 +10510,7 @@ mod tests {
                     let cold = PublicationNativeFacts::maintain(
                         None,
                         PublicationNativeMaps {
-                            roles: actual.projection.recorded_roles.clone(),
+                            roles: actual.selected.recorded().clone(),
                             offers: actual.native_offer_facts.clone(),
                             native_availability: actual
                                 .native_availability
@@ -11059,6 +10522,9 @@ mod tests {
                     assert_eq!(actual.native_fact_owner.commitment(), cold.commitment());
                     let narrowed = actual.source_support(&one).unwrap();
                     let rejoined = narrowed.merge(&actual).unwrap();
+                    for support in [&actual, &narrowed, &rejoined] {
+                        support.assert_selected_indexes();
+                    }
                     let expected_rejoined = reference
                         .source_support(&one)
                         .unwrap()
@@ -11104,7 +10570,12 @@ mod tests {
             support: source,
         } = SupportFixture::affinity();
         for owners in [
-            source.projection.roles.keys().cloned().collect::<Vec<_>>(),
+            source
+                .projection()
+                .roles
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
             vec![entries[0].descriptor.owner.clone()],
         ] {
             let types = source
@@ -11124,7 +10595,7 @@ mod tests {
             let intermediate_work = take_native_fact_work();
             assert!(single_work.materializers_started < intermediate_work.materializers_started,
                 "one final immutable assembly: single={single_work:?}, intermediate={intermediate_work:?}");
-            assert_eq!(merged.projection, reference.projection);
+            assert_eq!(merged.projection(), reference.projection());
             assert_eq!(
                 merged.recorded_input_decisions(),
                 reference.recorded_input_decisions()
@@ -11159,7 +10630,7 @@ mod tests {
                 // the updated selected rows, before close updates recorded maps.
                 assert!(row.original().is_some());
                 assert!(row.same_selected_acquisition(&reference.selected[owner]));
-                assert_eq!(merged.projection.recorded_roles[owner], row.recorded_row());
+                assert_eq!(merged.recorded_rows()[owner], row.recorded_row());
             }
             let unchanged = source.merge(&types).unwrap();
             let unchanged_reference =
@@ -11286,7 +10757,7 @@ mod tests {
                 .unwrap();
             let incoming =
                 CompilerSourceSupport::new(projection, view, [], Default::default()).unwrap();
-            let prior_projection = source.projection.clone();
+            let prior_projection = source.projection().clone();
             let prior_view = source.artifacts.capture_graph_selection();
             let expected = source.merge(&incoming).unwrap();
             take_native_fact_work();
@@ -11301,13 +10772,13 @@ mod tests {
             assert_eq!(
                 inserted.changed_owners,
                 incoming
-                    .projection
+                    .projection()
                     .roles
                     .keys()
                     .cloned()
                     .collect::<Vec<_>>()
             );
-            assert_eq!(changed.projection, expected.projection);
+            assert_eq!(changed.projection(), expected.projection());
             assert_eq!(changed.native_offer_facts, expected.native_offer_facts);
             assert!(changed
                 .native_availability
@@ -11316,16 +10787,16 @@ mod tests {
                 changed.recorded_input_decisions(),
                 expected.recorded_input_decisions()
             );
-            assert_eq!(source.projection, prior_projection);
+            assert_eq!(source.projection(), &prior_projection);
             assert_eq!(source.artifacts.capture_graph_selection(), prior_view);
             for (owner, prior) in source.selected.iter() {
                 assert!(Arc::ptr_eq(
-                    &changed.selected.rows[owner].interface().1,
+                    &changed.selected.rows()[owner].interface().1,
                     &prior.interface().1
                 ));
                 if let Some((_, original)) = prior.original() {
                     assert!(Arc::ptr_eq(
-                        &changed.selected.rows[owner].original().unwrap().1,
+                        &changed.selected.rows()[owner].original().unwrap().1,
                         original
                     ));
                 }
@@ -11429,7 +10900,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let old_facts = receiving.native_availability.snapshot_facts().unwrap();
             let old_metadata = receiving
-                .projection
+                .projection()
                 .project_metadata(receiving.artifacts.metadata_snapshot())
                 .unwrap();
             let mut expected_facts = old_facts.clone();
@@ -11472,7 +10943,7 @@ mod tests {
                 .program_fragment_metadata(&old_metadata, &incoming, &delta.changed_owners)
                 .unwrap();
             let cold = support
-                .projection
+                .projection()
                 .project_metadata(support.artifacts.metadata_snapshot())
                 .unwrap();
             assert_eq!(metadata.entries, cold.entries);
@@ -11595,8 +11066,8 @@ mod tests {
         let incoming = issued
             .source_support(&BTreeSet::from([child.clone()]))
             .unwrap();
-        assert!(previous.projection.roles[&child].original().is_none());
-        let child_id = incoming.projection.roles[&child].original().unwrap();
+        assert!(previous.projection().roles[&child].original().is_none());
+        let child_id = incoming.projection().roles[&child].original().unwrap();
         let old_rows = previous.native_availability.snapshot_facts().unwrap();
         let old_view = previous.artifacts.capture_graph_selection();
         let expected = previous.merge(&incoming).unwrap();
@@ -11616,7 +11087,7 @@ mod tests {
             "applying a checked extension must not choose compiler roles again"
         );
         assert_eq!(inserted.promotion_qualifier_invocations, 1);
-        assert_eq!(inserted.support.projection, expected.projection);
+        assert_eq!(inserted.support.projection(), expected.projection());
         let summarize = |support: &CompilerSourceSupport| {
             support
                 .native_availability
@@ -11649,7 +11120,7 @@ mod tests {
         );
         assert_eq!(previous.artifacts.capture_graph_selection(), old_view);
         assert_eq!(
-            inserted.support.projection.roles[&child].original(),
+            inserted.support.projection().roles[&child].original(),
             Some(child_id)
         );
         for offer in previous.native_offers.iter() {
@@ -11678,7 +11149,7 @@ mod tests {
             .apply()
             .unwrap();
         assert_eq!(repeated.promotion_qualifier_invocations, 0);
-        assert_eq!(repeated.support.projection, inserted.support.projection);
+        assert_eq!(repeated.support.projection(), inserted.support.projection());
     }
 
     #[test]
@@ -11719,7 +11190,7 @@ mod tests {
                 .for_source_owners(&BTreeSet::new())
                 .unwrap();
                 let previous = first_support
-                    .projection
+                    .projection()
                     .project_metadata(first_support.artifacts.metadata_snapshot())
                     .unwrap();
                 let before = previous.retained.entries.clone();
@@ -11747,7 +11218,7 @@ mod tests {
                     .unwrap();
                 let cold = delta
                     .support
-                    .projection
+                    .projection()
                     .project_metadata(delta.support.artifacts.metadata_snapshot())
                     .unwrap();
                 assert_eq!(maintained.entries, cold.entries);
@@ -11817,7 +11288,7 @@ mod tests {
             )
             .unwrap();
             let metadata = source
-                .projection
+                .projection()
                 .project_metadata(source.artifacts.metadata_snapshot())
                 .unwrap();
 
@@ -11929,7 +11400,7 @@ mod tests {
             // merge, which independently recomputes the selected namespace.
             let oracle = source.merge(&incoming).unwrap();
             assert!(changed.selected.same_recorded_facts(&oracle.selected));
-            assert_eq!(changed.projection, oracle.projection);
+            assert_eq!(changed.projection(), oracle.projection());
             assert_eq!(
                 changed.artifacts.capture_graph_selection(),
                 oracle.artifacts.capture_graph_selection()
@@ -12091,7 +11562,7 @@ mod tests {
                 crate::declaration_context::ExactDeclarationContext::from_authenticated_interfaces(
                     [2; 32],
                     source.artifacts(),
-                    source.projection.clone(),
+                    source.projection().clone(),
                 )
                 .unwrap(),
             );
@@ -12115,7 +11586,7 @@ mod tests {
             )
             .unwrap();
             let metadata = baseline
-                .projection
+                .projection()
                 .project_metadata(baseline.artifacts.metadata_snapshot())
                 .unwrap();
             let before = inventory.metrics();
@@ -12138,7 +11609,7 @@ mod tests {
             );
             assert_eq!(after.graph_visits, before.graph_visits);
             assert_eq!(after.entry_handle_copies, before.entry_handle_copies);
-            assert_eq!(projected.selected.rows.len(), 2);
+            assert_eq!(projected.selected.rows().len(), 2);
             assert!(projected.native_offers.is_empty());
             assert!(projected.native_availability.rows().next().is_none());
             assert_eq!(changed.artifacts.retained_payload_handles(), 2);
@@ -12163,7 +11634,7 @@ mod tests {
             let general = oracle_source
                 .selected_interfaces()
                 .unwrap()
-                .select_owners(projected.projection.roles.keys().cloned().collect())
+                .select_owners(projected.projection().roles.keys().cloned().collect())
                 .unwrap();
             let oracle_after = inventory.metrics();
             assert!(oracle_after.graph_visits > oracle_before.graph_visits);
@@ -12545,12 +12016,28 @@ mod tests {
         for source in [&actual, &missing] {
             let private =
                 crate::declaration_context::OriginalCompilerInputs::from_issued_support(source);
+            let restricted = source.source_support(&owners).unwrap();
+            // Equal published facts can reuse the old snapshot even after a
+            // rebuild. Observe the actual selected rows before that reuse.
+            let choices = |support: &CompilerSourceSupport| {
+                let Some(RecordedNativeChoices::Issued { groups }) =
+                    support.selected.recorded()[owner].native_choices()
+                else {
+                    panic!("the selected Original has an issued decision")
+                };
+                assert!(groups.contains_key(&9));
+                groups.clone()
+            };
+            assert!(
+                choices(&restricted).ptr_eq(&choices(source)),
+                "restricting to an acquired row must share its recorded native choices"
+            );
             let projected = [
                 source.finalize_namespace().unwrap(),
                 source
                     .for_output_continuation(source.artifacts(), &generated)
                     .unwrap(),
-                source.source_support(&owners).unwrap(),
+                restricted,
                 source.close_request(None, &Default::default()).unwrap(),
                 CompilerSourceSupport::empty()
                     .close_request(Some(&private), &Default::default())
@@ -12627,9 +12114,10 @@ mod tests {
             &mut offer_validation,
         )
         .unwrap();
-        let canonical = unissued.projection.snapshot_roles()[owner].interface();
+        let canonical = unissued.projection().snapshot_roles()[owner].interface();
         let check_unissued = |source: &CompilerSourceSupport| {
-            assert!(source.selected.unresolved_original_owners.contains(owner));
+            source.assert_selected_indexes();
+            assert!(source.selected.unresolved_original_owners().contains(owner));
             assert!(matches!(
                 source.checked_native_input_decision(
                     entry.descriptor.id,
@@ -12644,7 +12132,7 @@ mod tests {
         let owners = BTreeSet::from([owner.clone()]);
         let types = unissued.for_source_owners(&BTreeSet::new()).unwrap();
         assert!(types.compiler_roles().original_acquisition(owner).is_none());
-        assert!(types.selected.unresolved_original_owners.is_empty());
+        assert!(types.selected.unresolved_original_owners().is_empty());
         assert_eq!(explicit(&types), expected);
         let promoted = types
             .promote_issued_authored_originals(&issued, &owners)
@@ -12667,7 +12155,7 @@ mod tests {
             )
             .unwrap();
         let other = CompilerSourceSupport::from_selected_issuance(
-            issued.projection.clone(),
+            issued.projection().clone(),
             other_view,
             &mut offer_validation,
         )
@@ -12695,7 +12183,7 @@ mod tests {
             .iter()
             .all(|edge| winning.artifacts.binding_dependencies().contains(edge)));
         let closed = winning.close_request(None, &Default::default()).unwrap();
-        assert!(closed.selected.unresolved_original_owners.is_empty());
+        assert!(closed.selected.unresolved_original_owners().is_empty());
         let InputNativeDecision::IssuedChoices(groups) = closed
             .checked_native_input_decision(entry.descriptor.id, canonical, product.owner())
             .unwrap()
@@ -12741,6 +12229,7 @@ mod tests {
     ) {
         let row = &support.selected[owner];
         let expected = &winner.selected[owner];
+        support.assert_selected_indexes();
         assert!(row.same_selected_acquisition(expected));
         assert_eq!(row.recorded_row(), expected.recorded_row());
         for (binding, entry) in row.bindings() {
@@ -12830,7 +12319,7 @@ mod tests {
                 .unwrap()
         };
         for (left, right) in [(types(&a.support), types(&b.support)), (value(), value())] {
-            let owner = left.selected.rows.keys().next().unwrap();
+            let owner = left.selected.rows().keys().next().unwrap();
             let (binding, entry) = left.selected[owner].interface();
             let (other, independent) = right.selected[owner].interface();
             assert_eq!(binding, other);
@@ -12916,7 +12405,7 @@ mod tests {
         let facts = a.native_fact_owner();
         let recovered = a
             .restore_native_maps(
-                &a.projection.recorded_roles,
+                a.selected.recorded(),
                 &facts.offers,
                 &facts.native_availability,
                 &mut offer_validation,
@@ -13023,8 +12512,8 @@ mod tests {
                 (row.interface().0, row.original().unwrap().0)
             };
             assert_eq!(
-                winner.projection.snapshot_roles()[owner],
-                historical.projection.snapshot_roles()[owner]
+                winner.projection().snapshot_roles()[owner],
+                historical.projection().snapshot_roles()[owner]
             );
             assert_ne!(pair(&winner), pair(&historical));
             let winner_choices = winner.recorded_input_decisions()[owner].clone();
@@ -13070,7 +12559,7 @@ mod tests {
                 merge_work.census_rows, 0,
                 "persistent merge preserves the receiver's home-unit index"
             );
-            assert!(!joined.selected.rows.is_empty());
+            assert!(!joined.selected.rows().is_empty());
             // The fixture's first two owners come from the receiving view.
             // Only the caller and its one root are new.
             let mut expected_rows = winner.recorded_rows().clone();
@@ -13288,15 +12777,14 @@ mod tests {
         incoming.artifacts = losing.clone();
         let ResolvedCompilerInputs {
             artifacts: joined,
-            projection,
             selected: rows,
         } = winner
             .compiler_inputs()
             .merge(incoming)
             .expect("unselected ambiguous custody cannot veto an exact selected choice");
         assert_eq!(
-            projection,
-            winner.projection.merge(&historical.projection).unwrap()
+            rows.projection(),
+            &winner.projection().merge(historical.projection()).unwrap()
         );
         assert_eq!(
             rows[&parent.descriptor.owner].recorded_row(),
@@ -13559,8 +13047,8 @@ mod tests {
                     "incoming native carriers have actual interface edges"
                 );
                 let custody_oracle = support
-                    .rebuild(
-                        support.projection.clone(),
+                    .project_acquired_rows(
+                        support.projection().clone(),
                         support
                             .artifacts
                             .retain_custody(&incoming.artifacts)
@@ -13569,8 +13057,8 @@ mod tests {
                     )
                     .unwrap();
                 let offers_oracle = support
-                    .rebuild(
-                        support.projection.clone(),
+                    .project_acquired_rows(
+                        support.projection().clone(),
                         support.artifacts.clone(),
                         support
                             .native_offers
@@ -13612,8 +13100,8 @@ mod tests {
                         "custody growth cannot replace the selected row owner"
                     );
                     assert!(Arc::ptr_eq(
-                        &retained.selected.home_units,
-                        &support.selected.home_units
+                        retained.selected.home_units(),
+                        support.selected.home_units()
                     ));
                     if retained.native_offers.len() > support.native_offers.len() {
                         assert!(retained.native_offers.iter().any(|offer| offer.is_full()));
@@ -13679,17 +13167,17 @@ mod tests {
             assert!(matches!(
                 support
                     .artifacts
-                    .with_compiler_projection(&support.projection)
+                    .with_compiler_projection(support.projection())
                     .unwrap(),
                 std::borrow::Cow::Owned(_)
             ));
             let prior_finalize = |support: &CompilerSourceSupport| {
                 support
-                    .rebuild(
-                        support.projection.clone(),
+                    .project_acquired_rows(
+                        support.projection().clone(),
                         support
                             .artifacts
-                            .with_compiler_projection(&support.projection)
+                            .with_compiler_projection(support.projection())
                             .unwrap()
                             .into_owned(),
                         support.native_offers.iter().cloned(),
@@ -13723,8 +13211,8 @@ mod tests {
                 );
             }
             let type_only = finalized
-                .rebuild(
-                    finalized.projection.interface_only(),
+                .project_acquired_rows(
+                    finalized.projection().interface_only(),
                     finalized.artifacts.clone(),
                     finalized.native_offers.iter().cloned(),
                 )
@@ -13732,7 +13220,7 @@ mod tests {
             assert!(matches!(
                 type_only
                     .artifacts
-                    .with_compiler_projection(&type_only.projection)
+                    .with_compiler_projection(type_only.projection())
                     .unwrap(),
                 std::borrow::Cow::Owned(_)
             ));

@@ -573,8 +573,17 @@ fn recovered_roles_require_exact_authenticated_original_and_type_closure() {
     };
     // Full permissions can accompany either an unissued role projection or
     // the original input's exact choices. Recovery must preserve that distinction.
-    assert_ne!(selected.recorded_roles(), &facts.roles);
-    for roles in [selected.recorded_roles(), &facts.roles] {
+    let mut unissued = facts.roles.clone();
+    for owner in facts.roles.keys() {
+        if let Some(crate::exact_context::RecordedCompilerRow::Original {
+            native_choices, ..
+        }) = unissued.get_mut(owner)
+        {
+            *native_choices = crate::exact_context::RecordedNativeChoices::Unissued;
+        }
+    }
+    assert_ne!(unissued, facts.roles);
+    for roles in [&unissued, &facts.roles] {
         let restored = restore(roles, &facts.native_availability).unwrap();
         assert_eq!(restored.projection(), &selected);
         assert_eq!(restored.recorded_rows(), roles);
@@ -1793,6 +1802,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                         .unwrap()
                                         .source_support(&BTreeSet::from([owner(module)]))
                                         .unwrap();
+                                support.assert_selected_indexes();
                                 let private = crate::declaration_context::OriginalCompilerInputs::from_issued_support(&support);
                                 let root = tempfile::tempdir().unwrap();
                                 let context =
@@ -1952,6 +1962,8 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
                         )
                         .unwrap();
+                        rooted.assert_selected_indexes();
+                        restored.assert_selected_indexes();
                         assert_eq!(restored.native_fact_owner(), facts);
                         for ordinal in ORDINALS {
                             let candidate = expected_exact

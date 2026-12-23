@@ -8,12 +8,20 @@ tracks exact compilation and execution checkpoints. Historical timing and test
 observations below retain their original revisions.
 
 [CompilerSourceSupport](../tidepool/toolchain/src/artifact_inventory/compiler_projection.rs)
-holds the selected compiler rows. Each row couples its acquired interface,
-optional Original, publication evidence and native decision. The compiler
+owns one [selection](../tidepool/toolchain/src/artifact_inventory/compiler_projection/selected_rows.rs).
+Each acquired row supplies its exact interface, optional Original, publication
+evidence and native decision. Updating a row maintains the role and recovery
+indexes, HOME units, publications and pending decisions together. Each issued
+group selection shares its durable bindings across projections. The compiler
 reads the Original when selected and otherwise reads the interface.
 Request metadata, execution and World continuation follow that choice.
 The retained inventory can hold other acquisitions of the same bytes.
-Physical transport adds an advertised implementation only where needed.
+Source narrowing qualifies offers against the direct roots before adding
+their required TYPE interfaces. Narrowing and finalization pass exact bindings
+to storage, which checks that it still holds them. An output visibility mask
+preserves the selected publication birth. An explicit role projection can
+withdraw that endorsement. Physical transport adds an advertised implementation
+only where needed.
 
 A checked value keeps its issuing TYPE dependencies. A parent cache may
 contain the same binding from a different acquisition. Reuse the whole

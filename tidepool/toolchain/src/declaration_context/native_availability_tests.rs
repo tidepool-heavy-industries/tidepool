@@ -11431,13 +11431,14 @@ fn empty_offer_snapshot_retains_exact_carrier_beside_competing_namespace() {
     )
     .issue_native_offer(&entry.descriptor.owner, None, &mut offer_validation)
     .unwrap();
-    let right_offer = fixture_compiler_support(
+    let right_issuer = fixture_compiler_support(
         CompilerInputProjection::from_issued_entries(&[Arc::clone(&entry)]).unwrap(),
         ArtifactView::clone(&right),
         &mut offer_validation,
-    )
-    .issue_native_offer(&entry.descriptor.owner, None, &mut offer_validation)
-    .unwrap();
+    );
+    let right_offer = right_issuer
+        .issue_native_offer(&entry.descriptor.owner, None, &mut offer_validation)
+        .unwrap();
     let left_graph = left_offer.custody_snapshot().graph_selection().unwrap();
     let right_graph = right_offer.custody_snapshot().graph_selection().unwrap();
     assert_eq!(
@@ -11490,6 +11491,58 @@ fn empty_offer_snapshot_retains_exact_carrier_beside_competing_namespace() {
     .unwrap()
     .source_support(&BTreeSet::from([entry.descriptor.owner.clone()]))
     .unwrap();
+
+    // Two retained copies have the same bytes. The selected canonical
+    // interface identifies the exact Original that promotion must keep.
+    let owner = &entry.descriptor.owner;
+    let owners = BTreeSet::from([owner.clone()]);
+    let selected_original = |support: &crate::artifact_inventory::CompilerSourceSupport| {
+        support
+            .compiler_roles()
+            .original_selection(owner)
+            .unwrap()
+            .0
+    };
+    let elected = selected_original(&right_issuer);
+    let promoted = support
+        .promote_issued_authored_originals(&right_issuer, &owners)
+        .unwrap();
+    assert_eq!(selected_original(&promoted), elected);
+    let retained = promoted.artifacts().capture_graph_selection();
+    assert_eq!(
+        retained
+            .bindings
+            .iter()
+            .filter(|b| b.artifact == entry.descriptor.id)
+            .count(),
+        2
+    );
+    assert!(!retained
+        .namespace
+        .iter()
+        .any(|b| b.artifact == entry.descriptor.id));
+    let narrowed = promoted.source_support(&owners).unwrap();
+    assert!(narrowed.same_selected_acquisitions(&promoted));
+    assert_eq!(selected_original(&narrowed), elected);
+    assert!(narrowed.artifacts().selected_native_groups().is_empty());
+    assert_eq!(narrowed.native_offers().len(), 2);
+    assert_eq!(
+        narrowed
+            .artifacts()
+            .capture_graph_selection()
+            .namespace
+            .iter()
+            .find(|b| b.artifact == entry.descriptor.id),
+        Some(&elected)
+    );
+    let finalized = promoted.finalize_namespace().unwrap();
+    assert!(finalized.same_selected_acquisitions(&promoted));
+    assert_eq!(selected_original(&finalized), elected);
+    assert_eq!(
+        finalized.artifacts().capture_graph_selection().namespace,
+        narrowed.artifacts().capture_graph_selection().namespace
+    );
+
     let context = ExactDeclarationContext::from_facts(DeclarationContextFacts {
         producer: producer.sha256(),
         compiler_support: support,

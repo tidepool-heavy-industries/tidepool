@@ -434,6 +434,7 @@ proptest! {
             // Narrow through the owning source operation, preserving its rows,
             // offers and exact graph rather than reconstructing fixture roles.
             let support = context.compiler_source_support().source_support(&owners).unwrap();
+            support.assert_selected_indexes();
             let role = support.projection().roles().into_iter()
                 .find(|role| role.interface() == canonical).unwrap();
             prop_assert_eq!(role.original(), None);
@@ -702,6 +703,8 @@ fn published_source_narrowing_preserves_native_dependency_custody() {
                     .compiler_source_support()
                     .source_support(&BTreeSet::from([root_owner.clone()]))
                     .unwrap();
+                context.compiler_source_support().assert_selected_indexes();
+                support.assert_selected_indexes();
                 prop_assert!(support.projection().snapshot_roles()[helper_owner]
                     .original()
                     .is_none());

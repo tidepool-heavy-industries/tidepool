@@ -3047,8 +3047,6 @@ impl ArtifactIdentityMismatch {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArtifactIdentityStage {
-    MissingSelectedRow,
-    MissingOriginalSlot,
     RequestedIdentityDiffers,
     NonOriginalPayload,
     MissingModuleMapCanonical,

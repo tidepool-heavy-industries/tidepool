@@ -1718,6 +1718,7 @@ impl OriginalCompilerInputs {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn for_program_continuation(
         &self,
         support: &ArtifactView,
@@ -4404,12 +4405,10 @@ impl DemandNativeInputs {
             // The shared choice owner also constructs one temporary owner key.
             budget.strings(unit.len().saturating_add(module.len()).saturating_mul(2))?;
             let owner = identity(unit, module);
-            let role = self
-                .demand
-                .projection()
-                .snapshot_roles()
-                .get(&owner)
-                .ok_or_else(|| failure("receipt native group lacks its demanded compiler role"))?;
+            let role =
+                self.demand.compiler_roles().get(&owner).ok_or_else(|| {
+                    failure("receipt native group lacks its demanded compiler role")
+                })?;
             let id = match original_use {
                 Some(
                     reference @ crate::certified_products::ReceiptImportOwner::OriginalBinding {
@@ -4896,7 +4895,7 @@ impl RequestCompilerInputs {
             for owner in native_roots {
                 budget.checkpoint()?;
                 work.owner_lookups += 1;
-                if !demand.owners().contains(owner) {
+                if demand.compiler_roles().get(owner).is_none() {
                     budget.strings(owner.unit.len().saturating_add(owner.module.len()))?;
                     return Err(DemandNativeInputsError::MissingRole {
                         owner: owner.clone(),
@@ -4906,17 +4905,14 @@ impl RequestCompilerInputs {
         }
         let mut direct = BTreeSet::new();
         let mut advertised = BTreeMap::new();
-        for owner in demand.owners() {
+        for (owner, role) in demand.compiler_roles().iter() {
             budget.checkpoint()?;
-            work.owner_lookups += 2;
-            let Some(role) = demand.projection().snapshot_roles().get(owner) else {
-                budget.strings(owner.unit.len().saturating_add(owner.module.len()))?;
-                return Err(DemandNativeInputsError::MissingRole {
-                    owner: owner.clone(),
-                });
-            };
-            let nominal = nominal_roots.is_some_and(|roots| roots.contains(owner));
+            let nominal = nominal_roots.is_some_and(|roots| {
+                work.owner_lookups += 1;
+                roots.contains(owner)
+            });
             let chosen = if role.original().is_some() || nominal {
+                work.owner_lookups += 1;
                 self.native_selection.candidates.require_unique(owner)?
             } else {
                 None
@@ -5015,13 +5011,11 @@ impl RequestCompilerInputs {
                 budget.strings(owner.unit.len().saturating_add(owner.module.len()))?;
                 let owner = identity(&owner.unit, &owner.module);
                 work.owner_lookups += 1;
-                let role = demand
-                    .projection()
-                    .snapshot_roles()
-                    .get(&owner)
-                    .ok_or_else(|| DemandNativeInputsError::MissingRole {
+                let role = demand.compiler_roles().get(&owner).ok_or_else(|| {
+                    DemandNativeInputsError::MissingRole {
                         owner: owner.clone(),
-                    })?;
+                    }
+                })?;
                 let id = original.artifact;
                 work.row_lookups += 1;
                 let row = self
@@ -11967,6 +11961,7 @@ impl ExactSourceAdmission {
     /// Item projections can publish separate receipts for one source owner.
     /// Only the scaffold identity is combined; support policy retains every
     /// validated admission and its import and original-selection evidence.
+    #[cfg(test)]
     pub(crate) fn matching_generated_source_owner(
         admissions: &[Self],
         source: &str,
@@ -23291,41 +23286,64 @@ mod tests {
             generated.owner().skinny_iface_sha256,
             foreign.owner().skinny_iface_sha256,
         );
-        let issued = support_offer(&[generated, hidden, foreign]);
-        let CompilerSupportFixture::Complete(issued_inputs) = &issued else {
-            panic!("this history transfers its actual completed compiler owner");
-        };
-        let private =
-            OriginalCompilerInputs::from_issued_support(issued_inputs.compiler_source_support());
-        let support = issued
-            .artifacts()
-            .support_without_owner(&admission.generated_source_owner())
-            .unwrap();
-        let missing_foreign = support
-            .support_without_owner(&identity("foreign", "Consumer"))
-            .unwrap();
-        assert!(
-            private
-                .for_program_continuation(
-                    &missing_foreign,
-                    std::slice::from_ref(&admission),
-                    source_text
-                )
-                .is_err(),
-            "the authenticated generated owner's module name cannot omit a foreign-unit role"
-        );
-        let preserved = private
-            .for_program_continuation(&support, std::slice::from_ref(&admission), source_text)
-            .unwrap();
-        assert_eq!(preserved.role_projection().roles().len(), 2);
-        assert!(
-            issued
+        for keep_hidden in [false, true] {
+            let mut products = vec![generated.clone(), foreign.clone()];
+            if keep_hidden {
+                products.push(hidden.clone());
+            }
+            let issued = support_offer(&products);
+            let CompilerSupportFixture::Complete(issued_inputs) = &issued else {
+                panic!("this history transfers its actual completed compiler owner");
+            };
+            let private = OriginalCompilerInputs::from_issued_support(
+                issued_inputs.compiler_source_support(),
+            );
+            let support = issued
                 .artifacts()
-                .descriptors()
-                .iter()
-                .any(|entry| entry.owner == identity("fixture", "Consumer")),
-            "continuation refusal and exclusion do not mutate original custody"
-        );
+                .support_without_owner(&admission.generated_source_owner())
+                .unwrap();
+            let missing_foreign = support
+                .support_without_owner(&identity("foreign", "Consumer"))
+                .unwrap();
+            assert!(
+                private
+                    .for_program_continuation(
+                        &missing_foreign,
+                        std::slice::from_ref(&admission),
+                        source_text
+                    )
+                    .is_err(),
+                "the authenticated generated owner's module name cannot omit a foreign-unit role"
+            );
+            let preserved = private
+                .for_program_continuation(&support, std::slice::from_ref(&admission), source_text)
+                .unwrap();
+            preserved
+                .compiler_source_support()
+                .assert_selected_indexes();
+            assert_eq!(
+                preserved.role_projection().roles().len(),
+                1 + usize::from(keep_hidden)
+            );
+            let units = preserved
+                .compiler_source_support()
+                .selected_interfaces()
+                .unwrap();
+            assert!(units.is_home_unit("foreign"));
+            assert_eq!(
+                units.is_home_unit("fixture"),
+                keep_hidden,
+                "only selected interfaces contribute HOME units"
+            );
+            assert!(
+                issued
+                    .artifacts()
+                    .descriptors()
+                    .iter()
+                    .any(|entry| entry.owner == identity("fixture", "Consumer")),
+                "continuation refusal and exclusion do not mutate original custody"
+            );
+        }
 
         for (unit, module) in [("foreign", "Consumer"), ("fixture", "AnotherConsumer")] {
             let offer = support_offer(&[support_product_in_unit(unit, module)]);
@@ -28459,6 +28477,15 @@ mod tests {
                     0,
                     "hot keyed groups must not enumerate retained scopes"
                 );
+                let roles = selected.demand().compiler_roles();
+                let candidates = roles
+                    .iter()
+                    .filter(|(owner, role)| role.original().is_some() || roots.contains(*owner))
+                    .count();
+                assert_eq!(
+                    selected.work().owner_lookups,
+                    roots.len() + roles.len() + candidates
+                );
                 assert!(Arc::ptr_eq(selected.cold(), &cold));
                 assert!(Arc::ptr_eq(
                     selected.demand().source_support(),
@@ -30877,11 +30904,10 @@ mod tests {
                     issue_fixture_compiler_support(projection.clone(), view.clone(), validation)
                         .unwrap();
                 let private = OriginalCompilerInputs::from_issued_support(&support);
-                let request = scaffold.compiler_inputs(&context, Some(&private)).unwrap();
-                (request, private)
+                scaffold.compiler_inputs(&context, Some(&private)).unwrap()
             };
-        let (first_inputs, first_private) = request_inputs(&first, &mut offer_validation);
-        let (second_inputs, second_private) = request_inputs(&second, &mut offer_validation);
+        let first_inputs = request_inputs(&first, &mut offer_validation);
+        let second_inputs = request_inputs(&second, &mut offer_validation);
         let first_request_bindings = first_inputs
             .artifacts()
             .selected_native_bindings()
@@ -37145,7 +37171,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         );
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = baseline
+        let request = baseline
             .prepare_compilation(&directory.path().join("request-31"), PROGRAM_TEST_PRODUCER)
             .unwrap()
             .materialize(&mut request_resources)
