@@ -3,14 +3,16 @@
 
 use super::{
     CompileError, CompiledProgram, DemandedImage, DemandedPackageImage, GlobalRefusalPhase,
-    SourceBinder,
+    PreparedNativeCode, SourceBinder,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tidepool_repr::execution_schema::{
-    CertifiedGroup, CertifiedGroupCode, DefinitionsView, GlobalId, Group, HeapRhs, HomeCodeOwner,
-    ImportOwner, RuntimeRep, SymbolIdentity, ValueId,
+    CertifiedGroup, CertifiedGroupCode, DefinitionsView, GlobalDecl, GlobalId, Group, HeapRhs,
+    HomeCodeOwner, ImportOwner, RuntimeRep, SymbolIdentity, ValueId,
 };
+
+use tidepool_repr::native_code::{NativeCodeBody, NativeCodeId, NativeCodeImport};
 
 #[cfg(test)]
 mod tests;
@@ -167,51 +169,10 @@ impl LiteralImport {
     }
 }
 
-/// Immutable storage selection facts, never machine-local binding authority.
-#[derive(Clone, Debug)]
-pub enum LiteralOwner {
-    Source {
-        certificate: tidepool_repr::execution_schema::HomeCertificate,
-        binder: SymbolIdentity,
-    },
-    Package {
-        unit: String,
-        module: String,
-        binder: SymbolIdentity,
-        interface_digest: [u8; 32],
-    },
-}
-
-impl LiteralOwner {
-    fn from_import(owner: &ImportOwner) -> Option<Self> {
-        match owner {
-            ImportOwner::Source {
-                certificate,
-                binder,
-            } => Some(Self::Source {
-                certificate: *certificate,
-                binder: binder.clone(),
-            }),
-            ImportOwner::Package {
-                unit,
-                module,
-                binder,
-                interface_digest,
-            } => Some(Self::Package {
-                unit: unit.clone(),
-                module: module.clone(),
-                binder: binder.clone(),
-                interface_digest: *interface_digest,
-            }),
-            ImportOwner::Retained { .. } => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
-pub(super) struct GroupPackageLiterals(BTreeMap<GlobalId, LiteralImport>);
+pub(super) struct LiteralBindings(BTreeMap<GlobalId, LiteralImport>);
 
-impl GroupPackageLiterals {
+impl LiteralBindings {
     pub(super) fn select(
         group: &CertifiedGroup,
         supplied: &BTreeMap<SymbolIdentity, PackageLiteral>,
@@ -220,93 +181,138 @@ impl GroupPackageLiterals {
         Self::select_definitions(&group.definitions(), group.imports(), supplied, sources)
     }
 
+    /// Bind address slots directly to their selected code and value. The
+    /// immutable link has already chosen a producer; its name cannot select
+    /// another image, even if the two exports have identical storage.
+    pub(super) fn select_linked(
+        definitions: &DefinitionsView<'_>,
+        imports: impl ExactSizeIterator<Item = NativeCodeImport>,
+        images: &BTreeMap<NativeCodeId, Arc<PreparedNativeCode>>,
+    ) -> Result<Self, CompileError> {
+        Self::select_slots(definitions, imports, |_, import| {
+            let NativeCodeImport::Code { code, value } = import else {
+                return Ok(None);
+            };
+            let Some(image) = images.get(&code.id()).filter(|image| image.code() == &code) else {
+                return Ok(None);
+            };
+            Ok(match code.body() {
+                NativeCodeBody::Home(_) => image
+                    .image()
+                    .source_literal_export()
+                    .filter(|(binding, _)| *binding == value)
+                    .map(|(_, literal)| LiteralImport::Source(literal)),
+                NativeCodeBody::Package(_) => {
+                    image.package_literal(value).map(LiteralImport::Package)
+                }
+            })
+        })
+    }
+
     pub(super) fn select_definitions(
         definitions: &DefinitionsView<'_>,
         owners: &[ImportOwner],
         supplied: &BTreeMap<SymbolIdentity, PackageLiteral>,
         sources: &BTreeMap<SourceBinder, SourceLiteral>,
     ) -> Result<Self, CompileError> {
-        let owners = owners
-            .iter()
-            .map(LiteralOwner::from_import)
-            .collect::<Vec<_>>();
-        Self::select_immutable(definitions, &owners, supplied, sources)
+        Self::select_slots(
+            definitions,
+            owners.iter(),
+            |declaration, owner| match owner {
+                ImportOwner::Source {
+                    certificate,
+                    binder,
+                } => {
+                    let key = SourceBinder {
+                        certificate: *certificate,
+                        binder: binder.clone(),
+                    };
+                    let Some(literal) = sources.get(&key) else {
+                        return Ok(None);
+                    };
+                    if literal.source.binder != key
+                        || literal.source.owner.certificate != *certificate
+                        || literal.source.owner.unit != binder.unit
+                        || literal.source.owner.module != binder.module
+                    {
+                        return Err(CompileError::SourceLiteralContract(Box::new(key)));
+                    }
+                    Ok(Some(LiteralImport::Source(literal.clone())))
+                }
+                ImportOwner::Package {
+                    unit,
+                    module,
+                    binder,
+                    interface_digest,
+                } => {
+                    let Some(literal) = supplied.get(&declaration.identity) else {
+                        return Ok(None);
+                    };
+                    if &binder.unit != unit
+                        || &binder.module != module
+                        || literal.identity != *binder
+                        || literal.interface_digest != *interface_digest
+                        || *interface_digest == [0; 32]
+                    {
+                        return Err(CompileError::PackageLiteralContract(Box::new(
+                            declaration.identity.clone(),
+                        )));
+                    }
+                    Ok(Some(LiteralImport::Package(literal.clone())))
+                }
+                ImportOwner::Retained { .. } => Ok(None),
+            },
+        )
     }
 
-    pub(super) fn select_immutable(
+    fn select_slots<I: ExactSizeIterator>(
         definitions: &DefinitionsView<'_>,
-        owners: &[Option<LiteralOwner>],
-        supplied: &BTreeMap<SymbolIdentity, PackageLiteral>,
-        sources: &BTreeMap<SourceBinder, SourceLiteral>,
+        inputs: I,
+        mut resolve: impl FnMut(&GlobalDecl, I::Item) -> Result<Option<LiteralImport>, CompileError>,
     ) -> Result<Self, CompileError> {
-        if definitions.globals().len() != owners.len() {
+        let globals = definitions.globals();
+        if globals.len() != inputs.len() {
             return Err(CompileError::LiteralImportCount {
-                globals: definitions.globals().len(),
-                owners: owners.len(),
+                globals: globals.len(),
+                owners: inputs.len(),
             });
         }
+        // Avoid advancing a linked iterator (and cloning its ordered edges)
+        // when no address is needed.
+        if !globals
+            .iter()
+            .any(|global| global.rep == RuntimeRep::Address)
+        {
+            return Ok(Self::default());
+        }
         let mut selected = BTreeMap::new();
-        for (index, (declaration, owner)) in definitions.globals().iter().zip(owners).enumerate() {
-            if declaration.rep != RuntimeRep::Address {
+        for (index, (global, input)) in globals.iter().zip(inputs).enumerate() {
+            if global.rep != RuntimeRep::Address {
                 continue;
             }
             let id = GlobalId(index as u32);
-            let missing = || {
+            let literal = resolve(global, input)?.ok_or_else(|| {
                 super::unsupported_global(
                     definitions,
                     id,
                     GlobalRefusalPhase::NonReferenceRepresentation,
                 )
-            };
-            if let Some(LiteralOwner::Source {
-                certificate,
-                binder,
-            }) = owner
+            })?;
+            if global.entry_signature.is_some()
+                || !global.required_evaluated
+                || global.required_generation.is_some()
+                || literal.identity() != &global.identity
             {
-                let key = SourceBinder {
-                    certificate: *certificate,
-                    binder: binder.clone(),
-                };
-                let literal = sources.get(&key).ok_or_else(missing)?;
-                if declaration.entry_signature.is_some()
-                    || !declaration.required_evaluated
-                    || declaration.required_generation.is_some()
-                    || binder != &declaration.identity
-                    || literal.source.binder != key
-                    || literal.source.owner.certificate != *certificate
-                    || literal.source.owner.unit != binder.unit
-                    || literal.source.owner.module != binder.module
-                {
-                    return Err(CompileError::SourceLiteralContract(Box::new(key)));
-                }
-                selected.insert(id, LiteralImport::Source(literal.clone()));
-                continue;
+                return Err(match literal {
+                    LiteralImport::Source(literal) => {
+                        CompileError::SourceLiteralContract(Box::new(literal.source.binder.clone()))
+                    }
+                    LiteralImport::Package(_) => {
+                        CompileError::PackageLiteralContract(Box::new(global.identity.clone()))
+                    }
+                });
             }
-            let literal = supplied.get(&declaration.identity).ok_or_else(missing)?;
-            let Some(LiteralOwner::Package {
-                unit,
-                module,
-                binder,
-                interface_digest,
-            }) = owner
-            else {
-                return Err(missing().into());
-            };
-            if declaration.entry_signature.is_some()
-                || !declaration.required_evaluated
-                || declaration.required_generation.is_some()
-                || binder != &declaration.identity
-                || &binder.unit != unit
-                || &binder.module != module
-                || literal.identity != *binder
-                || literal.interface_digest != *interface_digest
-                || *interface_digest == [0; 32]
-            {
-                return Err(CompileError::PackageLiteralContract(Box::new(
-                    declaration.identity.clone(),
-                )));
-            }
-            selected.insert(id, LiteralImport::Package(literal.clone()));
+            selected.insert(id, literal);
         }
         Ok(Self(selected))
     }
@@ -347,33 +353,35 @@ impl CompiledProgram {
             .map(|slot| slot.literal().is_some())
     }
 
-    /// Literal storage issued by compilation of a validated original Bytes group.
-    pub fn source_literals(&self) -> BTreeMap<SourceBinder, SourceLiteral> {
-        let image = self;
-        let ImageOrigin::HomeBytes { value, source } = &image.origin else {
-            return BTreeMap::new();
+    fn source_literal_export(&self) -> Option<(ValueId, SourceLiteral)> {
+        let ImageOrigin::HomeBytes { value, source } = &self.origin else {
+            return None;
         };
-        let Some(export) = image.top_exports.get(value) else {
-            return BTreeMap::new();
-        };
-        let Some(storage) = image.byte_tops.get(value) else {
-            return BTreeMap::new();
-        };
+        let export = self.top_exports.get(value)?;
+        let storage = self.byte_tops.get(value)?;
         if export.identity != source.binder.binder
             || export.rep != RuntimeRep::Address
             || export.entry_signature.is_some()
             || !export.evaluated
             || storage.last() != Some(&0)
         {
-            return BTreeMap::new();
+            return None;
         }
-        BTreeMap::from([(
-            source.binder.clone(),
+        Some((
+            *value,
             SourceLiteral {
                 source: Arc::clone(source),
                 storage: Arc::clone(storage),
             },
-        )])
+        ))
+    }
+
+    /// Literal storage issued by compilation of a validated original Bytes group.
+    pub fn source_literals(&self) -> BTreeMap<SourceBinder, SourceLiteral> {
+        self.source_literal_export()
+            .into_iter()
+            .map(|(_, literal)| (literal.source.binder.clone(), literal))
+            .collect()
     }
 }
 

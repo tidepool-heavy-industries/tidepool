@@ -95,13 +95,13 @@ pub fn admit_prepared(program: &PreparedProgram) -> Result<(), Unsupported> {
 pub(super) fn admit_definitions(program: &DefinitionsView<'_>) -> Result<(), Unsupported> {
     admit_definitions_with_literals(
         program,
-        &super::package_literals::GroupPackageLiterals::default(),
+        &super::package_literals::LiteralBindings::default(),
     )
 }
 
 pub(super) fn admit_definitions_with_literals(
     program: &DefinitionsView<'_>,
-    literals: &super::package_literals::GroupPackageLiterals,
+    literals: &super::package_literals::LiteralBindings,
 ) -> Result<(), Unsupported> {
     for (index, declaration) in program.globals().iter().enumerate() {
         if super::plan::ManagedRep::from_runtime(declaration.rep).is_none()

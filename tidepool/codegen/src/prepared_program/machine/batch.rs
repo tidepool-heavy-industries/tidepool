@@ -1416,7 +1416,7 @@ impl<'code> PreparedMachine<'code> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prepared_program::{DemandedHomeImage, DemandedImage};
+    use crate::prepared_program::DemandedImage;
     use crate::prepared_program::{GroupInventory, ImageRegistry};
     use tidepool_repr::execution_schema::{
         testing, Atom, CertifiedGroup, CheckedLayout, ConstructorDecl, ConstructorId, ExprFrame,
@@ -2612,14 +2612,6 @@ mod tests {
         )
         .unwrap();
         let registry = ImageRegistry::new();
-        let image = DemandedHomeImage::prepare(
-            group.code_identity(),
-            &[],
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &registry,
-        )
-        .unwrap();
         let code = linked_home(group.code_identity(), &registry);
         let domain = super::super::super::SourceInstanceDomain::single();
         let requests = expected
@@ -2633,7 +2625,7 @@ mod tests {
         let installed = machine
             .install_shared_batch_with_leases(
                 vec![BatchProgram {
-                    image: Arc::clone(image.image()),
+                    image: Arc::clone(code.image()),
                     imports: vec![],
                 }],
                 requests,
@@ -2668,14 +2660,7 @@ mod tests {
             binder: testing::identity("Fixture", "caf"),
         };
         let registry = ImageRegistry::new();
-        let neutral = DemandedHomeImage::prepare(
-            groups[0].code_identity(),
-            &[],
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &registry,
-        )
-        .unwrap();
+        let code = linked_home(groups[0].code_identity(), &registry);
         let legacy = DemandedImage::compile_source_with_literals(
             groups[0].clone(),
             &registry,
@@ -2683,7 +2668,7 @@ mod tests {
             &BTreeMap::new(),
         )
         .unwrap();
-        assert!(Arc::ptr_eq(neutral.image(), legacy.image()));
+        assert!(Arc::ptr_eq(code.image(), legacy.image()));
         let mut wire = testing::wire_program();
         wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
         wire.expressions.nodes[0] = ExprFrame::Enter {
@@ -2703,7 +2688,6 @@ mod tests {
                 CompiledProgram::compile_prepared_definitions(&prepared).map(Arc::new)
             })
             .unwrap();
-        let code = linked_home(neutral.code().clone(), &registry);
         let domain = super::super::super::SourceInstanceDomain::single();
         let lease = BatchLeaseRequest::new(0, code.request(domain, ValueId(0)).unwrap());
         assert!(matches!(
@@ -2718,7 +2702,7 @@ mod tests {
             .install_shared_batch_with_leases(
                 vec![
                     BatchProgram {
-                        image: Arc::clone(neutral.image()),
+                        image: Arc::clone(code.image()),
                         imports: vec![],
                     },
                     BatchProgram {

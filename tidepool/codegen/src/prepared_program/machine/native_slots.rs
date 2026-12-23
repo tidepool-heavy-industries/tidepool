@@ -335,7 +335,7 @@ mod tests {
     use crate::suspension::RealmId;
     use tidepool_repr::execution_schema::{
         testing, Atom, CertifiedGroup, ExprFrame, GlobalDecl, GlobalId, Group, HeapBinding,
-        HeapRhs, HomeCertificate, HomeCodeOwner, ImportOwner, PackageCodeOwner, PackageGroupCode,
+        HeapRhs, HomeCertificate, HomeCodeOwner, PackageCodeOwner, PackageGroupCode,
         ResultContract, RuntimeRep, SignatureId, TopBinding, UpdatePolicy, ValueId, ValueRef,
         WireProgram,
     };
@@ -457,7 +457,7 @@ mod tests {
         consumer
     }
 
-    fn literal_consumer(package: &PreparedNativeCode) -> Arc<CompiledProgram> {
+    fn literal_consumer(package: &Arc<PreparedNativeCode>) -> Arc<CompiledProgram> {
         let mut wire = testing::wire_program();
         let Group::NonRecursive(top) = &mut wire.bindings[0] else {
             unreachable!()
@@ -486,26 +486,16 @@ mod tests {
             testing::projected_group(wire, 8).unwrap(),
         )
         .unwrap();
-        let interface_digest = package
-            .package_image()
-            .unwrap()
-            .group()
-            .owner()
-            .interface_sha256;
-        let literal = package.package_literal(ValueId(2)).unwrap();
-        CompiledProgram::prepare_package_group_code(
-            &code,
-            &[Some(crate::prepared_program::LiteralOwner::Package {
-                unit: binder.unit.clone(),
-                module: binder.module.clone(),
-                binder: binder.clone(),
-                interface_digest,
-            })],
-            &std::collections::BTreeMap::from([(binder, literal)]),
-            &Default::default(),
+        let prepared = crate::prepared_program::native_code_tests::prepare(
+            tidepool_repr::native_code::NativeCodeBody::Package(code),
+            vec![tidepool_repr::native_code::NativeCodePlanImport::External {
+                code: package.code().clone(),
+                value: ValueId(2),
+            }],
+            &[(package.code().id(), Arc::clone(package))].into(),
             &ImageRegistry::new(),
-        )
-        .unwrap()
+        );
+        Arc::clone(prepared.image())
     }
 
     fn home_literal(bytes: &[u8], owner: HomeCodeOwner, ordinal: u32) -> Arc<PreparedNativeCode> {
@@ -519,7 +509,7 @@ mod tests {
         home_image(wire, owner, ordinal)
     }
 
-    fn home_literal_consumer(source: &PreparedNativeCode) -> Arc<CompiledProgram> {
+    fn home_literal_consumer(source: &Arc<PreparedNativeCode>) -> Arc<CompiledProgram> {
         let mut wire = testing::wire_program();
         let Group::NonRecursive(top) = &mut wire.bindings[0] else {
             unreachable!()
@@ -538,32 +528,21 @@ mod tests {
         });
         let mut owner = home_owner(9);
         owner.module = "LiteralConsumer".into();
-        let tidepool_repr::native_code::NativeCodeBody::Home(source_body) = source.code().body()
-        else {
-            panic!("HOME fixture")
-        };
-        let certificate = source_body.owner().certificate;
-        let code = CertifiedGroup::admit(
+        let code = tidepool_repr::execution_schema::CertifiedGroupCode::admit(
             owner,
             testing::projected_group(wire, 8).unwrap(),
-            vec![ImportOwner::Source {
-                certificate,
-                binder: binder.clone(),
+        )
+        .unwrap();
+        let prepared = crate::prepared_program::native_code_tests::prepare(
+            tidepool_repr::native_code::NativeCodeBody::Home(code),
+            vec![tidepool_repr::native_code::NativeCodePlanImport::External {
+                code: source.code().clone(),
+                value: ValueId(0),
             }],
-        )
-        .unwrap()
-        .code_identity();
-        CompiledProgram::prepare_source_group_code(
-            &code,
-            &[Some(crate::prepared_program::LiteralOwner::Source {
-                certificate,
-                binder,
-            })],
-            &Default::default(),
-            &source.image().source_literals(),
+            &[(source.code().id(), Arc::clone(source))].into(),
             &ImageRegistry::new(),
-        )
-        .unwrap()
+        );
+        Arc::clone(prepared.image())
     }
 
     fn permit(

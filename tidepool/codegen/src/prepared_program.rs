@@ -39,7 +39,7 @@ mod image;
 mod image_registry;
 mod package_literals;
 use package_literals::ImageOrigin;
-pub use package_literals::{LiteralOwner, PackageLiteral, SourceLiteral};
+pub use package_literals::{PackageLiteral, SourceLiteral};
 mod instance;
 #[cfg(test)]
 mod invocation;
@@ -116,12 +116,12 @@ mod native_code;
 #[cfg(test)]
 pub(crate) mod native_code_tests;
 pub use demand::{
-    DemandError, DemandedHomeImage, DemandedImage, DemandedPackageImage, GroupInventory,
-    InheritedSourceDemand, NativeDomainSelection, NativeInstanceAttachment, NativeInstanceLease,
-    PackageInstanceLease, PendingGroupInventory, PendingScopedSourceDemand, PendingSealedDemand,
-    ScopedCertifiedGroup, ScopedDemandedImage, ScopedInheritedSourceDemand, ScopedNativeExport,
-    ScopedSourceBinder, ScopedSourceGroupDemand, SealedDemand, SourceBinder, SourceDomainSelection,
-    SourceGroupOutline, SourceInstanceDomain, SourceInstanceLease,
+    DemandError, DemandedImage, DemandedPackageImage, GroupInventory, InheritedSourceDemand,
+    NativeDomainSelection, NativeInstanceAttachment, NativeInstanceLease, PackageInstanceLease,
+    PendingGroupInventory, PendingScopedSourceDemand, PendingSealedDemand, ScopedCertifiedGroup,
+    ScopedDemandedImage, ScopedInheritedSourceDemand, ScopedNativeExport, ScopedSourceBinder,
+    ScopedSourceGroupDemand, SealedDemand, SourceBinder, SourceDomainSelection, SourceGroupOutline,
+    SourceInstanceDomain, SourceInstanceLease,
 };
 pub use native_code::PreparedNativeCode;
 #[cfg(test)]
@@ -660,20 +660,20 @@ impl CompiledProgram {
     pub fn compile_certified_group(group: &CertifiedGroup) -> Result<Self, CompileError> {
         Self::compile_certified_group_with_literals(
             group,
-            &package_literals::GroupPackageLiterals::default(),
+            &package_literals::LiteralBindings::default(),
         )
     }
 
     fn compile_certified_group_with_literals(
         group: &CertifiedGroup,
-        literals: &package_literals::GroupPackageLiterals,
+        literals: &package_literals::LiteralBindings,
     ) -> Result<Self, CompileError> {
         Self::compile_group_code_with_literals(&group.code_identity(), literals, HostEntries::All)
     }
 
     fn compile_group_code_with_literals(
         group: &CertifiedGroupCode,
-        literals: &package_literals::GroupPackageLiterals,
+        literals: &package_literals::LiteralBindings,
         host_entries: HostEntries,
     ) -> Result<Self, CompileError> {
         Self::compile_definitions_with_literals(
@@ -691,98 +691,93 @@ impl CompiledProgram {
         })
     }
 
-    /// Compile an original group's code with immutable storage facts only.
-    /// Import handles and lexical source authority remain installation inputs.
-    pub fn prepare_group_code(
+    #[cfg(test)]
+    fn prepare_source_group_code(
         group: &CertifiedGroupCode,
-        owners: &[Option<LiteralOwner>],
+        owners: &[tidepool_repr::execution_schema::ImportOwner],
         packages: &BTreeMap<tidepool_repr::execution_schema::SymbolIdentity, PackageLiteral>,
         sources: &BTreeMap<SourceBinder, SourceLiteral>,
         registry: &ImageRegistry,
     ) -> Result<Arc<Self>, CompileError> {
-        Self::prepare_group_code_with_entries(
-            group,
+        let literals = package_literals::LiteralBindings::select_definitions(
+            &group.definitions(),
             owners,
             packages,
             sources,
-            registry,
-            HostEntries::All,
-        )
+        )?;
+        Self::prepare_home_literals(group, &literals, registry, HostEntries::DefinitionsOnly)
     }
 
-    /// Prepare source definitions for Tail calls, without arbitrary Rust host entries.
-    pub fn prepare_source_group_code(
+    fn prepare_home_literals(
         group: &CertifiedGroupCode,
-        owners: &[Option<LiteralOwner>],
-        packages: &BTreeMap<tidepool_repr::execution_schema::SymbolIdentity, PackageLiteral>,
-        sources: &BTreeMap<SourceBinder, SourceLiteral>,
-        registry: &ImageRegistry,
-    ) -> Result<Arc<Self>, CompileError> {
-        Self::prepare_group_code_with_entries(
-            group,
-            owners,
-            packages,
-            sources,
-            registry,
-            HostEntries::DefinitionsOnly,
-        )
-    }
-
-    fn prepare_group_code_with_entries(
-        group: &CertifiedGroupCode,
-        owners: &[Option<LiteralOwner>],
-        packages: &BTreeMap<tidepool_repr::execution_schema::SymbolIdentity, PackageLiteral>,
-        sources: &BTreeMap<SourceBinder, SourceLiteral>,
+        literals: &package_literals::LiteralBindings,
         registry: &ImageRegistry,
         host_entries: HostEntries,
     ) -> Result<Arc<Self>, CompileError> {
-        let literals = package_literals::GroupPackageLiterals::select_immutable(
-            &group.definitions(),
-            owners,
-            packages,
-            sources,
-        )?;
-        registry.get_or_compile_literal_group(group, &literals, host_entries, || {
-            Self::compile_group_code_with_literals(group, &literals, host_entries).map(Arc::new)
+        registry.get_or_compile_literal_group(group, literals, host_entries, || {
+            Self::compile_group_code_with_literals(group, literals, host_entries).map(Arc::new)
         })
     }
 
-    /// Prepare package definitions without issuing HOME source provenance or
-    /// host entry adapters. Installation supplies fresh machine-local imports.
-    pub fn prepare_package_group_code(
+    #[cfg(test)]
+    fn prepare_package_group_code(
         group: &PackageGroupCode,
-        owners: &[Option<LiteralOwner>],
+        owners: &[tidepool_repr::execution_schema::ImportOwner],
         packages: &BTreeMap<tidepool_repr::execution_schema::SymbolIdentity, PackageLiteral>,
         sources: &BTreeMap<SourceBinder, SourceLiteral>,
         registry: &ImageRegistry,
     ) -> Result<Arc<Self>, CompileError> {
-        let literals = package_literals::GroupPackageLiterals::select_immutable(
+        let literals = package_literals::LiteralBindings::select_definitions(
             &group.definitions(),
             owners,
             packages,
             sources,
         )?;
-        registry.get_or_compile_literal_package_group(group, &literals, || {
+        Self::prepare_package_literals(group, &literals, registry)
+    }
+
+    fn prepare_package_literals(
+        group: &PackageGroupCode,
+        literals: &package_literals::LiteralBindings,
+        registry: &ImageRegistry,
+    ) -> Result<Arc<Self>, CompileError> {
+        registry.get_or_compile_literal_package_group(group, literals, || {
             Self::compile_definitions_with_literals(
                 ImageSource::Package(group),
                 &mut DescriptorInterner::default(),
                 &Arc::new(static_bytes::PinnedBytes::empty()),
-                &literals,
+                literals,
                 HostEntries::DefinitionsOnly,
             )
             .map(Arc::new)
         })
     }
 
-    /// Prepare target code without issuing runtime import or source-scope authority.
-    pub fn prepare_target_code(
+    /// Project only address slots from the target's actual ordered links.
+    /// Installation still requires the caller's acquired grants.
+    pub fn prepare_linked_target(
         prepared: &PreparedProgram,
-        owners: &[Option<LiteralOwner>],
+        imports: impl ExactSizeIterator<Item = tidepool_repr::native_code::NativeCodeImport>,
+        images: &BTreeMap<tidepool_repr::native_code::NativeCodeId, Arc<PreparedNativeCode>>,
+        registry: &ImageRegistry,
+    ) -> Result<Arc<Self>, CompileError> {
+        let literals = package_literals::LiteralBindings::select_linked(
+            &prepared.definitions(),
+            imports,
+            images,
+        )?;
+        Self::compile_target_literals(prepared, &literals, registry)
+    }
+
+    #[cfg(test)]
+    fn prepare_target_code(
+        prepared: &PreparedProgram,
+        owners: &[tidepool_repr::execution_schema::ImportOwner],
         packages: &BTreeMap<tidepool_repr::execution_schema::SymbolIdentity, PackageLiteral>,
         sources: &BTreeMap<SourceBinder, SourceLiteral>,
         registry: &ImageRegistry,
     ) -> Result<Arc<Self>, CompileError> {
-        let literals = package_literals::GroupPackageLiterals::select_immutable(
+        let literals = package_literals::LiteralBindings::select_definitions(
             &prepared.definitions(),
             owners,
             packages,
@@ -805,13 +800,14 @@ impl CompiledProgram {
     /// Specialize target imports only with storage from actual compiled original
     /// singleton Bytes groups. The target's resolved owners bind each literal's
     /// original binder and certificate; machine batch admission rechecks its producer.
-    pub fn compile_prepared_with_source_literals(
+    #[cfg(test)]
+    fn compile_prepared_with_source_literals(
         prepared: &PreparedProgram,
         owners: &[tidepool_repr::execution_schema::ImportOwner],
         sources: &BTreeMap<SourceBinder, SourceLiteral>,
         registry: &ImageRegistry,
     ) -> Result<Arc<Self>, CompileError> {
-        let literals = package_literals::GroupPackageLiterals::select_definitions(
+        let literals = package_literals::LiteralBindings::select_definitions(
             &prepared.definitions(),
             owners,
             &BTreeMap::new(),
@@ -822,13 +818,14 @@ impl CompiledProgram {
 
     /// Select the same exact literal key as compilation, without compiling or
     /// waiting for another producer. Mutable installation authority stays fresh.
-    pub fn lookup_prepared_with_source_literals(
+    #[cfg(test)]
+    fn lookup_prepared_with_source_literals(
         prepared: &PreparedProgram,
         owners: &[tidepool_repr::execution_schema::ImportOwner],
         sources: &BTreeMap<SourceBinder, SourceLiteral>,
         registry: &ImageRegistry,
     ) -> Result<Option<Arc<Self>>, CompileError> {
-        let literals = package_literals::GroupPackageLiterals::select_definitions(
+        let literals = package_literals::LiteralBindings::select_definitions(
             &prepared.definitions(),
             owners,
             &BTreeMap::new(),
@@ -839,7 +836,7 @@ impl CompiledProgram {
 
     fn compile_target_literals(
         prepared: &PreparedProgram,
-        literals: &package_literals::GroupPackageLiterals,
+        literals: &package_literals::LiteralBindings,
         registry: &ImageRegistry,
     ) -> Result<Arc<Self>, CompileError> {
         registry.get_or_compile_literal_prepared(prepared, literals, || {
@@ -883,7 +880,7 @@ impl CompiledProgram {
             ImageSource::Target(prepared),
             interner,
             existing_bytes,
-            &package_literals::GroupPackageLiterals::default(),
+            &package_literals::LiteralBindings::default(),
             HostEntries::All,
         )
     }
@@ -892,7 +889,7 @@ impl CompiledProgram {
         source: ImageSource<'_>,
         interner: &mut DescriptorInterner,
         existing_bytes: &Arc<static_bytes::PinnedBytes>,
-        literals: &package_literals::GroupPackageLiterals,
+        literals: &package_literals::LiteralBindings,
         host_entries: HostEntries,
     ) -> Result<Self, CompileError> {
         let (definitions, origin) = match source {

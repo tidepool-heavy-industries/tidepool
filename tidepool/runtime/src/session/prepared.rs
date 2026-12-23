@@ -27,10 +27,10 @@ use tidepool_codegen::prepared_program::{
     BatchImport, BatchLeaseRequest, BatchProgram, CollectionPressure, CompileError,
     CompiledProgram, DefinitionFacts, DemandError, ExecutionError, ImageRegistry, ImportBindings,
     ManagedBuilder, ManagedField, ManagedNode, NativeInstanceAttachment, NativeInstanceLease,
-    PackageLiteral, Parcel, ParkRequest, PreparedCallOptions, PreparedFrameEvidence,
-    PreparedHandle, PreparedInput, PreparedMachine, PreparedMachineOptions,
-    PreparedOuter as CodegenPreparedOuter, PreparedReplyEvidence, PreparedResult,
-    PreparedResultBatch, ProgramId, RunOptions, SourceBinder, SourceLiteral, MAX_ANSWER_DEPTH,
+    Parcel, ParkRequest, PreparedCallOptions, PreparedFrameEvidence, PreparedHandle, PreparedInput,
+    PreparedMachine, PreparedMachineOptions, PreparedOuter as CodegenPreparedOuter,
+    PreparedReplyEvidence, PreparedResult, PreparedResultBatch, ProgramId, RunOptions,
+    SourceBinder, MAX_ANSWER_DEPTH,
 };
 // Re-exported: callers of this module's resource-scope cancellation API
 // (`open_realm`/`cancel_handle`/`close_realm`) need both types without a
@@ -5546,12 +5546,22 @@ pub(super) mod tests {
             let group = testing::projected_group(wire, 9).unwrap();
             let code = CertifiedGroupCode::admit(owner.clone(), group.clone()).unwrap();
             let registry = ImageRegistry::new();
-            let image = CompiledProgram::prepare_source_group_code(&code, &[None], &BTreeMap::new(), &BTreeMap::new(), &registry).unwrap();
-            let weak = Arc::downgrade(&image);
+            use tidepool_repr::native_code::{NativeCodeBody, NativeCodeComponent, NativeCodePlan, NativeCodePlanImport, NativeRetainedRequirement};
+            let plan = NativeCodePlan {
+                body: NativeCodeBody::Home(code),
+                imports: vec![NativeCodePlanImport::Retained(NativeRetainedRequirement::new(
+                    testing::identity("Fixture", "retained"), generation, None,
+                ))],
+            };
+            let linked = NativeCodeComponent::link(
+                &[plan], &[0], &tidepool_repr::execution_schema::InventoryOperation::new(Default::default())
+            ).unwrap().remove(0);
+            let image = tidepool_codegen::prepared_program::PreparedNativeCode::prepare(linked, &BTreeMap::new(), &registry).unwrap();
+            let weak = Arc::downgrade(image.image());
             for id in ids {
                 let scoped = CertifiedGroup::admit(owner.clone(), group.clone(), vec![ImportOwner::Retained { id: SessionVarId::from_extract(id), generation }]).unwrap();
                 let selected = DemandedImage::lookup_source_with_literals(scoped, &registry, &BTreeMap::new(), &BTreeMap::new()).unwrap();
-                proptest::prop_assert!(Arc::ptr_eq(&image, selected.image()));
+                proptest::prop_assert!(Arc::ptr_eq(image.image(), selected.image()));
             }
             drop(image);
             proptest::prop_assert!(weak.upgrade().is_none(), "registry alone retains no executable or literal owner");

@@ -198,7 +198,7 @@ fn source_owner(wire: WireProgram) -> CertifiedGroupCode {
 fn compile_source_owner(wire: WireProgram, host_entries: HostEntries) -> CompiledProgram {
     CompiledProgram::compile_group_code_with_literals(
         &source_owner(wire),
-        &package_literals::GroupPackageLiterals::default(),
+        &package_literals::LiteralBindings::default(),
         host_entries,
     )
     .unwrap()

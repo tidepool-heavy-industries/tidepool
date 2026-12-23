@@ -4,8 +4,8 @@ use super::super::admission::AuthorizedRetainedValue;
 use super::*;
 use tidepool_codegen::binding_table::WorldNativeSlotPermit;
 use tidepool_codegen::prepared_program::{
-    LiteralOwner, NativeDomainSelection, NativeExportRequest, PreparedNativeCode,
-    ScopedNativeExport, SourceInstanceDomain, WorldNativeInstanceWitness,
+    NativeDomainSelection, NativeExportRequest, PreparedNativeCode, ScopedNativeExport,
+    SourceInstanceDomain, WorldNativeInstanceWitness,
 };
 use tidepool_repr::native_code::{
     NativeCodeBody, NativeCodeId, NativeCodeImport, NativeCodeRef, NativeRetainedRequirement,
@@ -237,16 +237,10 @@ impl NativeInstantiationPlan {
                 Self::prepare_dependency(acquired.code(), registry, &mut programs)?;
             }
         }
-        let (owners, packages, sources) = Self::literal_inputs(
-            linked.prepared().globals(),
+        let target = CompiledProgram::prepare_linked_target(
+            linked.prepared(),
             Self::target_imports(linked),
             &programs,
-        )?;
-        let target = CompiledProgram::prepare_target_code(
-            linked.prepared(),
-            &owners,
-            &packages,
-            &sources,
             registry,
         )
         .map_err(PreparedRuntimeError::Compile)?;
@@ -338,17 +332,9 @@ impl NativeInstantiationPlan {
                         }
                     }
                 }
-                let (owners, packages, sources) =
-                    Self::literal_inputs(globals, code.imports(), programs)?;
                 Arc::new(
-                    PreparedNativeCode::prepare(
-                        code.clone(),
-                        &owners,
-                        &packages,
-                        &sources,
-                        registry,
-                    )
-                    .map_err(PreparedRuntimeError::Compile)?,
+                    PreparedNativeCode::prepare(code.clone(), programs, registry)
+                        .map_err(PreparedRuntimeError::Compile)?,
                 )
             }
         };
@@ -427,11 +413,13 @@ impl NativeInstantiationPlan {
             record_host_work(HostWorkCounter::NativeApplySupportPinned, 1);
             return Ok(ApplySupport::Pinned);
         }
-        let (owners, packages, sources) =
-            Self::literal_inputs(prepared.globals(), imports.into_iter(), programs)?;
-        let image =
-            CompiledProgram::prepare_target_code(&prepared, &owners, &packages, &sources, registry)
-                .map_err(PreparedRuntimeError::Compile)?;
+        let image = CompiledProgram::prepare_linked_target(
+            &prepared,
+            imports.into_iter(),
+            programs,
+            registry,
+        )
+        .map_err(PreparedRuntimeError::Compile)?;
         record_host_work(HostWorkCounter::NativeApplySupportPrepared, 1);
         Ok(ApplySupport::Prepared(ApplySupportPlan {
             image,
@@ -489,73 +477,6 @@ impl NativeInstantiationPlan {
                     .map(|support| &support.image),
             )
             .chain(self.programs.values().map(|program| program.image()))
-    }
-    fn literal_inputs(
-        globals: &[tidepool_repr::execution_schema::GlobalDecl],
-        imports: impl ExactSizeIterator<Item = NativeCodeImport>,
-        literals: &DependencyImages,
-    ) -> Result<
-        (
-            Vec<Option<LiteralOwner>>,
-            BTreeMap<SymbolIdentity, PackageLiteral>,
-            BTreeMap<SourceBinder, SourceLiteral>,
-        ),
-        PreparedRuntimeError,
-    > {
-        if globals.len() != imports.len() {
-            return Err(PreparedRuntimeError::certified_target_owners());
-        }
-        let mut owners = Vec::with_capacity(globals.len());
-        let mut packages = BTreeMap::new();
-        let mut sources = BTreeMap::new();
-        for (global, import) in globals.iter().zip(imports) {
-            let NativeCodeImport::Code { code, value } = import else {
-                owners.push(None);
-                continue;
-            };
-            match code.body() {
-                NativeCodeBody::Home(body) => {
-                    let source = SourceBinder {
-                        certificate: body.owner().certificate,
-                        binder: global.identity.clone(),
-                    };
-                    owners.push(Some(LiteralOwner::Source {
-                        certificate: source.certificate,
-                        binder: source.binder.clone(),
-                    }));
-                    if let Some(image) = literals.get(&code.id()) {
-                        if let Some(literal) = image.image().source_literals().remove(&source) {
-                            if sources
-                                .insert(source.clone(), literal.clone())
-                                .is_some_and(|old| old != literal)
-                            {
-                                return Err(DemandError::DuplicateBinder(source).into());
-                            }
-                        }
-                    }
-                }
-                NativeCodeBody::Package(body) => {
-                    let owner = body.owner();
-                    owners.push(Some(LiteralOwner::Package {
-                        unit: owner.unit.clone(),
-                        module: owner.module.clone(),
-                        binder: global.identity.clone(),
-                        interface_digest: owner.interface_sha256,
-                    }));
-                    if let Some(image) = literals.get(&code.id()) {
-                        if let Some(literal) = image.package_literal(value) {
-                            if packages
-                                .insert(global.identity.clone(), literal.clone())
-                                .is_some_and(|old| old != literal)
-                            {
-                                return Err(PreparedRuntimeError::certified_target_owners());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok((owners, packages, sources))
     }
     fn closed_batch(&self) -> Result<Vec<BatchProgram>, PreparedRuntimeError> {
         let indices = self

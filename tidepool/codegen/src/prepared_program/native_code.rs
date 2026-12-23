@@ -4,13 +4,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use tidepool_repr::execution_schema::{SymbolIdentity, ValueId};
+use tidepool_repr::execution_schema::ValueId;
 use tidepool_repr::native_code::{NativeCodeBody, NativeCodeId, NativeCodeImport, NativeCodeRef};
 
 use super::{
-    CompileError, CompiledProgram, DemandedHomeImage, DemandedPackageImage, ExecutionError,
-    ImageRegistry, LiteralOwner, NativeExportRequest, PackageLiteral, SourceBinder,
-    SourceInstanceDomain, SourceLiteral,
+    package_literals::LiteralBindings, CompileError, CompiledProgram, DemandedPackageImage,
+    ExecutionError, HostEntries, ImageRegistry, NativeExportRequest, PackageLiteral,
+    SourceInstanceDomain,
 };
 
 /// An exact linked code reference and the image prepared from its own body.
@@ -24,28 +24,29 @@ pub struct PreparedNativeCode {
 }
 
 enum PreparedNativeImage {
-    Home(DemandedHomeImage),
+    Home(Arc<CompiledProgram>),
     Package(Arc<DemandedPackageImage>),
 }
 
 impl PreparedNativeCode {
     pub fn prepare(
         code: NativeCodeRef,
-        owners: &[Option<LiteralOwner>],
-        packages: &BTreeMap<SymbolIdentity, PackageLiteral>,
-        sources: &BTreeMap<SourceBinder, SourceLiteral>,
+        images: &BTreeMap<NativeCodeId, Arc<Self>>,
         registry: &ImageRegistry,
     ) -> Result<Self, CompileError> {
+        let literals =
+            LiteralBindings::select_linked(&code.body().definitions(), code.imports(), images)?;
         let image = match code.body() {
-            NativeCodeBody::Home(body) => PreparedNativeImage::Home(DemandedHomeImage::prepare(
-                body.clone(),
-                owners,
-                packages,
-                sources,
-                registry,
-            )?),
+            NativeCodeBody::Home(body) => {
+                PreparedNativeImage::Home(CompiledProgram::prepare_home_literals(
+                    body,
+                    &literals,
+                    registry,
+                    HostEntries::DefinitionsOnly,
+                )?)
+            }
             NativeCodeBody::Package(body) => PreparedNativeImage::Package(Arc::new(
-                DemandedPackageImage::prepare(body.clone(), owners, packages, sources, registry)?,
+                DemandedPackageImage::prepare_selected(body.clone(), &literals, registry)?,
             )),
         };
         Ok(Self {
@@ -89,7 +90,7 @@ impl PreparedNativeCode {
 
     pub fn image(&self) -> &Arc<CompiledProgram> {
         match &self.image {
-            PreparedNativeImage::Home(image) => image.image(),
+            PreparedNativeImage::Home(image) => image,
             PreparedNativeImage::Package(image) => image.image(),
         }
     }

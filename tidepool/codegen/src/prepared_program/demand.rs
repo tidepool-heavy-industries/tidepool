@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use tidepool_repr::execution_schema::{
-    CertifiedGroup, CertifiedGroupCode, DefinitionsView, Group, HomeCertificate, HomeCodeOwner,
-    ImportOwner, PackageGroupCode, ProjectedGroup, Signature, SymbolIdentity, ValueId,
+    CertifiedGroup, DefinitionsView, Group, HomeCertificate, HomeCodeOwner, ImportOwner,
+    PackageGroupCode, ProjectedGroup, Signature, SymbolIdentity, ValueId,
 };
 
 use tidepool_repr::native_code::NativeCodeId;
@@ -980,35 +980,6 @@ impl ScopedDemandedImage {
     }
 }
 
-/// HOME code paired with its definitions-only image, before live import
-/// identities or source domains are admitted by the runtime.
-pub struct DemandedHomeImage {
-    code: CertifiedGroupCode,
-    image: Arc<CompiledProgram>,
-}
-
-impl DemandedHomeImage {
-    pub fn prepare(
-        code: CertifiedGroupCode,
-        owners: &[Option<super::LiteralOwner>],
-        packages: &BTreeMap<SymbolIdentity, super::PackageLiteral>,
-        sources: &BTreeMap<SourceBinder, super::SourceLiteral>,
-        registry: &ImageRegistry,
-    ) -> Result<Self, CompileError> {
-        let image =
-            CompiledProgram::prepare_source_group_code(&code, owners, packages, sources, registry)?;
-        Ok(Self { code, image })
-    }
-
-    pub fn code(&self) -> &CertifiedGroupCode {
-        &self.code
-    }
-
-    pub fn image(&self) -> &Arc<CompiledProgram> {
-        &self.image
-    }
-}
-
 /// Package code paired with the exact immutable image prepared from it. This
 /// carries no installed instance, HOME evidence, or runtime source authority.
 pub struct DemandedPackageImage {
@@ -1017,16 +988,12 @@ pub struct DemandedPackageImage {
 }
 
 impl DemandedPackageImage {
-    pub fn prepare(
+    pub(super) fn prepare_selected(
         group: PackageGroupCode,
-        owners: &[Option<super::LiteralOwner>],
-        packages: &BTreeMap<SymbolIdentity, super::PackageLiteral>,
-        sources: &BTreeMap<SourceBinder, super::SourceLiteral>,
+        literals: &super::package_literals::LiteralBindings,
         registry: &ImageRegistry,
     ) -> Result<Self, CompileError> {
-        let image = CompiledProgram::prepare_package_group_code(
-            &group, owners, packages, sources, registry,
-        )?;
+        let image = CompiledProgram::prepare_package_literals(&group, literals, registry)?;
         Ok(Self { group, image })
     }
 
@@ -1174,18 +1141,14 @@ impl DemandedImage {
         group: &CertifiedGroup,
         packages: &BTreeMap<SymbolIdentity, super::PackageLiteral>,
         sources: &BTreeMap<SourceBinder, super::SourceLiteral>,
-    ) -> Result<super::package_literals::GroupPackageLiterals, CompileError> {
-        let literals =
-            super::package_literals::GroupPackageLiterals::select(&group, packages, sources)
-                .map_err(|mut error| {
-                    if let CompileError::Unsupported(super::Unsupported::Global(refusal)) =
-                        &mut error
-                    {
-                        refusal.source_group =
-                            Some((group.owner().clone(), group.original_ordinal()));
-                    }
-                    error
-                })?;
+    ) -> Result<super::package_literals::LiteralBindings, CompileError> {
+        let literals = super::package_literals::LiteralBindings::select(&group, packages, sources)
+            .map_err(|mut error| {
+                if let CompileError::Unsupported(super::Unsupported::Global(refusal)) = &mut error {
+                    refusal.source_group = Some((group.owner().clone(), group.original_ordinal()));
+                }
+                error
+            })?;
         Ok(literals)
     }
 
@@ -2065,14 +2028,18 @@ mod tests {
         )
         .unwrap();
         let registry = ImageRegistry::new();
-        let native = CompiledProgram::prepare_group_code(
-            &code,
-            &[None],
-            &BTreeMap::new(),
+        let native = super::super::native_code_tests::prepare(
+            tidepool_repr::native_code::NativeCodeBody::Home(code),
+            vec![tidepool_repr::native_code::NativeCodePlanImport::Retained(
+                tidepool_repr::native_code::NativeRetainedRequirement::new(
+                    testing::identity("Fixture", "historical"),
+                    7,
+                    None,
+                ),
+            )],
             &BTreeMap::new(),
             &registry,
-        )
-        .unwrap();
+        );
         for id in [17, 81] {
             let scoped = CertifiedGroup::admit(
                 owner.clone(),
@@ -2083,9 +2050,15 @@ mod tests {
                 }],
             )
             .unwrap();
-            let installed_plan = DemandedImage::compile(scoped, &registry).unwrap();
+            let installed_plan = DemandedImage::compile_source_with_literals(
+                scoped,
+                &registry,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
             assert!(
-                Arc::ptr_eq(&native, installed_plan.image()),
+                Arc::ptr_eq(native.image(), installed_plan.image()),
                 "fresh retained owner identity affects installation, not native code"
             );
         }

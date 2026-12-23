@@ -65,19 +65,13 @@ struct Entries {
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum ImageKey {
     Program(PreparedProgram),
-    LiteralProgram(
-        PreparedProgram,
-        super::package_literals::GroupPackageLiterals,
-    ),
+    LiteralProgram(PreparedProgram, super::package_literals::LiteralBindings),
     PackageGroup(PackageGroupCode),
-    LiteralPackageGroup(
-        PackageGroupCode,
-        super::package_literals::GroupPackageLiterals,
-    ),
+    LiteralPackageGroup(PackageGroupCode, super::package_literals::LiteralBindings),
     Group(CertifiedGroupCode, super::HostEntries),
     LiteralGroup(
         CertifiedGroupCode,
-        super::package_literals::GroupPackageLiterals,
+        super::package_literals::LiteralBindings,
         super::HostEntries,
     ),
 }
@@ -85,7 +79,7 @@ enum ImageKey {
 impl ImageKey {
     fn prepared(
         prepared: &PreparedProgram,
-        literals: &super::package_literals::GroupPackageLiterals,
+        literals: &super::package_literals::LiteralBindings,
     ) -> Self {
         if literals.iter().next().is_none() {
             Self::Program(prepared.clone())
@@ -96,7 +90,7 @@ impl ImageKey {
 
     fn group(
         group: &CertifiedGroupCode,
-        literals: &super::package_literals::GroupPackageLiterals,
+        literals: &super::package_literals::LiteralBindings,
         host_entries: super::HostEntries,
     ) -> Self {
         if literals.iter().next().is_none() {
@@ -490,8 +484,6 @@ impl ImageRegistry {
         // Never wait for a flight while holding the registry lock.
         let prepared = Arc::new(PreparedNativeCode::prepare(
             code.clone(),
-            &vec![None; globals.len()],
-            &Default::default(),
             &Default::default(),
             self,
         )?);
@@ -511,10 +503,11 @@ impl ImageRegistry {
         self.lookup_key(ImageKey::Program(key.prepared().clone()))
     }
 
+    #[cfg(test)]
     pub(super) fn lookup_literal_prepared(
         &self,
         prepared: &PreparedProgram,
-        literals: &super::package_literals::GroupPackageLiterals,
+        literals: &super::package_literals::LiteralBindings,
     ) -> Option<Arc<CompiledProgram>> {
         self.lookup_key(ImageKey::prepared(prepared, literals))
     }
@@ -522,7 +515,7 @@ impl ImageRegistry {
     pub(super) fn lookup_literal_group(
         &self,
         group: &CertifiedGroupCode,
-        literals: &super::package_literals::GroupPackageLiterals,
+        literals: &super::package_literals::LiteralBindings,
         host_entries: super::HostEntries,
     ) -> Option<Arc<CompiledProgram>> {
         self.lookup_key(ImageKey::group(group, literals, host_entries))
@@ -628,7 +621,7 @@ impl ImageRegistry {
     pub(super) fn get_or_compile_literal_prepared<E>(
         &self,
         prepared: &PreparedProgram,
-        literals: &super::package_literals::GroupPackageLiterals,
+        literals: &super::package_literals::LiteralBindings,
         compile: impl FnOnce() -> Result<Arc<CompiledProgram>, E>,
     ) -> Result<Arc<CompiledProgram>, E> {
         self.get_or_compile_key(ImageKey::prepared(prepared, literals), compile)
@@ -658,7 +651,7 @@ impl ImageRegistry {
     pub(super) fn get_or_compile_literal_group<E>(
         &self,
         group: &CertifiedGroupCode,
-        literals: &super::package_literals::GroupPackageLiterals,
+        literals: &super::package_literals::LiteralBindings,
         host_entries: super::HostEntries,
         compile: impl FnOnce() -> Result<Arc<CompiledProgram>, E>,
     ) -> Result<Arc<CompiledProgram>, E> {
@@ -668,7 +661,7 @@ impl ImageRegistry {
     pub(super) fn get_or_compile_literal_package_group<E>(
         &self,
         group: &PackageGroupCode,
-        literals: &super::package_literals::GroupPackageLiterals,
+        literals: &super::package_literals::LiteralBindings,
         compile: impl FnOnce() -> Result<Arc<CompiledProgram>, E>,
     ) -> Result<Arc<CompiledProgram>, E> {
         let key = if literals.iter().next().is_none() {
@@ -997,7 +990,8 @@ mod tests {
 
     #[test]
     fn package_image_keys_keep_selected_literal_storage_and_refuse_missing_owners() {
-        use super::super::{package_literals::PackageLiteral, LiteralOwner};
+        use super::super::package_literals::PackageLiteral;
+        use tidepool_repr::execution_schema::ImportOwner;
         use tidepool_repr::execution_schema::{
             GlobalDecl, GlobalId, Group, HeapBinding, HeapRhs, ResultContract, RuntimeRep,
             TopBinding, ValueId, ValueRef,
@@ -1016,12 +1010,12 @@ mod tests {
             required_generation: None,
         });
         let code = package_code(consumer, 5);
-        let owner = [Some(LiteralOwner::Package {
+        let owner = [ImportOwner::Package {
             unit: literal.unit.clone(),
             module: literal.module.clone(),
             binder: literal.clone(),
             interface_digest: [7; 32],
-        })];
+        }];
         let tokens = |bytes: &[u8]| -> std::collections::BTreeMap<_, PackageLiteral> {
             let mut wire = testing::wire_program();
             wire.bindings.push(Group::NonRecursive(TopBinding {
@@ -1063,9 +1057,7 @@ mod tests {
                 code: provider.code().clone(),
                 value: ValueId(0),
             }],
-            &owner,
-            &tokens(b"first"),
-            &Default::default(),
+            &[(provider.code().id(), provider.clone())].into(),
             &registry,
         );
         // Incomplete children cannot be published. Once complete, ownership
@@ -1121,12 +1113,12 @@ mod tests {
                 owners: 0
             })
         ));
-        let wrong_owner = [Some(LiteralOwner::Package {
+        let wrong_owner = [ImportOwner::Package {
             unit: literal.unit.clone(),
             module: literal.module.clone(),
             binder: literal.clone(),
             interface_digest: [8; 32],
-        })];
+        }];
         assert!(matches!(CompiledProgram::prepare_package_group_code(
             &code, &wrong_owner, &first_tokens, &Default::default(), &registry,
         ), Err(super::super::CompileError::PackageLiteralContract(binder)) if *binder == literal));
@@ -2244,8 +2236,6 @@ mod tests {
                 code: provider.code().clone(),
                 value: ValueId(0),
             }],
-            &[None],
-            &Default::default(),
             &Default::default(),
             &registry,
         );

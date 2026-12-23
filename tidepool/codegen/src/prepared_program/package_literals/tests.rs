@@ -625,17 +625,20 @@ fn mixed_imports_share_bytes_but_only_trace_and_transfer_the_managed_slot() {
     let target = CompiledProgram::prepare_target_code(
         &testing::prepare(wire).unwrap(),
         &[
-            Some(LiteralOwner::Package {
+            ImportOwner::Package {
                 unit: "package".into(),
                 module: "Package".into(),
                 binder: identity(),
                 interface_digest: DIGEST,
-            }),
-            None,
-            Some(LiteralOwner::Source {
+            },
+            ImportOwner::Source {
+                certificate: literal_owner().certificate,
+                binder: entry.clone(),
+            },
+            ImportOwner::Source {
                 certificate: literal_owner().certificate,
                 binder: binder.clone(),
-            }),
+            },
         ],
         &tokens(&package),
         &source.source_literals(),
@@ -901,7 +904,7 @@ fn source_literal_original_group_executes_without_a_managed_address_handle() {
 }
 
 #[test]
-fn source_literal_missing_or_wrong_version_evidence_stays_refused() {
+fn source_literal_missing_or_wrong_certificate_stays_refused() {
     let registry = ImageRegistry::new();
     let producer = source_literal_producer(literal_owner(), 1, BYTES, &registry);
     let registry_counts = (registry.hits(), registry.misses());
@@ -1152,7 +1155,7 @@ fn source_literal_target_executes_with_exact_batch_producer_and_no_managed_addre
 }
 
 #[test]
-fn source_literal_target_refuses_missing_version_owner_and_count_before_cache_lookup() {
+fn source_literal_target_refuses_missing_certificate_owner_and_count_before_cache_lookup() {
     let registry = ImageRegistry::new();
     let producer = source_literal_producer(literal_owner(), 1, BYTES, &registry);
     let prepared = source_literal_target(false);
@@ -1202,7 +1205,7 @@ fn source_literal_target_refuses_missing_version_owner_and_count_before_cache_lo
 }
 
 #[test]
-fn source_literal_target_registry_keys_keep_exact_producer_ordinal_version_and_bytes() {
+fn source_literal_target_registry_keys_keep_exact_producer_ordinal_certificate_and_bytes() {
     let registry = ImageRegistry::new();
     let prepared = source_literal_target(false);
     let compile = |producer: &DemandedImage| {
@@ -1279,45 +1282,98 @@ fn code_only_literal_preparation_matches_scoped_native_keys() {
         let registry = ImageRegistry::new();
         let producer = source_literal_producer(literal_owner(), ordinal, &bytes, &registry);
         let code = producer.group().code_identity();
-        let native = CompiledProgram::prepare_group_code(
-            &code,
-            &[],
-            &BTreeMap::new(),
-            &BTreeMap::new(),
+        let selected = crate::prepared_program::native_code_tests::prepare_closed(
+            NativeCodeBody::Home(code.clone()),
             &registry,
-        )
-        .unwrap();
-        assert!(Arc::ptr_eq(&native, producer.image()));
+        );
         let prepared = source_literal_target(false);
         let owners = [ImportOwner::Source {
             certificate: code.owner().certificate,
             binder: source_literal_identity(),
         }];
-        let literals = native.source_literals();
+        let literals = selected.image().source_literals();
         let scoped = CompiledProgram::compile_prepared_with_source_literals(
             &prepared, &owners, &literals, &registry,
         )
         .unwrap();
-        let offline = CompiledProgram::prepare_target_code(
+        let linked = CompiledProgram::prepare_linked_target(
             &prepared,
-            &[Some(super::LiteralOwner::Source {
-                certificate: code.owner().certificate,
-                binder: source_literal_identity(),
-            })],
-            &BTreeMap::new(),
-            &literals,
+            std::iter::once(NativeCodeImport::Code {
+                code: selected.code().clone(),
+                value: ValueId(0),
+            }),
+            &BTreeMap::from([(selected.code().id(), selected.clone())]),
             &registry,
         )
         .unwrap();
-        assert!(Arc::ptr_eq(&offline, &scoped));
-        let weak = Arc::downgrade(&offline);
-        drop(offline);
+        assert!(Arc::ptr_eq(&linked, &scoped));
+        let weak = Arc::downgrade(&linked);
+        drop(linked);
         drop(scoped);
         assert!(
             weak.upgrade().is_none(),
             "weak registry cannot retain target storage after last code owner"
         );
     }
+}
+
+#[test]
+fn linked_literal_rechecks_exact_producer_and_value_before_warm_lookup() {
+    let registry = ImageRegistry::new();
+    let target = source_literal_target(false);
+    let producer = |certificate, ordinal| {
+        let owner = HomeCodeOwner {
+            certificate: HomeCertificate([certificate; 32]),
+            ..literal_owner()
+        };
+        let group = source_literal_producer(owner, ordinal, BYTES, &registry);
+        crate::prepared_program::native_code_tests::prepare_closed(
+            NativeCodeBody::Home(group.group().code_identity()),
+            &registry,
+        )
+    };
+    let actual = producer(1, 0);
+    let other_issuance = producer(2, 0);
+    let other_ordinal = producer(1, 1);
+    let lookup = |image: &Arc<PreparedNativeCode>, value| {
+        CompiledProgram::prepare_linked_target(
+            &target,
+            std::iter::once(NativeCodeImport::Code {
+                code: actual.code().clone(),
+                value,
+            }),
+            &BTreeMap::from([(actual.code().id(), Arc::clone(image))]),
+            &registry,
+        )
+    };
+    let reader = lookup(&actual, ValueId(0)).unwrap();
+    let before = registry.misses();
+    assert!(lookup(&actual, ValueId(1)).is_err());
+    for other in [&other_issuance, &other_ordinal] {
+        assert!(lookup(other, ValueId(0)).is_err());
+    }
+    assert_eq!(registry.misses(), before);
+    assert!(Arc::ptr_eq(&reader, &lookup(&actual, ValueId(0)).unwrap()));
+
+    let mut machine = machine();
+    let installed = machine
+        .install_shared_batch(vec![
+            BatchProgram {
+                image: reader,
+                imports: vec![BatchImport::Source {
+                    group: 1,
+                    binding: ValueId(0),
+                }],
+            },
+            BatchProgram {
+                image: Arc::clone(actual.image()),
+                imports: vec![],
+            },
+        ])
+        .unwrap();
+    machine.pin(installed[0]).unwrap();
+    assert_bytes(address(&mut machine, installed[0]));
+    assert!(machine.unpin(installed[0]));
 }
 
 #[test]
@@ -1344,23 +1400,17 @@ fn target_package_literals_require_exact_storage_and_import_contract() {
         testing::projected_group(wire, 7).unwrap(),
     )
     .unwrap();
-    let package = crate::prepared_program::DemandedPackageImage::prepare(
-        code,
-        &[],
-        &BTreeMap::new(),
-        &BTreeMap::new(),
+    let package = crate::prepared_program::native_code_tests::prepare_closed(
+        NativeCodeBody::Package(code),
         &registry,
-    )
-    .unwrap();
+    );
     let producer = package.image();
     let prepared = testing::prepare(group_wire(false, true)).unwrap();
-    let owner = |digest| {
-        Some(LiteralOwner::Package {
-            unit: "package".into(),
-            module: "Package".into(),
-            binder: identity(),
-            interface_digest: digest,
-        })
+    let owner = |digest| ImportOwner::Package {
+        unit: "package".into(),
+        module: "Package".into(),
+        binder: identity(),
+        interface_digest: digest,
     };
     let supplied = tokens(producer);
     let prepare = |digest, packages: &BTreeMap<SymbolIdentity, PackageLiteral>| {
@@ -1413,14 +1463,14 @@ fn neutral_home_image_preserves_literal_contracts_without_runtime_import_owners(
     )
     .unwrap();
     let prepare = |digest, packages: &BTreeMap<SymbolIdentity, PackageLiteral>| {
-        crate::prepared_program::DemandedHomeImage::prepare(
-            code.clone(),
-            &[Some(LiteralOwner::Package {
+        CompiledProgram::prepare_source_group_code(
+            &code,
+            &[ImportOwner::Package {
                 unit: "package".into(),
                 module: "Package".into(),
                 binder: identity(),
                 interface_digest: digest,
-            })],
+            }],
             packages,
             &BTreeMap::new(),
             &registry,
@@ -1442,12 +1492,11 @@ fn neutral_home_image_preserves_literal_contracts_without_runtime_import_owners(
         &BTreeMap::new(),
     )
     .unwrap();
-    assert!(Arc::ptr_eq(image.image(), existing.image()));
+    assert!(Arc::ptr_eq(&image, existing.image()));
 }
 
 #[test]
 fn paired_package_local_bytes_keep_exact_export_and_storage() {
-    use crate::prepared_program::DemandedPackageImage;
     use tidepool_repr::execution_schema::{PackageCodeOwner, PackageGroupCode};
 
     let registry = ImageRegistry::new();
@@ -1478,14 +1527,10 @@ fn paired_package_local_bytes_keep_exact_export_and_storage() {
                 rhs: HeapRhs::Bytes(bytes.to_vec()),
             },
         })];
-        DemandedPackageImage::prepare(
-            code(wire, "package", "Package"),
-            &[],
-            &BTreeMap::new(),
-            &BTreeMap::new(),
+        crate::prepared_program::native_code_tests::prepare_closed(
+            NativeCodeBody::Package(code(wire, "package", "Package")),
             &registry,
         )
-        .unwrap()
     };
     let original = producer(BYTES);
     assert!(
@@ -1506,20 +1551,21 @@ fn paired_package_local_bytes_keep_exact_export_and_storage() {
     retained.globals[0].required_generation = Some(7);
     let retained = testing::prepare(retained).unwrap();
     let consumer = testing::prepare(consumer).unwrap();
-    let owner = |binder, digest| {
-        Some(LiteralOwner::Package {
-            unit: "package".into(),
-            module: "Package".into(),
-            binder,
-            interface_digest: digest,
-        })
+    let owner = |binder, digest| ImportOwner::Package {
+        unit: "package".into(),
+        module: "Package".into(),
+        binder,
+        interface_digest: digest,
     };
     let before = (registry.hits(), registry.misses());
     assert!(
         matches!(
             CompiledProgram::prepare_target_code(
                 &retained,
-                &[None],
+                &[ImportOwner::Retained {
+                    id: tidepool_repr::SessionVarId::from_extract(1),
+                    generation: 7
+                }],
                 &supplied,
                 &BTreeMap::new(),
                 &registry,
@@ -1563,7 +1609,7 @@ fn paired_package_local_bytes_keep_exact_export_and_storage() {
         &registry,
     )
     .unwrap();
-    let batch = |source: &DemandedPackageImage, value| {
+    let batch = |source: &PreparedNativeCode, value| {
         vec![
             BatchProgram {
                 image: Arc::clone(&reader),

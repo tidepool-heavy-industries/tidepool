@@ -317,7 +317,7 @@ impl<'a> ProgramPlan<'a> {
         program: DefinitionsView<'a>,
         interner: &mut super::DescriptorInterner,
         existing_bytes: &Arc<PinnedBytes>,
-        literals: &super::package_literals::GroupPackageLiterals,
+        literals: &super::package_literals::LiteralBindings,
     ) -> Result<Self, CompileError> {
         // wave4:LAYOUT_PLAN — collect top/local RHS types, function and join
         // parameter reps, case binder/alternative reps from checked signatures
