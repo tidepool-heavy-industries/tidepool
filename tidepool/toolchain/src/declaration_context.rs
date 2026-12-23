@@ -17429,13 +17429,9 @@ impl ExactDeclarationContext {
         context: &SelectedTypeInterfaces,
     ) -> Result<Self, CompileError> {
         self = self.admit_producer(context.producer)?;
-        let support = context.compiler_source_support();
-        let interfaces = support.selected_interfaces()?;
-        let selected = self
-            .owner
-            .facts
-            .compiler_support
-            .extend_interfaces(&interfaces)?;
+        let (selected, _) = self
+            .compiler_source_support()
+            .with_type_interfaces(&[context.compiler_source_support()], context.producer)?;
         self = self.rebuild(|facts| facts.compiler_support = selected);
         self.finish()
     }
@@ -21943,10 +21939,30 @@ mod tests {
             right.support.artifacts().binding_dependencies(),
             "the canonical root retains its actual canonical child binding"
         );
+        let extend = |first: &SelectedTypeInterfaces, second: &SelectedTypeInterfaces| {
+            first
+                .materialization_context()
+                .extend_type_interfaces(second)
+                .and_then(|joined| joined.select_original_type_interfaces(&[], &[&signature]))
+        };
+        for (warm, cold) in &selected {
+            for (first, second) in [(warm, cold), (cold, warm)] {
+                assert!(extend(first, second)
+                    .unwrap()
+                    .same_authenticated_interfaces(second));
+            }
+        }
         for first in [left, cold_left] {
             for second in [right, cold_right] {
                 assert!(!first.same_authenticated_interfaces(second));
                 assert!(!second.same_authenticated_interfaces(first));
+                for (a, b) in [(first, second), (second, first)] {
+                    assert!(matches!(extend(a, b),
+                        Err(CompileError::ArtifactInventory(error)) if matches!(
+                            error.failure, crate::artifact_inventory::ArtifactInventoryFailure::BindingAmbiguity { .. }
+                        )
+                    ), "an incoming signature cannot borrow the receiver's different TYPE bindings");
+                }
             }
         }
     }

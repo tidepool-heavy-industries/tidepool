@@ -5463,11 +5463,9 @@ impl CompilerSourceSupport {
                     |_| None,
                 )?;
                 if let Some(prior) = selected.get(owner) {
-                    if prior.interface().0.artifact != row.interface().0.artifact {
-                        return Err(admission_failure(ArtifactInventoryFailure::OwnerConflict {
-                            owner: owner.clone(),
-                        }));
-                    }
+                    // Equal interface bytes may have different outgoing edges.
+                    // An issued TYPE closure transfers all its bindings or none.
+                    CompilerInputProjection::choose_role(owner, &projection.roles[owner], role)?;
                     if prior.interface().0 != row.interface().0 {
                         return Err(admission_failure(
                             ArtifactInventoryFailure::BindingAmbiguity {
@@ -5475,6 +5473,7 @@ impl CompilerSourceSupport {
                             },
                         ));
                     }
+                    ArtifactEntry::retain_identical(&prior.interface().1, &row.interface().1)?;
                     continue;
                 }
                 projection.admit_role(owner.clone(), role.clone())?;
