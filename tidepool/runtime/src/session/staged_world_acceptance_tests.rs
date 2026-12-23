@@ -151,36 +151,23 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
                 assert!(!first_declaration.recovery_products().iter().any(|product| {
                     product.owner().module == "SegmentProbeSupport"
                 }), "an unrelated declaration must not prepare the carrier");
-                let first_demand = program.items()[2]
-                    .native_products()
-                    .unwrap()
-                    .original_execution_context()
-                    .unwrap();
-                let originals = first_demand.recovery_products();
-                let available = originals
-                    .iter()
-                    .find(|product| product.owner().module == "SegmentProbeSupport")
-                    .expect("item 2 first materializes the complete helper carrier");
-                assert_eq!(available.owner().unit, "main");
-                assert_eq!(available.owner().skinny_iface_sha256, interface);
-                let bodies = tidepool_repr::execution_schema::parse_module_products(
-                    available.product_bytes(),
-                    &tidepool_toolchain::prepared_artifact::production_requirements().unwrap(),
-                    tidepool_repr::execution_schema::InventoryDecodeLimits::default(),
-                )
-                .unwrap();
-                let [body] = bodies.as_slice() else {
-                    panic!("one authenticated helper carrier");
-                };
-                for name in ["carrierBaseline", "lateCarrierTextLength"] {
-                    assert!(
-                        body.groups.iter().any(|group| group
-                            .binders()
-                            .iter()
-                            .any(|binder| binder.occurrence == name)),
-                        "{name} is physically available at the first module demand"
-                    );
+                // A stage may retain earlier receipts. Each new demand issues
+                // just its missing groups under the original interface.
+                let mut delivered = BTreeMap::new();
+                for (index, expected) in [(2, "carrierBaseline"), (4, "lateCarrierTextLength")] {
+                    let (_, products) = SupportCarrier::read(&program.items()[index]);
+                    let mut matching = products.iter().filter(|row| row.group(expected).is_some());
+                    let current = matching.next().expect("physical delivery of the requested helper");
+                    assert!(matching.next().is_none());
+                    assert_eq!(current.product.owner().skinny_iface_sha256, interface);
+                    assert_eq!(current.coverage, ModuleProductCoverage::Selected);
+                    for helper in ["carrierBaseline", "lateCarrierTextLength", "lateCarrierIncrement", "lateCarrierDouble", "lateCarrierNegate"] {
+                        assert_eq!(current.group(helper).is_some(), helper == expected, "helper {helper} in item {index}");
+                    }
+                    delivered.insert(index, (current.product.home_code_owner(), current.required_key(expected)));
                 }
+                assert_eq!(delivered[&2].0, delivered[&4].0);
+                assert_ne!(delivered[&2].1.artifact, delivered[&4].1.artifact);
                 let mut demanded = BTreeMap::<usize, BTreeMap<String, usize>>::new();
                 for (index, item) in program.items().iter().enumerate() {
                     let Some(products) = item.native_products() else {
@@ -190,14 +177,14 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
                         .linked_native_target()
                         .expect("an executable item retains its actual linked target");
                     let mut helpers = BTreeMap::new();
-                    for acquired in target.acquired() {
+                    for (binding, acquired) in target.acquired_homes() {
                         let NativeCodeBody::Home(product) = acquired.code().body() else {
                             continue;
                         };
                         if product.owner().module != "SegmentProbeSupport" {
                             continue;
                         }
-                        assert_eq!(product.owner(), &available.home_code_owner());
+                        assert_eq!(product.owner(), &delivered[&2].0);
                         assert_eq!(acquired.home_code_owner(), Some(product.owner()));
                         for (binder, _) in product.exported_values() {
                             if matches!(
@@ -205,6 +192,8 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
                                 "carrierBaseline" | "lateCarrierTextLength" | "lateCarrierIncrement"
                                     | "lateCarrierDouble" | "lateCarrierNegate"
                             ) {
+                                assert_eq!(binding.binding.artifact(), delivered[&index].1.artifact);
+                                assert_eq!(binding.original_ordinal, delivered[&index].1.original_ordinal);
                                 let packages = acquired
                                     .imports()
                                     .filter(|slot| {
