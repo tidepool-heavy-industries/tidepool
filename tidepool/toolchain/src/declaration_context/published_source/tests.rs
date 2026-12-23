@@ -1756,13 +1756,29 @@ impl ExactDeclarationContext {
                 .unwrap(),
         );
         let extended = published
-            .extend_program_source(
+            .extend_finite_source(
                 selection,
                 incoming.artifacts(),
                 incoming.projection(),
                 &CompilerDependencies::merge(std::iter::empty()).unwrap(),
             )
             .unwrap();
+        let supplied = extended
+            .supplied_entries()
+            .find_map(|(name, entry)| (name == owner).then_some(entry))
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(
+                supplied,
+                selection
+                    .selected_compiler_rows()
+                    .admitted_roles()
+                    .original_acquisition(owner)
+                    .unwrap()
+            ),
+            "finite source admission must check the original issued before demotion"
+        );
+        let extended = Arc::unwrap_or_clone(extended.support);
         assert_unissued(&extended);
         assert_unissued(&extended.publication_birth_support(owner).unwrap());
         let extended_context = published_context

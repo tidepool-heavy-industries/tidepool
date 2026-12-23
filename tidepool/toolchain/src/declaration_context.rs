@@ -10397,10 +10397,7 @@ impl ExactCompilationRequest {
         let issued = selection
             .compiler_support_projection(support, admissions)
             .map_err(compiler_evidence_failure)?;
-        let supplied = issued
-            .project_metadata(support.metadata_snapshot())?
-            .entries;
-        let updated = context.owner.facts.compiler_support.extend_program_source(
+        let updated = context.compiler_source_support().extend_finite_source(
             selection,
             support,
             &issued,
@@ -10408,10 +10405,10 @@ impl ExactCompilationRequest {
         )?;
         let admission = SourceAdmissionBundle::issue(
             SourceAdmissionBoundary::FiniteRequest,
-            Arc::new(updated),
+            Arc::clone(&updated.support),
             dependencies,
             admissions,
-            supplied.iter(),
+            updated.supplied_entries(),
             |owner| {
                 context
                     .compiler_source_support()
@@ -12305,7 +12302,6 @@ impl<'a> ExactProductAdmission<'a> {
                 inputs,
             )?;
             timing.advance("source_lexical_census");
-            let artifacts = support.artifacts();
             let projection = support.projection();
             let imports = self.source.consumed_home_adjacency();
             let target = self.source.generated_source_owner();
@@ -12401,15 +12397,13 @@ impl<'a> ExactProductAdmission<'a> {
                 }
             }
             self.facts.checked_values.validate()?;
-            let retained_interfaces = projection
-                .project_metadata(artifacts.metadata_snapshot())?
-                .entries;
+            support.validate_dependencies()?;
             for (unit, module) in self.facts.checked_values.owners() {
                 let owner = identity(unit, module);
                 if imports.contains_key(&owner) {
                     continue;
                 }
-                let entry = retained_interfaces.get(&owner).ok_or_else(|| {
+                let entry = support.implementation_entry(&owner).ok_or_else(|| {
                     failure("checked value instance evidence lacks its selected interface")
                 })?;
                 match &entry.payload {

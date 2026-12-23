@@ -1990,6 +1990,21 @@ impl SupportDraft {
     }
 }
 
+/// Source admission checks this output's own rows, before reducing its
+/// implementation offers to source imports and merging the receiving context.
+pub(crate) struct FiniteSourceExtension {
+    pub(crate) support: Arc<CompilerSourceSupport>,
+    supplied: SelectedCompilerRows,
+}
+
+impl FiniteSourceExtension {
+    pub(crate) fn supplied_entries(
+        &self,
+    ) -> impl Iterator<Item = (&ExactModuleIdentity, &Arc<ArtifactEntry>)> {
+        self.supplied.compiler_entries()
+    }
+}
+
 /// One authenticated program insertion retains whether the existing full
 /// qualifier was required by a change from type-only to an Original role.
 pub(crate) struct ProgramSupportDelta {
@@ -2866,6 +2881,12 @@ impl ResolvedCompilerRole {
         }
     }
 
+    /// The implementation passed to the compiler is the selected Original
+    /// when there is one, and the acquired interface otherwise.
+    fn compiler_binding(&self) -> &AcquiredCompilerBinding {
+        self.original().unwrap_or(self.interface())
+    }
+
     fn bindings(&self) -> impl Iterator<Item = &AcquiredCompilerBinding> {
         std::iter::once(self.interface()).chain(self.original())
     }
@@ -3081,6 +3102,33 @@ impl SelectedCompilerRows {
     fn values(&self) -> impl Iterator<Item = &ResolvedCompilerRole> {
         self.iter().map(|(_, row)| row)
     }
+
+    fn compiler_entries(
+        &self,
+    ) -> impl Iterator<Item = (&ExactModuleIdentity, &Arc<ArtifactEntry>)> {
+        self.iter()
+            .map(|(owner, row)| (owner, &row.compiler_binding().1))
+    }
+
+    fn metadata(&self, artifacts: &ArtifactView) -> CompilerArtifactMetadata {
+        CompilerArtifactMetadata {
+            entries: self
+                .compiler_entries()
+                .map(|(owner, entry)| (owner.clone(), Arc::clone(entry)))
+                .collect(),
+            retained: artifacts.metadata_snapshot(),
+        }
+    }
+
+    fn validate_dependencies(
+        &self,
+        projection: &CompilerInputProjection,
+    ) -> Result<(), CompileError> {
+        projection.validate_requirements(
+            self.compiler_entries().map(|(_, entry)| entry.as_ref()),
+            |owner| self.get(owner).map(|row| row.interface().1.as_ref()),
+        )
+    }
 }
 
 impl std::ops::Index<&ExactModuleIdentity> for SelectedCompilerRows {
@@ -3135,7 +3183,7 @@ impl<'a> CompilerPrimaryInput<'a> {
     }
     pub(crate) fn entry(&self) -> &'a Arc<ArtifactEntry> {
         let row = self.row().row;
-        &row.original().unwrap_or(row.interface()).1
+        &row.compiler_binding().1
     }
 }
 
@@ -3974,10 +4022,7 @@ impl crate::declaration_context::RequestCompilerInputs {
             )?;
             selected.insert_incoming(owner.clone(), row.clone());
             owners.insert(owner.clone());
-            entries.insert(
-                owner.clone(),
-                Arc::clone(&row.original().unwrap_or(row.interface()).1),
-            );
+            entries.insert(owner.clone(), Arc::clone(&row.compiler_binding().1));
         }
         work.selected_rows = selected.rows.len();
         work.metadata_entries = entries.len();
@@ -4143,19 +4188,7 @@ impl CompilerSourceSupport {
     /// Borrow metadata from the actual selected acquisitions. Catalog payload
     /// representatives cannot replace a selected Original at this boundary.
     pub(crate) fn compiler_metadata(&self) -> CompilerArtifactMetadata {
-        CompilerArtifactMetadata {
-            entries: self
-                .selected
-                .iter()
-                .map(|(owner, row)| {
-                    (
-                        owner.clone(),
-                        Arc::clone(&row.original().unwrap_or(row.interface()).1),
-                    )
-                })
-                .collect(),
-            retained: self.artifacts.metadata_snapshot(),
-        }
+        self.selected.metadata(&self.artifacts)
     }
 
     /// A complete compiler namespace must also supply every required TYPE
@@ -4163,16 +4196,12 @@ impl CompilerSourceSupport {
     pub(crate) fn closed_compiler_metadata(
         &self,
     ) -> Result<CompilerArtifactMetadata, CompileError> {
-        let metadata = self.compiler_metadata();
-        self.projection.validate_requirements(
-            metadata.entries.values().map(Arc::as_ref),
-            |owner| {
-                self.selected
-                    .get(owner)
-                    .map(|row| row.interface().1.as_ref())
-            },
-        )?;
-        Ok(metadata)
+        self.validate_dependencies()?;
+        Ok(self.compiler_metadata())
+    }
+
+    pub(crate) fn validate_dependencies(&self) -> Result<(), CompileError> {
+        self.selected.validate_dependencies(&self.projection)
     }
 
     /// A completed output authenticates each selected row here. Required TYPE
@@ -4259,15 +4288,18 @@ impl CompilerSourceSupport {
         Self::project_compiler_row_bindings(selection.selected_compiler_rows(), projection)
     }
 
-    fn project_explicit_compiler_rows(
-        selection: &crate::certified_products::CertifiedSourceSelection,
+    fn source_import_rows(
+        supplied: &SelectedCompilerRows,
         projection: &CompilerInputProjection,
     ) -> Result<SelectedCompilerRows, CompileError> {
-        let mut selected =
-            Self::project_compiler_row_bindings(selection.selected_compiler_rows(), projection)?;
+        let mut selected = supplied.clone();
         for (owner, role) in projection.snapshot_roles() {
             let row = &selected.rows[owner];
-            let projected = row.clone().with_issued_provenance(role)?;
+            let mut projected = row.clone();
+            if role.original().is_none() {
+                projected.select_type_only();
+            }
+            let projected = projected.with_issued_provenance(role)?;
             if !projected.same_recorded_facts(row) {
                 selected.rows.insert(owner.clone(), projected);
                 selected.changed_owners.insert(owner.clone());
@@ -5262,18 +5294,8 @@ impl CompilerSourceSupport {
                 offers.push(offer);
             }
         }
-        let metadata = CompilerArtifactMetadata {
-            entries: selected
-                .iter()
-                .map(|(owner, row)| {
-                    (
-                        owner.clone(),
-                        Arc::clone(&row.original().unwrap_or(row.interface()).1),
-                    )
-                })
-                .collect(),
-            retained: artifacts.metadata_snapshot(),
-        };
+        let selected = SelectedCompilerRows::from_admitted(selected);
+        let metadata = selected.metadata(&artifacts);
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "exact.compiler_support.issue",
             "retain_issuance",
@@ -5282,7 +5304,7 @@ impl CompilerSourceSupport {
             ResolvedCompilerInputs {
                 artifacts,
                 projection,
-                selected: SelectedCompilerRows::from_admitted(selected),
+                selected,
             },
             offers,
             crate::declaration_context::RequestNativeAvailability::default(),
@@ -5408,7 +5430,7 @@ impl CompilerSourceSupport {
         #[cfg(test)]
         type_query_work::lookup();
         let (owner, row) = self.selected.rows.get_key_value(owner)?;
-        let transport = row.original().unwrap_or(row.interface());
+        let transport = row.compiler_binding();
         Some(WorldPrimaryTypeRow {
             owner,
             interface_binding: &row.interface().0,
@@ -5538,10 +5560,9 @@ impl CompilerSourceSupport {
         &self,
         owner: &ExactModuleIdentity,
     ) -> Option<&Arc<ArtifactEntry>> {
-        self.selected.get(owner).map(|row| {
-            row.original()
-                .map_or(&row.interface().1, |(_, entry)| entry)
-        })
+        self.selected
+            .get(owner)
+            .map(|row| &row.compiler_binding().1)
     }
 
     /// Validate a continuation against this exact immutable receiver. The
@@ -5679,10 +5700,7 @@ impl CompilerSourceSupport {
                 .selected
                 .get(owner)
                 .ok_or_else(|| failure("program metadata lacks its changed role"))?;
-            entries.insert(
-                owner.clone(),
-                Arc::clone(&row.original().unwrap_or(row.interface()).1),
-            );
+            entries.insert(owner.clone(), Arc::clone(&row.compiler_binding().1));
         }
         let mut retained = prior.retained.as_ref().clone();
         let mut bindings = BTreeSet::new();
@@ -6587,15 +6605,17 @@ impl CompilerSourceSupport {
         .close()
     }
 
-    pub(crate) fn extend_program_source(
+    pub(crate) fn extend_finite_source(
         &self,
         selection: &crate::certified_products::CertifiedSourceSelection,
         artifacts: &ArtifactView,
         issued: &CompilerInputProjection,
         dependencies: &crate::declaration_context::CompilerDependencies,
-    ) -> Result<Self, CompileError> {
+    ) -> Result<FiniteSourceExtension, CompileError> {
+        let supplied = Self::project_completed_output_visibility(selection, issued)?;
+        supplied.validate_dependencies(issued)?;
         let incoming = issued.for_source_owners(&dependencies.owners());
-        let selected = Self::project_explicit_compiler_rows(selection, &incoming)?;
+        let selected = Self::source_import_rows(&supplied, &incoming)?;
         let availability = crate::declaration_context::RequestNativeAvailability::from_issued_rows(
             selection.issued_native_availability().cloned(),
         )?;
@@ -6620,7 +6640,10 @@ impl CompilerSourceSupport {
         )?
         .close()?;
         timing.finish(true);
-        self.merge_output_fragments(&fragment)
+        Ok(FiniteSourceExtension {
+            support: Arc::new(self.merge_output_fragments(&fragment)?),
+            supplied,
+        })
     }
 
     pub(crate) fn empty() -> Self {
@@ -7288,7 +7311,7 @@ impl CompilerSourceSupport {
             if role.original().is_none() {
                 row.select_type_only();
             }
-            let entry = row.original().unwrap_or(row.interface());
+            let entry = row.compiler_binding();
             pending.extend(entry.1.requirements.iter().cloned());
             selected.insert(owner.clone(), row);
             projection.admit_role(owner, role)?;
@@ -7721,6 +7744,7 @@ impl CompilerInputProjection {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn project_metadata(
         &self,
         metadata: Arc<RetainedArtifactMetadata>,
@@ -7733,6 +7757,7 @@ impl CompilerInputProjection {
 
     /// Resolve selected type evidence by its issued interface ID, independently
     /// of whether the compiler role also offers an original implementation.
+    #[cfg(test)]
     pub(crate) fn selected_canonical_interfaces(
         &self,
         view: &ArtifactView,
@@ -7890,7 +7915,7 @@ impl CompilerInputProjection {
         self.validate_requirements(
             selected
                 .values()
-                .map(|row| row.original().unwrap_or(row.interface()).1.as_ref()),
+                .map(|row| row.compiler_binding().1.as_ref()),
             |owner| selected.get(owner).map(|row| row.interface().1.as_ref()),
         )
     }
