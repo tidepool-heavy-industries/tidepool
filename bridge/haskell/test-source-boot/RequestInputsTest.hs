@@ -5,7 +5,7 @@
 module RequestInputsTest (unusedArgumentBoundaries, unusedPackageEvidence, worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadInterruption, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, concurrentWorldCells, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.Logging (withCompilerDiagnostics, captureDiagnosticScope, diagnosticSink)
-import Tidepool.GhcPipeline (withConcurrentCompilerScopes, WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
+import Tidepool.GhcPipeline (withConcurrentCompilerScopes, WorldCellStageIdentity(..), encodeWorldCellStageIdentity, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
@@ -157,7 +157,6 @@ import Tidepool.TypedSegment (typedSegmentPlanItems, TypedItemPlan(..), TypedIte
 import Tidepool.GhcPipeline
   ( CompilerScope, PipelineSelection(..), CompilePurpose(..), pprPipelineResult, pprPackageSource, prHscEnv, prWarningDiagnostics, runPipelineSessionSelected
   , scopedCompile, scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
-  , compiledWorldProductIdentity, worldProductIdentityDigests
   , completedCompilerWorldStage, compilerPreparedBodies, compilerOriginalProjections, withCompiledWorldStage
   , completedCompilerResult, completedCompilerWorldCompletion, worldCompilerCompletionInputs
   , worldCellExactImports, worldCellTypeInterfaces, worldCellSelectedInterfaces, worldCellSourceSelection, worldCellSources, pprOriginalBindings, pprOriginalReferences
@@ -207,7 +206,7 @@ import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodec
 import Tidepool.Test.FixturePacket (PacketProducer(..), completedPacketOutput, newPacketDirectory, runPacketProducer, issueCodecFixturePacket)
 import Tidepool.Timing (CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..), withCompilerTiming, measureCompilerTimingPhase, countCompilerWork, readSummaryTimingEnabled, withValidationTiming, TaskAttempt(..), newTimingRequestIdentity)
 import Tidepool.CompilerExecution (compilerExecutionGrant, withCompilerExecutor, runCompilerTasksWithAttempt)
-import Tidepool.CompilerProducts (productVersionFromDigests, prepareCompilerProjectionContext, prepareOriginalProductsWithCacheAndReuse, retainTypeInterfaceCaptures
+import Tidepool.CompilerProducts (prepareCompilerProjectionContext, prepareOriginalProductsWithCacheAndReuse, retainTypeInterfaceCaptures
   , newPreparedOriginalInterfaceArtifactsWithPrior, writeCertifiedSegmentProducts, withStagedOriginalBindings, StagedProductFailure(..)
   , bindWorldStageInputs, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
   , withWorldStageInputs, stageWorldProducts, pendingWorldNative, completeWorldProducts
@@ -7191,21 +7190,15 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                               let freshModules = [value | value <- NativeInventory.inventoryEmittedModules
                                       (currentNativeInventory currentInventory)
                                     , NativeInventory.emittedModuleOrigin value == NativeInventory.CurrentHomeModule]
-                              digests <- worldProductIdentityDigests <$> compiledWorldProductIdentity stage
-                              let dependencies = preparedFreshDependencies prepared
-                                  hasBasis value = case NativeInventory.emittedVersionBasis
-                                      (NativeInventory.emittedModuleSeals value) of
-                                    Nothing -> False
-                                    Just (NativeInventory.EmittedVersionBasis issuer semantic source) ->
-                                      let (unit,name,_,_) = moduleProductInput (NativeInventory.emittedModuleEncoding value)
-                                      in (issuer,semantic) == digests && [sha256HexText source] ==
-                                        [T.pack (dependencySourceSha256 input)
-                                        | node <- dependencyModules dependencies, not (dependencyModuleBoot node)
-                                        , (dependencyModuleUnit node,dependencyModuleName node) == (T.unpack unit,T.unpack name)
-                                        , input <- dependencySources dependencies
-                                        , dependencySourcePath input == dependencyModuleSource node]
-                              unless (not (null freshModules) && all hasBasis freshModules)
-                                (fail "fresh World products lost their paired producer, stage or source identity")
+                              let hasSeals value =
+                                    let body = NativeInventory.emittedModuleEncoding value
+                                        (_,_,iface,_) = moduleProductInput body
+                                        seals = NativeInventory.emittedModuleSeals value
+                                        matches seal bytes = sha256HexText seal == T.pack (artifactSha256 (captureArtifactBytes bytes))
+                                    in matches (NativeInventory.emittedInterfaceSeal seals) iface
+                                      && matches (NativeInventory.emittedNativeSeal seals) (moduleProductBytes body)
+                              unless (not (null freshModules) && all hasSeals freshModules)
+                                (fail "fresh World products lost their physical interface or native seals")
                               let ownMetadata = currentOriginalGroupMetadata currentInventory
                                   metadataIdentity (constructors,sites) =
                                     (map issuedConstructorIdentity constructors,sites)
@@ -9676,47 +9669,28 @@ candidateNativeCensusTransport = withTiming $ withScratch $ \work -> do
       (fail "continued census transport changed the offered native identities")
   putStrLn "candidate native census transport: genuine file capture, sealed-arena reader, descriptor/role/seal refusals and scratch removal passed; native admission remains separate"
 
--- Fixed vectors use independent manual CBOR/framing, shared with the Rust
--- admission tests. Mutations cover every input to the version context.
+-- These exact receipt bytes also feed the host's product context tests.
 worldProductIdentityVectors :: IO ()
 worldProductIdentityVectors = do
-  let world = BS.replicate 32 1
-      plan = BS.replicate 32 2
-      admission = BS.replicate 32 3
-      producer = SHA.hash "producer-vector"
-      executable = WorldExecutableStage (concat (replicate 32 "ab"))
+  let executable = WorldExecutableStage (concat (replicate 32 "ab"))
       declaration = WorldDeclarationStage 7 "main" "Fixture.Declaration"
       prologue = WorldPrologueStage 7 "main" "Fixture.Declaration"
-      context = worldProductContextDigest world plan admission
-      version digest = productVersionFromDigests producer digest "main" "Fixture.Product"
-        (concat (replicate 32 "04")) "interface-vector" "native-vector" "packages-vector"
+      encoded = toStrictByteString . encodeWorldCellStageIdentity
       vectors =
-        [(executable,"3db9e69e7bd1d416676c91e3693141f83def0bb748bc9a5226dd947c306ba2f7"
-          ,"f10294ba3c36e7c36a75cb756bc9eddb84f8e963b8947eae671898a3ff0d5983")
-        ,(declaration,"71a5a90015f31d5fe71c71a8cafe7f4fe281a10b7bf72d7a332dcc1761909bec"
-          ,"55640ed75b3dcd8dd4ec77a75d3b835b8220f918d08edb52b4bbd6e763ff8749")
-        ,(prologue,"bc53c651eae97b81feea6a9f5e34361ac6e8f4ff913537719bfdaac661546f74"
-          ,"130be92d6ad1c80101b066788630cfcbf135732391889f89ad2f7634843033d0")]
-  forM_ vectors $ \(identity,expectedContext,expectedVersion) -> do
-    expected <- rawWorldHex expectedContext
-    unless (context identity producer == expected && version expected == expectedVersion)
-      (fail ("World product identity vector differs: " ++ show identity))
-  let original = context declaration producer
-      mutated =
-        [worldProductContextDigest (BS.replicate 32 9) plan admission declaration producer
-        ,worldProductContextDigest world (BS.replicate 32 9) admission declaration producer
-        ,worldProductContextDigest world plan (BS.replicate 32 9) declaration producer
-        ,context declaration (SHA.hash producer)
-        ,context (WorldDeclarationStage 8 "main" "Fixture.Declaration") producer
-        ,context (WorldDeclarationStage 7 "other-unit" "Fixture.Declaration") producer
-        ,context (WorldDeclarationStage 7 "main" "Fixture.Other") producer
-        ,context prologue producer,context executable producer]
-  unless (all (/= original) mutated && Set.size (Set.fromList mutated) == length mutated)
-    (fail "World product identity erased a context coordinate")
-  -- Digest text and unsigned ordinals are the existing receipt grammar.
-  expectedDeclaration <- rawWorldHex "846b6465636c61726174696f6e07646d61696e73466978747572652e4465636c61726174696f6e"
-  unless (toStrictByteString (encodeWorldCellStageIdentity declaration) == expectedDeclaration)
-    (fail "World stage identity changed its receipt encoding")
+        [(executable,"8264657865637840" ++ concat (replicate 32 "6162"))
+        ,(declaration,"846b6465636c61726174696f6e07646d61696e73466978747572652e4465636c61726174696f6e")
+        ,(prologue,"846870726f6c6f67756507646d61696e73466978747572652e4465636c61726174696f6e")]
+  forM_ vectors $ \(identity,expectedHex) -> do
+    expected <- rawWorldHex expectedHex
+    unless (encoded identity == expected)
+      (fail ("World stage identity differs from its receipt vector: " ++ show identity))
+  let variants = [declaration,prologue,executable
+        ,WorldDeclarationStage 8 "main" "Fixture.Declaration"
+        ,WorldDeclarationStage 7 "other-unit" "Fixture.Declaration"
+        ,WorldDeclarationStage 7 "main" "Fixture.Other"
+        ,WorldExecutableStage (concat (replicate 32 "af"))]
+  unless (Set.size (Set.fromList (map encoded variants)) == length variants)
+    (fail "World stage receipt erased an identity coordinate")
 
 -- Independent Rust/Python canonical-CBOR vectors; no production receipt issuer.
 worldOperandIdentityVectors :: IO ()

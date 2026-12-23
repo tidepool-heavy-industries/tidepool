@@ -44,8 +44,7 @@ module Tidepool.GhcPipeline
   , HeldWorldCellStage, scopedPrepareWorldCellStage, heldWorldCellStagePlan, heldWorldCellStageItems, heldWorldCellStageOffset, heldWorldCellStagePath, heldWorldCellStageTypedSource, heldWorldCellStageOriginal
   , HeldWorldCellItem, heldWorldCellItemOrdinal, heldWorldCellItemSlot, heldWorldCellItemSourceDigest
   , WorldCellRefusal(..)
-  , WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest
-  , WorldProductIdentity, worldProductIdentityDigests, worldProductStageIdentity, compiledWorldProductIdentity
+  , WorldCellStageIdentity(..), encodeWorldCellStageIdentity, compiledWorldStageIdentity
   , WorldMaterialization, worldMaterializationSources, materializeWorldSources, worldMaterializationCharge, retainWorldMaterialization, releaseWorldMaterialization
   , worldMaterializationOwners, emitWorldAcquisitionRejection
   , CompletedCompilerResult, completedCompilerResult, completedCompilerRecovery, completedCompilerGuard
@@ -11178,35 +11177,20 @@ encodeWorldCellStageIdentity identity = case identity of
     original kind ordinal unit owner = WorldEncoding.encodeListLen 4 <> text kind
       <> WorldEncoding.encodeWord64 ordinal <> text unit <> text owner
 
-worldProductContextDigest :: BS.ByteString -> BS.ByteString -> BS.ByteString
-  -> WorldCellStageIdentity -> BS.ByteString -> BS.ByteString
-worldProductContextDigest world plan admission identity producer = SHA256.hash (BS.concat
-  [TextEncoding.encodeUtf8 (Text.pack "Tidepool world source compilation context v2\0")
-  ,world,plan,admission,toStrictByteString (encodeWorldCellStageIdentity identity),producer])
-
-data WorldProductIdentity = WorldProductIdentity !BS.ByteString !BS.ByteString !WorldCellStageIdentity
-
-worldProductIdentityDigests :: WorldProductIdentity -> (BS.ByteString,BS.ByteString)
-worldProductIdentityDigests (WorldProductIdentity producer context _) = (producer,context)
-
-worldProductStageIdentity :: WorldProductIdentity -> WorldCellStageIdentity
-worldProductStageIdentity (WorldProductIdentity _ _ identity) = identity
-
 data WorldNativeCoordinates = WorldNativeCoordinates !BS.ByteString !BS.ByteString !BS.ByteString !Word64
-  !WorldProductIdentity
+  !WorldCellStageIdentity
 
 compiledWorldOriginal :: CompiledWorldStage -> AdmittedFinalizedOriginal -> Maybe LiveOriginal
 compiledWorldOriginal (CompiledWorldStage _ _ facts _ _ _ _) =
   admittedLiveOriginal (hexBytes (worldInputsProducer facts))
 
-compiledWorldProductIdentity :: CompiledWorldStage -> IO WorldProductIdentity
-compiledWorldProductIdentity (CompiledWorldStage _ _ _ (WorldNativeCoordinates _ _ _ _ identity) _ guard _) =
+compiledWorldStageIdentity :: CompiledWorldStage -> IO WorldCellStageIdentity
+compiledWorldStageIdentity (CompiledWorldStage _ _ _ (WorldNativeCoordinates _ _ _ _ identity) _ guard _) =
   guard >> pure identity
 
-issueWorldProductIdentity :: WorldInputFacts -> WorldCellPrepareRequest -> HeldWorldCellStage
-  -> WorldCompilerCompletion -> IO WorldProductIdentity
-issueWorldProductIdentity facts question stage completion = do
-  identity <- case (heldWorldCellStageTypedSource stage,worldCompilerCompletionPlannedDeclaration completion) of
+issueWorldStageIdentity :: HeldWorldCellStage -> WorldCompilerCompletion -> IO WorldCellStageIdentity
+issueWorldStageIdentity stage completion =
+  case (heldWorldCellStageTypedSource stage,worldCompilerCompletionPlannedDeclaration completion) of
     (Just source,Nothing) -> pure (WorldExecutableStage
       (typedSegmentPlanDigest (preparedTypedSegmentPlan source)))
     (Nothing,Just (_,inventory)) -> case heldWorldCellStageItems stage of
@@ -11218,10 +11202,6 @@ issueWorldProductIdentity facts question stage completion = do
           _ -> throwIO WorldCellCorrupt
       _ -> throwIO WorldCellCorrupt
     _ -> throwIO WorldCellCorrupt
-  let producer = worldInputsProducer facts
-      context = worldProductContextDigest (worldInputsIdentityBytes facts)
-        (SHA256.hash (worldCellPreparePlan question)) (worldCellPrepareAdmission question) identity producer
-  pure (WorldProductIdentity producer context identity)
 
 -- Recipes share the same frozen site and sibling evidence as the scaffold.
 -- Only the issuing stage may acquire one, before dispatch to a lowering worker.
@@ -11965,10 +11945,10 @@ withCompilerUniverse mode baseIncludes useRequests = do
                                     _ -> throwIO CheckedPurposeMismatch
                             case result of
                               CompletedWorldCompilerResult value recovery fence owner _ -> do
-                                productIdentity <- issueWorldProductIdentity facts question stage completion
+                                stageIdentity <- issueWorldStageIdentity stage completion
                                 let coordinates = WorldNativeCoordinates (worldCellPrepareAdmission question)
                                       (worldInputsIdentityBytes facts) (worldInputsCompilerIdentityBytes facts)
-                                      (fromIntegral (heldWorldCellStageOffset stage)) productIdentity
+                                      (fromIntegral (heldWorldCellStageOffset stage)) stageIdentity
                                     compiled = CompiledWorldStage prepared completion facts coordinates recovery check
                                       (completeWorldCellStage admission prepared completion)
                                 pure (CompletedWorldCompilerResult value recovery fence owner (Just compiled))

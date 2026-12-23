@@ -20,7 +20,7 @@ module Tidepool.CompilerProducts
   , DeclarationPublicationRoots, issueDeclarationPublicationRoots, declarationPublicationBinders
   , stagedDeclarationInputReferences
   , publishStagedOriginalProducts
-  , prepareCompilerProjectionContext, exactProgramProductVersionFromDigest, productVersionFromDigests
+  , prepareCompilerProjectionContext, exactProgramProductVersionFromDigest
   , OriginalProjectionCollector, newOriginalProjectionCollector, observeOriginalProjection
   , prepareOriginalProductsWithCollector
   , prepareOriginalProductsWithCache, prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsForRoots
@@ -75,7 +75,7 @@ import Tidepool.ArtifactBytes (ArtifactBytes, FileOffer, deliverArtifact, writte
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
   ( CertifiedProductKind(..), TargetCertificationContext, PackageDelivery(..), targetPackageDelivery, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
-  , encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
+  , encodeCertifiedItemProductsWithInputs
   , bindPackageTargets, packageTargetOwners, issuePackageLinkIndex, historicalHomeGroups
   , PackageLinkIndex, emptyPackageLinkIndex, packageLinkIndexRelation )
 import Tidepool.OriginalProductRoots
@@ -133,7 +133,7 @@ import Tidepool.FinalizedModuleArtifacts
   , finalizedLocalAdmissions, localFinalizedCore, localFinalizedInterface, localFinalizedPackageBody, localFinalizedPackageEvidence
   )
 import Tidepool.GhcPipeline
-  ( WorldProductIdentity, compiledWorldProductIdentity, worldProductIdentityDigests
+  ( WorldCellStageIdentity, compiledWorldStageIdentity
   , NativeProductProvenance, nativeProductProducer, nativeProductProfile
   , WorldCellRefusal(..), CompiledWorldStage, RecoveryWorkspace, WorldCompilerCompletion, compiledWorldFinalizations, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, requireSameCompiledWorldStage, finishCompiledWorldStage, worldCompilerCompletionInputs, requireWorldProductInputs
   , PreparedPipelineResult, pprPipelineResult, pprModules, pprFrozenSiblings, pprProductInterfaces, pprFinalizedModules, pprNativeInputBasis
@@ -413,8 +413,8 @@ data WorldStageInputs = WorldStageInputs !CompiledWorldStage !(Maybe CompletedWo
   !(Map.Map (String,String) (ExactIfaceArtifact,ArtifactBytes))
   !(Maybe CanonicalOriginalInputs) !(Map.Map Module AdmittedFinalizedOriginal) !(Maybe NativeDemandExchange)
 
-worldStageProductIdentity :: WorldStageInputs -> IO WorldProductIdentity
-worldStageProductIdentity (WorldStageInputs stage _ _ _ _ _ _) = compiledWorldProductIdentity stage
+worldStageProductIdentity :: WorldStageInputs -> IO WorldCellStageIdentity
+worldStageProductIdentity (WorldStageInputs stage _ _ _ _ _ _) = compiledWorldStageIdentity stage
 
 bindWorldStageInputs :: CompiledWorldStage -> Maybe CompletedWorldProducts -> IO WorldStageInputs
 bindWorldStageInputs stage prior = bindWorldStageInputsWithNativeDemand stage prior Nothing
@@ -858,11 +858,9 @@ sealAdmittedNativeInventory :: PreparedPipelineResult -> PreparedProductContext 
   -> PreparedHomeIndex -> [ObservedOriginalProduct]
   -> IO (Either NativeInventoryError NativeInventory.StageNativeInventory)
 sealAdmittedNativeInventory prepared context finalized homeIndex products = do
-  worldIdentity <- traverse worldStageProductIdentity (preparedStageInputs context)
-  let identityDigests = case worldIdentity of
-        Just identity -> Just (worldProductIdentityDigests identity)
-        Nothing -> fmap (\scope -> (unhexDigest (scopeProducerSha256 scope),unhexDigest (scopeSemanticSha256 scope)))
-          (compilationScope <$> preparedExactCompilation prepared)
+  -- Keep admission inside the issuing stage's lifetime. No physical
+  -- module version is needed to index local groups by ordinal.
+  forM_ (preparedStageInputs context) worldStageProductIdentity
   keyedExact <- forM exactInputs $ \(scope,product) -> do
     identity <- evaluate scope >>= makeStableName
     pure (identity,scope,product)
@@ -870,7 +868,7 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
         if any ((== identity) . fst) known then known else (identity,scope):known) [] keyedExact
       observations = [(identity,scopeAvailableNativeGroupObservations scope) | (identity,scope) <- scopes]
   pure $ do
-    emitted <- traverse (emittedModule identityDigests) products
+    emitted <- traverse emittedModule products
     coverage <- foldM addCoverage (maybe Map.empty NativeInventory.certifiedNativeCoverage prior) emitted
     emittedSeeds <- fmap concat $ forM emitted $ \module_ -> do
       let (unit,name,_,groups) = moduleProductInput (NativeInventory.emittedModuleEncoding module_)
@@ -882,7 +880,7 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
       forM (Native.nativeCensusGroupObservations (NativeInventory.admittedCandidateNativeCensus admission)) $ \group -> do
         key <- nativeKey (T.pack (candidateUnit candidate),T.pack (candidateModule candidate),
           Just (T.pack (candidateModuleVersion candidate)),Native.nativeGroupOrdinal group)
-        identity <- borrowedIdentity key (T.pack (candidateModuleVersion candidate))
+        identity <- borrowedIdentity key
           (T.pack (candidateInterfaceSha256 candidate)) (T.pack (candidateProductSha256 candidate))
         pure (key,Native.nativeGroupBinders group,NativeInventory.CandidateHomeGroupBacking identity admission group)
     exactSeeds <- fmap concat $ forM keyedExact $ \(identity,scope,product) -> do
@@ -895,7 +893,7 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
           Just (T.pack (originalVersion product)),originalOrdinal group)
         rows <- backingResult $ forM (zip [0..] (Native.nativeGroupGlobals observedGroup)) $ \(index,global) ->
           nativeGlobalWitness scope (originalCarrier product) (originalOrdinal group) index global
-        identity <- borrowedIdentity key (T.pack (originalVersion product))
+        identity <- borrowedIdentity key
           (T.pack (originalIfaceSha256 product)) (T.pack (originalProductSha256 product))
         pure (key,originalBinders group,NativeInventory.ExactHomeGroupBacking identity scope product group rows)
     historical <- backingResult $ concat <$> traverse (historicalNativeRecords . snd) scopes
@@ -929,7 +927,7 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
     exactSources <- backingResult $ concat <$> traverse (scopeHistoricalSourceRequirements . snd) scopes
     forM_ (candidateSources ++ exactSources) $ \((unit,name,version,iface,native),ordinal,binder) -> do
       key <- nativeKey (T.pack unit,T.pack name,Just (T.pack version),ordinal)
-      expected <- borrowedIdentity key (T.pack version) (T.pack iface) (T.pack native)
+      expected <- borrowedIdentity key (T.pack iface) (T.pack native)
       destination <- maybe (Left (NativeInventoryMissingGroup key)) Right (Map.lookup key groups)
       unless (binder `elem` NativeInventory.admittedGroupBinders destination)
         (Left (NativeInventoryMissingHomeBinding binder))
@@ -974,9 +972,6 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
     shape = either (Left . NativeInventoryCoordinateError) Right
     nativeKey (unit,name,version,ordinal) = Execution.NativeGroupKey (Execution.ModuleOwnerKey unit name)
       <$> traverse (shape . Execution.parseSha256Hex) version <*> shape (Execution.checkedGroupOrdinal ordinal)
-    borrowedIdentity key version iface native = NativeInventory.BorrowedBackingIdentity key
-      <$> (Just <$> shape (Execution.parseSha256Hex version)) <*> shape (Execution.parseSha256Hex iface)
-      <*> shape (Execution.parseSha256Hex native)
     -- Coverage only reserves coordinates. It cannot confer binder or
     -- execution authority, and a union of slices is always another slice.
     addCoverage known module_ = do
@@ -992,30 +987,21 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
           | Map.disjoint fragments previous -> pure (NativeFragments (Map.union previous fragments))
         _ -> Left (NativeInventoryBackingFailure "overlapping or complete prior HOME coverage")
       pure (Map.insert key coverage known)
-    emittedModule identityDigests product = do
+    borrowedIdentity key iface native = NativeInventory.BorrowedBackingIdentity key
+      <$> shape (Execution.parseSha256Hex iface) <*> shape (Execution.parseSha256Hex native)
+    emittedModule product = do
       let encoding = originalProductEncoding product
           packages = originalPackageSidecar product
           (unit,name,_,_) = moduleProductInput encoding
           owner = mkModule (stringToUnit (T.unpack unit)) (mkModuleName (T.unpack name))
           retained = Map.lookup owner (preparedRetainedOriginals context)
-      let dependencies = preparedFreshDependencies prepared
-          readyDependencies = dependencies {dependencyModules =
-            [if dependencyModuleUnit node == T.unpack unit && dependencyModuleName node == T.unpack name
-                && not (dependencyModuleBoot node) then node {dependencyModuleProduct=ProductReady} else node
-            | node <- dependencyModules dependencies]}
-      versionBasis <- case (retained,identityDigests) of
-        (Nothing,Just (producer,semantic)) -> forM
-          (readyNativeProductSourceSha256 readyDependencies (T.unpack unit) (T.unpack name)) $ \source -> do
-            digest <- shape (Execution.parseSha256Hex source)
-            pure $! NativeInventory.EmittedVersionBasis producer semantic digest
-        _ -> pure Nothing
-      seals <- NativeInventory.EmittedModuleSeals versionBasis
+      seals <- NativeInventory.EmittedModuleSeals
         <$> shape (Execution.parseSha256Hex (T.pack (artifactSha256 (originalProductInterface product))))
         <*> shape (Execution.parseSha256Hex (T.pack (digestHex (moduleProductDigest encoding))))
         <*> shape (Execution.parseSha256Hex (T.pack (artifactSha256 packages)))
       pure (NativeInventory.AdmittedEmittedModule (Execution.ModuleOwnerKey unit name)
         (if isJust retained then NativeInventory.RecoveredHomeModule else NativeInventory.CurrentHomeModule)
-        encoding seals (artifactBytes packages) (admittedOriginalProof <$> retained) (originalObservation product))
+        encoding seals (admittedOriginalProof <$> retained) (originalObservation product))
     insertCurrent key known identity
       | Map.member identity known = Left (NativeInventoryBinderConflict identity)
       | otherwise = Right (Map.insert identity (NativeInventory.NativeHomeBinding key) known)
@@ -1976,25 +1962,6 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
         pure [(outDir </> "execution-source.cbor",bytes)]
       _ -> pure []
     (targetContext,certificateBytes,certifiedFiles) <- timeDetailPhase timing "module_products" "certify" $ do
-      -- The strict map forces only the tuple. Leave the stage version lazy
-      -- until certification chooses between it and the closed support version.
-      let stageVersion module_ seals = case NativeInventory.emittedVersionBasis seals of
-            Nothing -> ""
-            Just (NativeInventory.EmittedVersionBasis producer semantic source) ->
-              let body = NativeInventory.emittedModuleEncoding module_
-                  (unit,name,iface,_) = moduleProductInput body
-              in T.pack (productVersionFromDigests producer semantic
-                (T.unpack unit) (T.unpack name) (T.unpack (Execution.sha256HexText source))
-                iface (moduleProductBytes body) (NativeInventory.emittedModulePackageBytes module_))
-          emittedSeals = Map.fromList
-            [( (Execution.ownerUnit owner,Execution.ownerModule owner)
-             , (stageVersion module_ seals
-               ,Execution.sha256HexText (NativeInventory.emittedInterfaceSeal seals)
-               ,Execution.sha256HexText (NativeInventory.emittedNativeSeal seals)
-               ,Execution.sha256HexText (NativeInventory.emittedPackageSeal seals)))
-            | module_ <- maybe [] (NativeInventory.inventoryEmittedModules . currentNativeInventory) inventory
-            , let owner = NativeInventory.emittedModuleOwner module_
-                  seals = NativeInventory.emittedModuleSeals module_]
       reconciled <- case inventory of
         Just current -> pure (currentReconciledOriginalProducts current)
         Nothing -> either (ioError . userError) pure (reconcileOriginalProducts
@@ -2003,34 +1970,24 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           priorContext = case previousContext of
             Nothing -> Nothing
             Just (StagedOriginalProducts previous _ _ _ _) -> certifiedTargetContext previous
-      identity <- traverse worldStageProductIdentity (preparedStageInputs =<< issued)
+      stage <- traverse worldStageProductIdentity (preparedStageInputs =<< issued)
       let target = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
           targetKey = case issued >>= preparedPrivateDriver of
             Just _ -> Nothing
             Nothing -> Just (T.pack (unitString (moduleUnit target)),T.pack (moduleNameString (moduleName target)))
-          issuer = fmap (\world -> (rowOwner,targetKey,fst (worldProductIdentityDigests world),supportVersions)) identity
-          supportVersions producer seal members =
-            let bodies = Map.fromList [((u,n),(iface,encoding,originalPackageSidecar product))
-                  | product <- freshEncodings, let encoding = originalProductEncoding product
-                  , let (u,n,iface,_) = moduleProductInput encoding]
-                context = SHA256.hash (BS.concat ("Tidepool World support v1\0" : seal :
-                  concat [[moduleProductDigest body,artifactDigestBytes packages]
-                    | (owner,_) <- members, let (_,body,packages) = bodies Map.! owner]))
-            in Map.fromList [(key,T.pack (productVersionFromDigests producer context
-                  (T.unpack u) (T.unpack n) (T.unpack source) iface (moduleProductBytes body) (artifactBytes packages)))
-                | (key@(u,n),source) <- members, let (iface,body,packages) = bodies Map.! key]
+          issuer = (rowOwner,targetKey) <$ stage
       certified <- encodeCertifiedOriginalProductsWithPrior (pprPackageSource prepared) issuer fileOffer outDir priorContext (Just originalInterfaces)
         capturedPackages packageLinks (pprOriginalReferences prepared) kind
         (Map.fromList [((unit,name,ordinal),sites)
           | ((unit,name,_,ordinal),(_,sites)) <- Map.toAscList
               (maybe Map.empty currentOriginalMetadata inventory)])
-        retainedProofs emittedSeals reconciled hscEnv sourceRecipe selectedInterfaces finalized
+        retainedProofs reconciled hscEnv sourceRecipe selectedInterfaces finalized
         (pprCandidateAdmissions prepared)
         (compilationScope <$> preparedExactCompilation prepared)
         (currentNativeInventory <$> inventory) targets validationTargets
         finalDependencies (snd productOutput) evidenceBytes
       case certified of
-        Right (bytes,_,context,writes) -> do
+        Right (bytes,context,writes) -> do
           pure (case kind of OrdinaryProductFacts -> Nothing; SegmentOriginalFacts -> Just context,bytes,writes)
         Left reason -> do
           compilerDiagnostic ("product certification unavailable: " ++ reason)
