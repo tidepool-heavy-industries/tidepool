@@ -481,6 +481,20 @@ verifyHomePreparation context environment summary original root eager eagerGroup
       && ascending freshGroups == ascending replayed)
     "reversing demand through retained Core changed global coordinates or emitted bodies"
   either fail pure (sameGroups (preparedGraph context [eager]) (preparedGraph context ordered) eagerGroups freshGroups)
+  -- Keep the eager reference above independent of the partition. A complete
+  -- HOME product has a stronger contract. Neither relabelling nor rebasing is
+  -- allowed when both typed-site components share its one acquisition arena.
+  forM_ [("fresh",original),("retained",decoded)] $ \(origin,source) -> do
+    whole <- acquirePreparedModuleWithSiteEnvironment sitesEnvironment environment
+      (ms_location summary) Map.empty source >>= runPreparedModuleTask
+    let selected = Set.fromList (coordinates freshGroups)
+    exact <- requireRight (Projection.projectPreparedModuleGroupsSelected context whole (Just selected))
+    assert (pmCoverage whole == CompleteSourceModule && pmHasOriginalRoster whole
+        && slots whole == Set.toAscList (Set.fromList (slots whole))
+        && exact == ascending freshGroups)
+      ("complete HOME preparation changed workers, private names, sites or group coordinates " ++ show
+        (origin,coordinates exact,Set.toAscList selected,
+          [Wire.projectedOriginalOrdinal a | (a,b) <- zip exact (ascending freshGroups), a /= b]))
   privateBefore <- prepare plan (root "throughPrivate")
   privateAfter <- prepare restored (root "throughPrivate")
   let ids = map (\s -> (ysOrigin s, ysSite s)) . pmYieldSites
