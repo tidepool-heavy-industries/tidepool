@@ -129,10 +129,9 @@ fn sparse_issued_interfaces_do_not_expand_to_unselected_custody() {
             entries[chosen].clone(),
         ])
         .unwrap();
-        let issued = crate::declaration_context::recover_fixture_compiler_support(
+        let issued = crate::declaration_context::issue_fixture_compiler_support(
             projection,
             view.clone(),
-            [],
             &mut offer_validation,
         )
         .unwrap();
