@@ -35,14 +35,6 @@ pub use package_code::{
 };
 pub(crate) use package_code::{PackageInterfaceCustody, ParsedPackageBody};
 
-/// Legacy independent certification authenticates current selected paths. This
-/// is not used by completed native output, whose captured issuer is mandatory.
-pub(crate) fn capture_independent_package_interfaces(
-    receipt: &CertifiedReceipt,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<PackageInterfaceCustody> {
-    PackageInterfaceCustody::capture_verified_packages(&receipt.packages, validation)
-}
 pub(crate) mod native_demand;
 pub(crate) use native_demand::NativeDemandPacket;
 mod finalized_module;
@@ -2319,7 +2311,10 @@ fn reconcile_segment_package_additions(
                 "item replaces an inherited package selection",
             ));
         }
-        PackageInterfaceRef::Observed(witness).verify(owner, validation)?;
+        // Item additions come from the Finder, not the segment output.
+        validation
+            .verify(&witness.selected_path, &witness.sha256)
+            .map_err(package_validation_error)?;
     }
     item_packages.retain(|owner, _| !available_packages.contains_key(owner));
     Ok(item_packages)
@@ -5300,7 +5295,7 @@ fn verify_package_interface(
     witness: &PackageInterfaceWitness,
 ) -> CertResult<()> {
     validation
-        .verify(&witness.selected_path, &witness.sha256)
+        .verify_receipt_interface(&witness.selected_path, &witness.sha256)
         .map_err(package_validation_error)
 }
 
@@ -5326,7 +5321,6 @@ fn cached_package_imports(
     crate::recovery_artifacts::validate_package_imports_with_custody(
         obligations,
         canonical.package_interfaces(),
-        validation,
     )
     .map_err(package_validation_error)
 }
@@ -10201,7 +10195,7 @@ fn check_direct_package_roots(
     packages: &impl PackageInterfaceLookup,
     sidecar_custody: &PackageInterfaceCustody,
     validation: &mut PackageInterfaceValidation,
-) -> CertResult<()> {
+) -> CertResult<crate::recovery_artifacts::ValidatedPackageImports> {
     let obligations = crate::recovery_artifacts::decode_package_import_obligations(
         sidecar,
         &owner.unit,
@@ -10214,10 +10208,10 @@ fn check_direct_package_roots(
     let roots = crate::recovery_artifacts::validate_package_imports_with_custody(
         obligations,
         sidecar_custody,
-        validation,
     )
     .map_err(package_validation_error)?;
-    check_package_selection_agreement(&roots, packages)
+    check_package_selection_agreement(&roots, packages)?;
+    Ok(roots)
 }
 
 fn check_package_selection_agreement(
@@ -10227,7 +10221,7 @@ fn check_package_selection_agreement(
     for (key, (_, digest)) in roots.roots() {
         if packages
             .lookup(key)
-            .is_some_and(|witness| &hex(witness.sha256()) != digest)
+            .is_some_and(|witness| witness.sha256() != digest)
         {
             return Err(CertificationError::Mismatch(
                 "direct package/receipt selection",
@@ -14540,7 +14534,8 @@ pub(crate) fn certify_products(
 ) -> CertResult<PendingProducts> {
     let mut validation =
         PackageInterfaceValidation::with_inventory(fresh_products.operation().clone());
-    let package_interfaces = capture_independent_package_interfaces(receipt, &mut validation)?;
+    let package_interfaces =
+        PackageInterfaceCustody::capture_verified_packages(&receipt.packages, &mut validation)?;
     certify_products_with_validation(
         candidates,
         receipt,
@@ -14915,49 +14910,11 @@ fn certify_products_with_support(
         }
         ParsedModuleInventory::World(_) | ParsedModuleInventory::Aggregate(_) => None,
     };
-    let mut source_packages = BTreeMap::new();
     for product in parsed_fresh {
-        let key = (product.unit.clone(), product.module.clone());
-        let sidecar = fresh_package_imports
-            .get(&key)
-            .ok_or(CertificationError::Mismatch("fresh package imports"))?;
         validation.inventory.charge(product.interface.len())?;
         validation.inventory.charge(product.framing().len())?;
-        let iface_sha = product.interface_sha256();
-        let imported_packages =
-            crate::recovery_artifacts::validate_package_imports_with_validation(
-                sidecar,
-                &product.unit,
-                &product.module,
-                iface_sha,
-                Path::new("module-package-imports.cbor"),
-                validation,
-            )
-            .map_err(|_| CertificationError::Mismatch("fresh package import witness"))?;
-        let promoted = receipt.modules.iter().any(|module| {
-            module.unit == product.unit
-                && module.module == product.module
-                && module.origin == ProductOrigin::RetainedCore
-        });
-        for (owner, (selected_path, sha256)) in imported_packages {
-            if promoted {
-                continue;
-            }
-            let witness = PackageInterfaceWitness {
-                selected_path,
-                sha256: crate::execution_source::parse_digest(&sha256)
-                    .map_err(|error| CertificationError::ExecutionSource(Box::new(error)))?,
-            };
-            if source_packages
-                .insert(owner, witness.clone())
-                .is_some_and(|old| old != witness)
-            {
-                return Err(CertificationError::Mismatch(
-                    "source package import conflict",
-                ));
-            }
-        }
     }
+    let mut source_packages = BTreeMap::new();
     let mut seen_modules = BTreeSet::new();
     let mut origin_counts = [[0_u64; 3]; 3];
     // Pin one generation for the whole attempt. Its version can be reused
@@ -15002,9 +14959,7 @@ fn certify_products_with_support(
         crate::module_candidates::shared_evidence::ValidationStage::publication();
     // The receipt owns a single package selection shared by every module.
     // Each sidecar still checks its own direct imports against that selection.
-    if !receipt.modules.is_empty() {
-        package_interfaces.bind_witnesses(&receipt.packages, validation)?;
-    }
+    package_interfaces.check_receipt(&receipt.packages)?;
     for (module_index, accepted) in receipt.modules.iter().enumerate() {
         let key = (accepted.unit.clone(), accepted.module.clone());
         if !seen_modules.insert(key.clone()) {
@@ -15271,13 +15226,39 @@ fn certify_products_with_support(
                 "product/iface/source/evidence digest",
             ));
         }
-        check_direct_package_roots(
+        let roots = check_direct_package_roots(
             package_bytes,
             &owner,
             &receipt.packages,
             package_interfaces,
             validation,
         )?;
+        // A fresh source graph must observe installed roots. Cached offers
+        // already checked those files at acquisition, and retained Core
+        // inherits the exact sidecar certified with its original interface.
+        if accepted.origin == ProductOrigin::Fresh {
+            use std::collections::btree_map::Entry;
+            for (owner, (selected_path, sha256)) in roots
+                .into_installed_roots(validation)
+                .map_err(package_validation_error)?
+            {
+                let witness = PackageInterfaceWitness {
+                    selected_path,
+                    sha256,
+                };
+                match source_packages.entry(owner) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(witness);
+                    }
+                    Entry::Occupied(entry) if entry.get() == &witness => {}
+                    _ => {
+                        return Err(CertificationError::Mismatch(
+                            "source package import conflict",
+                        ))
+                    }
+                }
+            }
+        }
         if product.groups.len() != accepted.groups.len() {
             return Err(CertificationError::Mismatch("original group count"));
         }
@@ -32950,16 +32931,25 @@ pub(crate) mod tests {
             ),
             Err(CertificationError::Mismatch("original canonical companion"))
         ));
+        let mut attached = draft
+            .clone()
+            .with_module_interface(issued.module_interface().clone())
+            .unwrap();
+        assert!(matches!(
+            certify_original_draft_with_validation(
+                attached.clone(),
+                &mut PackageInterfaceValidation::default(),
+            ),
+            Err(CertificationError::Mismatch(
+                "required captured package interface"
+            ))
+        ));
+        attached.fixture_inputs = packages.clone();
         let mut reconstructed_validation = PackageInterfaceValidation::default();
         let before = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
-        let reconstructed = certify_original_draft_with_validation(
-            draft
-                .clone()
-                .with_module_interface(issued.module_interface().clone())
-                .unwrap(),
-            &mut reconstructed_validation,
-        )
-        .unwrap();
+        let reconstructed =
+            certify_original_draft_with_validation(attached, &mut reconstructed_validation)
+                .unwrap();
         assert!(HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get) > before);
         let expected = inherited_package_interfaces_with_validation(
             std::slice::from_ref(&reconstructed),
@@ -33035,13 +33025,14 @@ pub(crate) mod tests {
         );
         let mut wrong_owner = draft.owner().clone();
         wrong_owner.module = "AnotherConsumer".into();
-        let wrong_owner = crate::recovery_artifacts::OriginalDraft::from_certification(
+        let mut wrong_owner = crate::recovery_artifacts::OriginalDraft::from_certification(
             wrong_owner,
             draft.interface_bytes().to_vec(),
             draft.product_bytes().to_vec(),
             draft.package_imports_bytes().to_vec(),
             draft.certification_bytes().to_vec(),
         );
+        wrong_owner.fixture_inputs = packages.clone();
         assert!(wrong_owner
             .with_module_interface(reconstructed.module_interface().clone())
             .map_err(CertificationError::CapturedModulePayload)
@@ -33052,13 +33043,14 @@ pub(crate) mod tests {
             .is_err());
         let mut changed = draft.certification_bytes().to_vec();
         changed[0] ^= 1;
-        let changed = crate::recovery_artifacts::OriginalDraft::from_certification(
+        let mut changed = crate::recovery_artifacts::OriginalDraft::from_certification(
             draft.owner().clone(),
             draft.interface_bytes().to_vec(),
             draft.product_bytes().to_vec(),
             draft.package_imports_bytes().to_vec(),
             changed,
         );
+        changed.fixture_inputs = packages.clone();
         assert!(changed
             .with_module_interface(reconstructed.module_interface().clone())
             .map_err(CertificationError::CapturedModulePayload)
@@ -33111,18 +33103,6 @@ pub(crate) mod tests {
             .package_interfaces()
             .get(&owner)
             .unwrap();
-        let mut occupied = PackageInterfaceValidation::default();
-        assert!(occupied.can_register_package_interface(&selected, token));
-        occupied
-            .verify_captured(&selected, &new_selection, &sha(&[0x45]), &Arc::from([0x45]))
-            .unwrap();
-        assert!(!occupied.can_register_package_interface(&selected, token));
-        assert!(occupied.can_register_package_interface(&relocated, token));
-        occupied
-            .register_package_interface(&relocated, token)
-            .unwrap();
-        assert!(occupied.can_register_package_interface(&relocated, token));
-
         // The issued token survives removal of its producer transaction path.
         std::fs::remove_file(&selected).unwrap();
         assert!(
@@ -33427,9 +33407,10 @@ pub(crate) mod tests {
             )
         };
         let packages = package(first.clone());
+        let second_packages = package(second);
         let originals = recovered_witness_fixtures(&[
             fixture("First", &packages),
-            fixture("Second", &package(second)),
+            fixture("Second", &second_packages),
         ]);
         let first_product = originals[0].product.clone();
         let second_product = originals[1].product.clone();
@@ -33437,8 +33418,9 @@ pub(crate) mod tests {
             first_product.interface_bytes(),
             second_product.interface_bytes()
         );
-        let recertified = |product: &crate::recovery_artifacts::CertifiedRecoveryProduct| {
-            crate::recovery_artifacts::OriginalDraft::from_certification(
+        let recertified = |product: &crate::recovery_artifacts::CertifiedRecoveryProduct,
+                           inputs| {
+            let mut draft = crate::recovery_artifacts::OriginalDraft::from_certification(
                 product.owner().clone(),
                 product.interface_bytes().to_vec(),
                 product.product_bytes().to_vec(),
@@ -33446,25 +33428,23 @@ pub(crate) mod tests {
                 product.certification_bytes().to_vec(),
             )
             .with_module_interface(product.module_interface().clone())
-            .map_err(CertificationError::CapturedModulePayload)
-            .and_then(|draft| {
-                certify_original_draft_with_validation(
-                    draft,
-                    &mut PackageInterfaceValidation::default(),
-                )
-            })
+            .unwrap();
+            draft.fixture_inputs = inputs;
+            certify_original_draft_with_validation(
+                draft,
+                &mut PackageInterfaceValidation::default(),
+            )
             .unwrap()
         };
         for products in [
             vec![first_product.clone(), second_product],
             vec![
-                recertified(&first_product),
-                recertified(&originals[1].product),
+                recertified(&first_product, packages.clone()),
+                recertified(&originals[1].product, second_packages),
             ],
         ] {
-            // Equal authenticated bytes at two observed locations are one
-            // issued selection; the inherited merge keeps the first witness
-            // rather than treating the retained copy as a replacement.
+            // Equal authenticated bytes at two observed locations agree
+            // on one package selection. The merge keeps the first token.
             let merged = inherited_package_interfaces_with_validation(
                 &products,
                 &mut PackageInterfaceValidation::default(),
@@ -33747,6 +33727,10 @@ pub(crate) mod tests {
             Err(CertificationError::Mismatch("original canonical companion"))
         ));
 
+        let mut draft_first = draft_first
+            .with_module_interface(originals[0].product.module_interface().clone())
+            .unwrap();
+        draft_first.fixture_inputs = package(first_path.clone());
         std::fs::remove_file(&first_path).unwrap();
         PackageInterfaceRef::Held(&selected)
             .verify(&owner, &mut PackageInterfaceValidation::default())
@@ -33756,7 +33740,9 @@ pub(crate) mod tests {
                 draft_first,
                 &mut PackageInterfaceValidation::default(),
             ),
-            Err(CertificationError::Mismatch("original canonical companion"))
+            Err(CertificationError::CapturedModulePayload(
+                crate::recovery_artifacts::RecoveryArtifactError::Unavailable(path)
+            )) if path == first_path
         ));
     }
 
@@ -34401,12 +34387,27 @@ pub(crate) mod tests {
                 ))
         ));
         assert_eq!(inventory.metrics().issued_scope_nodes, before);
-        std::fs::write(path, [0x43]).unwrap();
+        let held = PackageInterfaceCustody::capture_verified_packages(
+            &packages,
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
+        std::fs::write(&path, [0x43]).unwrap();
+        verify_home_witness_with_custody(
+            &sealed,
+            &a,
+            &held,
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
         assert!(matches!(
-            validate_home_certification(&sealed, &a),
+            PackageInterfaceCustody::capture_verified_packages(
+                &packages,
+                &mut PackageInterfaceValidation::default(),
+            ),
             Err(CertificationError::CapturedModulePayload(
-                crate::recovery_artifacts::RecoveryArtifactError::DigestMismatch(_)
-            ))
+                crate::recovery_artifacts::RecoveryArtifactError::DigestMismatch(changed)
+            )) if changed == path
         ));
     }
 
@@ -36737,7 +36738,31 @@ pub(crate) mod tests {
             }
             ParsedModuleProducts::from_world(&rows, packages).unwrap()
         };
-        let parsed = decode(&empty_package_bundle(), false);
+        // The compiler output and the installed file that supplied its
+        // direct source import have separate lifetimes.
+        let installed = root.path().join("installed.hi");
+        let captured = root.path().join("captured.hi");
+        let package_interface = b"direct source import";
+        std::fs::write(&installed, package_interface).unwrap();
+        std::fs::write(&captured, package_interface).unwrap();
+        let seal = sha(package_interface);
+        let sidecar = crate::module_candidates::tests::package_imports_with_roots(
+            "main",
+            "Fresh",
+            &[0x42],
+            vec![value_array([
+                value_text("base"),
+                value_text("Data.Base"),
+                value_text(installed.to_string_lossy()),
+                value_text(hex(&seal)),
+            ])],
+        );
+        let package_bundle = crate::module_candidates::tests::package_bundle_with_sidecars(vec![(
+            "main".into(),
+            "Fresh".into(),
+            sidecar,
+        )]);
+        let parsed = decode(&package_bundle, false);
         let initial_input = root.path().join("Target.hs");
         std::fs::write(&initial_input, source).unwrap();
         let mut worker = admitted.clone();
@@ -36767,10 +36792,20 @@ pub(crate) mod tests {
         let mut packet = CertifiedReceipt {
             package_links: PackageLinks::empty(),
             source_recipe: WorkerExecutionSource::Ordinary,
-            finalization: fixture_finalization(Some(root.path()), &vec![accepted.clone()]),
+            finalization: fixture_finalization_from_products(
+                Some(root.path()),
+                std::slice::from_ref(&accepted),
+                &parsed,
+            ),
             modules: vec![accepted],
             targets: BTreeMap::new(),
-            packages: BTreeMap::new(),
+            packages: BTreeMap::from([(
+                ("base".into(), "Data.Base".into()),
+                PackageInterfaceWitness {
+                    selected_path: captured,
+                    sha256: seal,
+                },
+            )]),
         };
         let certify_initial =
             |products: &ParsedModuleProducts,
@@ -36806,7 +36841,7 @@ pub(crate) mod tests {
             certify_initial(&missing, &missing_source),
             Err(CertificationError::Mismatch("fresh package import framing"))
         ));
-        let parsed = decode(&empty_package_bundle(), true);
+        let parsed = decode(&package_bundle, true);
         assert!(matches!(
             certify_initial(&parsed, &previous_source),
             Err(CertificationError::Mismatch("inventory accounting owner"))
@@ -36843,6 +36878,13 @@ pub(crate) mod tests {
             Err(CertificationError::Mismatch(
                 "product/iface/source/evidence digest"
             ))
+        ));
+        std::fs::remove_file(&installed).unwrap();
+        assert!(matches!(
+            certify_initial(&parsed, &current_source),
+            Err(CertificationError::CapturedModulePayload(
+                crate::recovery_artifacts::RecoveryArtifactError::Unavailable(path)
+            )) if path == installed
         ));
         let mut prior = vec![initial.data().recovery_products[0].clone()];
         assert!(prior[0].source_admission().is_some());
@@ -36906,8 +36948,7 @@ pub(crate) mod tests {
         );
         // The first collided binder can agree while a later group's body or
         // import history differs. Sharing requires the entire native witness.
-        let changed =
-            ParsedModuleProducts::decode(&nonempty_archive(1), &empty_package_bundle()).unwrap();
+        let changed = ParsedModuleProducts::decode(&nonempty_archive(1), &package_bundle).unwrap();
         let mut wrong_body = valid.clone();
         wrong_body[1].0 = &changed.products()[0].groups[1];
         assert!(matches!(native.validate_promoted_groups(&wrong_body),
@@ -37064,7 +37105,7 @@ pub(crate) mod tests {
                 .iter()
                 .all(|module| module.module != "Fresh"));
             let bytes = nonempty_archive(body_tag);
-            let parsed = ParsedModuleProducts::decode(&bytes, &empty_package_bundle()).unwrap();
+            let parsed = ParsedModuleProducts::decode(&bytes, &package_bundle).unwrap();
             packet.modules[0].product_sha256 = sha(&bytes);
             // This is a delivery of the same canonical input even when the
             // selected singleton changes. Neither mutable request context nor
@@ -37097,7 +37138,7 @@ pub(crate) mod tests {
             let certify = || {
                 // Each request owns a fresh decode and inventory operation.
                 // Reusing either also reuses their independently memoized checks.
-                let parsed = ParsedModuleProducts::decode(&bytes, &empty_package_bundle()).unwrap();
+                let parsed = ParsedModuleProducts::decode(&bytes, &package_bundle).unwrap();
                 let observed = crate::artifacts::SourceEvidenceAdmission::from_exact(
                     exact
                         .source()
@@ -37112,8 +37153,11 @@ pub(crate) mod tests {
                 );
                 let mut validation =
                     PackageInterfaceValidation::with_inventory(Arc::clone(parsed.operation()));
-                let package_interfaces =
-                    capture_independent_package_interfaces(&packet, &mut validation).unwrap();
+                let package_interfaces = PackageInterfaceCustody::capture_verified_packages(
+                    &packet.packages,
+                    &mut validation,
+                )
+                .unwrap();
                 let pending = SupportFacts::default();
                 let before = parsed.operation().work_usage().unwrap().0;
                 let issued = certify_products_with_support(

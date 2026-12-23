@@ -1898,12 +1898,9 @@ impl From<RecoveryArtifactError> for CacheOfferOmission {
     }
 }
 
-/// Restoring a receipt can register captured package bytes under a logical
-/// import path. Those bytes prove the earlier compilation, which alone says
-/// nothing about what an ordinary candidate would import today. Both scopes
-/// charge the same request budget.
+/// All offers share one observation of each physical file. A restored
+/// package blob never supplies an observation of its former installed path.
 struct CandidateValidation {
-    captured: PackageInterfaceValidation,
     current: PackageInterfaceValidation,
     graphs: GraphBudget,
     sources: shared_evidence::ValidationStage,
@@ -1911,11 +1908,8 @@ struct CandidateValidation {
 
 impl CandidateValidation {
     fn new() -> Self {
-        let captured = PackageInterfaceValidation::default();
-        let current = PackageInterfaceValidation::with_inventory(Arc::clone(&captured.inventory));
         Self {
-            captured,
-            current,
+            current: PackageInterfaceValidation::default(),
             graphs: GraphBudget::default(),
             sources: shared_evidence::ValidationStage::acquisition(),
         }
@@ -1998,18 +1992,12 @@ impl Record {
     ) -> Result<ValidatedCandidate, CacheOfferOmission> {
         validation
             .graphs
-            .reserve(&self.data.original, &validation.captured)?;
-        // Different captures may refer to different revisions of the same
-        // package path. A stale offer must not veto its current neighbor.
-        let verified = validation
-            .captured
-            .with_isolated_package_observations(|captured| {
-                crate::recovery_artifacts::verify_materialized_ref_with_validation(
-                    &self.root,
-                    &self.data.original,
-                    captured,
-                )
-            })?;
+            .reserve(&self.data.original, &validation.current)?;
+        let verified = crate::recovery_artifacts::verify_materialized_ref_with_validation(
+            &self.root,
+            &self.data.original,
+            &mut validation.current,
+        )?;
         let canonical = verified.module_interface().clone();
         if canonical.core_bytes().is_none() {
             return Err(CacheOfferOmission::InvalidRecord);
@@ -2039,7 +2027,7 @@ impl Record {
         let decoded = CandidateProduct::decode_product_with_operation(
             original.product_bytes(),
             requirements,
-            &validation.captured.inventory,
+            &validation.current.inventory,
         )?
         .ok_or(CacheOfferOmission::InvalidRecord)?;
         if decoded.unit != self.unit
@@ -2176,7 +2164,7 @@ fn prepare_records(
         let owner = record.owner;
         let canonical = record.canonical;
         let reference = crate::recovery_artifacts::materialize_module_interface(
-            &scratch, &canonical, &mut validation.captured,
+            &scratch, &canonical, &mut validation.current,
             crate::recovery_artifacts::MaterializationMode::Scratch).ok()?;
         let iface_path = scratch.join(&reference.interface.interface_path);
         let package_imports_path = scratch.join(&reference.interface.package_imports_path);

@@ -3107,7 +3107,6 @@ fn certify_native_package_products(
     interfaces: &certified_products::PackageInterfaceCustody,
     validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
 ) -> Result<Arc<[Arc<certified_products::CertifiedPackageCodeProduct>]>, CompileError> {
-    output.validate_interfaces(receipt, validation)?;
     certified_products::CertifiedPackageCodeProduct::from_native_outputs(
         output,
         Path::new(""),
@@ -9156,11 +9155,7 @@ mod module_product_tests {
                 &source.with_extension("hi.packages"),
                 &mut validation,
             )?;
-            crate::recovery_artifacts::validate_package_imports_with_custody(
-                imports,
-                custody,
-                &mut validation,
-            )
+            crate::recovery_artifacts::validate_package_imports_with_custody(imports, custody)
         };
         let imports = validate_imports(canonical.package_interfaces()).unwrap();
         let (source_owner, (source_path, _)) = imports

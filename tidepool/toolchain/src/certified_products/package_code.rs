@@ -200,15 +200,18 @@ pub(crate) struct PackageInterfaceCustody {
 }
 
 impl PackageInterfaceCustody {
-    /// Independent recovery/candidate admission keeps its current selected-path
-    /// authentication. Completed output uses `from_native_output` instead.
+    /// Synthetic receipts in tests supply actual files in place of a worker
+    /// output. Production acquires only a completed output or recovery blobs.
+    #[cfg(test)]
     pub(super) fn capture_verified_packages(
         packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
         validation: &mut PackageInterfaceValidation,
     ) -> CertResult<Self> {
         let mut interfaces = BTreeMap::new();
         for (owner, witness) in packages {
-            verify_package_interface(validation, witness)?;
+            validation
+                .verify(&witness.selected_path, &witness.sha256)
+                .map_err(package_validation_error)?;
             let bytes = validation
                 .capture_owned_package_interface(&witness.selected_path, &witness.sha256)
                 .map_err(package_validation_error)?;
@@ -281,35 +284,6 @@ impl PackageInterfaceCustody {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.interfaces.is_empty()
-    }
-
-    pub(super) fn bind_witness(
-        &self,
-        owner: &(String, String),
-        witness: &PackageInterfaceWitness,
-        validation: &mut PackageInterfaceValidation,
-    ) -> CertResult<()> {
-        let token = self
-            .interfaces
-            .get(owner)
-            .filter(|token| token.sha256() == &witness.sha256)
-            .ok_or(CertificationError::Mismatch(
-                "package interface witness custody",
-            ))?;
-        validation
-            .register_package_interface(&witness.selected_path, token)
-            .map_err(package_validation_error)
-    }
-
-    pub(super) fn bind_witnesses(
-        &self,
-        witnesses: &BTreeMap<(String, String), PackageInterfaceWitness>,
-        validation: &mut PackageInterfaceValidation,
-    ) -> CertResult<()> {
-        for (owner, witness) in witnesses {
-            self.bind_witness(owner, witness, validation)?;
-        }
-        Ok(())
     }
 
     pub(crate) fn matches_references(&self, references: &[RecoveryPackageInterfaceRef]) -> bool {
@@ -419,9 +393,27 @@ impl PackageInterfaceCustody {
 
     /// Verify a complete native delivery. Direct import roots are authenticated
     /// separately and can name different modules (for example a reexport).
+    pub(super) fn check_receipt(
+        &self,
+        packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
+    ) -> CertResult<()> {
+        self.check_roster(
+            packages
+                .iter()
+                .map(|(owner, witness)| (owner, &witness.sha256)),
+        )
+    }
+
     pub(super) fn check_seals(
         &self,
         expected: &BTreeMap<(String, String), [u8; 32]>,
+    ) -> CertResult<()> {
+        self.check_roster(expected.iter())
+    }
+
+    fn check_roster<'a>(
+        &self,
+        expected: impl ExactSizeIterator<Item = (&'a (String, String), &'a [u8; 32])>,
     ) -> CertResult<()> {
         if self.interfaces.len() != expected.len() {
             return Err(CertificationError::Mismatch(

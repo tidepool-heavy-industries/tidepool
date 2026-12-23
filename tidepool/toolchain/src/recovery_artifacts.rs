@@ -1591,9 +1591,12 @@ pub(crate) struct PackageInterfaceValidation {
     // operation. Their presence never supplies a missing product or source grant.
     pub(crate) native_code_components:
         BTreeMap<[u8; 32], Arc<tidepool_repr::native_code::NativeCodeComponent>>,
+    // Only actual file reads populate this map. A historical sidecar records
+    // the path used by its compiler, never a current observation of that path.
     captured: BTreeMap<PathBuf, CapturedPackageInterface>,
-    // Budget for copied file-read payloads. Captured-output Arcs already have
-    // a physical owner and share their bytes without another payload copy.
+    // A completed output can move before admission. Its issuing names are
+    // valid only for its receipt, even if an installed root has the same name.
+    output_seals: BTreeMap<PathBuf, [u8; 32]>,
     retained_package_bytes: usize,
     retained_graph_bytes: usize,
     hash_bytes: u64,
@@ -1616,37 +1619,11 @@ impl Default for PackageInterfaceValidation {
 }
 
 struct CapturedPackageInterface {
-    _bytes: Arc<[u8]>,
+    bytes: Arc<[u8]>,
     sha256: [u8; 32],
 }
 
 impl PackageInterfaceValidation {
-    /// An advisory receipt carries its own historical package namespace.
-    /// Discard those observations on every exit while preserving the shared
-    /// immutable graph inventory, work accounting and total retention budget.
-    pub(crate) fn with_isolated_package_observations<T>(
-        &mut self,
-        observe: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        struct Scope<'a> {
-            validation: &'a mut PackageInterfaceValidation,
-            captured: BTreeMap<PathBuf, CapturedPackageInterface>,
-            retained_package_bytes: usize,
-        }
-        impl Drop for Scope<'_> {
-            fn drop(&mut self) {
-                self.validation.captured = std::mem::take(&mut self.captured);
-                self.validation.retained_package_bytes = self.retained_package_bytes;
-            }
-        }
-        let scope = Scope {
-            captured: std::mem::take(&mut self.captured),
-            retained_package_bytes: self.retained_package_bytes,
-            validation: self,
-        };
-        observe(scope.validation)
-    }
-
     fn retention_remaining(&self, limit: usize) -> usize {
         limit
             .saturating_sub(self.retained_package_bytes)
@@ -1727,6 +1704,7 @@ impl PackageInterfaceValidation {
             native_code_components: BTreeMap::new(),
             native_group_rows: Default::default(),
             captured: BTreeMap::new(),
+            output_seals: BTreeMap::new(),
             retained_package_bytes: 0,
             retained_graph_bytes: 0,
             hash_bytes: 0,
@@ -1762,24 +1740,20 @@ impl PackageInterfaceValidation {
         self.verify_with_budget(path, expected_sha256, PACKAGE_VALIDATION_RETAIN_LIMIT)
     }
 
-    /// Authenticate bytes borrowed from the actual completed-output owner.
-    /// Its issuing path remains the witness key even after physical relocation.
-    pub(crate) fn verify_captured(
+    pub(crate) fn verify_receipt_interface(
         &mut self,
         path: &Path,
-        physical_path: &Path,
         expected_sha256: &[u8; 32],
-        bytes: &Arc<[u8]>,
     ) -> Result<(), RecoveryArtifactError> {
-        self.verify_captured_file(
-            path,
-            physical_path,
-            expected_sha256,
-            CapturedFile::Unverified(bytes),
-        )
-        .map(|_| ())
+        match self.output_seals.get(path) {
+            Some(sha256) if sha256 == expected_sha256 => Ok(()),
+            Some(_) => Err(RecoveryArtifactError::DigestMismatch(path.to_path_buf())),
+            None => self.verify(path, expected_sha256),
+        }
     }
 
+    /// Bind the receipt path to the physical owner's actual bytes. World
+    /// supplies their checked seal, finite output still requires a digest.
     pub(crate) fn verify_captured_file<'a>(
         &mut self,
         path: &Path,
@@ -1804,28 +1778,23 @@ impl PackageInterfaceValidation {
             CapturedFile::World(pin) => *pin.sha256(),
             CapturedFile::Unverified(_) => self.digest(bytes),
         };
-        self.verify_digest(
-            path,
-            physical_path,
-            bytes.len(),
-            sha256,
-            expected_sha256,
-            true,
-        )?;
-        if !self.captured.contains_key(path) {
+        if &sha256 != expected_sha256
+            || self
+                .output_seals
+                .get(path)
+                .is_some_and(|previous| *previous != sha256)
+        {
+            return Err(RecoveryArtifactError::DigestMismatch(path.to_path_buf()));
+        }
+        self.record_observed(physical_path, sha256, bytes.len() as u64, true)?;
+        if !self.output_seals.contains_key(path) {
             self.inventory
-                .reserve::<CapturedPackageInterface>(1)
+                .reserve::<(PathBuf, [u8; 32])>(1)
                 .map_err(accounting_charge_error)?;
             self.inventory
                 .charge(path.as_os_str().as_encoded_bytes().len())
                 .map_err(accounting_charge_error)?;
-            self.captured.insert(
-                path.to_path_buf(),
-                CapturedPackageInterface {
-                    _bytes: Arc::clone(bytes),
-                    sha256,
-                },
-            );
+            self.output_seals.insert(path.to_path_buf(), sha256);
         }
         Ok(bytes)
     }
@@ -1839,82 +1808,39 @@ impl PackageInterfaceValidation {
             if captured.sha256 != *expected {
                 return Err(RecoveryArtifactError::DigestMismatch(path.to_path_buf()));
             }
-            return Ok(Arc::clone(&captured._bytes));
+            return Ok(Arc::clone(&captured.bytes));
         }
-        let bytes: Arc<[u8]> = read_checked(path, expected, PACKAGE_INTERFACE_LIMIT, self)?.into();
-        self.verify_captured(path, path, expected, &bytes)?;
+        let bytes = read_checked(path, expected, PACKAGE_INTERFACE_LIMIT, self)?;
+        // read_checked authenticated the physical file. Reserve the shared
+        // copy before converting it, without hashing its contents again.
+        self.inventory
+            .charge(bytes.len())
+            .map_err(accounting_charge_error)?;
+        let bytes: Arc<[u8]> = bytes.into();
+        if bytes.len() <= self.retention_remaining(PACKAGE_VALIDATION_RETAIN_LIMIT) {
+            self.retain_file(path, *expected, Arc::clone(&bytes))?;
+        }
         Ok(bytes)
     }
 
-    /// A relocated witness can retain its issuing path only if the current
-    /// transaction has not assigned that name to different bytes.
-    pub(crate) fn can_register_package_interface(
-        &self,
-        logical_path: &Path,
-        interface: &crate::certified_products::CertifiedPackageInterface,
-    ) -> bool {
-        logical_path.is_absolute()
-            && self.captured.get(logical_path).is_none_or(|previous| {
-                previous.sha256 == *interface.sha256()
-                    && (Arc::ptr_eq(&previous._bytes, interface.bytes())
-                        || previous._bytes.as_ref() == interface.bytes().as_ref())
-            })
-    }
-
-    /// Retain an already-issued immutable interface under its sealed logical
-    /// import name. The token owns the bytes; no ambient path is consulted.
-    pub(crate) fn register_package_interface(
-        &mut self,
-        logical_path: &Path,
-        interface: &crate::certified_products::CertifiedPackageInterface,
-    ) -> Result<(), RecoveryArtifactError> {
-        if !logical_path.is_absolute() {
-            return Err(RecoveryArtifactError::InvalidPackageImports(
-                logical_path.to_path_buf(),
-            ));
-        }
-        if self.captured.contains_key(logical_path) {
-            if !self.can_register_package_interface(logical_path, interface) {
-                return Err(RecoveryArtifactError::DigestMismatch(
-                    logical_path.to_path_buf(),
-                ));
-            }
-            return Ok(());
-        }
-        self.inventory
-            .reserve::<CapturedPackageInterface>(1)
-            .map_err(accounting_charge_error)?;
-        self.inventory
-            .charge(logical_path.as_os_str().as_encoded_bytes().len())
-            .map_err(accounting_charge_error)?;
-        self.captured.insert(
-            logical_path.to_path_buf(),
-            CapturedPackageInterface {
-                _bytes: Arc::clone(interface.bytes()),
-                sha256: *interface.sha256(),
-            },
-        );
-        Ok(())
-    }
-
-    fn verify_digest(
+    fn retain_file(
         &mut self,
         path: &Path,
-        physical_path: &Path,
-        len: usize,
         sha256: [u8; 32],
-        expected_sha256: &[u8; 32],
-        owned: bool,
+        bytes: Arc<[u8]>,
     ) -> Result<(), RecoveryArtifactError> {
-        if &sha256 != expected_sha256
-            || self
-                .captured
-                .get(path)
-                .is_some_and(|previous| previous.sha256 != sha256)
-        {
-            return Err(RecoveryArtifactError::DigestMismatch(path.to_path_buf()));
-        }
-        self.record_observed(physical_path, sha256, len as u64, owned)
+        self.inventory
+            .reserve::<(PathBuf, CapturedPackageInterface)>(1)
+            .map_err(accounting_charge_error)?;
+        self.inventory
+            .charge(path.as_os_str().as_encoded_bytes().len())
+            .map_err(accounting_charge_error)?;
+        self.retained_package_bytes += bytes.len();
+        self.captured.insert(
+            path.to_path_buf(),
+            CapturedPackageInterface { bytes, sha256 },
+        );
+        Ok(())
     }
 
     fn verify_with_budget(
@@ -1984,16 +1910,12 @@ impl PackageInterfaceValidation {
             ));
         }
         let sha256 = self.digest(&bytes);
-        self.verify_digest(path, path, bytes.len(), sha256, expected_sha256, false)?;
+        if &sha256 != expected_sha256 {
+            return Err(RecoveryArtifactError::DigestMismatch(path.to_path_buf()));
+        }
+        self.record_observed(path, sha256, bytes.len() as u64, false)?;
         if bytes.len() <= self.retention_remaining(retain_limit) {
-            self.retained_package_bytes += bytes.len();
-            self.captured.insert(
-                path.to_path_buf(),
-                CapturedPackageInterface {
-                    _bytes: bytes.into(),
-                    sha256,
-                },
-            );
+            self.retain_file(path, sha256, bytes.into())?;
         }
         Ok(())
     }
@@ -2203,7 +2125,7 @@ pub(crate) fn validate_package_imports(
     module: &str,
     skinny_iface_sha256: &[u8; 32],
     sidecar_path: &Path,
-) -> Result<BTreeMap<(String, String), (PathBuf, String)>, RecoveryArtifactError> {
+) -> Result<PackageRoots, RecoveryArtifactError> {
     validate_package_imports_with_validation(
         bytes,
         unit,
@@ -2221,32 +2143,39 @@ pub(crate) fn validate_package_imports_with_validation(
     skinny_iface_sha256: &[u8; 32],
     sidecar_path: &Path,
     validation: &mut PackageInterfaceValidation,
-) -> Result<BTreeMap<(String, String), (PathBuf, String)>, RecoveryArtifactError> {
-    Ok(validate_package_import_evidence_with_validation(
+) -> Result<PackageRoots, RecoveryArtifactError> {
+    let ValidatedPackageImports(imports) = validate_package_import_evidence_with_validation(
         bytes,
         unit,
         module,
         skinny_iface_sha256,
         sidecar_path,
         validation,
-    )?
-    .roots)
+    )?;
+    Ok(imports.roots)
 }
+
+type PackageRoots = BTreeMap<(String, String), (PathBuf, [u8; 32])>;
 
 /// Read-only facts issued by the package sidecar validator. Compiler-provided
 /// imports remain distinct from package interfaces and native code authority.
-pub(crate) struct ValidatedPackageImports {
-    roots: BTreeMap<(String, String), (PathBuf, String)>,
-    compiler_provided: Vec<CompilerProvidedImport>,
-}
+pub(crate) struct ValidatedPackageImports(PackageImportObligations);
 
 impl ValidatedPackageImports {
-    pub(crate) fn roots(&self) -> &BTreeMap<(String, String), (PathBuf, String)> {
-        &self.roots
+    pub(crate) fn roots(&self) -> &PackageRoots {
+        &self.0.roots
     }
 
     pub(crate) fn compiler_provided(&self) -> &[CompilerProvidedImport] {
-        &self.compiler_provided
+        &self.0.compiler_provided
+    }
+
+    pub(crate) fn into_installed_roots(
+        self,
+        validation: &mut PackageInterfaceValidation,
+    ) -> Result<PackageRoots, RecoveryArtifactError> {
+        self.0.verify_installed(validation)?;
+        Ok(self.0.roots)
     }
 }
 
@@ -2266,64 +2195,55 @@ pub(crate) fn validate_package_import_evidence_with_validation(
         sidecar_path,
         validation,
     )?;
-    for (path, seal) in obligations.roots.values() {
-        validation.verify(path, seal)?;
-    }
-    Ok(obligations.into_validated())
+    obligations.verify_installed(validation)?;
+    Ok(ValidatedPackageImports(obligations))
 }
 
 /// Structurally checked exact import obligations. Byte custody is validated
 /// separately by the current filesystem observer or immutable capture owner.
 pub(crate) struct PackageImportObligations {
-    roots: BTreeMap<(String, String), (PathBuf, [u8; 32])>,
+    roots: PackageRoots,
     compiler_provided: Vec<CompilerProvidedImport>,
 }
 
 impl PackageImportObligations {
-    pub(crate) fn interface_seals(
-        &self,
+    pub(crate) fn into_interface_seals(
+        self,
         validation: &PackageInterfaceValidation,
     ) -> Result<BTreeMap<(String, String), [u8; 32]>, RecoveryArtifactError> {
-        let mut seals = BTreeMap::new();
-        for (owner, (_, seal)) in &self.roots {
-            validation
-                .inventory
-                .reserve::<((String, String), [u8; 32])>(1)
-                .map_err(accounting_charge_error)?;
-            validation
-                .inventory
-                .charge(owner.0.len().saturating_add(owner.1.len()))
-                .map_err(accounting_charge_error)?;
-            seals.insert(owner.clone(), *seal);
-        }
-        Ok(seals)
+        validation
+            .inventory
+            .reserve::<((String, String), [u8; 32])>(self.roots.len())
+            .map_err(accounting_charge_error)?;
+        Ok(self
+            .roots
+            .into_iter()
+            .map(|(owner, (_, seal))| (owner, seal))
+            .collect())
     }
 
-    fn into_validated(self) -> ValidatedPackageImports {
-        ValidatedPackageImports {
-            roots: self
-                .roots
-                .into_iter()
-                .map(|(owner, (path, seal))| (owner, (path, hex(&seal))))
-                .collect(),
-            compiler_provided: self.compiler_provided,
+    fn verify_installed(
+        &self,
+        validation: &mut PackageInterfaceValidation,
+    ) -> Result<(), RecoveryArtifactError> {
+        for (path, seal) in self.roots.values() {
+            validation.verify(path, seal)?;
         }
+        Ok(())
     }
 }
 
 pub(crate) fn validate_package_imports_with_custody(
     obligations: PackageImportObligations,
     custody: &crate::certified_products::PackageInterfaceCustody,
-    validation: &mut PackageInterfaceValidation,
 ) -> Result<ValidatedPackageImports, RecoveryArtifactError> {
     for (owner, (path, seal)) in &obligations.roots {
-        let interface = custody
+        custody
             .get(owner)
             .filter(|interface| interface.sha256() == seal)
             .ok_or_else(|| RecoveryArtifactError::InvalidPackageImports(path.clone()))?;
-        validation.register_package_interface(path, interface)?;
     }
-    Ok(obligations.into_validated())
+    Ok(ValidatedPackageImports(obligations))
 }
 
 pub(crate) fn decode_package_import_obligations(
@@ -3218,11 +3138,10 @@ pub(crate) fn recover_module_interface(
     let package_interfaces = crate::certified_products::PackageInterfaceCustody::restore(
         root,
         &reference.package_interfaces,
-        &obligations.interface_seals(validation)?,
+        &obligations.into_interface_seals(validation)?,
         validation,
     )
     .map_err(|error| recovery_validation_error(error, RecoveryArtifactError::InvalidReference))?;
-    validate_package_imports_with_custody(obligations, &package_interfaces, validation)?;
     let certificate = capture_module_payload(
         root,
         &reference.certificate_path,
@@ -4720,17 +4639,14 @@ mod tests {
         assert_eq!(validation.home_witness_validations, references.len());
         let mut graph_validation = PackageInterfaceValidation::default();
         for (reference, owner) in references.iter().zip(&owners) {
-            graph_validation
-                .with_isolated_package_observations(|validation| {
-                    verify_execution_source(
-                        run.path(),
-                        reference.execution_source.as_ref().unwrap(),
-                        [7; 32],
-                        owner,
-                        validation,
-                    )
-                })
-                .unwrap();
+            verify_execution_source(
+                run.path(),
+                reference.execution_source.as_ref().unwrap(),
+                [7; 32],
+                owner,
+                &mut graph_validation,
+            )
+            .unwrap();
         }
         assert_eq!(graph_validation.hash_bytes, graph.bytes().len() as u64);
         assert_eq!(graph_validation.retained_graph_bytes, graph.bytes().len());
@@ -5240,43 +5156,6 @@ mod tests {
     }
 
     #[test]
-    fn package_observations_do_not_cross_advisory_receipts() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("Dependency.hi");
-        let mut validation = PackageInterfaceValidation::default();
-        let original = b"retained";
-        let retained = Sha256::digest(original).into();
-        fs::write(&path, original).unwrap();
-        validation.verify(&path, &retained).unwrap();
-        for bytes in [b"stale" as &[u8], b"current"] {
-            fs::write(&path, bytes).unwrap();
-            let digest = Sha256::digest(bytes).into();
-            let conflict = validation.with_isolated_package_observations(|isolated| {
-                isolated.verify(&path, &digest).unwrap();
-                assert_eq!(
-                    isolated.retained_package_bytes,
-                    original.len() + bytes.len()
-                );
-                isolated.verify(&path, &retained)
-            });
-            assert!(matches!(
-                conflict,
-                Err(RecoveryArtifactError::DigestMismatch(_))
-            ));
-            assert_eq!(validation.retained_package_bytes, original.len());
-            validation.verify(&path, &retained).unwrap();
-            assert!(matches!(
-                validation.verify(&path, &digest),
-                Err(RecoveryArtifactError::DigestMismatch(_))
-            ));
-        }
-        assert_eq!(
-            validation.read_bytes,
-            (original.len() + b"stale".len() + b"current".len()) as u64
-        );
-    }
-
-    #[test]
     fn artifact_work_counts_consumed_bytes_and_preserves_validation_boundaries() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("payload");
@@ -5382,24 +5261,37 @@ mod tests {
         ));
         let (_, observations) =
             PackageInterfaceValidation::capture_entry(root.path(), operation, |validation| {
-                validation.verify_captured(&issuing_path, &physical_path, &expected, &bytes)?;
+                validation.verify_captured_file(
+                    &issuing_path,
+                    &physical_path,
+                    &expected,
+                    CapturedFile::Unverified(&bytes),
+                )?;
                 assert_eq!(validation.work().hash_bytes, bytes.len() as u64);
-                validation.verify(&issuing_path, &expected)?;
+                validation.verify_receipt_interface(&issuing_path, &expected)?;
+                assert!(matches!(
+                    validation.verify(&issuing_path, &expected),
+                    Err(RecoveryArtifactError::Unavailable(path)) if path == issuing_path
+                ));
                 validation.retained_package_bytes = PACKAGE_VALIDATION_RETAIN_LIMIT;
                 let uncached = root.path().join("another-issuing-output/package.hi");
-                validation.verify_captured(&uncached, &physical_path, &expected, &bytes)?;
-                assert!(validation.captured.contains_key(&uncached));
-                validation.verify(&uncached, &expected)?;
+                validation.verify_captured_file(
+                    &uncached,
+                    &physical_path,
+                    &expected,
+                    CapturedFile::Unverified(&bytes),
+                )?;
+                validation.verify_receipt_interface(&uncached, &expected)?;
                 assert_eq!(
                     validation.retained_package_bytes,
                     PACKAGE_VALIDATION_RETAIN_LIMIT
                 );
                 assert!(matches!(
-                    validation.verify_captured(
+                    validation.verify_captured_file(
                         &issuing_path,
                         &physical_path,
                         &expected,
-                        &Arc::from(&b"corrupt"[..])
+                        CapturedFile::Unverified(&Arc::from(&b"corrupt"[..]))
                     ),
                     Err(RecoveryArtifactError::DigestMismatch(_))
                 ));
@@ -5426,7 +5318,7 @@ mod tests {
         stage.verify(&path, &first).unwrap();
         fs::write(&path, b"second").unwrap();
         stage.verify(&path, &first).unwrap();
-        assert_eq!(stage.captured[&path]._bytes.as_ref(), b"first");
+        assert_eq!(stage.captured[&path].bytes.as_ref(), b"first");
         assert!(matches!(
             stage.verify(&path, &second),
             Err(RecoveryArtifactError::DigestMismatch(_))
@@ -5803,6 +5695,85 @@ mod tests {
     }
 
     #[test]
+    fn historical_custody_does_not_satisfy_a_join_requiring_installed_bytes() {
+        let source = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let package = source.path().join("base.hi");
+        fs::write(&package, b"original").unwrap();
+        let product = package_materialization_product(&package);
+        let join = CertifiedJoinedInterface::from_certification(
+            [1; 32],
+            "home".into(),
+            "A".into(),
+            product.interface_bytes().to_vec(),
+            product.package_imports_bytes().to_vec(),
+        )
+        .unwrap()
+        .materialize(root.path())
+        .unwrap();
+        let reference = materialize_certified_products(root.path(), [1; 32], &[product])
+            .unwrap()
+            .remove(0);
+        let after_recovery = || {
+            let mut validation = PackageInterfaceValidation::default();
+            verify_materialized_ref_with_validation(root.path(), &reference, &mut validation)
+                .unwrap();
+            verify_materialized_join_with_validation(root.path(), &join, &mut validation)
+        };
+        after_recovery().unwrap();
+        fs::remove_file(&package).unwrap();
+        for result in [
+            verify_materialized_join(root.path(), &join),
+            after_recovery(),
+        ] {
+            assert!(
+                matches!(result, Err(RecoveryArtifactError::Unavailable(path)) if path == package)
+            );
+        }
+        fs::write(&package, b"replacement").unwrap();
+        for result in [
+            verify_materialized_join(root.path(), &join),
+            after_recovery(),
+        ] {
+            assert!(
+                matches!(result, Err(RecoveryArtifactError::DigestMismatch(path)) if path == package)
+            );
+        }
+    }
+
+    #[test]
+    fn independent_historical_package_versions_restore_in_either_order() {
+        let source = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let package = source.path().join("base.hi");
+        let refs = [b"old", b"new"].map(|bytes| {
+            fs::write(&package, bytes).unwrap();
+            let product = package_materialization_product(&package);
+            materialize_certified_products(root.path(), [1; 32], &[product])
+                .unwrap()
+                .remove(0)
+        });
+        for [first, second] in [[0, 1], [1, 0]] {
+            let mut validation = PackageInterfaceValidation::default();
+            for index in [first, second] {
+                let restored = verify_materialized_ref_with_validation(
+                    root.path(),
+                    &refs[index],
+                    &mut validation,
+                )
+                .unwrap();
+                assert_eq!(
+                    restored.module_interface().certificate_sha256(),
+                    refs[index].module_interface.certificate_sha256
+                );
+            }
+            validation
+                .verify(&package, &Sha256::digest(b"new").into())
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn canonical_receipts_reuse_the_interface_across_distinct_package_witnesses() {
         let source = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -5860,8 +5831,12 @@ mod tests {
                 expected.package_imports_bytes()
             );
         }
-        for (reference, expected) in refs.iter().zip(&products) {
-            let verified = verify_materialized_ref(root.path(), reference).unwrap();
+        let mut validation = PackageInterfaceValidation::default();
+        let restored = refs.each_ref().map(|reference| {
+            verify_materialized_ref_with_validation(root.path(), reference, &mut validation)
+                .unwrap()
+        });
+        for (verified, expected) in restored.iter().zip(&products) {
             assert_eq!(
                 verified.package_imports_bytes(),
                 expected.package_imports_bytes()
@@ -5871,6 +5846,23 @@ mod tests {
                 expected.certification_bytes()
             );
         }
+        let held = restored.each_ref().map(|verified| {
+            verified
+                .module_interface()
+                .package_interfaces()
+                .get(&("base-unit".into(), "Data.Base".into()))
+                .unwrap()
+                .bytes()
+        });
+        assert!(Arc::ptr_eq(held[0], held[1]));
+        let blob = root
+            .path()
+            .join(&refs[0].module_interface.package_interfaces[0].path);
+        fs::remove_file(&blob).unwrap();
+        assert!(matches!(
+            verify_materialized_ref_with_validation(root.path(), &refs[1], &mut validation),
+            Err(RecoveryArtifactError::Unavailable(path)) if path == blob
+        ));
     }
 
     #[test]
