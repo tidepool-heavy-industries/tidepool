@@ -3,6 +3,8 @@
 use super::super::tests::full_native_fixture;
 use super::*;
 use proptest::prelude::*;
+use proptest::test_runner::{contextualize_config, FileFailurePersistence, TestRunner};
+use std::cell::Cell;
 use tidepool_repr::execution_schema::testing;
 
 struct Delivery {
@@ -164,35 +166,85 @@ fn full_physical_children_disambiguate_equal_nominal_source_imports() {
         .is_none());
 }
 
-fn config() -> ProptestConfig {
+#[test]
+fn delivery_matches_the_issued_graph_in_any_history() {
+    const OPTIONS: std::ops::Range<u8> = 1..5;
+    const MAX_HISTORY: usize = 8;
+    struct Acquisitions {
+        current: Delivery,
+        historical: [CertifiedRecoveryProduct; MAX_HISTORY],
+    }
+    // The owner comparison is read-only. Issue this finite input domain once,
+    // with independent physical acquisitions at every history position. Even
+    // repeating the chosen key cannot turn a content check into pointer equality.
+    let mut issued = BTreeMap::new();
+    for version in OPTIONS {
+        for generation in OPTIONS {
+            let acquire = || Delivery::issue(version, generation);
+            let current = acquire();
+            let historical = std::array::from_fn(|_| {
+                let copy = acquire().consumer;
+                assert!(!Arc::ptr_eq(copy.facts(), current.consumer.facts()));
+                copy
+            });
+            issued.insert(
+                (version, generation),
+                Acquisitions {
+                    current,
+                    historical,
+                },
+            );
+        }
+    }
     let mut config = ProptestConfig::default();
     if let Some(path) = option_env!("TIDEPOOL_PROPTEST_REGRESSIONS") {
-        config.failure_persistence = Some(Box::new(
-            proptest::test_runner::FileFailurePersistence::Direct(path),
-        ));
+        config.failure_persistence = Some(Box::new(FileFailurePersistence::Direct(path)));
     }
-    config
-}
-
-proptest! {
-    #![proptest_config(config())]
-    #[test]
-    fn delivery_matches_the_issued_graph_in_any_history(
-        history in proptest::collection::vec((1u8..5, 1u8..5), 1..9),
-        chosen in (1u8..5, 1u8..5),
-    ) {
-        let target = Delivery::issue(chosen.0, chosen.1);
+    let mut config = contextualize_config(config);
+    config.source_file = Some(file!());
+    config.test_name = Some(concat!(
+        module_path!(),
+        "::delivery_matches_the_issued_graph_in_any_history"
+    ));
+    let configured = config.cases;
+    let mut runner = TestRunner::new(config);
+    let strategy = (
+        proptest::collection::vec((OPTIONS, OPTIONS), 1..MAX_HISTORY + 1),
+        (OPTIONS, OPTIONS),
+    );
+    let callbacks = Cell::new(0usize);
+    let hits = Cell::new(0usize);
+    let outcome = runner.run(&strategy, |(history, chosen)| {
+        callbacks.set(callbacks.get() + 1);
+        let target = &issued[&chosen].current;
         let expected = history.contains(&chosen);
-        let mut available = history.into_iter().map(|(version,generation)|
-            Delivery::issue(version,generation).consumer
-        ).collect::<Vec<_>>();
+        hits.set(hits.get() + usize::from(expected));
+        let mut available = history
+            .iter()
+            .enumerate()
+            .map(|(position, key)| issued[key].historical[position].clone())
+            .collect::<Vec<_>>();
         for _ in 0..2 {
-            let selected = target.choose(&available, Some(target.dependency.owner())).unwrap();
+            let selected = target
+                .choose(&available, Some(target.dependency.owner()))
+                .unwrap();
             prop_assert_eq!(selected.is_some(), expected);
             if let Some(product) = selected {
-                prop_assert_eq!(product.certification_bytes(), target.consumer.certification_bytes());
+                prop_assert_eq!(
+                    product.certification_bytes(),
+                    target.consumer.certification_bytes()
+                );
             }
             available.reverse();
         }
+        Ok(())
+    });
+    eprintln!(
+        "Delivery histories: {configured} configured, {} callbacks, {} matching selections",
+        callbacks.get(),
+        hits.get(),
+    );
+    if let Err(error) = outcome {
+        panic!("{error}\n{runner}");
     }
 }
