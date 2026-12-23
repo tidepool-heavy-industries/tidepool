@@ -786,6 +786,8 @@ fn generated_issued_offer_retention_preserves_every_ordered_prefix() {
 
 #[test]
 fn issued_offer_retention_records_cumulative_prefix_work() {
+    use crate::host_work::{HostWorkCounter, HostWorkObservation};
+
     let offer_operation = std::sync::Arc::new(
         tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
     );
@@ -867,10 +869,14 @@ fn issued_offer_retention_records_cumulative_prefix_work() {
     expected.entries();
     let old = inventory.metrics();
     let before_batch = inventory.metrics();
-    let actual = source
-        .retain_issued_offer_custody(offers.iter().cloned())
-        .unwrap();
-    actual.entries();
+    let work = HostWorkObservation::new();
+    let actual = work.scope(|| {
+        let actual = source
+            .retain_issued_offer_custody(offers.iter().cloned())
+            .unwrap();
+        actual.entries();
+        actual
+    });
     let batched = inventory.metrics();
     assert_retention_result_matches(Ok(expected), Ok(actual));
     let old_visits = old.graph_visits - before.graph_visits;
@@ -889,6 +895,32 @@ fn issued_offer_retention_records_cumulative_prefix_work() {
     assert!(
         batch_lookups < old_lookups,
         "covered prefixes must reuse their successful validation"
+    );
+    assert_eq!(
+        work.snapshot()
+            .get(HostWorkCounter::ExactSelectionNodeVisit),
+        0,
+        "covered custody must not move a read walk into retention"
+    );
+
+    // Reissuing the same payload alone puts it in a different scope. A warm
+    // payload lookup would lose the incoming binding on this first read.
+    let single = inventory
+        .admit_shared(&inventory.empty_view(), vec![Arc::clone(&entries[0])])
+        .unwrap();
+    let prior = single.capture_graph_selection();
+    let incoming = eager_custody[0].capture_graph_selection();
+    assert!(incoming.bindings.iter().all(|binding| prior
+        .bindings
+        .iter()
+        .any(|held| held.artifact == binding.artifact)));
+    assert!(incoming
+        .bindings
+        .iter()
+        .any(|binding| !prior.bindings.contains(binding)));
+    assert_retention_result_matches(
+        ordered_offer_retention(&single, &eager_custody[..1]),
+        single.retain_issued_offer_custody([offers[0].clone()]),
     );
 }
 

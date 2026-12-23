@@ -10470,6 +10470,7 @@ impl ArtifactView {
         let mut parents = vec![Arc::clone(&self.lease)];
         let mut payloads = BTreeMap::new();
         let mut selection = self.lease.selection.as_ref().clone();
+        let mut covered = self.known_retained();
         let state = self.lease.inventory.0.lock().expect("inventory lock");
         for offer in offers {
             let incoming = offer.custody_lease();
@@ -10499,9 +10500,11 @@ impl ArtifactView {
                 }
             }
             for carrier in offer.artifact_carriers() {
-                selection
-                    .custody_roots
-                    .insert(ArtifactBindingNode::Artifact(*carrier), ());
+                let seed = ArtifactBindingNode::Artifact(*carrier);
+                // Existing roots and their immutable proofs survive unchanged.
+                // The retained closure stays exact only for already covered seeds.
+                covered = covered.filter(|nodes| nodes.contains(&seed));
+                selection.custody_roots.insert(seed, ());
             }
             parents.push(Arc::clone(incoming));
         }
@@ -10524,7 +10527,10 @@ impl ArtifactView {
             },
             BTreeSet::new(),
         );
-        Ok(Self::from_custody(lease))
+        Ok(match covered {
+            Some(nodes) => Self::from_custody_with_nodes(lease, nodes.clone()),
+            None => Self::from_custody(lease),
+        })
     }
 
     #[cfg(test)]
