@@ -2821,15 +2821,32 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
             assert_eq!(checked.stages()[0].ordinals(), &[0, 1]);
             assert_eq!(checked.stages()[1].ordinals(), &[2]);
             assert_eq!(checked.stages()[2].ordinals(), &[3]);
-            assert!(
-                checked.stages().iter().all(|stage| stage
-                    .module_products()
-                    .products()
-                    .iter()
-                    .all(|row| row.coverage()
-                        == tidepool_repr::execution_schema::ModuleProductCoverage::Complete)),
-                "a later stage can require additional support exports"
+            let deliveries: Vec<_> = checked
+                .stages()
+                .iter()
+                .flat_map(|stage| {
+                    stage
+                        .module_products()
+                        .products()
+                        .iter()
+                        .filter(|row| row.module == "Module")
+                        .map(move |row| (stage.index(), row))
+                })
+                .collect();
+            let [(0, first)] = deliveries.as_slice() else {
+                panic!("the later demand must reuse the first stage's delivery")
+            };
+            assert_eq!(
+                first.coverage(),
+                tidepool_repr::execution_schema::ModuleProductCoverage::Selected
             );
+            let exports: BTreeSet<_> = first
+                .groups
+                .iter()
+                .flat_map(|group| group.binders())
+                .map(|binder| binder.occurrence.as_str())
+                .collect();
+            assert!(exports.contains("leaf") && exports.contains("parent"));
             assert!(checked.runtime_binding_demand().existing().is_empty());
             assert!(checked.runtime_binding_demand().prior_stage().is_empty());
             prepare_world_cell_program_observing_home_contracts(checked, &mut |stage, originals| {
