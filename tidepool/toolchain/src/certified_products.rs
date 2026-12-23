@@ -5544,9 +5544,11 @@ impl crate::declaration_context::IssuedOriginalOutput {
                 "authored publication body kind",
             ));
         };
-        let native_closure = produced
-            .own_offer()
-            .produced_publication_view(view)
+        let (support, native_closure) = self
+            .compiler_inputs()
+            .compiler_source_support()
+            .source_support(&BTreeSet::from([owner.clone()]))
+            .and_then(|support| support.publish_produced_original(view, produced.own_offer()))
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
         if native_closure.entries().iter().any(|entry| {
             entry.descriptor.owner.unit == owner.unit
@@ -5556,12 +5558,6 @@ impl crate::declaration_context::IssuedOriginalOutput {
                 "authored original closure retains its transient probe",
             ));
         }
-        let support = self
-            .compiler_inputs()
-            .compiler_source_support()
-            .source_support(&BTreeSet::from([owner.clone()]))
-            .and_then(|support| support.with_certified_original_choices(selection, &native_closure))
-            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
         let closure = SelectedOriginalClosure {
             support,
             products: vec![product.clone()],
@@ -5648,15 +5644,19 @@ impl crate::declaration_context::IssuedOriginalOutput {
             .iter()
             .map(|entry| entry.descriptor.id)
             .collect::<Vec<_>>();
-        let native_closure = view
+        let (support, native_closure) = view
             .inventory()
-            .admit_certified_with_demand(
+            .admit_product_artifacts(
                 view,
                 entries,
                 crate::artifact_inventory::NativeArtifactDemand::AllGroups,
-                selection,
+                Some(selection),
             )
-            .and_then(|view| view.select_admission_roots(selected_ids.clone()))
+            .and_then(|admission| {
+                support
+                    .source_support(&selected.keys().cloned().collect())?
+                    .publish_admitted_originals(admission, selected_ids.clone())
+            })
             .map_err(|error| {
                 tracing::debug!(target: "tidepool::artifact_inventory::ambiguity_trace",
                     stage = "selected_original_closure", ?authored_root, ?excluded, %error,
@@ -5672,10 +5672,6 @@ impl crate::declaration_context::IssuedOriginalOutput {
                 "authored original closure retains its transient probe",
             ));
         }
-        let support = support
-            .source_support(&selected.keys().cloned().collect())
-            .and_then(|support| support.with_certified_original_choices(selection, &native_closure))
-            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
         let closure = SelectedOriginalClosure {
             support,
             products: selected
@@ -7682,35 +7678,6 @@ impl CertifiedSourceSelection {
             packages,
             validation,
         )
-    }
-
-    pub(crate) fn native_group_support(
-        &self,
-        key: crate::artifact_inventory::NativeGroupKey,
-        owner: &CachedHomeOwner,
-        group: crate::artifact_inventory::NativeGroupBinding,
-    ) -> Option<CertifiedNativeGroupSupport<'_>> {
-        if let Some(native) = self.selected_body(owner, key.artifact) {
-            if let Some(receipt) = native.state.completed() {
-                return receipt
-                    .support(key, group)
-                    .map(CertifiedNativeGroupSupport::Issued);
-            }
-        }
-        self.issued_native_availability()
-            .find_map(|row| row.dependency_support(key, owner)?.offer_for_group(group))
-            .map(CertifiedNativeGroupSupport::Issued)
-            .or_else(|| {
-                self.new_product_native_requirements()
-                    .find(|proof| {
-                        proof
-                            .selection
-                            .graph_selection()
-                            .native_groups
-                            .contains(&group)
-                    })
-                    .map(CertifiedNativeGroupSupport::NewProductDependency)
-            })
     }
 
     fn visible_modules(

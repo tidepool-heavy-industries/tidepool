@@ -693,8 +693,10 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
         };
         assert_eq!(candidates.len(), 1);
         let candidate = *candidates.first().unwrap();
-        let Some(CertifiedNativeGroupSupport::Issued(offer)) =
-            selection.native_group_support(key, product.owner(), candidate)
+        let Some(offer) = selection
+            .selected_body(product.owner(), key.artifact)
+            .and_then(|body| body.state.completed())
+            .and_then(|receipt| receipt.support(key, candidate))
         else {
             panic!("the singleton retains its exact issuer");
         };
@@ -871,10 +873,12 @@ fn selected_planned_original_survives_multiversion_custody_at_consumer_boundary(
         };
         assert!(!bindings.is_empty());
         for binding in &bindings {
-            let Some(CertifiedNativeGroupSupport::Issued(offer)) = current
+            let Some(offer) = current
                 .certified
                 .source_selection()
-                .native_group_support(key, &selected_owner, *binding)
+                .selected_body(&selected_owner, key.artifact)
+                .and_then(|body| body.state.completed())
+                .and_then(|receipt| receipt.support(key, *binding))
             else {
                 panic!("completed availability retains its exact issuing offer");
             };

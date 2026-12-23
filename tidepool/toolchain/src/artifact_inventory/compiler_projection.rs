@@ -2428,12 +2428,35 @@ pub(super) struct AcquiredNativeGroup {
     offer: IssuedNativeOffer,
 }
 
+fn missing_publication_root(binding: NativeGroupBinding) -> CompileError {
+    native_admission_failure(
+        NativeGroupKey {
+            artifact: binding.binding.artifact(),
+            original_ordinal: binding.original_ordinal,
+        },
+        NativeAdmissionRefusal::InputIssuedSupportMissing { candidate: binding },
+    )
+}
+
 impl AcquiredNativeGroup {
     pub(super) fn binding(&self) -> NativeGroupBinding {
         self.binding
     }
     pub(super) fn offer(&self) -> &IssuedNativeOffer {
         &self.offer
+    }
+
+    pub(super) fn new(
+        binding: NativeGroupBinding,
+        offer: &IssuedNativeOffer,
+    ) -> Result<Self, CompileError> {
+        if !offer.contains_checked_group(binding) {
+            return Err(missing_publication_root(binding));
+        }
+        Ok(Self {
+            binding,
+            offer: offer.clone(),
+        })
     }
 }
 
@@ -2442,19 +2465,7 @@ impl SelectedNativeGroup {
         binding: NativeGroupBinding,
         offer: &IssuedNativeOffer,
     ) -> Result<Self, CompileError> {
-        if !offer.contains_checked_group(binding) {
-            return Err(native_admission_failure(
-                NativeGroupKey {
-                    artifact: binding.binding.artifact(),
-                    original_ordinal: binding.original_ordinal,
-                },
-                NativeAdmissionRefusal::InputIssuedSupportMissing { candidate: binding },
-            ));
-        }
-        Ok(Self::Acquired(AcquiredNativeGroup {
-            binding,
-            offer: offer.clone(),
-        }))
+        AcquiredNativeGroup::new(binding, offer).map(Self::Acquired)
     }
 
     pub(super) fn binding(&self) -> NativeGroupBinding {
@@ -6991,11 +7002,37 @@ impl CompilerSourceSupport {
         originals.compiler_source_support().merge(self)
     }
 
-    pub(crate) fn with_certified_original_choices(
+    /// A publication consumes only the evidence actually used to acquire its
+    /// roots. Dependency offers and broader availability cannot reissue them.
+    pub(crate) fn publish_admitted_originals(
         &self,
-        selection: &crate::certified_products::CertifiedSourceSelection,
-        native: &ArtifactView,
-    ) -> Result<Self, CompileError> {
+        admission: ArtifactAdmission,
+        roots: Vec<ArtifactId>,
+    ) -> Result<(Self, ArtifactView), CompileError> {
+        let native = admission.artifacts.select_admission_roots(roots)?;
+        self.publish_originals(native, |group| {
+            admission
+                .acquired_roots
+                .get(&group)
+                .cloned()
+                .ok_or_else(|| missing_publication_root(group))
+        })
+    }
+
+    pub(crate) fn publish_produced_original(
+        &self,
+        physical: &ArtifactView,
+        producer: &IssuedNativeOffer,
+    ) -> Result<(Self, ArtifactView), CompileError> {
+        let native = producer.produced_publication_view(physical)?;
+        self.publish_originals(native, |group| AcquiredNativeGroup::new(group, producer))
+    }
+
+    fn publish_originals(
+        &self,
+        native: ArtifactView,
+        mut acquire: impl FnMut(NativeGroupBinding) -> Result<AcquiredNativeGroup, CompileError>,
+    ) -> Result<(Self, ArtifactView), CompileError> {
         let mut selected = self.selected.as_ref().clone();
         for (owner, row) in self
             .selected
@@ -7003,58 +7040,38 @@ impl CompilerSourceSupport {
             .filter(|(_, row)| row.original().is_some())
         {
             let original = row.original().expect("selected Original");
-            let groups = checked_input_group_choices(
-                original.0.artifact,
-                native.roots().iter().filter_map(|node| match node {
+            let choices = native
+                .roots()
+                .iter()
+                .filter_map(|node| match node {
                     InventoryNodeKey::Group(group)
                         if group.binding.artifact() == original.0.artifact =>
                     {
                         Some(*group)
                     }
                     _ => None,
-                }),
-            )?;
-            let mut acquired = Vec::new();
-            for group in groups.values().copied() {
-                let key = NativeGroupKey {
-                    artifact: original.0.artifact,
-                    original_ordinal: group.original_ordinal,
-                };
-                let Some(crate::certified_products::CertifiedNativeGroupSupport::Issued(offer)) =
-                    selection.native_group_support(
-                        key,
-                        match &original.1.payload {
-                            ArtifactPayload::Original(product) => product.owner(),
-                            _ => unreachable!("Original row"),
-                        },
-                        group,
-                    )
-                else {
-                    return Err(native_admission_failure(
-                        key,
-                        NativeAdmissionRefusal::InputIssuedSupportMissing { candidate: group },
-                    ));
-                };
-                if !offer
-                    .original_acquisition()
-                    .same_issuing_authority(&original.1)
-                {
-                    return Err(failure(
-                        "selected original closure crossed acquired output owners",
-                    ));
-                }
-                acquired.push(SelectedNativeGroup::acquire(group, offer)?);
-            }
-            let row = row
-                .clone()
-                .with_native_choices(acquired.into_iter().map(Ok))?;
+                })
+                .map(|group| {
+                    let choice = acquire(group)?;
+                    if !choice
+                        .offer()
+                        .original_acquisition()
+                        .same_issuing_authority(&original.1)
+                    {
+                        return Err(failure(
+                            "selected original closure crossed acquired output owners",
+                        ));
+                    }
+                    Ok(SelectedNativeGroup::Acquired(choice))
+                });
+            let row = row.clone().with_native_choices(choices)?;
             selected.changed_owners.insert(owner.clone());
             selected.rows.insert(owner.clone(), row);
         }
         let mut draft = self.reopen();
-        draft.artifacts = self.artifacts.retain_custody(native)?;
+        draft.artifacts = self.artifacts.retain_custody(&native)?;
         draft.selected = Arc::new(selected);
-        draft.close()
+        Ok((draft.close()?, native))
     }
 
     #[tracing::instrument(

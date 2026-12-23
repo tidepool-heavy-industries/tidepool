@@ -7,7 +7,8 @@ use super::*;
 pub(super) struct CertifiedNativeDemandAcquisition {
     pub(super) entries: BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
     pub(super) bindings: BTreeMap<NativeGroupKey, VerifiedNativeBinding>,
-    pub(super) offers: Vec<IssuedNativeOffer>,
+    pub(super) dependency_offers: Vec<IssuedNativeOffer>,
+    pub(super) acquired_roots: BTreeMap<NativeGroupBinding, AcquiredNativeGroup>,
     pub(super) sources: NativeSourceReceipts,
 }
 
@@ -1470,7 +1471,7 @@ impl CertifiedNativeDemandAcquisition {
             )?;
         }
         native.acquire(state, entries, &mut self.entries, &issued)?;
-        self.offers.push(offer.clone());
+        self.dependency_offers.push(offer.clone());
         Ok(NativeGroupTarget::ExactGroup(Arc::new(issued)))
     }
 
@@ -1509,7 +1510,7 @@ impl CertifiedNativeDemandAcquisition {
                             support.describe(binding, IssuedBindingOrigin::CurrentStage)?;
                         support.acquire(state, entries, &mut self.entries, &issued)?;
                         if let Some(offer) = support.offer {
-                            self.offers.push(offer.clone());
+                            self.dependency_offers.push(offer.clone());
                         }
                         NativeGroupTarget::CurrentIssued(Arc::new(issued))
                     } else {
@@ -1961,7 +1962,9 @@ pub(super) fn bind_certified_input_demand(
         }
         support.acquire(state, entries, &mut acquired.entries, &issued)?;
         if let Some(offer) = support.offer {
-            acquired.offers.push(offer.clone());
+            acquired
+                .acquired_roots
+                .insert(chosen, AcquiredNativeGroup::new(chosen, offer)?);
         }
         acquired.bindings.insert(
             *key,

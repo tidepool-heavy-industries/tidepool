@@ -1040,6 +1040,7 @@ impl ResolvedNativeTarget<'_> {
 pub(crate) struct ArtifactAdmission {
     pub(crate) artifacts: ArtifactView,
     supplied: BTreeMap<ArtifactId, SuppliedArtifactOutcome>,
+    acquired_roots: BTreeMap<NativeGroupBinding, compiler_projection::AcquiredNativeGroup>,
 }
 
 impl ArtifactAdmission {
@@ -1063,6 +1064,7 @@ struct IssuedArtifactCustody {
     lease: Arc<ViewLease>,
     entries: BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
     supplied: BTreeMap<ArtifactId, SuppliedArtifactOutcome>,
+    acquired_roots: BTreeMap<NativeGroupBinding, compiler_projection::AcquiredNativeGroup>,
     source_receipt: IssuedNativeSourceReceipt,
 }
 
@@ -1076,6 +1078,7 @@ impl IssuedArtifactCustody {
         ArtifactAdmission {
             artifacts: ArtifactView::from_custody(self.lease),
             supplied: self.supplied,
+            acquired_roots: self.acquired_roots,
         }
     }
 }
@@ -4321,6 +4324,7 @@ impl ArtifactInventory {
         )
         .map(|admission| admission.artifacts)
     }
+    #[cfg(test)]
     pub(crate) fn admit_certified_with_demand(
         &self,
         parent: &ArtifactView,
@@ -5093,6 +5097,7 @@ impl ArtifactInventory {
                     .iter()
                     .map(|(id, entry)| (*id, Arc::clone(entry)))
                     .collect(),
+                acquired_roots: BTreeMap::new(),
                 source_receipt: IssuedNativeSourceReceipt::Unwitnessed,
             });
         }
@@ -5282,7 +5287,8 @@ impl ArtifactInventory {
             }
         }
         let mut source_receipts = NativeSourceReceipts::default();
-        let mut demanded_offers = Vec::new();
+        let mut acquired_roots = BTreeMap::new();
+        let mut dependency_offers = Vec::new();
         let mut acquired_payload_ids = BTreeSet::new();
         let acquisition = match root_intent {
             ArtifactRootIntent::CurrentCohort { classified, .. } => {
@@ -5305,7 +5311,8 @@ impl ArtifactInventory {
         let native = if let Some(native_availability::CertifiedNativeDemandAcquisition {
             entries,
             bindings,
-            offers,
+            acquired_roots: roots,
+            dependency_offers: offers,
             sources,
         }) = acquisition
         {
@@ -5313,7 +5320,8 @@ impl ArtifactInventory {
             // their checked acquisition still transfers actual payload custody.
             acquired_payload_ids.extend(entries.keys().copied());
             selected.extend(entries);
-            demanded_offers = offers;
+            acquired_roots = roots;
+            dependency_offers = offers;
             source_receipts.merge(&sources)?;
             for (key, verified) in &bindings {
                 if let Some((carrier, canonical)) = verified.carrier_pair() {
@@ -5813,7 +5821,11 @@ impl ArtifactInventory {
             selection_snapshot_for_lease(&state, &namespace, &roots, &custody_roots, &parents);
         drop(state);
         let mut demanded_materializations = Vec::new();
-        for offer in demanded_offers {
+        for offer in dependency_offers.iter().chain(
+            acquired_roots
+                .values()
+                .map(compiler_projection::AcquiredNativeGroup::offer),
+        ) {
             offer
                 .custody_lease()
                 .collect_materializations(&mut demanded_materializations, &mut BTreeSet::new())?;
@@ -5841,6 +5853,7 @@ impl ArtifactInventory {
             lease,
             entries: selected,
             supplied,
+            acquired_roots,
             source_receipt,
         })
     }
@@ -6011,6 +6024,7 @@ impl ArtifactInventory {
             lease,
             entries: retained_entries,
             supplied: BTreeMap::new(),
+            acquired_roots: BTreeMap::new(),
             source_receipt: IssuedNativeSourceReceipt::Unwitnessed,
         })
     }
