@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ciborium::value::Value as CborValue;
 use tempfile::TempDir;
 use tidepool_extract_cmd::ExtractCmd;
+use tidepool_toolchain::checked_cell::CheckedValueArtifact;
 use tidepool_toolchain::compiler_world::RetainedWorldCompletion;
 
 use crate::{timing, CompileError};
@@ -404,13 +405,13 @@ fn render_query_error(error: &QueryError) -> String {
 #[derive(Clone, Debug)]
 pub struct AdmittedInspectionInputs {
     view: super::SessionCompileView,
-    values: Vec<super::admission::AdmittedValueInterface>,
+    values: Vec<Arc<CheckedValueArtifact>>,
 }
 
 impl AdmittedInspectionInputs {
     pub(super) fn capture(
         view: super::SessionCompileView,
-        values: Vec<super::admission::AdmittedValueInterface>,
+        values: Vec<Arc<CheckedValueArtifact>>,
     ) -> Self {
         Self { view, values }
     }
@@ -1400,13 +1401,9 @@ fn run_inspection_batch(
         .collect::<Vec<_>>();
     let offer = match values {
         Some(values) => {
-            let certificates = values
-                .iter()
-                .map(|value| value.checked_artifact().clone())
-                .collect::<Vec<_>>();
             let modules = values
                 .iter()
-                .map(|value| value.module().module_name())
+                .map(|value| value.owner().module_name())
                 .collect::<Vec<_>>();
             command.inject_vals(&modules);
             tidepool_toolchain::artifacts::ModuleCandidateOffer::select_inspection(
@@ -1416,9 +1413,9 @@ fn run_inspection_batch(
                 request.exact_context.clone(),
                 values
                     .iter()
-                    .map(|value| (value.module(), value.bytes_owned().clone()))
+                    .map(|value| (value.owner(), value.bytes_owned().clone()))
                     .collect(),
-                &certificates,
+                values,
             )?
         }
         None => match request.exact_context.clone() {

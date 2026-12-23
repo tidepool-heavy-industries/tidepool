@@ -162,7 +162,6 @@ pub(in crate::session) struct ScopedResolvedInputs {
     bindings: Option<Arc<super::super::resident::BindingLease>>,
     values: imbl::OrdMap<(SymbolIdentity, u64), Arc<ScopedResolvedValue>>,
     stages: Arc<BTreeMap<usize, Vec<ScopedTerminalUse>>>,
-    pub(super) commitment: [u8; 32],
 }
 
 impl ScopedResolvedInputs {
@@ -175,7 +174,6 @@ impl ScopedResolvedInputs {
             bindings,
             values: Default::default(),
             stages: Arc::new(BTreeMap::new()),
-            commitment: *blake3::hash(b"TidepoolScopedResolvedInputs1").as_bytes(),
         }
     }
 
@@ -219,18 +217,6 @@ impl ScopedResolvedInputs {
             }
             return Ok(());
         }
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"TidepoolScopedResolvedValue1");
-        hash.update(&self.commitment);
-        frame_native_identity(&mut hash, &value.identity);
-        hash.update(&value.generation.to_le_bytes());
-        hash.update(&value.defining_scope.0.to_le_bytes());
-        hash.update(&(value.name.len() as u64).to_le_bytes());
-        hash.update(value.name.as_bytes());
-        hash.update(&value.id.raw().to_le_bytes());
-        hash.update(&value.handle.raw().0.to_le_bytes());
-        hash.update(&[u8::from(value.is_produced())]);
-        self.commitment = *hash.finalize().as_bytes();
         self.values.insert(key, value);
         Ok(())
     }
@@ -844,6 +830,8 @@ mod tests {
             .unwrap();
         let mut selected_earlier = 0;
         let mut after_shadow = false;
+        let mut readers = Vec::new();
+        let mut installed = Vec::new();
         for index in 0..checked.items.len() {
             let item = checked.checked_item(index).unwrap();
             let reservation =
@@ -851,6 +839,8 @@ mod tests {
                     resident.admit_checked_item(prefix.clone(), item.clone())
                 })
                 .unwrap();
+            assert!(Arc::ptr_eq(reservation.snapshot(), &prefix.snapshot()));
+            readers.push((reservation.snapshot().clone(), installed.len()));
             if item.planned_declaration().is_some() {
                 source_action_with_original(&mut resident, original.clone(), |resident, _| {
                     resident.adopt_checked_declaration(reservation)
@@ -1100,7 +1090,26 @@ mod tests {
                 )
             })
             .unwrap();
+            let name = &bound[0].name;
+            let (id, module, _, _) = resident
+                .current_binding_in(execution.private_scope(), name)
+                .unwrap();
+            installed.push((name.clone(), module.gen().0, id.raw()));
             assert_eq!(prefix.snapshot().compiler_prefix().next_item(), index + 1);
+        }
+        // Check all earlier readers after the declaration and shadow, using the
+        // bindings actually published into the resident scope at each step.
+        readers.push((prefix.snapshot(), installed.len()));
+        for (ordinal, (snapshot, count)) in readers.into_iter().enumerate() {
+            assert_eq!(snapshot.compiler_prefix().next_item(), ordinal);
+            let mut expected = installed[..count].to_vec();
+            let mut observed = snapshot
+                .settled_native_bindings()
+                .map(|(name, _, generation, id)| (name.to_owned(), generation, id))
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+            observed.sort_unstable();
+            assert_eq!(observed, expected, "settled values at item {ordinal}");
         }
         assert!(
             selected_earlier >= 3,

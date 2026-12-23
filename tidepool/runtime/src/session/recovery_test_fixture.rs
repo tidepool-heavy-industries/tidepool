@@ -97,11 +97,3 @@ pub(super) fn graph(lib: &SessionLib) -> super::recovery::RecoveryGraph {
     assert_eq!(domain_state(lib).revision, attached.store_revision);
     attached.graph.clone()
 }
-
-pub(super) fn has_public_owners(lib: &SessionLib) -> bool {
-    let attached = lib.durable_graph.as_ref().unwrap();
-    attached
-        .store
-        .has_public_owners(attached.domain_id)
-        .unwrap()
-}

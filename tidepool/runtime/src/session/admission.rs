@@ -8,7 +8,9 @@ use tidepool_codegen::binding_table::{BindingTipId, SourceLeaseKey};
 use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::execution_schema::SymbolIdentity;
 use tidepool_repr::Generation;
-use tidepool_toolchain::checked_cell::{HostBindingInterfaceRequest, PreparedHostTypes};
+use tidepool_toolchain::checked_cell::{
+    CheckedValueArtifact, HostBindingInterfaceRequest, PreparedHostTypes,
+};
 use tidepool_toolchain::compiler_world::{
     CompletedPrivateCompilerProgress, PrivateCheckedItemProgress, PrivateHostBindingProgress,
     PrivateSettledFrontier,
@@ -359,6 +361,13 @@ pub enum HostInputVisibility {
 enum PrivateHostDeltaDisposition {
     Applied,
     Superseded,
+}
+
+/// Only newly allocated scopes can be discarded on a failed handoff.
+/// Adopting an existing scope must preserve its caller's ownership.
+enum NewLexicalScope {
+    Capture(ScopeId),
+    Isolated(Option<Arc<RuntimeLexicalScopeLease>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2862,148 +2871,51 @@ impl Drop for RuntimeLexicalScopeLease {
     }
 }
 
-/// Exact injected interface bytes captured by the runtime owner. These
-/// snapshots travel with an admission rather than being re-read from a mutable
-/// session include tree when the compiler offer runs off checkout.
-#[derive(Clone, Debug)]
-pub struct AdmittedValueInterface {
-    snapshot: ValueInterfaceSnapshot,
-    checked_artifact: Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
-}
+/// A prefix cannot give one value generation two different interfaces.
+/// This index only detects collisions. The checked rows and their issued
+/// authority remain with the compiler program and the installed bindings.
+#[derive(Debug, Default)]
+struct InterfaceGenerations(BTreeMap<Generation, Arc<[u8]>>);
 
-/// Byte identity used by the immutable interface sequence. It carries no authority.
-#[derive(Clone, Debug)]
-struct ValueInterfaceSnapshot {
-    module: tidepool_repr::SessionModule,
+struct AdditionalInterface {
+    generation: Generation,
     bytes: Arc<[u8]>,
 }
 
-impl AsRef<ValueInterfaceSnapshot> for AdmittedValueInterface {
-    fn as_ref(&self) -> &ValueInterfaceSnapshot {
-        &self.snapshot
+impl InterfaceGenerations {
+    fn baseline<'a>(
+        inputs: impl IntoIterator<Item = (Generation, &'a Arc<[u8]>)>,
+    ) -> Result<Self, SessionError> {
+        let mut index = Self::default();
+        for (generation, bytes) in inputs {
+            let change = index.prepare(generation, bytes)?;
+            index.commit(change);
+        }
+        Ok(index)
     }
-}
 
-#[cfg(test)]
-impl AsRef<ValueInterfaceSnapshot> for ValueInterfaceSnapshot {
-    fn as_ref(&self) -> &Self {
-        self
-    }
-}
-
-fn frame_native_identity(hash: &mut blake3::Hasher, identity: &SymbolIdentity) {
-    for part in [
-        identity.unit.as_bytes(),
-        identity.module.as_bytes(),
-        identity.namespace.as_bytes(),
-        identity.occurrence.as_bytes(),
-    ] {
-        hash.update(&(part.len() as u64).to_le_bytes());
-        hash.update(part);
-    }
-    match &identity.record_parent {
-        None => {
-            hash.update(&[0]);
-        }
-        Some(parent) => {
-            hash.update(&[1]);
-            hash.update(&(parent.len() as u64).to_le_bytes());
-            hash.update(parent.as_bytes());
-        }
-    }
-}
-
-/// Interfaces retain compiler-owned byte Arcs. Each successful item appends
-/// one immutable delta; its commitment binds ordered exact module membership
-/// without copying or rehashing the preceding interfaces.
-#[derive(Clone, Debug)]
-struct CheckedInterfaces<I = AdmittedValueInterface> {
-    base: Arc<[I]>,
-    tail: Option<Arc<CheckedInterfaceDelta<I>>>,
-    commitment: [u8; 32],
-    #[cfg(test)]
-    bytes_hashed: Arc<std::sync::atomic::AtomicUsize>,
-}
-#[derive(Debug)]
-struct CheckedInterfaceDelta<I = AdmittedValueInterface> {
-    previous: Option<Arc<CheckedInterfaceDelta<I>>>,
-    interface: I,
-}
-impl<I> Drop for CheckedInterfaceDelta<I> {
-    fn drop(&mut self) {
-        let mut previous = self.previous.take();
-        while let Some(parent) = previous {
-            let Some(mut delta) = Arc::into_inner(parent) else {
-                break;
-            };
-            previous = delta.previous.take();
-        }
-    }
-}
-impl<I: Clone + AsRef<ValueInterfaceSnapshot>> CheckedInterfaces<I> {
-    fn base(interfaces: &[I]) -> (Self, std::collections::BTreeMap<u64, [u8; 32]>) {
-        let mut index = std::collections::BTreeMap::new();
-        let mut commitment = *blake3::hash(b"TidepoolCheckedInterfaces1").as_bytes();
-        for interface in interfaces {
-            let interface = interface.as_ref();
-            let digest = *blake3::hash(&interface.bytes).as_bytes();
-            index.insert(interface.module.gen.0, digest);
-            commitment = Self::extend_commitment(commitment, interface.module, digest);
-        }
-        (
-            Self {
-                base: Arc::from(interfaces),
-                tail: None,
-                commitment,
-                #[cfg(test)]
-                bytes_hashed: Arc::new(std::sync::atomic::AtomicUsize::new(
-                    interfaces
-                        .iter()
-                        .map(|interface| interface.as_ref().bytes.len())
-                        .sum(),
-                )),
-            },
-            index,
-        )
-    }
-    fn interface_digest(&self, bytes: &[u8]) -> [u8; 32] {
-        #[cfg(test)]
-        self.bytes_hashed
-            .fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
-        *blake3::hash(bytes).as_bytes()
-    }
-    fn extend_commitment(
-        previous: [u8; 32],
-        module: tidepool_repr::SessionModule,
-        digest: [u8; 32],
-    ) -> [u8; 32] {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"TidepoolCheckedInterfaceDelta1");
-        hash.update(&previous);
-        hash.update(&module.gen.0.to_le_bytes());
-        hash.update(&digest);
-        *hash.finalize().as_bytes()
-    }
-    fn append(&self, interface: I, digest: [u8; 32]) -> Self {
-        Self {
-            base: self.base.clone(),
-            commitment: Self::extend_commitment(self.commitment, interface.as_ref().module, digest),
-            #[cfg(test)]
-            bytes_hashed: self.bytes_hashed.clone(),
-            tail: Some(Arc::new(CheckedInterfaceDelta {
-                previous: self.tail.clone(),
-                interface,
+    fn prepare(
+        &self,
+        generation: Generation,
+        bytes: &Arc<[u8]>,
+    ) -> Result<Option<AdditionalInterface>, SessionError> {
+        match self.0.get(&generation) {
+            Some(prior) if Arc::ptr_eq(prior, bytes) || prior.as_ref() == bytes.as_ref() => {
+                Ok(None)
+            }
+            Some(_) => Err(SessionError::StaleStagedDeclaration),
+            None => Ok(Some(AdditionalInterface {
+                generation,
+                bytes: Arc::clone(bytes),
             })),
         }
     }
-    fn iter(&self) -> impl Iterator<Item = &I> {
-        let mut suffix = Vec::new();
-        let mut node = self.tail.as_deref();
-        while let Some(delta) = node {
-            suffix.push(&delta.interface);
-            node = delta.previous.as_deref();
+
+    fn commit(&mut self, change: Option<AdditionalInterface>) {
+        if let Some(change) = change {
+            let replaced = self.0.insert(change.generation, change.bytes);
+            debug_assert!(replaced.is_none());
         }
-        self.base.iter().chain(suffix.into_iter().rev())
     }
 }
 
@@ -3081,7 +2993,7 @@ impl ReentryAdmissionTestControl {
 #[derive(Debug)]
 struct RuntimeCheckedState {
     phase: CellPhase,
-    interface_index: std::collections::BTreeMap<u64, [u8; 32]>,
+    interface_index: InterfaceGenerations,
 }
 
 #[derive(Debug)]
@@ -3198,7 +3110,6 @@ struct CheckedItemReservation {
     snapshot: Arc<RuntimeCheckedPrefixSnapshot>,
     item: tidepool_toolchain::checked_cell::ExactCheckedItem,
     placement: tidepool_toolchain::checked_cell::CheckedPlannedCellSlot,
-    digest: [u8; 32],
 }
 
 /// Runtime-owned exact item and value identity reserved before compilation.
@@ -3280,8 +3191,33 @@ impl RuntimeCheckedItemAdmission {
             .map(Generation)
             .map_err(SessionError::from)
     }
-    pub fn digest(&self) -> [u8; 32] {
-        self.ticket.digest
+
+    /// All semantic facts match the issued ticket. Only the reservation differs.
+    #[cfg(test)]
+    pub(in crate::session) fn assert_rebuilt_host_reservation_refused(
+        &self,
+        session: &PersistentSession,
+    ) {
+        let (binding, expected) = self.prefix.admission.host_carrier().unwrap();
+        let execution = self.prefix.program.items()[0].native().unwrap();
+        let rebuilt = Arc::new(Self {
+            prefix: self.prefix.clone(),
+            ticket: Arc::new(CheckedItemReservation {
+                snapshot: self.ticket.snapshot.clone(),
+                item: self.ticket.item.clone(),
+                placement: self.ticket.placement.clone(),
+            }),
+        });
+        assert!(matches!(
+            session.consume_host_carrier_reservation(&rebuilt, execution, binding, expected),
+            Err(SessionError::StaleStagedDeclaration)
+        ));
+        assert!(self
+            .prefix
+            .state
+            .lock()
+            .reservation()
+            .is_some_and(|held| Arc::ptr_eq(held, &self.ticket)));
     }
 }
 
@@ -3291,10 +3227,8 @@ pub struct RuntimeCheckedPrefixSnapshot {
     key: super::persistent::ScopeVersion,
     session_root: PathBuf,
     visibility: PublicVisibilitySnapshot,
-    interfaces: CheckedInterfaces,
     scoped_inputs: ScopedResolvedInputs,
     compiler_prefix: tidepool_toolchain::checked_cell::ExactCompiledPrefix,
-    digest: [u8; 32],
 }
 
 impl RuntimeCheckedPrefixSnapshot {
@@ -3354,9 +3288,6 @@ impl RuntimeCheckedPrefixSnapshot {
             && association.base.target.matches(&admission._retained_scope)
     }
 
-    pub fn interfaces(&self) -> impl Iterator<Item = &AdmittedValueInterface> {
-        self.interfaces.iter()
-    }
     pub fn native_shares(&self) -> &[SourceLeaseKey] {
         &self.visibility.source_instances
     }
@@ -3369,8 +3300,8 @@ impl RuntimeCheckedPrefixSnapshot {
     pub fn actual_retained_imports(&self) -> impl Iterator<Item = (&SymbolIdentity, u64)> {
         self.scoped_inputs.imports()
     }
-    /// Actual same-prefix bindings in completion order, for selecting native
-    /// lexical winners from the exact installed targets.
+    /// Bindings installed by this prefix, including shadowed producers.
+    /// A native requirement matches its exact identity regardless of iteration order.
     pub fn settled_native_bindings(
         &self,
     ) -> impl Iterator<Item = (&str, &SymbolIdentity, u64, u64)> {
@@ -3378,9 +3309,6 @@ impl RuntimeCheckedPrefixSnapshot {
     }
     pub fn compiler_prefix(&self) -> &tidepool_toolchain::checked_cell::ExactCompiledPrefix {
         &self.compiler_prefix
-    }
-    pub fn digest(&self) -> [u8; 32] {
-        self.digest
     }
 }
 
@@ -4552,12 +4480,7 @@ impl CheckedTurnCompletion {
                     return Err(super::SessionTransitionReason::OwnerChanged.into());
                 }
                 captured.commit(session);
-                prepared.commit(
-                    session,
-                    &mut state,
-                    &self.prefix.admission,
-                    &self.prefix.program,
-                );
+                prepared.commit(session, &mut state, &self.prefix.program);
                 if let Some((state, progress)) = lifecycle.as_mut().zip(progress) {
                     state.authored = progress;
                 }
@@ -4586,8 +4509,7 @@ impl CheckedTurnCompletion {
 struct PreparedCheckedSnapshot {
     scope: ScopeId,
     compiler_prefix: tidepool_toolchain::checked_cell::ExactCompiledPrefix,
-    interfaces: CheckedInterfaces,
-    added_interface: Option<(u64, [u8; 32])>,
+    added_interface: Option<AdditionalInterface>,
     scoped_inputs: ScopedResolvedInputs,
     successor: tidepool_toolchain::compiler_world::CheckedWorldSuccessor,
     original_source: Arc<RuntimeOriginalSource>,
@@ -4607,25 +4529,12 @@ fn prepare_checked_snapshot(
     session
         .public_visibility_snapshot_in(scope)
         .ok_or(SessionError::DeadScope(scope))?;
-    let mut interfaces = state.snapshot().interfaces.clone();
-    let mut added_interface = None;
-    if let Some(interface) = captured.and_then(|values| values.row()) {
-        let module = interface.owner();
-        let digest = interfaces.interface_digest(interface.bytes_owned());
-        match state.interface_index.get(&module.gen.0) {
-            Some(existing) if existing != &digest => {
-                return Err(SessionError::StaleStagedDeclaration)
-            }
-            Some(_) => {}
-            None => {
-                interfaces = interfaces.append(
-                    AdmittedValueInterface::from_checked(interface.clone()),
-                    digest,
-                );
-                added_interface = Some((module.gen.0, digest));
-            }
-        }
-    }
+    let added_interface = match captured.and_then(|values| values.row()) {
+        Some(row) => state
+            .interface_index
+            .prepare(row.owner().gen(), row.bytes_owned())?,
+        None => None,
+    };
     let prior = &state.snapshot().scoped_inputs;
     let scoped_inputs = match captured {
         Some(values) => prior.with_captured(Arc::clone(&admission._retained_scope), values)?,
@@ -4646,7 +4555,6 @@ fn prepare_checked_snapshot(
     Ok(PreparedCheckedSnapshot {
         scope,
         compiler_prefix,
-        interfaces,
         added_interface,
         scoped_inputs,
         successor,
@@ -4661,7 +4569,6 @@ impl PreparedCheckedSnapshot {
         self,
         session: &mut PersistentSession,
         state: &mut RuntimeCheckedState,
-        admission: &RuntimeCellAdmission,
         program: &tidepool_toolchain::checked_cell::CellProgram,
     ) {
         let scope = self.scope;
@@ -4700,102 +4607,17 @@ impl PreparedCheckedSnapshot {
                 .get_mut(&scope)
                 .expect("prepared capture scope");
             tip.inspection_world.install(association);
-            Arc::new(world_checked_snapshot(
-                successor.world().clone(),
+            Arc::new(RuntimeCheckedPrefixSnapshot {
+                world: successor.world().clone(),
                 key,
-                state.snapshot().session_root.clone(),
+                session_root: state.snapshot().session_root.clone(),
                 visibility,
-                self.interfaces,
-                self.compiler_prefix,
-                admission.digest(),
-                self.scoped_inputs,
-            ))
+                compiler_prefix: self.compiler_prefix,
+                scoped_inputs: self.scoped_inputs,
+            })
         };
-        if let Some((generation, digest)) = self.added_interface {
-            state.interface_index.insert(generation, digest);
-        }
+        state.interface_index.commit(self.added_interface);
         state.commit(snapshot, program);
-    }
-}
-
-fn world_checked_snapshot(
-    world: Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
-    key: super::persistent::ScopeVersion,
-    session_root: PathBuf,
-    visibility: PublicVisibilitySnapshot,
-    interfaces: CheckedInterfaces,
-    compiler_prefix: tidepool_toolchain::checked_cell::ExactCompiledPrefix,
-    admission: [u8; 32],
-    scoped_inputs: ScopedResolvedInputs,
-) -> RuntimeCheckedPrefixSnapshot {
-    let mut digest = blake3::Hasher::new();
-    let mut frame = |bytes: &[u8]| {
-        digest.update(&(bytes.len() as u64).to_le_bytes());
-        digest.update(bytes);
-    };
-    frame(b"TidepoolRuntimeCheckedPrefix2");
-    frame(&admission);
-    frame(&(compiler_prefix.next_item() as u64).to_le_bytes());
-    frame(b"world");
-    frame(world.logical_id());
-    frame(&visibility.epoch.to_le_bytes());
-    frame(&visibility.declaration_tip.0.to_le_bytes());
-    match visibility.machine_incarnation {
-        Some(incarnation) => {
-            frame(&[1]);
-            frame(&incarnation.0.to_le_bytes());
-        }
-        None => frame(&[0]),
-    }
-    for (name, id) in &visibility.bindings {
-        frame(b"binding");
-        frame(name.as_bytes());
-        frame(&id.raw().to_le_bytes());
-    }
-    frame(b"interfaces");
-    frame(&interfaces.commitment);
-    frame(b"actual-native-imports");
-    frame(&scoped_inputs.commitment);
-    for key in visibility.source_instances.iter() {
-        frame(b"native");
-        frame(&key.instance.raw().to_le_bytes());
-        frame(&key.value.0.to_le_bytes());
-    }
-    RuntimeCheckedPrefixSnapshot {
-        session_root,
-        world,
-        key,
-        visibility,
-        interfaces,
-        scoped_inputs,
-        compiler_prefix,
-        digest: *digest.finalize().as_bytes(),
-    }
-}
-
-impl AdmittedValueInterface {
-    fn from_checked(
-        checked_artifact: Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
-    ) -> Self {
-        Self {
-            snapshot: ValueInterfaceSnapshot {
-                module: checked_artifact.owner(),
-                bytes: checked_artifact.bytes_owned().clone(),
-            },
-            checked_artifact,
-        }
-    }
-    pub fn checked_artifact(&self) -> &Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact> {
-        &self.checked_artifact
-    }
-    pub fn module(&self) -> tidepool_repr::SessionModule {
-        self.snapshot.module
-    }
-    pub fn bytes(&self) -> &[u8] {
-        &self.snapshot.bytes
-    }
-    pub fn bytes_owned(&self) -> &Arc<[u8]> {
-        &self.snapshot.bytes
     }
 }
 
@@ -5046,7 +4868,7 @@ impl PersistentSession {
     pub(super) fn capture_value_interfaces(
         &self,
         view: &super::SessionCompileView,
-    ) -> Result<Vec<AdmittedValueInterface>, SessionError> {
+    ) -> Result<Vec<Arc<CheckedValueArtifact>>, SessionError> {
         tidepool_toolchain::timing::record_host_work(
             tidepool_toolchain::timing::HostWorkCounter::ValueInterfaceCapture,
             1,
@@ -5058,10 +4880,9 @@ impl PersistentSession {
                     tidepool_toolchain::timing::HostWorkCounter::ReachableValueVisit,
                     1,
                 );
-                let artifact = self
-                    .retained_checked_value_artifact(*module)
-                    .ok_or(SessionError::MissingRetainedValueInterface(*module))?;
-                Ok(AdmittedValueInterface::from_checked(artifact.clone()))
+                self.retained_checked_value_artifact(*module)
+                    .cloned()
+                    .ok_or(SessionError::MissingRetainedValueInterface(*module))
             })
             .collect()
     }
@@ -5252,9 +5073,9 @@ impl PersistentSession {
             || !Arc::ptr_eq(state.snapshot(), admission.snapshot())
             || state.running().is_some()
             || state.reservation().is_none_or(|reservation| {
-                reservation.item != *execution.item()
+                !Arc::ptr_eq(reservation, &admission.ticket)
+                    || reservation.item != *execution.item()
                     || reservation.placement != *execution.placement()
-                    || reservation.digest != admission.digest()
             })
             || prefix.program.items().len() != 1
             || prefix.program.items()[0]
@@ -5374,29 +5195,10 @@ impl PersistentSession {
             | (Slot::Expression, CheckedKind::Expression) => {}
             _ => return Err(SessionError::StaleStagedDeclaration),
         };
-        let mut digest = blake3::Hasher::new();
-        digest.update(b"TidepoolRuntimeCheckedItem2");
-        digest.update(&snapshot.digest());
-        digest.update(&(item.index() as u64).to_le_bytes());
-        match &slot {
-            Slot::Prologue { declaration } | Slot::Declaration { declaration } => {
-                digest.update(b"declaration");
-                digest.update(&declaration.to_le_bytes());
-            }
-            Slot::Bind { value } => {
-                digest.update(b"binding");
-                digest.update(&value.to_le_bytes());
-            }
-            Slot::Expression => {
-                digest.update(b"expression");
-            }
-        }
-        let digest = *digest.finalize().as_bytes();
         let reservation = Arc::new(CheckedItemReservation {
             snapshot,
             item,
             placement: slot,
-            digest,
         });
         let prepared = Arc::new(RuntimeCheckedItemAdmission {
             prefix: prefix.clone(),
@@ -5482,7 +5284,7 @@ impl PersistentSession {
             if !prior.is_current_predecessor_locked(owner, self, owner.scope, Some(&lifecycle)) {
                 return Err(SessionError::StaleStagedDeclaration);
             }
-            prepared.commit(self, &mut state, owner, &prefix.program);
+            prepared.commit(self, &mut state, &prefix.program);
             lifecycle.authored = progress;
             Ok(())
         })?
@@ -5649,7 +5451,6 @@ impl PersistentSession {
                 imports.extend(&staged.turn.workbench_imports);
                 let import_lines = imports.source_lines();
                 let prior = state.snapshot().clone();
-                let interfaces = prior.interfaces.clone();
                 let scoped_inputs = prior.scoped_inputs.clone();
                 let owner = self.admission_owner().clone();
                 let epoch = owner.epoch();
@@ -5699,16 +5500,14 @@ impl PersistentSession {
                         },
                         world: Arc::clone(successor.world()),
                     });
-                    let next = Arc::new(world_checked_snapshot(
-                        Arc::clone(successor.world()),
+                    let next = Arc::new(RuntimeCheckedPrefixSnapshot {
+                        world: Arc::clone(successor.world()),
                         key,
-                        prior.session_root.clone(),
+                        session_root: prior.session_root.clone(),
                         visibility,
-                        interfaces,
                         compiler_prefix,
-                        prefix.admission.digest(),
                         scoped_inputs,
-                    ));
+                    });
                     Ok(move |lib: &mut super::SessionLib| {
                         let tip = lib.tips.get_mut(&scope).expect("prepared declaration scope");
                         tip.native_sources.insert(authored_source);
@@ -5731,18 +5530,38 @@ impl PersistentSession {
         &mut self,
         source: ScopeId,
     ) -> Result<Arc<RuntimeLexicalScopeLease>, SessionError> {
-        self.reap_admission_leases();
-        self.retain_current_lexical_scope(source)
+        self.issue_lexical_scope(NewLexicalScope::Capture(source))
     }
 
-    /// Retain the current operation's scope without processing off-checkout
-    /// retirements in the middle of a commit and its snapshot settlement.
-    fn retain_current_lexical_scope(
+    pub fn mint_isolated_scope_with_lease(
         &mut self,
-        source: ScopeId,
     ) -> Result<Arc<RuntimeLexicalScopeLease>, SessionError> {
-        let scope = self.fork_scope(source)?;
-        self.prepared_lexical_scope_lease(scope)
+        self.issue_lexical_scope(NewLexicalScope::Isolated(None))
+    }
+
+    /// Replacement notebooks inherit external prerequisites, with a new
+    /// source gate independent of the notebook being replaced.
+    pub fn mint_notebook_scope_with_lease(
+        &mut self,
+        prerequisite: Option<Arc<RuntimeLexicalScopeLease>>,
+    ) -> Result<Arc<RuntimeLexicalScopeLease>, SessionError> {
+        self.issue_lexical_scope(NewLexicalScope::Isolated(prerequisite))
+    }
+
+    fn issue_lexical_scope(
+        &mut self,
+        origin: NewLexicalScope,
+    ) -> Result<Arc<RuntimeLexicalScopeLease>, SessionError> {
+        self.reap_admission_leases();
+        let (scope, prerequisite) = match origin {
+            NewLexicalScope::Capture(source) => (self.fork_scope(source)?, None),
+            NewLexicalScope::Isolated(prerequisite) => (self.mint_isolated_scope(), prerequisite),
+        };
+        // A prerequisite can expire before a lease exists to queue cleanup.
+        self.prepared_lexical_scope_lease_with_source(scope, prerequisite)
+            .inspect_err(|_| {
+                self.retire_scope(scope);
+            })
     }
 
     pub(super) fn mint_unpublished_notebook_scope(
@@ -6453,12 +6272,11 @@ impl PersistentSession {
             return Ok(None);
         };
         let first_item = first.checked_item().clone();
-        let baseline = first_item
-            .baseline_checked_value_interfaces()
-            .cloned()
-            .map(AdmittedValueInterface::from_checked)
-            .collect::<Vec<_>>();
-        let (interfaces, interface_index) = CheckedInterfaces::base(&baseline);
+        let interface_index = InterfaceGenerations::baseline(
+            first_item
+                .baseline_checked_value_interfaces()
+                .map(|row| (row.owner().gen(), row.bytes_owned())),
+        )?;
         let scoped_inputs = self.bind_world_scoped_inputs(&program, &admission)?;
         let mut visibility = self
             .public_visibility_snapshot_in(scope)
@@ -6466,16 +6284,14 @@ impl PersistentSession {
         // Keep the exact binding proof issued with the retained key. The full
         // visibility check below also checks this proof against current state.
         visibility.source_selection = association.base.binding_snapshot.clone();
-        let snapshot = Arc::new(world_checked_snapshot(
-            reservation.plan().world_owned().clone(),
-            association.base.key.clone(),
-            self.lib().root.clone(),
+        let snapshot = Arc::new(RuntimeCheckedPrefixSnapshot {
+            world: reservation.plan().world_owned().clone(),
+            key: association.base.key.clone(),
+            session_root: self.lib().root.clone(),
             visibility,
-            interfaces,
-            first_item.initial_prefix()?,
-            admission.digest(),
-            scoped_inputs.clone(),
-        ));
+            compiler_prefix: first_item.initial_prefix()?,
+            scoped_inputs,
+        });
         admission.with_open_sources(|| {
             if !snapshot.is_current(self, scope) {
                 return Err(SessionError::StaleStagedDeclaration);
@@ -7985,6 +7801,35 @@ mod tests {
     }
 
     #[test]
+    fn failed_lexical_capture_releases_only_the_fresh_fork() {
+        let root = tempfile::tempdir().unwrap();
+        let lib =
+            SessionLib::open(SessionId(993), root.path(), ModuleEnv::standalone_default()).unwrap();
+        let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
+        let parent = session.mint_isolated_scope_with_lease().unwrap();
+        let (id, _) = bind_uncertified_value(&mut session, &parent, "held", 924);
+        let child = session.fork_scope(parent.scope()).unwrap();
+        drop(parent);
+        session.reap_admission_leases();
+        assert!(session.bindings().get(id).is_some());
+        let before = session.bindings().scope_count();
+        let shares = session.bindings().lease_count(id);
+        assert!(matches!(
+            session.retain_lexical_scope(child),
+            Err(SessionError::SourceAdmission(
+                super::super::SourceAdmissionError::StaleSourceLease
+            ))
+        ));
+        session.reap_admission_leases();
+        assert_eq!(session.bindings().scope_count(), before);
+        assert!(session.bindings().is_live(child));
+        assert_eq!(session.bindings().lease_count(id), shares);
+        session.retire_scope(child);
+        assert!(session.bindings().get(id).is_none());
+        assert_eq!(session.bindings().scope_count(), 1);
+    }
+
+    #[test]
     fn reaping_issuer_preserves_fork_until_its_own_lexical_release() {
         let mut session = PersistentSession::new(None, 1024);
         // Fork before either source is attached. The two targets have no
@@ -8407,82 +8252,6 @@ mod tests {
     }
 
     #[test]
-    fn long_settled_delta_release_is_iterative_and_preserves_older_consumers() {
-        std::thread::Builder::new()
-            .stack_size(64 * 1024)
-            .spawn(|| {
-                let mut interfaces = None;
-                let bytes: Arc<[u8]> = Arc::from([1]);
-                let mut retained = None;
-                let mut oldest = None;
-                for generation in 0..50_000 {
-                    interfaces = Some(Arc::new(CheckedInterfaceDelta {
-                        previous: interfaces,
-                        interface: ValueInterfaceSnapshot {
-                            module: tidepool_repr::SessionModule::val(Generation(generation)),
-                            bytes: bytes.clone(),
-                        },
-                    }));
-                    if generation == 0 {
-                        oldest = Some(Arc::downgrade(interfaces.as_ref().unwrap()));
-                    }
-                    if generation == 25_000 {
-                        retained = interfaces.clone();
-                    }
-                }
-                let old_interface = oldest.unwrap();
-                drop(interfaces);
-                assert!(old_interface.upgrade().is_some());
-                drop(retained);
-                assert!(old_interface.upgrade().is_none());
-                assert_eq!(Arc::strong_count(&bytes), 1);
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn settled_delta_release_handles_concurrent_last_readers_on_small_stacks() {
-        let mut interfaces = None;
-        let mut readers = Vec::new();
-        let bytes: Arc<[u8]> = Arc::from([1]);
-        for generation in 0..50_000 {
-            interfaces = Some(Arc::new(CheckedInterfaceDelta {
-                previous: interfaces,
-                interface: ValueInterfaceSnapshot {
-                    module: tidepool_repr::SessionModule::val(Generation(generation)),
-                    bytes: bytes.clone(),
-                },
-            }));
-            readers.push(interfaces.clone());
-        }
-        let old_interface = Arc::downgrade(readers[0].as_ref().unwrap());
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let release_barrier = barrier.clone();
-        let release = std::thread::Builder::new()
-            .stack_size(64 * 1024)
-            .spawn(move || {
-                release_barrier.wait();
-                drop(interfaces);
-            })
-            .unwrap();
-        let readers = std::thread::Builder::new()
-            .stack_size(64 * 1024)
-            .spawn(move || {
-                barrier.wait();
-                for reader in readers.into_iter().rev() {
-                    drop(reader);
-                }
-            })
-            .unwrap();
-        release.join().unwrap();
-        readers.join().unwrap();
-        assert!(old_interface.upgrade().is_none());
-        assert_eq!(Arc::strong_count(&bytes), 1);
-    }
-
-    #[test]
     fn inspection_injection_keeps_exact_scope_without_sibling_inventory() {
         let root = tempfile::tempdir().unwrap();
         let lib =
@@ -8671,52 +8440,84 @@ mod tests {
     }
 
     #[test]
-    fn interface_snapshots_share_bytes_and_hash_only_the_new_delta() {
-        const BYTES: usize = 64 * 1024;
-        for baseline_count in [0, 100] {
-            for count in [1, 10, 100] {
-                let baseline = (0..baseline_count)
-                    .map(|index| ValueInterfaceSnapshot {
-                        module: tidepool_repr::SessionModule::val(Generation(index + 1)),
-                        bytes: Arc::from(vec![index as u8; BYTES]),
-                    })
-                    .collect::<Vec<_>>();
-                let (mut snapshot, mut index) = CheckedInterfaces::base(&baseline);
-                let original = snapshot.clone();
-                let mut deltas = Vec::new();
-                for offset in 0..count {
-                    let bytes: Arc<[u8]> = Arc::from(vec![offset as u8; BYTES]);
-                    let module =
-                        tidepool_repr::SessionModule::val(Generation(baseline_count + offset + 1));
-                    let digest = snapshot.interface_digest(&bytes);
-                    assert!(index.insert(module.gen.0, digest).is_none());
-                    snapshot = snapshot.append(
-                        ValueInterfaceSnapshot {
-                            module,
-                            bytes: bytes.clone(),
-                        },
-                        digest,
-                    );
-                    deltas.push(bytes);
+    fn interface_generations_share_one_byte_owner_across_long_prefixes() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let bytes: Arc<[u8]> = vec![42; 64 * 1024].into();
+                let mut index =
+                    InterfaceGenerations::baseline((1..=100).map(|gen| (Generation(gen), &bytes)))
+                        .unwrap();
+                for gen in 101..=50_000 {
+                    let pending = index.prepare(Generation(gen), &bytes).unwrap();
+                    index.commit(pending);
                 }
-                assert_eq!(original.iter().count(), baseline_count as usize);
-                let actual = snapshot.iter().collect::<Vec<_>>();
-                assert_eq!(actual.len(), (baseline_count + count) as usize);
-                for (expected, current) in baseline.iter().zip(&actual) {
-                    assert!(Arc::ptr_eq(&expected.bytes, &current.bytes));
+                assert_eq!(index.0.len(), 50_000);
+                assert_eq!(Arc::strong_count(&bytes), 50_001);
+                let equal: Arc<[u8]> = bytes.to_vec().into();
+                let mut changed = bytes.to_vec();
+                *changed.last_mut().unwrap() += 1;
+                let different: Arc<[u8]> = changed.into();
+                for gen in [Generation(1), Generation(50_000)] {
+                    assert!(index.prepare(gen, &bytes).unwrap().is_none());
+                    assert!(index.prepare(gen, &equal).unwrap().is_none());
+                    assert!(matches!(
+                        index.prepare(gen, &different),
+                        Err(SessionError::StaleStagedDeclaration)
+                    ));
+                    assert!(Arc::ptr_eq(&index.0[&gen], &bytes));
                 }
-                for (expected, current) in deltas
-                    .iter()
-                    .zip(actual.iter().skip(baseline_count as usize))
-                {
-                    assert!(Arc::ptr_eq(expected, &current.bytes));
+                drop(index);
+                assert_eq!(Arc::strong_count(&bytes), 1);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn interface_generation_histories_match_committed_bytes(
+            writes in proptest::collection::vec((0u8..6, 0u8..4, proptest::bool::ANY), 0..48),
+        ) {
+            let first: Arc<[u8]> = Arc::from([1]);
+            let equal: Arc<[u8]> = Arc::from([1]);
+            let conflict: Arc<[u8]> = Arc::from([2]);
+            assert!(matches!(
+                InterfaceGenerations::baseline([(Generation(0), &first), (Generation(0), &conflict)]),
+                Err(SessionError::StaleStagedDeclaration)
+            ));
+            let mut index = InterfaceGenerations::baseline([
+                (Generation(0), &first), (Generation(0), &equal)
+            ]).unwrap();
+            let mut committed = vec![(Generation(0), first)];
+            // Always include reuse, conflict, an abandoned reservation and a later commit
+            // of different bytes for that same generation, even after shrinking.
+            let mandatory = [
+                (0, 1, true), (0, 2, true), (1, 1, false),
+                (1, 2, true), (1, 2, true), (1, 1, false),
+            ];
+            for (gen, byte, commit) in mandatory.into_iter().chain(writes) {
+                let generation = Generation(u64::from(gen));
+                let bytes: Arc<[u8]> = Arc::from([byte]);
+                let result = index.prepare(generation, &bytes);
+                assert_eq!(index.0.len(), committed.len());
+                match committed.iter().find(|(prior, _)| *prior == generation) {
+                    Some((_, prior)) if prior == &bytes => assert!(result.unwrap().is_none()),
+                    Some(_) => assert!(matches!(result, Err(SessionError::StaleStagedDeclaration))),
+                    None => {
+                        let pending = result.unwrap();
+                        assert!(pending.is_some());
+                        if commit {
+                            index.commit(pending);
+                            committed.push((generation, bytes));
+                        }
+                    }
                 }
-                let hashed = snapshot
-                    .bytes_hashed
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                assert_eq!(hashed, (baseline_count + count) as usize * BYTES);
-                assert_ne!(original.commitment, snapshot.commitment);
-                eprintln!("prefix interfaces baseline={baseline_count} items={count} bytes_copied=0 bytes_hashed={hashed} delta_nodes={count}");
+                assert_eq!(index.0.len(), committed.len());
+                for (owner, original) in &committed {
+                    assert!(Arc::ptr_eq(&index.0[owner], original));
+                }
             }
         }
     }

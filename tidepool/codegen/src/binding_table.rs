@@ -87,14 +87,45 @@ impl From<BindingPromotionError> for BindingScopeMutationError {
     }
 }
 
-/// Exact scoped binding and source-selection semantics for admission and
-/// publication. Cache revisions do not participate in this proof.
+/// Immutable lexical winners, retained identities and native custody for one
+/// scope. Holding this observation neither acquires leases nor selects every
+/// available native source. Cache revisions do not participate in equality.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingScopeSnapshot {
     origin: SnapshotOrigin,
     inherited: Option<BindingTipId>,
+    names: ScopeNames,
     dependencies: HashTrieSetSync<SessionVarId>,
+    available: SourceMembership,
     selection: SourceSelectionView,
+}
+
+impl BindingScopeSnapshot {
+    /// Effective names and their exact winners. Consumers that persist these
+    /// rows choose the order required by their format.
+    pub fn visible_bindings(&self) -> impl Iterator<Item = (&BindingName, SessionVarId)> + '_ {
+        self.names
+            .iter()
+            .map(|(name, placement)| (name, placement.binding))
+    }
+
+    /// All physical coordinates retained by the scope, including those held
+    /// solely for published values. Canonical order is materialized on demand.
+    #[must_use]
+    pub fn available_sources(&self) -> &SourceLeaseKeys {
+        self.available.ordered()
+    }
+}
+
+/// Only an installed scope or a checked preparation can supply the roots of
+/// a snapshot. Prepared names and custody must both come from that same edit.
+enum ScopeSnapshotView<'a> {
+    Installed(ScopeId),
+    Declaration {
+        changes: &'a PreparedDeclarationBindingChanges,
+        origin: Option<&'a PreparedSourceOwnerOrigin>,
+    },
+    Promotion(&'a PreparedBindingPromotion),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -207,11 +238,9 @@ impl<'a> PreparedPromotionProjection<'a> {
     ) -> Result<(BindingScopeWitness, BindingScopeSnapshot), BindingPromotionError> {
         let scope = self.target_scope();
         self.table.validate_source_domain_selection_in(scope)?;
-        let snapshot = self.table.build_scope_snapshot(
-            scope,
-            Some(&self.prepared.custody),
-            self.prepared.selection.clone(),
-        );
+        let snapshot = self
+            .table
+            .build_scope_snapshot(ScopeSnapshotView::Promotion(self.prepared));
         Ok((self.witness, snapshot))
     }
 }
@@ -261,11 +290,14 @@ impl<'a> PreparedDeclarationProjection<'a> {
     pub fn into_scope_facts(
         self,
     ) -> Result<(BindingScopeWitness, BindingScopeSnapshot), BindingPromotionError> {
-        let snapshot = self.table.prepared_scope_snapshot_in(
-            self.target_scope(),
-            self.origin,
-            Some(self.changes),
-        )?;
+        self.table
+            .validate_source_domain_selection_in(self.target_scope())?;
+        let snapshot = self
+            .table
+            .build_scope_snapshot(ScopeSnapshotView::Declaration {
+                origin: self.origin,
+                changes: self.changes,
+            });
         Ok((self.witness, snapshot))
     }
 
@@ -720,17 +752,11 @@ fn same_source_lease(left: &NativeInstanceLease, right: &NativeInstanceLease) ->
         && left.entry_signature() == right.entry_signature()
 }
 
-#[derive(Debug)]
-struct SourceAdmissionOwner {
-    table: Arc<()>,
-    scope: ScopeId,
-}
-
 /// One install's exact changes to lexical selection and physical custody.
 /// It cannot be cloned; failed-turn cleanup applies this delta at most once.
 #[derive(Debug)]
 pub struct SourceScopeAdmission {
-    owner: SourceAdmissionOwner,
+    snapshot: Arc<BindingScopeSnapshot>,
     owned: Vec<SourceLeaseKey>,
     selected: Vec<(
         crate::prepared_program::SourceInstanceDomain,
@@ -751,23 +777,15 @@ impl SourceScopeAdmission {
         SourceLeaseKeys::from_unsorted(self.selected.iter().map(|(_, key)| key.clone()).collect())
     }
 
-    /// Project this exact registration over its checked pre-install snapshot.
-    /// The owning checkout holds the input snapshot current while native
-    /// selection changes. Registration preserves its binding membership.
-    pub fn scope_snapshot_after_registration(
-        &self,
-        scope: ScopeId,
-        mut before: BindingScopeSnapshot,
-    ) -> BindingScopeSnapshot {
-        assert_eq!(self.owner.scope, scope, "source registration scope");
+    /// Post-install state issued by the table alongside this receipt. No
+    /// caller-selected pre-install snapshot can be combined with its changes.
+    #[must_use]
+    pub fn binding_snapshot(&self) -> &Arc<BindingScopeSnapshot> {
         assert!(
             !self.rolled_back.load(std::sync::atomic::Ordering::Relaxed),
             "source registration remains installed"
         );
-        for (domain, key) in &self.selected {
-            before.selection.add(*domain, key.clone());
-        }
-        before
+        &self.snapshot
     }
 }
 
@@ -831,6 +849,15 @@ struct SourceMembership {
     ordered: Arc<OnceLock<SourceLeaseKeys>>,
 }
 
+// Observing the ordered coordinates must not change snapshot equality.
+impl PartialEq for SourceMembership {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys
+    }
+}
+
+impl Eq for SourceMembership {}
+
 impl SourceMembership {
     fn from_keys(keys: HashTrieSetSync<SourceLeaseKey>) -> Self {
         Self {
@@ -839,14 +866,12 @@ impl SourceMembership {
         }
     }
 
-    fn ordered(&self) -> SourceLeaseKeys {
-        self.ordered
-            .get_or_init(|| {
-                let mut keys: Vec<_> = self.keys.iter().cloned().collect();
-                keys.sort_unstable();
-                SourceLeaseKeys(keys.into())
-            })
-            .clone()
+    fn ordered(&self) -> &SourceLeaseKeys {
+        self.ordered.get_or_init(|| {
+            let mut keys: Vec<_> = self.keys.iter().cloned().collect();
+            keys.sort_unstable();
+            SourceLeaseKeys(keys.into())
+        })
     }
 
     /// A capture shares this immutable coordinate array until the first
@@ -1520,23 +1545,23 @@ impl BindingTable {
 
     fn validate_declaration_preparation(
         &self,
-        scope: ScopeId,
         origin: Option<&PreparedSourceOwnerOrigin>,
-        changes: Option<&PreparedDeclarationBindingChanges>,
+        changes: &PreparedDeclarationBindingChanges,
     ) -> Result<(), BindingPromotionError> {
+        let scope = changes.names.scope;
         if !self.is_live(scope) {
             return Err(BindingPromotionError::UnverifiableSourceSelection);
         }
-        if origin.is_some_and(|origin| {
-            origin.scope != scope || !self.matches_preparation(&origin.baseline)
-        }) || changes.is_some_and(|changes| {
-            changes.names.scope != scope || !self.matches_preparation(&changes.baseline)
-        }) {
+        if !self.matches_preparation(&changes.baseline)
+            || origin.is_some_and(|origin| {
+                origin.scope != scope || !self.matches_preparation(&origin.baseline)
+            })
+        {
             return Err(BindingPromotionError::StaleOrForeignDeclarationPreparation);
         }
         match (
             origin.and_then(PreparedSourceOwnerOrigin::binding_support),
-            changes.and_then(|changes| changes.support.as_ref()),
+            changes.support.as_ref(),
         ) {
             (None, None) => Ok(()),
             (Some(original), Some(support)) if Arc::ptr_eq(original, support) => Ok(()),
@@ -1566,7 +1591,7 @@ impl BindingTable {
         changes: PreparedDeclarationBindingChanges,
     ) -> Result<ReservedDeclaration<'a>, BindingPromotionError> {
         let scope = changes.names.scope;
-        self.validate_declaration_preparation(scope, origin.as_ref(), Some(&changes))?;
+        self.validate_declaration_preparation(origin.as_ref(), &changes)?;
         let revision = self.declaration_revision(origin.as_ref(), &changes)?;
         if let Some(custody) = &changes.custody {
             self.reserve_custody(custody.added.iter(), custody.added_sources.iter())?;
@@ -1592,7 +1617,7 @@ impl BindingTable {
         changes: &'a PreparedDeclarationBindingChanges,
     ) -> Result<PreparedDeclarationProjection<'a>, BindingPromotionError> {
         let scope = changes.names.scope;
-        self.validate_declaration_preparation(scope, origin, Some(changes))?;
+        self.validate_declaration_preparation(origin, changes)?;
         let final_revision = self.declaration_revision(origin, changes)?;
         let mut witness = self
             .scope_witness(scope)
@@ -1646,49 +1671,51 @@ impl BindingTable {
         &self,
         scope: ScopeId,
     ) -> Result<BindingScopeSnapshot, BindingPromotionError> {
-        self.prepared_scope_snapshot_in(scope, None, None)
-    }
-
-    /// Semantic view used to prepare the durable prefix without publishing the
-    /// staged declaration's names or source origin.
-    fn prepared_scope_snapshot_in(
-        &self,
-        scope: ScopeId,
-        origin: Option<&PreparedSourceOwnerOrigin>,
-        changes: Option<&PreparedDeclarationBindingChanges>,
-    ) -> Result<BindingScopeSnapshot, BindingPromotionError> {
-        self.validate_declaration_preparation(scope, origin, changes)?;
-        // The existing selection owner validates every selected lease and
-        // authored domain before its metadata can authorize publication.
         self.validate_source_domain_selection_in(scope)?;
-        let selection = origin.map(|p| p.selection.clone()).unwrap_or_else(|| {
-            self.source_selection
-                .get(&scope)
-                .cloned()
-                .unwrap_or_else(|| SourceSelectionView::for_scope(scope))
-        });
-        Ok(self.build_scope_snapshot(scope, changes.and_then(|p| p.custody.as_ref()), selection))
+        Ok(self.build_scope_snapshot(ScopeSnapshotView::Installed(scope)))
     }
 
-    fn build_scope_snapshot(
-        &self,
-        scope: ScopeId,
-        custody: Option<&PreparedBindingCustody>,
-        selection: SourceSelectionView,
-    ) -> BindingScopeSnapshot {
-        let dependencies = custody
-            .map(|prepared| &prepared.membership.retained)
-            .or_else(|| self.scoped_ids(scope))
-            .cloned()
-            .unwrap_or_default();
+    /// Clone the exact persistent roots after validation. Commit paths also
+    /// use this after their final mutation, without a second fallible pass.
+    fn build_scope_snapshot(&self, view: ScopeSnapshotView<'_>) -> BindingScopeSnapshot {
+        let (scope, names, membership, selection) = match view {
+            ScopeSnapshotView::Installed(scope) => (scope, &self.scopes[&scope].names, None, None),
+            ScopeSnapshotView::Declaration { changes, origin } => (
+                changes.names.scope,
+                &changes.names.after,
+                changes.custody.as_ref().map(|custody| &custody.membership),
+                origin.map(|origin| &origin.selection),
+            ),
+            ScopeSnapshotView::Promotion(prepared) => (
+                prepared.names.scope,
+                &prepared.names.after,
+                Some(&prepared.custody.membership),
+                Some(&prepared.selection),
+            ),
+        };
+        let (dependencies, available) = if let Some(prepared) = membership {
+            (prepared.retained.clone(), prepared.sources.clone())
+        } else if let Some(installed) = self.capturable_membership.get(&scope) {
+            (
+                installed.retained.clone(),
+                installed.source_instances.clone(),
+            )
+        } else {
+            Default::default()
+        };
         BindingScopeSnapshot {
             origin: SnapshotOrigin {
                 table: Arc::downgrade(&self.preparation_owner),
                 scope,
             },
             inherited: self.tip_id(scope),
+            names: names.clone(),
             dependencies,
-            selection,
+            available,
+            selection: selection
+                .or_else(|| self.source_selection.get(&scope))
+                .cloned()
+                .unwrap_or_else(|| SourceSelectionView::for_scope(scope)),
         }
     }
 
@@ -1708,15 +1735,10 @@ impl BindingTable {
         } else {
             2
         })?;
-        let selection = self
-            .source_selection
-            .get(&scope)
-            .cloned()
-            .unwrap_or_else(|| SourceSelectionView::for_scope(scope));
         let id = self.bind_in(scope, entry)?;
         Ok((
             id,
-            Arc::new(self.build_scope_snapshot(scope, None, selection)),
+            Arc::new(self.build_scope_snapshot(ScopeSnapshotView::Installed(scope))),
         ))
     }
 
@@ -1732,15 +1754,10 @@ impl BindingTable {
         }
         self.validate_source_domain_selection_in(scope)?;
         self.checked_revision_after(1)?;
-        let selection = self
-            .source_selection
-            .get(&scope)
-            .cloned()
-            .unwrap_or_else(|| SourceSelectionView::for_scope(scope));
         let retired = self.withdraw_owner(id, scope);
         Ok((
             retired,
-            Arc::new(self.build_scope_snapshot(scope, None, selection)),
+            Arc::new(self.build_scope_snapshot(ScopeSnapshotView::Installed(scope))),
         ))
     }
 
@@ -2045,10 +2062,14 @@ impl BindingTable {
         }
         let empty = SourceSelectionView::for_scope(scope);
         let view = self.source_selection.get(&scope).unwrap_or(&empty);
+        let custody = self.source_membership_in(scope);
         let mut physical = HashMap::<SourceLeaseKey, &NativeInstanceLease>::new();
         let mut entries = Vec::new();
         for (domain, record) in view.domains.iter() {
             for key in record.selected.iter() {
+                if !custody.contains(key) {
+                    return Err(tokens);
+                }
                 let Some(existing) = self.source_instances.get(key) else {
                     return Err(tokens);
                 };
@@ -2099,32 +2120,22 @@ impl BindingTable {
         {
             return Err(tokens);
         }
-        let mut admission = SourceScopeAdmission {
-            owner: SourceAdmissionOwner {
-                table: Arc::clone(&self.preparation_owner),
-                scope,
-            },
-            owned: Vec::new(),
-            selected: Vec::new(),
-            shares: HashSet::new(),
-            rolled_back: false.into(),
-        };
-        let custody = self.source_membership_in(scope);
-        let mut attached = HashSet::new();
+        let mut owned = Vec::new();
+        let mut selected = Vec::new();
+        let mut shares = HashSet::new();
         for attachment in tokens {
             let (domain, token) = attachment.into_parts();
             let key = SourceLeaseKey::of(&token);
-            let selected = self
+            let already_selected = self
                 .source_selection
                 .get(&scope)
                 .and_then(|view| view.domains.get(&domain))
                 .is_some_and(|record| record.selected.contains(&key));
-            if !selected {
-                admission.selected.push((domain, key.clone()));
+            if !already_selected {
+                selected.push((domain, key.clone()));
             }
             if self.source_instances.contains_key(&key) {
-                if !custody.contains(&key) && attached.insert(key.clone()) {
-                    admission.shares.insert(key.clone());
+                if !custody.contains(&key) && shares.insert(key.clone()) {
                     self.promoted_source_instances
                         .entry(scope)
                         .or_default()
@@ -2134,14 +2145,20 @@ impl BindingTable {
                 }
                 self.source_selection.select(scope, domain, key);
             } else {
-                admission.owned.push(
+                owned.push(
                     self.register_source_instance_in_domain(scope, domain, token)
                         .expect("qualified batch prevalidated"),
                 );
             }
         }
         self.changed(scope);
-        Ok(admission)
+        Ok(SourceScopeAdmission {
+            snapshot: Arc::new(self.build_scope_snapshot(ScopeSnapshotView::Installed(scope))),
+            owned,
+            selected,
+            shares,
+            rolled_back: false.into(),
+        })
     }
 
     pub fn rollback_source_admission(
@@ -2149,9 +2166,9 @@ impl BindingTable {
         scope: ScopeId,
         admission: &SourceScopeAdmission,
     ) -> Option<Vec<NativeInstanceLease>> {
-        let owner = &admission.owner;
+        let owner = &admission.snapshot.origin;
         if !self.is_live(scope)
-            || !Arc::ptr_eq(&owner.table, &self.preparation_owner)
+            || !owner.table.ptr_eq(&Arc::downgrade(&self.preparation_owner))
             || owner.scope != scope
             || admission
                 .rolled_back
@@ -2501,7 +2518,7 @@ impl BindingTable {
     /// Exact custody in canonical order for publication and checked prefixes.
     /// Holding these coordinates grants no selection or physical lease.
     pub fn source_instance_keys_in(&self, scope: ScopeId) -> SourceLeaseKeys {
-        self.source_membership_in(scope).ordered()
+        self.source_membership_in(scope).ordered().clone()
     }
 
     fn source_membership_in(&self, scope: ScopeId) -> SourceMembership {
@@ -2668,7 +2685,7 @@ impl BindingTable {
     ) -> Result<PreparedWorldExecutionSelection, BindingPromotionError> {
         let observed = self.scope_snapshot(source)?;
         if observed != *completed {
-            tracing::warn!(target: "tidepool_codegen::source_selection", reason = "freeze_snapshot_changed", ?source, expected_tip = ?completed.inherited, observed_tip = ?observed.inherited, expected_current = ?completed.selection.current, observed_current = ?observed.selection.current, dependencies_match = (observed.dependencies == completed.dependencies), selection_match = (observed.selection == completed.selection), "World source selection refused");
+            tracing::warn!(target: "tidepool_codegen::source_selection", reason = "freeze_snapshot_changed", ?source, expected_tip = ?completed.inherited, observed_tip = ?observed.inherited, expected_current = ?completed.selection.current, observed_current = ?observed.selection.current, names_match = (observed.names == completed.names), dependencies_match = (observed.dependencies == completed.dependencies), available_match = (observed.available == completed.available), selection_match = (observed.selection == completed.selection), "World source selection refused");
             return Err(BindingPromotionError::ConflictingSourceOrigin);
         }
         let admitted = self
@@ -2701,7 +2718,7 @@ impl BindingTable {
         }
         let observed = self.scope_snapshot(source)?;
         if observed != private.completed {
-            tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_snapshot_changed", ?source, ?target, prepared_target = ?prepared.plan.target, expected_tip = ?private.completed.inherited, observed_tip = ?observed.inherited, expected_current = ?private.completed.selection.current, observed_current = ?observed.selection.current, dependencies_match = (observed.dependencies == private.completed.dependencies), selection_match = (observed.selection == private.completed.selection), "World source selection refused");
+            tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_snapshot_changed", ?source, ?target, prepared_target = ?prepared.plan.target, expected_tip = ?private.completed.inherited, observed_tip = ?observed.inherited, expected_current = ?private.completed.selection.current, observed_current = ?observed.selection.current, names_match = (observed.names == private.completed.names), dependencies_match = (observed.dependencies == private.completed.dependencies), available_match = (observed.available == private.completed.available), selection_match = (observed.selection == private.completed.selection), "World source selection refused");
             return Err(BindingPromotionError::ConflictingSourceOrigin);
         }
         let admitted = &private.admitted.selection;
@@ -2714,8 +2731,8 @@ impl BindingTable {
         // Accepted authored publication has already issued its frozen domain
         // additions. Compose those same facts over the completed execution.
         let selection = Self::selection_for_promotion(&prepared.plan, &selection)?;
-        let source_custody = self.source_membership_in(source);
-        let target_custody = self.source_membership_in(target);
+        let source_custody = &private.completed.available;
+        let target_custody = &prepared.custody.membership.sources;
         // Only selections that arrived independently in public can sit
         // outside the private scope's physical custody.
         let public_selected = std::cell::LazyCell::new(|| {
@@ -2731,7 +2748,7 @@ impl BindingTable {
                 if !source_custody.contains(key) && !public_selected.contains(key) {
                     return Err(BindingPromotionError::MissingOrForeignSourceInstance);
                 }
-                if !target_custody.contains(key) && !prepared.plan.source_instances.contains(key) {
+                if !target_custody.contains(key) {
                     return Err(BindingPromotionError::MissingOrForeignSourceInstance);
                 }
                 let instance = self
@@ -3456,9 +3473,9 @@ impl BindingTable {
             }
         };
 
-        let inherited_names = self.scopes[&parent].names.clone();
+        let inherited_names = captured.names;
         let retained = captured.dependencies;
-        let source_instances = self.source_membership_in(parent);
+        let source_instances = captured.available;
         let leases = self.capture_leases(parent, &retained, &source_instances.keys)?;
 
         // Issue the destination only after validating the selection and

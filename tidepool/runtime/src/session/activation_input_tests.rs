@@ -7039,7 +7039,8 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         .snapshot_activation_publication(&activation_execution, &preview)
         .unwrap();
     assert_eq!(
-        base.source_keys, recipient_sources,
+        base.intent.private_snapshot().source_instances,
+        recipient_sources,
         "Final publication keeps the recipient's exact source selection"
     );
     let intent = activation_execution.frozen_intent().unwrap();
@@ -7875,6 +7876,11 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     assert_eq!(resident.state.val_gen(), generation);
     let before_ready = world(&resident);
     let mut accepted = source_action(&mut resident, |resident, settlement| {
+        carrier
+            .checked_binding()
+            .unwrap()
+            .0
+            .assert_rebuilt_host_reservation_refused(&resident.state);
         resident.mount_private_host_input(
             crate::session::HostInputVisibility::Visible,
             &execution,
@@ -10201,7 +10207,8 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
         .snapshot_activation_publication(&execution, &preview)
         .unwrap();
     assert!(Arc::ptr_eq(&execution.frozen_intent().unwrap(), &intent));
-    assert_eq!(first_base.write_ids, replay.write_ids);
+    assert!(Arc::ptr_eq(&first_base.intent, &intent));
+    assert!(Arc::ptr_eq(&replay.intent, &intent));
     assert_eq!(resident.parked_count(), parked);
     assert_eq!(tidepool_extract_cmd::extract_spawn_count(), requests);
     assert_eq!(

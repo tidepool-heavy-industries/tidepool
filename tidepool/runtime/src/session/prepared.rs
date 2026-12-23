@@ -6163,53 +6163,68 @@ pub(super) mod tests {
     fn source_publication_preserves_original_instances_after_durable_commit() {
         use super::super::{
             ModuleEnv, PersistentSession, PublicManifestCommit, PublicationDecision,
-            PublicationPhase, RecoveryPublicOwner, SessionError, SessionLib,
+            PublicationPhase, RecoveryPublicOwner, SessionLib,
         };
+        use crate::session::world_cell_test_support::{DurableBindingWorld, InputRecipe};
         use tidepool_codegen::binding_table::BindingPromotionError;
-        use tidepool_codegen::scope::ScopeId;
 
         let root = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(
+            source.path().join("SourcePublicationHome.hs"),
+            include_str!("../../tests/fixtures/SourcePublicationHome.hs"),
+        )
+        .unwrap();
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+        let mut include = effects.include_paths().to_vec();
+        include.insert(0, source.path().to_owned());
+        let recipe = InputRecipe::capture(
+            crate::session::insert_preamble_imports(
+                effects.preamble(),
+                "qualified SourcePublicationHome as Home",
+            ),
+            effects.row().to_owned(),
+            include,
+        );
         let mut lib = SessionLib::open(
             tidepool_repr::SessionId(773),
             root.path().join("include"),
             ModuleEnv::standalone_default(),
         )
-        .unwrap();
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let public = session.fork_scope(ScopeId::ROOT).unwrap();
-        let private = session.fork_scope(public).unwrap();
-        let foreign = session.fork_scope(public).unwrap();
+        let source = session.mint_notebook_scope_with_lease(None).unwrap();
+        let public = source.scope();
         let owner =
             RecoveryPublicOwner::new(&tidepool_repr::ActorPath::parse("root/source").unwrap(), 1)
                 .unwrap();
-        session
-            .bind_durable_public_scope(owner.clone(), public)
-            .unwrap();
-        let (target, admission, _placement) =
-            install_source_publication_fixture(&mut session, private);
-        let keys = admission.selected_keys().to_vec();
+        let world = DurableBindingWorld::install(&mut session, &owner, source, recipe);
+        let execution = world.execute(&mut session, "let publishedNode = Home.first");
+        let private = execution.private_scope();
+        let snapshot = session.public_visibility_snapshot_in(private).unwrap();
+        let keys = snapshot.source_instances;
         assert!(!keys.is_empty());
-        assert!(session.prepared_mut().unwrap().unpin(target));
-        let incarnation = session
-            .public_visibility_snapshot_in(private)
-            .unwrap()
-            .machine_incarnation
-            .unwrap();
-        assert!(matches!(
-            session.snapshot_publication(owner.clone(), public, foreign, vec![], keys.to_vec()),
-            Err(SessionError::InvalidPublicBindingPromotion(
-                BindingPromotionError::MissingOrForeignSourceInstance
-            ))
-        ));
+        let incarnation = snapshot.machine_incarnation.unwrap();
 
-        let cancel_stage = session
-            .snapshot_publication(owner.clone(), public, private, vec![], keys.to_vec())
-            .unwrap()
-            .stage()
-            .unwrap();
+        // A different private scope cannot supply these leases. This is a
+        // binding-table input check, before World publication can issue them.
+        let foreign = session.fork_scope(public).unwrap();
+        assert!(matches!(
+            session
+                .bindings()
+                .validate_exact_publication_in(foreign, public, &[], &keys),
+            Err(BindingPromotionError::MissingOrForeignSourceInstance)
+        ));
+        session.retire_scope(foreign);
+
+        let base = world.binding_base(&mut session, &execution);
+        assert_eq!(base.intent.private_snapshot().source_instances, keys);
+        let before = crate::session::recovery_test_fixture::domain_state(session.lib());
+        let cancel_stage = base.clone().stage().unwrap();
         let cancelled = PublicationDecision::new();
         cancelled.request_cancellation();
         assert!(matches!(
@@ -6224,20 +6239,13 @@ pub(super) mod tests {
             .unwrap()
             .source_instances
             .is_empty());
-        assert!(!crate::session::recovery_test_fixture::has_public_owners(
-            session.lib()
-        ));
+        assert_eq!(
+            crate::session::recovery_test_fixture::domain_state(session.lib()),
+            before
+        );
 
-        let stage = session
-            .snapshot_publication(owner.clone(), public, private, vec![], keys.to_vec())
-            .unwrap()
-            .stage()
-            .unwrap();
-        let old_stage = session
-            .snapshot_publication(owner.clone(), public, private, vec![], keys.to_vec())
-            .unwrap()
-            .stage()
-            .unwrap();
+        let stage = base.clone().stage().unwrap();
+        let old_stage = base.stage().unwrap();
         let decision = PublicationDecision::new();
         assert!(matches!(
             session
@@ -6248,49 +6256,62 @@ pub(super) mod tests {
         ));
         assert_eq!(decision.phase(), PublicationPhase::Published);
         let published = session.public_visibility_snapshot_in(public).unwrap();
-        assert_eq!(published.epoch, 1);
+        assert_eq!(published.epoch, 2);
         assert_eq!(published.machine_incarnation, Some(incarnation));
-        assert_eq!(&*published.source_instances, keys.as_slice());
+        assert_eq!(published.source_instances, keys);
         let graph = crate::session::recovery_test_fixture::graph(session.lib());
         let surface = graph
             .public_surfaces()
             .find(|surface| surface.owner == owner)
             .unwrap();
         assert_eq!(surface.source_instances.len(), keys.len());
-        for key in &keys {
+        let mut saw_home = false;
+        for key in keys.iter() {
             let source = surface
                 .source_instances
                 .keys()
-                .find(|source| source.instance == key.instance.raw())
+                .find(|source| source.instance == key.instance.raw() && source.value == key.value.0)
                 .unwrap();
             assert_eq!(source.machine_incarnation, incarnation.0);
-            assert_eq!(source.value, key.value.0);
-            let NativeInstanceLease::Home(lease) = session.bindings().native_instance(key).unwrap()
-            else {
-                panic!("HOME fixture published package custody");
+            let lease = session.bindings().native_instance(key).unwrap();
+            use super::super::recovery::RecoveryNativeBinding;
+            let (code_id, binder) = match (&source.binding, lease) {
+                (
+                    RecoveryNativeBinding::Home {
+                        code_id,
+                        original_ordinal,
+                        certificate,
+                        binder,
+                    },
+                    NativeInstanceLease::Home(home),
+                ) => {
+                    assert_eq!(*original_ordinal, home.original_ordinal());
+                    assert_eq!(*certificate, home.binder().certificate);
+                    saw_home |=
+                        binder.module == "SourcePublicationHome" && binder.occurrence == "first";
+                    (code_id, binder)
+                }
+                (
+                    RecoveryNativeBinding::Package { code_id, binder },
+                    NativeInstanceLease::Package(_),
+                ) => (code_id, binder),
+                _ => panic!("recovered source kind differs from its native lease"),
             };
-            let super::super::recovery::RecoveryNativeBinding::Home {
-                code_id,
-                original_ordinal,
-                certificate,
-                binder,
-            } = &source.binding
-            else {
-                panic!("HOME recovery observation lost its kind");
-            };
-            assert_eq!(code_id, lease.binding().as_bytes());
-            assert_eq!(*original_ordinal, lease.original_ordinal());
-            assert_eq!(*certificate, lease.binder().certificate);
-            assert_eq!(binder.unit, lease.binder().binder.unit);
-            assert_eq!(binder.module, lease.binder().binder.module);
-            assert_eq!(binder.namespace, lease.binder().binder.namespace);
-            assert_eq!(binder.occurrence, lease.binder().binder.occurrence);
-            assert_eq!(binder.record_parent, lease.binder().binder.record_parent);
+            assert_eq!(code_id, lease.binding_key().as_bytes());
+            assert_eq!(binder.unit, lease.export().unit);
+            assert_eq!(binder.module, lease.export().module);
+            assert_eq!(binder.namespace, lease.export().namespace);
+            assert_eq!(binder.occurrence, lease.export().occurrence);
+            assert_eq!(binder.record_parent, lease.export().record_parent);
         }
+        assert!(
+            saw_home,
+            "the published cell must retain the original Home.first"
+        );
         let stale = PublicationDecision::new();
         assert!(matches!(
             session.attempt_public_manifest(old_stage, &stale).unwrap(),
-            crate::session::PublicationAttempt::RestageMetadata(_)
+            crate::session::PublicationAttempt::Rebase(intent) if Arc::ptr_eq(&intent, &execution.frozen_intent().unwrap())
         ));
         assert_eq!(stale.phase(), PublicationPhase::Running);
         assert_eq!(
@@ -6308,16 +6329,23 @@ pub(super) mod tests {
                 .public_visibility_snapshot_in(public)
                 .unwrap()
                 .source_instances,
-            keys.as_slice()
+            &*keys
         );
-        assert_eq!(session.retire_scope(public).roots_released, keys.len());
-        // Retiring the leases releases their handles. Quiescence then retires
-        // the unreachable native groups and their internal import roots.
-        session
-            .prepared_mut()
-            .unwrap()
-            .quiesce_and_collect_now()
-            .unwrap();
+        let retired = session.retire_scope(public);
+        assert_eq!(retired.bindings_retired, 1);
+        assert_eq!(retired.roots_released, keys.len() + 1);
+        // A real cell installs a pinned apply host. Nothing from the cell
+        // may survive collection alongside that engine-owned package closure.
+        let engine = session.prepared_mut().unwrap();
+        engine.quiesce_and_collect_now().unwrap();
+        assert_eq!(engine.handle_count(), 0);
+        assert_only_engine_support_remains(engine);
+        let host = assert_isolated_apply_support(engine);
+        // At teardown, remove the one engine pin and prove it accounted for
+        // every remaining program and persistent root.
+        assert_eq!(engine.apply_host.take(), Some(host));
+        assert!(engine.unpin(host));
+        engine.quiesce_and_collect_now().unwrap();
         assert_eq!(session.residency().unwrap().programs, 0);
         assert_eq!(session.persistent_roots_count(), 0);
     }
@@ -10658,9 +10686,7 @@ pub(super) mod tests {
     }
     #[test]
     fn staged_publications_preserve_real_binding_winners_after_private_retirement() {
-        use crate::session::world_cell_test_support::state_source_action;
-        use tidepool_codegen::scope::ScopeId;
-        use tidepool_repr::{Generation, SessionModule};
+        use crate::session::world_cell_test_support::DurableBindingWorld;
 
         let dir = tempfile::tempdir().unwrap();
         let mut lib = super::super::SessionLib::open(
@@ -10672,36 +10698,7 @@ pub(super) mod tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
-        let mut state = super::super::PersistentSession::new(Some(lib), 1024);
-        let public_a = state.fork_scope(ScopeId::ROOT).unwrap();
-        let public_b = state.fork_scope(ScopeId::ROOT).unwrap();
-        let source_a = state.prepared_lexical_scope_lease(public_a).unwrap();
-        let _source_b = state.prepared_lexical_scope_lease(public_b).unwrap();
-        let producer = producer_program();
-        let top = producer.entry();
-        let program =
-            state_source_action(&mut state, source_a.original_source().clone(), |state| {
-                state.install_prepared(producer, None).unwrap()
-            });
-        state
-            .prepared_mut()
-            .unwrap()
-            .machine
-            .run_entry(
-                program,
-                top,
-                &[],
-                PreparedCallOptions {
-                    observation_budget: RunOptions::default().observation_budget,
-                    collect_before_observation: true,
-                },
-                RealmId::ROOT,
-            )
-            .unwrap();
-        let private_a = state.fork_scope(public_a).unwrap();
-        let private_b = state.fork_scope(public_b).unwrap();
-        let lease_a = state.prepared_lexical_scope_lease(private_a).unwrap();
-        let lease_b = state.prepared_lexical_scope_lease(private_b).unwrap();
+        let mut state = super::super::PersistentSession::new(Some(lib), 1024 * 1024);
         let actor_a = super::super::RecoveryPublicOwner::new(
             &tidepool_repr::ActorPath::parse("root/a").unwrap(),
             1,
@@ -10712,59 +10709,19 @@ pub(super) mod tests {
             1,
         )
         .unwrap();
-        state
-            .bind_durable_public_scope(actor_a.clone(), public_a)
-            .unwrap();
-        state
-            .bind_durable_public_scope(actor_b.clone(), public_b)
-            .unwrap();
-
-        for (name, id, source) in [("a", 11, &lease_a), ("b", 12, &lease_b)] {
-            let scope = source.scope();
-            state_source_action(&mut state, source.original_source().clone(), |state| {
-                let engine = state.prepared_mut().unwrap();
-                let handle = engine.machine.retain_top(program, top).unwrap();
-                assert!(engine.adopt(handle));
-                state
-                    .bind_in(
-                        scope,
-                        BindingEntry {
-                            name: tidepool_repr::BindingName(name.into()),
-                            id: SessionVarId::from_extract(id),
-                            module: SessionModule::val(Generation(id)),
-                            value: BoundValue {
-                                handle,
-                                identity: producer_identity(),
-                            },
-                            type_display: None,
-                            defining_expr: None,
-                            scope,
-                        },
-                    )
-                    .unwrap();
-            });
-        }
-
-        let staged_a = state
-            .snapshot_binding_publication(
-                actor_a.clone(),
-                public_a,
-                private_a,
-                vec![SessionVarId::from_extract(11)],
-            )
-            .unwrap()
-            .stage()
-            .unwrap();
-        let staged_b = state
-            .snapshot_binding_publication(
-                actor_b.clone(),
-                public_b,
-                private_b,
-                vec![SessionVarId::from_extract(12)],
-            )
-            .unwrap()
-            .stage()
-            .unwrap();
+        let a = DurableBindingWorld::new(&mut state, &actor_a);
+        let b = DurableBindingWorld::new(&mut state, &actor_b);
+        let public_a = a.source.scope();
+        let public_b = b.source.scope();
+        let execution_a = a.execute(&mut state, "let a = (99 :: Int)");
+        let execution_b = b.execute(&mut state, "let b = (100 :: Int)");
+        let private_a = execution_a.private_scope();
+        let private_b = execution_b.private_scope();
+        let id_a = state.resolve_in(private_a, "a").unwrap().id;
+        let id_b = state.resolve_in(private_b, "b").unwrap().id;
+        assert_ne!(id_a, id_b);
+        let staged_a = a.binding_base(&mut state, &execution_a).stage().unwrap();
+        let staged_b = b.binding_base(&mut state, &execution_b).stage().unwrap();
         assert!(matches!(
             state
                 .attempt_public_manifest(staged_b, &super::super::PublicationDecision::new(),)
@@ -10781,20 +10738,26 @@ pub(super) mod tests {
                 super::super::PublicManifestCommit::Durable
             )
         ));
-        state.retire_scope(private_a);
-        state.retire_scope(private_b);
-        assert_eq!(state.resolve_in(public_a, "a").unwrap().id.raw(), 11);
-        assert_eq!(state.resolve_in(public_b, "b").unwrap().id.raw(), 12);
-        for (scope, name) in [(public_a, "a"), (public_b, "b")] {
+        assert_eq!(state.retire_scope(private_a).roots_released, 0);
+        assert_eq!(state.retire_scope(private_b).roots_released, 0);
+        drop((execution_a, execution_b));
+        state
+            .prepared_mut()
+            .unwrap()
+            .quiesce_and_collect_now()
+            .unwrap();
+        assert_eq!(state.resolve_in(public_a, "a").unwrap().id, id_a);
+        assert_eq!(state.resolve_in(public_b, "b").unwrap().id, id_b);
+        for (scope, name, expected) in [(public_a, "a", 99), (public_b, "b", 100)] {
             let handle = state.resolve_in(scope, name).unwrap().value.handle;
-            let CodegenPreparedOuter::Constructor { identity, fields } = state
+            let CodegenPreparedOuter::Constructor { fields, .. } = state
                 .prepared_mut()
                 .unwrap()
-                .machine
-                .inspect_outer(handle, RealmId::ROOT)
+                .inspect_retained(handle.raw())
                 .expect("published binding remains a live constructor after private retirement");
-            assert_eq!(identity, tidepool_repr::DataConId(980));
-            assert!(matches!(fields.as_slice(), [PreparedResult::Scalar(99)]));
+            assert!(
+                matches!(fields.as_slice(), [PreparedResult::Scalar(value)] if *value == expected)
+            );
         }
 
         let graph = crate::session::recovery_test_fixture::graph(state.lib());
@@ -10803,9 +10766,9 @@ pub(super) mod tests {
         assert_eq!(a.len(), 1);
         assert_eq!(b.len(), 1);
         assert_eq!(a[0].name, "a");
-        assert_eq!(a[0].winner.variable, 11);
+        assert_eq!(a[0].winner.variable, id_a.raw());
         assert_eq!(b[0].name, "b");
-        assert_eq!(b[0].winner.variable, 12);
+        assert_eq!(b[0].winner.variable, id_b.raw());
         let cold = crate::session::recovery::load_domain_graph(
             Arc::new(crate::session::RunRecoveryStore::open(recovery.store.path()).unwrap()),
             crate::session::RecoveryDomainId::Root,

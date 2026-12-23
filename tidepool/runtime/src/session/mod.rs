@@ -731,63 +731,26 @@ impl OwnerStamp {
     }
 }
 
-/// Exact relevant visibility and scoped compiler commitments. An execution
-/// already owns its private snapshot and view, even across metadata retries.
-#[derive(Clone)]
-pub struct PublicationSemanticBase {
-    library: uuid::Uuid,
-    expected_public: PublicVisibilitySnapshot,
-    public_view: PublicationViewWitness,
-    intent: PublicationIntent,
-}
-
-impl PublicationSemanticBase {
-    fn expected_private(&self) -> &PublicVisibilitySnapshot {
-        match &self.intent {
-            PublicationIntent::Final(intent) => intent.private_snapshot(),
-            PublicationIntent::HostBindings { snapshot, .. } => snapshot,
-        }
-    }
-
-    fn private_view(&self) -> &PublicationViewWitness {
-        match &self.intent {
-            PublicationIntent::Final(intent) => intent.private_view(),
-            PublicationIntent::HostBindings { view, .. } => view,
-        }
-    }
-}
-
 #[derive(Clone, PartialEq, Eq)]
-pub(super) enum PublicationViewWitness {
-    Finite([u8; 32]),
-    World {
-        key: persistent::ScopeVersion,
-        logical: [u8; 32],
-    },
+pub(super) struct PublicationViewWitness {
+    key: persistent::ScopeVersion,
+    logical: [u8; 32],
 }
 
 impl PublicationViewWitness {
     fn is_current(&self, session: &PersistentSession, scope: ScopeId) -> bool {
-        match self {
-            Self::Finite(digest) => session.compile_view_digest_in(scope) == Some(*digest),
-            Self::World { key, logical } => {
-                session.scope_version(scope).as_ref() == Some(key)
-                    && session.has_lib()
-                    && session
-                        .lib()
-                        .tips
-                        .get(&scope)
-                        .and_then(|tip| tip.inspection_world.live())
-                        .is_some_and(|association| association.world.logical_id() == logical)
-            }
-        }
+        session.scope_version(scope).as_ref() == Some(&self.key)
+            && session.has_lib()
+            && session
+                .lib()
+                .tips
+                .get(&scope)
+                .and_then(|tip| tip.inspection_world.live())
+                .is_some_and(|association| association.world.logical_id() == &self.logical)
     }
 
     fn version_fact(&self) -> serde_json::Value {
-        match self {
-            Self::Finite(digest) => serde_json::json!(digest),
-            Self::World { logical, .. } => serde_json::json!({ "world": logical }),
-        }
+        serde_json::json!({ "world": self.logical })
     }
 }
 
@@ -816,33 +779,22 @@ impl DurableWriteBase {
     }
 }
 
-#[derive(Clone)]
-enum PublicationIntent {
-    Final(Arc<FrozenWorldExecution>),
-    HostBindings {
-        snapshot: PublicVisibilitySnapshot,
-        view: PublicationViewWitness,
-    },
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindingPublicationPolicy {
     ExactPromotion,
     ActivationInput,
 }
 
-/// Immutable exact visibility and the durable write base captured by the owner.
+/// Each attempt observes a public predecessor and write base for one frozen
+/// private execution. A retry never reselects its writes, leases or caller.
 #[derive(Clone)]
 pub struct PublicManifestBase {
-    owner_stamp: OwnerStamp,
-    semantic: PublicationSemanticBase,
+    intent: Arc<FrozenWorldExecution>,
+    expected_public: PublicVisibilitySnapshot,
+    public_view: PublicationViewWitness,
     session: SessionId,
     path: PathBuf,
     target: PublicPublicationBaseline,
-    public_scope: ScopeId,
-    private_scope: ScopeId,
-    write_ids: Vec<SessionVarId>,
-    source_keys: SourceLeaseKeys,
 }
 
 #[derive(Clone)]
@@ -939,15 +891,6 @@ impl StagedPublicManifest {
         match &self.0 {
             StagedPublication::Bindings { base, .. } => base,
             StagedPublication::Declarations { accepted, .. } => &accepted.base.public,
-        }
-    }
-
-    fn into_certified(self) -> CertifiedPublication {
-        match self.0 {
-            StagedPublication::Bindings { base, .. } => CertifiedPublication::Bindings(base),
-            StagedPublication::Declarations { accepted, .. } => {
-                CertifiedPublication::Declarations(accepted)
-            }
         }
     }
 
@@ -1077,7 +1020,7 @@ impl PublicManifestBase {
                     .stage_binding_surface(
                         &base.owner,
                         self.session,
-                        base.binding_updates(&self.semantic.expected_public),
+                        base.binding_updates(&self.expected_public),
                         base.final_source_instances.clone(),
                     )
                     .map_err(|error| recovery::graph_error(&self.path, error))?,
@@ -1209,9 +1152,16 @@ pub struct SessionLib {
     /// The binding table owns issuance and liveness of the scope IDs.
     tips: HashMap<ScopeId, ScopeDeclarationState>,
     durable_graph: Option<DurableDeclarationGraph>,
-    /// Actor incarnations in one session have distinct process-local lexical
-    /// scopes, including inherited-context children.
+    /// Each durable owner, including each generation of the same actor, has
+    /// its own process-local lexical scope.
     durable_public_scopes: BTreeMap<RecoveryPublicOwner, ScopeId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DurableScopeBinding {
+    Vacant,
+    Bound,
+    Conflict,
 }
 
 /// One scoped declaration baseline and its privately issued source custody.
@@ -1524,22 +1474,34 @@ impl SessionLib {
         })
     }
 
-    /// Bind one actor incarnation to its public lexical scope in this process.
-    /// Another actor may share the manifest but cannot claim this scope.
+    /// A binding is vacant only when both the owner and the scope are free.
+    fn durable_scope_binding(
+        &self,
+        owner: &RecoveryPublicOwner,
+        scope: ScopeId,
+    ) -> DurableScopeBinding {
+        let current = self.durable_public_scopes.get(owner);
+        if current.is_some_and(|bound| *bound != scope)
+            || self
+                .durable_public_scopes
+                .iter()
+                .any(|(other, bound)| other != owner && *bound == scope)
+        {
+            DurableScopeBinding::Conflict
+        } else if current.is_some() {
+            DurableScopeBinding::Bound
+        } else {
+            DurableScopeBinding::Vacant
+        }
+    }
+
     fn bind_durable_public_scope(
         &mut self,
         owner: RecoveryPublicOwner,
         scope: ScopeId,
     ) -> Result<(), SessionError> {
         if self.durable_graph.is_none()
-            || self
-                .durable_public_scopes
-                .get(&owner)
-                .is_some_and(|bound| *bound != scope)
-            || self
-                .durable_public_scopes
-                .iter()
-                .any(|(bound_owner, bound_scope)| bound_owner != &owner && *bound_scope == scope)
+            || self.durable_scope_binding(&owner, scope) == DurableScopeBinding::Conflict
         {
             return Err(SessionError::RecoveryManifest {
                 path: self
@@ -1555,16 +1517,16 @@ impl SessionLib {
 
     fn snapshot_public_manifest(
         &self,
-        owner: RecoveryPublicOwner,
-        owner_stamp: OwnerStamp,
-        semantic: PublicationSemanticBase,
-        public_scope: ScopeId,
-        private_scope: ScopeId,
-        write_ids: Vec<SessionVarId>,
-        source_keys: SourceLeaseKeys,
+        intent: Arc<FrozenWorldExecution>,
+        expected_public: PublicVisibilitySnapshot,
+        public_view: PublicationViewWitness,
         binding_writes: Vec<(String, SessionVarId)>,
         final_source_instances: recovery::RecoverySourceInstances,
     ) -> Result<PublicManifestBase, SessionError> {
+        let owner = intent
+            .durable_owner()
+            .cloned()
+            .ok_or(SessionError::WrongPublicManifestTicket)?;
         let state = self
             .durable_graph
             .as_ref()
@@ -1576,12 +1538,13 @@ impl SessionLib {
             .store
             .ensure_ready()
             .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-        if self.durable_public_scopes.get(&owner) != Some(&public_scope) {
+        if self.durable_public_scopes.get(&owner) != Some(&intent.admitted_scope()) {
             return Err(SessionError::WrongPublicManifestTicket);
         }
         Ok(PublicManifestBase {
-            owner_stamp,
-            semantic,
+            intent,
+            expected_public,
+            public_view,
             session: self.id,
             path: state.path.clone(),
             target: PublicPublicationBaseline::Durable(DurableWriteBase {
@@ -1598,10 +1561,6 @@ impl SessionLib {
                 binding_writes,
                 final_source_instances,
             }),
-            public_scope,
-            private_scope,
-            write_ids,
-            source_keys,
         })
     }
 
@@ -1616,7 +1575,7 @@ impl SessionLib {
             if self
                 .durable_public_scopes
                 .values()
-                .any(|scope| *scope == ticket.public_scope)
+                .any(|scope| *scope == ticket.intent.admitted_scope())
             {
                 return Err(SessionError::WrongPublicManifestTicket);
             }
@@ -1631,7 +1590,8 @@ impl SessionLib {
             .as_ref()
             .ok_or(SessionError::WrongPublicManifestTicket)?;
         if ticket.path != live.path
-            || self.durable_public_scopes.get(&captured.owner) != Some(&ticket.public_scope)
+            || self.durable_public_scopes.get(&captured.owner)
+                != Some(&ticket.intent.admitted_scope())
             || captured.domain != live.domain_id
             || !Arc::ptr_eq(owner, &captured.manifest_owner)
         {

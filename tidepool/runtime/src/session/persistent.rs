@@ -38,9 +38,10 @@ use super::binding_table::{BindRecord, BindingIndex};
 use super::prepared::{PreparedEngine, PreparedRuntimeError};
 use super::resident::NativeSourceCustody;
 use super::{
-    DeclarationCandidateRender, ExactExportError, ExactExportSurface, HostInputVisibility,
-    PublicManifestBase, PublicManifestCommit, PublicationDecision, RecoveryPublicOwner,
-    SessionCompileView, SessionError, SessionLib, SourceImports, StagedPublicManifest,
+    DeclarationCandidateRender, DurableScopeBinding, ExactExportError, ExactExportSurface,
+    HostInputVisibility, PublicManifestBase, PublicManifestCommit, PublicationDecision,
+    RecoveryPublicOwner, SessionCompileView, SessionError, SessionLib, SourceImports,
+    StagedPublicManifest,
 };
 
 #[cfg(test)]
@@ -672,6 +673,30 @@ impl LiveScope {
 }
 
 impl super::PreparedNotebookGeneration {
+    fn validate_predecessor(&self, session: &PersistentSession) -> Result<(), SessionError> {
+        if !self.owner_stamp.matches(session.admission_owner())
+            || session.scope_version(self.scope).as_ref() != Some(&self.transition.predecessor)
+            || session.public_visibility_snapshot_in(self.scope).as_ref() != Some(&self.snapshot)
+        {
+            return Err(SessionError::WrongPublicManifestTicket);
+        }
+        Ok(())
+    }
+
+    /// A process-local owner can claim a placement without changing its
+    /// compiler revision. A published sibling also claims the next owner,
+    /// so commit compares the durable head before diagnosing a conflict.
+    fn validate_placement(&self, lib: &SessionLib) -> Result<(), SessionError> {
+        let required = match self.expected {
+            None => DurableScopeBinding::Bound,
+            Some(_) => DurableScopeBinding::Vacant,
+        };
+        if lib.durable_scope_binding(self.owner(), self.scope) != required {
+            return Err(SessionError::WrongPublicManifestTicket);
+        }
+        Ok(())
+    }
+
     fn validate_compiler_world(
         &self,
         completed: &super::CompletedCompilerWorld,
@@ -1300,13 +1325,7 @@ impl PersistentSession {
             &self.bindings,
             scope,
         )?;
-        self.finish_certified_turn_in(
-            scope,
-            bootstrap,
-            staged,
-            admitted_metadata,
-            resolved.snapshot,
-        )
+        self.finish_certified_turn_in(scope, bootstrap, staged, admitted_metadata)
     }
 
     pub(crate) fn install_runtime_target_in(
@@ -1388,7 +1407,6 @@ impl PersistentSession {
         mut bootstrap: Option<PreparedEngine>,
         staged: super::prepared::CertifiedTurnInstall,
         admitted_metadata: DataConTable,
-        snapshot: tidepool_codegen::binding_table::BindingScopeSnapshot,
     ) -> Result<InstalledCertifiedTurn, PreparedRuntimeError> {
         let engine = bootstrap
             .as_mut()
@@ -1396,7 +1414,7 @@ impl PersistentSession {
             .expect("staged machine remains installed");
         let native_sources = staged.native_sources().clone();
         let (target, keys) = engine.commit_certified_turn(&mut self.bindings, scope, staged)?;
-        let binding_snapshot = Arc::new(keys.scope_snapshot_after_registration(scope, snapshot));
+        let binding_snapshot = Arc::clone(keys.binding_snapshot());
         self.session_table = admitted_metadata;
         if let Some(engine) = bootstrap {
             self.machine = Some(engine);
@@ -3042,28 +3060,6 @@ impl PersistentSession {
         }
         scope
     }
-    /// Issue the scope's one retiring owner; all retained uses clone this Arc.
-    pub fn mint_isolated_scope_with_lease(
-        &mut self,
-    ) -> Result<Arc<super::RuntimeLexicalScopeLease>, SessionError> {
-        self.reap_admission_leases();
-        let scope = self.mint_isolated_scope();
-        self.prepared_lexical_scope_lease(scope)
-    }
-
-    /// Replacement notebook issuance keeps external prerequisites while giving
-    /// the new notebook its own gate. The old notebook is not a prerequisite.
-    pub fn mint_notebook_scope_with_lease(
-        &mut self,
-        prerequisite: Option<Arc<super::RuntimeLexicalScopeLease>>,
-    ) -> Result<Arc<super::RuntimeLexicalScopeLease>, SessionError> {
-        if let Some(prerequisite) = &prerequisite {
-            prerequisite.validate_lexical_issuer()?;
-        }
-        self.reap_admission_leases();
-        let scope = self.mint_isolated_scope();
-        self.prepared_lexical_scope_lease_with_source(scope, prerequisite)
-    }
     /// Preserve the exact initialized notebook, including captured ancestry.
     /// Canonical lease issuance prevents independent retirement owners.
     pub fn adopt_initial_notebook_scope(
@@ -3613,14 +3609,8 @@ impl PersistentSession {
             .store
             .ensure_ready()
             .map_err(|e| SessionError::RecoveryStore(Box::new(e)))?;
-        if lib
-            .durable_public_scopes
-            .get(&owner)
-            .is_some_and(|scope| *scope != target)
-            || lib
-                .durable_public_scopes
-                .iter()
-                .any(|(other, scope)| other != &owner && *scope == target)
+        let placement = lib.durable_scope_binding(&owner, target);
+        if placement == DurableScopeBinding::Conflict
             || snapshot.declaration_tip.0 > 0
                 && (state
                     .graph
@@ -3663,7 +3653,7 @@ impl PersistentSession {
             .initial_facades_in(target)
             .map(|selected| selected.references().to_vec());
         if let Some(previous) = previous {
-            if lib.durable_public_scopes.get(&owner) != Some(&target)
+            if placement != DurableScopeBinding::Bound
                 || surface.declaration_root != previous.declaration_root
                 || snapshot.epoch != previous.epoch
                 || surface.bindings != previous.bindings
@@ -4122,38 +4112,7 @@ impl PersistentSession {
         }
     }
 
-    /// Capture a binding-only publication against one exact private and public
-    /// lexical view. Caller stages its bytes after releasing this checkout.
-    pub fn snapshot_binding_publication(
-        &self,
-        owner: RecoveryPublicOwner,
-        public_scope: ScopeId,
-        private_scope: ScopeId,
-        write_ids: Vec<SessionVarId>,
-    ) -> Result<PublicManifestBase, SessionError> {
-        self.snapshot_publication(owner, public_scope, private_scope, write_ids, Vec::new())
-    }
-
-    /// Shared data-plane snapshot for paired declaration publication. Every
-    /// selected key must be an actual native lease owned by the private view.
-    pub(super) fn snapshot_publication(
-        &self,
-        owner: RecoveryPublicOwner,
-        public_scope: ScopeId,
-        private_scope: ScopeId,
-        write_ids: Vec<SessionVarId>,
-        source_keys: Vec<SourceLeaseKey>,
-    ) -> Result<PublicManifestBase, SessionError> {
-        self.snapshot_publication_target_with_world(
-            Some(owner),
-            public_scope,
-            private_scope,
-            write_ids,
-            SourceLeaseKeys::from_unsorted(source_keys),
-            None,
-        )
-    }
-
+    /// Capture the public predecessor of one completed private execution.
     pub(super) fn capture_execution_target(
         &self,
         owner: Option<RecoveryPublicOwner>,
@@ -4163,35 +4122,25 @@ impl PersistentSession {
         if intent.durable_owner() != owner.as_ref() {
             return Err(SessionError::WrongPublicManifestTicket);
         }
-        self.snapshot_publication_target_with_world(
-            owner,
-            intent.admitted_scope(),
-            intent.private_scope(),
-            intent.native_write_ids().to_vec(),
-            intent.private_snapshot().source_instances.clone(),
-            Some(observed),
-        )
+        self.capture_publication_base(observed)
     }
 
-    fn snapshot_publication_target_with_world(
+    fn capture_publication_base(
         &self,
-        owner: Option<RecoveryPublicOwner>,
-        public_scope: ScopeId,
-        private_scope: ScopeId,
-        write_ids: Vec<SessionVarId>,
-        source_keys: SourceLeaseKeys,
-        world: Option<CurrentWorldExecution<'_>>,
+        CurrentWorldExecution(intent): CurrentWorldExecution<'_>,
     ) -> Result<PublicManifestBase, SessionError> {
         use tidepool_codegen::binding_table::BindingPromotionError;
 
-        if !self.bindings.is_live(public_scope) {
-            return Err(SessionError::DeadScope(public_scope));
-        }
-        if !self.bindings.is_live(private_scope) {
-            return Err(SessionError::DeadScope(private_scope));
-        }
+        let public_scope = intent.admitted_scope();
+        let write_ids = intent.native_write_ids();
+        let source_keys = &intent.private_snapshot().source_instances;
         self.bindings
-            .validate_exact_publication_in(private_scope, public_scope, &write_ids, &source_keys)
+            .validate_exact_publication_in(
+                intent.private_scope(),
+                public_scope,
+                write_ids,
+                source_keys,
+            )
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let expected_public = self
             .public_visibility_snapshot_in(public_scope)
@@ -4200,67 +4149,35 @@ impl PersistentSession {
             .lib
             .as_ref()
             .ok_or(SessionError::MissingDeclarationLibrary)?;
-        let (public_view, intent) = if let Some(CurrentWorldExecution(execution)) = world {
-            if execution.private_scope() != private_scope
-                || execution.admitted_scope() != public_scope
-            {
-                return Err(SessionError::WrongPublicManifestTicket);
-            }
-            let public = lib
-                .tips
-                .get(&public_scope)
-                .and_then(|tip| tip.inspection_world.live())
-                .ok_or(SessionError::WorldCellPublicationBaseStale)?;
-            let public_custody = public.base.observed_leases()?;
-            if !self.inspection_world_base_is_current(
-                &public.base,
-                &public.base.source,
-                &public_custody.original_source,
-            ) {
-                return Err(SessionError::WorldCellPublicationBaseStale);
-            }
-            (
-                super::PublicationViewWitness::World {
-                    key: public.base.key.clone(),
-                    logical: *public.world.logical_id(),
-                },
-                super::PublicationIntent::Final(execution.clone()),
-            )
-        } else {
-            (
-                super::PublicationViewWitness::Finite(
-                    self.compile_view_digest_in(public_scope)
-                        .ok_or(SessionError::StaleStagedDeclaration)?,
-                ),
-                super::PublicationIntent::HostBindings {
-                    snapshot: self
-                        .public_visibility_snapshot_in(private_scope)
-                        .ok_or(SessionError::MissingDeclarationLibrary)?,
-                    view: super::PublicationViewWitness::Finite(
-                        self.compile_view_digest_in(private_scope)
-                            .ok_or(SessionError::StaleStagedDeclaration)?,
-                    ),
-                },
-            )
+        let public = lib
+            .tips
+            .get(&public_scope)
+            .and_then(|tip| tip.inspection_world.live())
+            .ok_or(SessionError::WorldCellPublicationBaseStale)?;
+        let public_custody = public.base.observed_leases()?;
+        if !self.inspection_world_base_is_current(
+            &public.base,
+            &public.base.source,
+            &public_custody.original_source,
+        ) {
+            return Err(SessionError::WorldCellPublicationBaseStale);
+        }
+        let public_view = super::PublicationViewWitness {
+            key: public.base.key.clone(),
+            logical: *public.world.logical_id(),
         };
-        let semantic = super::PublicationSemanticBase {
-            library: lib.compile_view_identity,
-            expected_public,
-            public_view,
-            intent,
-        };
-        let base = if let Some(owner) = owner {
+        if let Some(owner) = intent.durable_owner() {
             let previous = lib
                 .durable_graph
                 .as_ref()
-                .and_then(|state| state.graph.resident_surface(&owner));
+                .and_then(|state| state.graph.resident_surface(owner));
             let final_source_instances = self.recovery_source_instances(
                 previous.as_deref(),
-                &semantic.expected_public.source_instances,
-                &source_keys,
+                &expected_public.source_instances,
+                source_keys,
             )?;
             let mut binding_writes = Vec::with_capacity(write_ids.len());
-            for &id in &write_ids {
+            for &id in write_ids {
                 let entry =
                     self.bindings
                         .get(id)
@@ -4270,16 +4187,12 @@ impl PersistentSession {
                 binding_writes.push((entry.name.0.clone(), id));
             }
             lib.snapshot_public_manifest(
-                owner,
-                super::OwnerStamp::capture(self.admission_owner()),
-                semantic,
-                public_scope,
-                private_scope,
-                write_ids,
-                source_keys,
+                intent.clone(),
+                expected_public,
+                public_view,
                 binding_writes,
                 final_source_instances,
-            )?
+            )
         } else {
             if lib
                 .durable_public_scopes
@@ -4288,19 +4201,15 @@ impl PersistentSession {
             {
                 return Err(SessionError::WrongPublicManifestTicket);
             }
-            PublicManifestBase {
-                owner_stamp: super::OwnerStamp::capture(self.admission_owner()),
-                semantic,
+            Ok(PublicManifestBase {
+                intent: intent.clone(),
+                expected_public,
+                public_view,
                 session: lib.id,
                 path: lib.root.clone(),
                 target: super::PublicPublicationBaseline::Ephemeral,
-                public_scope,
-                private_scope,
-                write_ids,
-                source_keys,
-            }
-        };
-        Ok(base)
+            })
+        }
     }
 
     /// Exact semantic and durable preflight happens before the short commit claim.
@@ -4318,68 +4227,39 @@ impl PersistentSession {
         mut certified: super::CertifiedPublication,
     ) -> Result<super::PublicationAttempt, SessionError> {
         let old = certified.base();
-        if !old.owner_stamp.matches(self.admission_owner())
-            || !self.bindings.is_live(old.public_scope)
-            || !self.bindings.is_live(old.private_scope)
-            || self
-                .lib
-                .as_ref()
-                .is_none_or(|lib| lib.compile_view_identity != old.semantic.library)
-        {
-            return Ok(super::PublicationAttempt::Settled(
-                PublicManifestCommit::Refused {
-                    error: Box::new(SessionError::StaleStagedDeclaration),
-                },
-            ));
-        }
-        let owner = match &old.target {
-            super::PublicPublicationBaseline::Durable(base) => Some(base.owner.clone()),
-            super::PublicPublicationBaseline::Ephemeral => None,
-        };
-        let observed = match &old.semantic.intent {
-            super::PublicationIntent::Final(intent) => {
-                match self.validate_world_execution_base(intent) {
-                    Ok(observed) => Some(observed),
-                    Err(error) => {
-                        return Ok(super::PublicationAttempt::Settled(
-                            PublicManifestCommit::Refused {
-                                error: Box::new(error),
-                            },
-                        ))
-                    }
-                }
-            }
-            super::PublicationIntent::HostBindings { .. } => None,
-        };
-        let current = self.snapshot_publication_target_with_world(
-            owner,
-            old.public_scope,
-            old.private_scope,
-            old.write_ids.clone(),
-            old.source_keys.clone(),
-            observed,
-        )?;
-        match &old.semantic.intent {
-            super::PublicationIntent::HostBindings { snapshot, view }
-                if current.semantic.expected_private() != snapshot
-                    || current.semantic.private_view() != view =>
-            {
+        let observed = match self.validate_staged_execution(&old.intent) {
+            Ok(observed) => observed,
+            Err(error) => {
                 return Ok(super::PublicationAttempt::Settled(
                     PublicManifestCommit::Refused {
-                        error: Box::new(SessionError::StaleStagedDeclaration),
+                        error: Box::new(error),
                     },
                 ));
             }
-            super::PublicationIntent::Final(intent)
-                if current.semantic.expected_public != old.semantic.expected_public
-                    || current.semantic.public_view != old.semantic.public_view =>
-            {
-                return Ok(super::PublicationAttempt::Rebase(intent.clone()));
-            }
-            _ => {}
+        };
+        let current = self.capture_publication_base(observed)?;
+        if current.expected_public != old.expected_public || current.public_view != old.public_view
+        {
+            return Ok(super::PublicationAttempt::Rebase(old.intent.clone()));
         }
         *certified.base_mut() = current;
         Ok(super::PublicationAttempt::RestageMetadata(certified))
+    }
+
+    fn validate_staged_execution<'a>(
+        &'a self,
+        intent: &'a Arc<super::FrozenWorldExecution>,
+    ) -> Result<CurrentWorldExecution<'a>, SessionError> {
+        match self.validate_world_execution_base(intent) {
+            Err(
+                SessionError::TransitionRefused(
+                    super::SessionTransitionReason::OwnerChanged
+                    | super::SessionTransitionReason::ScopeRevoked,
+                )
+                | SessionError::MissingDeclarationLibrary,
+            ) => Err(SessionError::StaleStagedDeclaration),
+            current => current,
+        }
     }
 
     /// Revalidate the original compiler association, physical custody and
@@ -4435,38 +4315,29 @@ impl PersistentSession {
         staged: StagedPublicManifest,
         claim: impl FnOnce() -> Option<super::PublicationClaim>,
     ) -> Result<super::PublicationAttempt, SessionError> {
-        let ticket = staged.base();
-        if let super::PublicationIntent::Final(intent) = &ticket.semantic.intent {
-            let world = intent.world();
-            {
-                let mut originals = vec![world.original_source.clone()];
-                let mut targets = vec![
-                    world.target.clone(),
-                    intent.retained_private_scope().clone(),
-                ];
-                if let Some(public) = self
-                    .lib
-                    .as_ref()
-                    .and_then(|lib| lib.tips.get(&ticket.public_scope))
-                    .and_then(|tip| tip.inspection_world.live())
-                {
-                    let current = public.base.observed_leases()?;
-                    originals.push(current.original_source);
-                    targets.push(current.target);
-                }
-                return super::RuntimeOriginalSource::with_sources_and_targets(
-                    originals,
-                    targets,
-                    |sources, _| {
-                        super::RuntimeSourceAdmission::with_open_admissions(
-                            sources.iter().map(|source| source.source_admission()),
-                            || self.attempt_public_manifest_open(staged, claim),
-                        )
-                    },
-                )?;
-            }
+        let intent = &staged.base().intent;
+        let world = intent.world();
+        let mut originals = vec![world.original_source.clone()];
+        let mut targets = vec![
+            world.target.clone(),
+            intent.retained_private_scope().clone(),
+        ];
+        if let Some(public) = self
+            .lib
+            .as_ref()
+            .and_then(|lib| lib.tips.get(&intent.admitted_scope()))
+            .and_then(|tip| tip.inspection_world.live())
+        {
+            let current = public.base.observed_leases()?;
+            originals.push(current.original_source);
+            targets.push(current.target);
         }
-        self.attempt_public_manifest_open(staged, claim)
+        super::RuntimeOriginalSource::with_sources_and_targets(originals, targets, |sources, _| {
+            super::RuntimeSourceAdmission::with_open_admissions(
+                sources.iter().map(|source| source.source_admission()),
+                || self.attempt_public_manifest_open(staged, claim),
+            )
+        })?
     }
 
     fn attempt_public_manifest_open(
@@ -4475,57 +4346,20 @@ impl PersistentSession {
         claim: impl FnOnce() -> Option<super::PublicationClaim>,
     ) -> Result<super::PublicationAttempt, SessionError> {
         let ticket = staged.base();
-        if !ticket.owner_stamp.matches(self.admission_owner())
-            || !self.bindings.is_live(ticket.public_scope)
-            || !self.bindings.is_live(ticket.private_scope)
-            || self
-                .lib
-                .as_ref()
-                .is_none_or(|lib| lib.compile_view_identity != ticket.semantic.library)
-        {
+        if let Err(error) = self.validate_staged_execution(&ticket.intent) {
             return Ok(super::PublicationAttempt::Settled(
                 PublicManifestCommit::Refused {
-                    error: Box::new(SessionError::StaleStagedDeclaration),
+                    error: Box::new(error),
                 },
             ));
         }
-        let lib = self
-            .lib
-            .as_ref()
-            .ok_or(SessionError::MissingDeclarationLibrary)?;
-        let world_execution = match &ticket.semantic.intent {
-            super::PublicationIntent::Final(intent) => {
-                if let Err(error) = self.validate_world_execution_base(intent) {
-                    return Ok(super::PublicationAttempt::Settled(
-                        PublicManifestCommit::Refused {
-                            error: Box::new(error),
-                        },
-                    ));
-                }
-                Some(intent.clone())
-            }
-            super::PublicationIntent::HostBindings { snapshot, view } => {
-                if self
-                    .public_visibility_snapshot_in(ticket.private_scope)
-                    .as_ref()
-                    != Some(snapshot)
-                    || !view.is_current(self, ticket.private_scope)
-                {
-                    return Ok(super::PublicationAttempt::Settled(
-                        PublicManifestCommit::Refused {
-                            error: Box::new(SessionError::StaleStagedDeclaration),
-                        },
-                    ));
-                }
-                None
-            }
-        };
-        let activation_input = world_execution.as_ref().is_some_and(|intent| {
-            intent.binding_policy == super::BindingPublicationPolicy::ActivationInput
-        });
+        let lib = self.lib();
+        let public_scope = ticket.intent.admitted_scope();
+        let activation_input =
+            ticket.intent.binding_policy == super::BindingPublicationPolicy::ActivationInput;
         if activation_input
             && lib
-                .current_decl_heads_in(ticket.public_scope)
+                .current_decl_heads_in(public_scope)
                 .iter()
                 .any(|(name, _)| name == "sessionInput")
         {
@@ -4535,23 +4369,11 @@ impl PersistentSession {
                 },
             ));
         }
-        if self
-            .public_visibility_snapshot_in(ticket.public_scope)
-            .as_ref()
-            != Some(&ticket.semantic.expected_public)
-            || !ticket
-                .semantic
-                .public_view
-                .is_current(self, ticket.public_scope)
+        if self.public_visibility_snapshot_in(public_scope).as_ref()
+            != Some(&ticket.expected_public)
+            || !ticket.public_view.is_current(self, public_scope)
         {
-            return Ok(match &ticket.semantic.intent {
-                super::PublicationIntent::Final(intent) => {
-                    super::PublicationAttempt::Rebase(intent.clone())
-                }
-                super::PublicationIntent::HostBindings { .. } => {
-                    super::PublicationAttempt::RestageMetadata(staged.into_certified())
-                }
-            });
+            return Ok(super::PublicationAttempt::Rebase(ticket.intent.clone()));
         }
         let (ticket, ready, publication) = match staged.0 {
             super::StagedPublication::Bindings { base, target } => {
@@ -4598,36 +4420,34 @@ impl PersistentSession {
                 (accepted.base.public, ready, Some(declaration))
             }
         };
-        let next_epoch = self.prepare_public_visibility_advance(ticket.public_scope)?;
+        let intent = &ticket.intent;
+        let next_epoch = self.prepare_public_visibility_advance(public_scope)?;
         let prepared = if let Some(declaration) = &publication {
             self.bindings.prepare_authored_source_publication_in(
-                ticket.private_scope,
-                ticket.public_scope,
-                &ticket.write_ids,
-                &ticket.source_keys,
+                intent.private_scope(),
+                public_scope,
+                intent.native_write_ids(),
+                &intent.private_snapshot().source_instances,
                 &declaration.source_domain_owners,
             )
         } else {
             self.bindings.prepare_exact_publication_in(
-                ticket.private_scope,
-                ticket.public_scope,
-                &ticket.write_ids,
-                &ticket.source_keys,
+                intent.private_scope(),
+                public_scope,
+                intent.native_write_ids(),
+                &intent.private_snapshot().source_instances,
             )
         }
         .map_err(SessionError::InvalidPublicBindingPromotion)?;
-        let prepared = match &ticket.semantic.intent {
-            super::PublicationIntent::Final(intent) => self
-                .bindings
-                .prepare_world_execution_selection(
-                    ticket.private_scope,
-                    ticket.public_scope,
-                    &intent.world().selection,
-                    prepared,
-                )
-                .map_err(SessionError::InvalidPublicBindingPromotion)?,
-            super::PublicationIntent::HostBindings { .. } => prepared,
-        };
+        let prepared = self
+            .bindings
+            .prepare_world_execution_selection(
+                intent.private_scope(),
+                public_scope,
+                &intent.world().selection,
+                prepared,
+            )
+            .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let declared_names = publication
             .as_ref()
             .map_or(&[][..], |declaration| declaration.declared_names.as_slice());
@@ -4655,15 +4475,15 @@ impl PersistentSession {
                 ));
             }
         }
-        if projection.target_scope() != ticket.public_scope {
+        if projection.target_scope() != public_scope {
             return Err(SessionError::WorldCellPublicationBaseStale);
         }
-        let promoted_world = if let Some(intent) = &world_execution {
+        let (predecessor_world, promoted_world) = {
             let world = intent.world();
             let public = self
                 .lib()
                 .tips
-                .get(&ticket.public_scope)
+                .get(&public_scope)
                 .and_then(|tip| tip.inspection_world.live())
                 .ok_or(SessionError::WorldCellPublicationBaseStale)?;
             let public_custody = public.base.observed_leases()?;
@@ -4678,7 +4498,7 @@ impl PersistentSession {
             let declaration = publication
                 .as_ref()
                 .map(|declaration| {
-                    let mut imports = self.lib().workbench_imports_in(ticket.public_scope);
+                    let mut imports = self.lib().workbench_imports_in(public_scope);
                     imports.extend(&declaration.joined.turn.workbench_imports);
                     public
                         .world
@@ -4704,7 +4524,7 @@ impl PersistentSession {
                     public.world.promote_private_bindings(
                         &world.association.world,
                         &world.private.world,
-                        ticket.public_scope.0,
+                        public_scope.0,
                         &world.progress,
                         declaration,
                         projection.visible_changes().map(|(name, entry)| {
@@ -4719,20 +4539,20 @@ impl PersistentSession {
             let (bindings, binding_snapshot) = projection
                 .into_scope_facts()
                 .map_err(SessionError::InvalidPublicBindingPromotion)?;
-            Some(Arc::new(super::inspection::InspectionWorldAssociation {
+            let promoted = Arc::new(super::inspection::InspectionWorldAssociation {
                 base: super::inspection::InspectionWorldBase {
-                    scope: ticket.public_scope,
+                    scope: public_scope,
                     binding_snapshot: Arc::new(binding_snapshot),
                     key: self
                         .projected_version(
                             publication.as_ref().map_or_else(
-                                || self.lib().scope_tip(ticket.public_scope),
+                                || self.lib().scope_tip(public_scope),
                                 |declaration| declaration.generation,
                             ),
                             bindings,
                             next_epoch,
                         )
-                        .ok_or(SessionError::DeadScope(ticket.public_scope))?,
+                        .ok_or(SessionError::DeadScope(public_scope))?,
                     owner: self.admission_owner().clone(),
                     epoch: self.admission_owner().epoch(),
                     source: world.source.clone(),
@@ -4742,9 +4562,8 @@ impl PersistentSession {
                     target: super::inspection::InspectionWorldLeaseObservation::new(&world.target),
                 },
                 world: successor,
-            }))
-        } else {
-            None
+            });
+            (*public.world.logical_id(), promoted)
         };
         self.live_scopes.get_mut().try_reserve(1).map_err(|error| {
             SessionError::RecoveryManifest {
@@ -4752,7 +4571,6 @@ impl PersistentSession {
                 detail: error.to_string(),
             }
         })?;
-        let public_scope = ticket.public_scope;
         let declaration = publication
             .map(|declaration| {
                 self.lib_mut()
@@ -4761,25 +4579,19 @@ impl PersistentSession {
             .transpose()?;
         // The source guards and exclusive checkout still cover this final
         // compare after every fallible construction, before the commit claim.
-        if let Some(intent) = &world_execution {
-            let current = self.validate_world_execution_base(intent).and_then(|_| {
-                if ticket
-                    .semantic
-                    .public_view
-                    .is_current(self, ticket.public_scope)
-                {
-                    Ok(())
-                } else {
-                    Err(super::SessionTransitionReason::PublicBaselineChanged.into())
-                }
-            });
-            if let Err(error) = current {
-                return Ok(super::PublicationAttempt::Settled(
-                    PublicManifestCommit::Refused {
-                        error: Box::new(error),
-                    },
-                ));
+        let current = self.validate_world_execution_base(intent).and_then(|_| {
+            if ticket.public_view.is_current(self, public_scope) {
+                Ok(())
+            } else {
+                Err(super::SessionTransitionReason::PublicBaselineChanged.into())
             }
+        });
+        if let Err(error) = current {
+            return Ok(super::PublicationAttempt::Settled(
+                PublicManifestCommit::Refused {
+                    error: Box::new(error),
+                },
+            ));
         }
         let reservation = self
             .bindings
@@ -4796,55 +4608,32 @@ impl PersistentSession {
             live_scopes,
             ..
         } = self;
-        let world_promotion = promoted_world.as_ref().map(|published| {
-            (
-                *world_execution
-                    .as_ref()
-                    .expect("World promotion has its original execution")
-                    .world()
-                    .private
-                    .world
-                    .logical_id(),
-                *lib.as_ref()
-                    .expect("preflight library")
-                    .tips
-                    .get(&public_scope)
-                    .and_then(|tip| tip.inspection_world.live())
-                    .expect("prepared public World")
-                    .world
-                    .logical_id(),
-                *published.world.logical_id(),
-            )
-        });
+        let private_world = *intent.world().private.world.logical_id();
+        let published_world = *promoted_world.world.logical_id();
         let outcome = lib
             .as_mut()
             .expect("preflight library")
             .publish_staged_public_manifest_unchecked(public_scope, ready, declaration, |lib| {
                 let bindings = reservation.commit();
                 Self::settle_native_domain_retirements(bindings, machine.as_mut());
-                let installed = promoted_world.as_ref().map_or_else(
-                    || LiveScope::Unobserved(next_epoch),
-                    |world| LiveScope::issued(world.base.key.clone()),
+                live_scopes.get_mut().insert(
+                    public_scope,
+                    LiveScope::issued(promoted_world.base.key.clone()),
                 );
-                live_scopes.get_mut().insert(public_scope, installed);
-                if let Some(world) = promoted_world {
-                    lib.tips
-                        .get_mut(&public_scope)
-                        .expect("the prepared public World association exists")
-                        .inspection_world
-                        .install(world);
-                }
+                lib.tips
+                    .get_mut(&public_scope)
+                    .expect("the prepared public World association exists")
+                    .inspection_world
+                    .install(promoted_world);
             });
         match &outcome {
             PublicManifestCommit::Durable | PublicManifestCommit::Ephemeral => {
                 claim.published();
-                if let Some((private_world, predecessor_world, published_world)) = world_promotion {
-                    tracing::debug!(target: "exomonad_harness::timing",
-                        private_world = ?private_world,
-                        predecessor_world = ?predecessor_world,
-                        published_world = ?published_world,
-                        "checked World public promotion installed");
-                }
+                tracing::debug!(target: "exomonad_harness::timing",
+                    private_world = ?private_world,
+                    predecessor_world = ?predecessor_world,
+                    published_world = ?published_world,
+                    "checked World public promotion installed");
             }
             PublicManifestCommit::Refused { .. } => {
                 claim.before_rename_failure();
@@ -5617,6 +5406,7 @@ mod staged_interface_tests {
 #[cfg(test)]
 pub(super) mod checkpoint_scope_tests {
     use super::*;
+    use crate::session::world_cell_test_support::DurableBindingWorld;
     use tidepool_repr::execution_schema::HomeCodeOwner;
 
     #[test]
@@ -6385,13 +6175,7 @@ pub(super) mod checkpoint_scope_tests {
         source: &Arc<super::super::RuntimeLexicalScopeLease>,
     ) {
         use crate::session::world_cell_test_support::{bootstrap_state_world_for, InputRecipe};
-        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
-        let recipe = InputRecipe::capture(
-            effects.preamble().to_owned(),
-            effects.row().to_owned(),
-            effects.include_paths().to_vec(),
-        );
-        bootstrap_state_world_for(session, &recipe, source);
+        bootstrap_state_world_for(session, &InputRecipe::minimal(), source);
         let execution = source_action(session, source, |session| {
             session.begin_durable_private_execution(owner, source.scope())
         })
@@ -6522,6 +6306,21 @@ pub(super) mod checkpoint_scope_tests {
         ));
         let before = session.public_visibility_snapshot_in(public).unwrap();
         assert!(matches!(
+            session.prepare_notebook_generation(public, &owner, None, generation_refs(1), None),
+            Err(SessionError::InvalidDurablePublicAdmission {
+                reason: super::super::DurablePublicAdmissionFailure::Epoch {
+                    published: 1,
+                    current: 2,
+                },
+                ..
+            })
+        ));
+        assert_eq!(session.active_notebook_generation(&owner).unwrap(), None);
+        assert_eq!(
+            session.public_visibility_snapshot_in(public).unwrap(),
+            before
+        );
+        assert!(matches!(
             session.publish_durable_public_bootstrap(seal).unwrap(),
             PublicManifestCommit::Durable
         ));
@@ -6530,6 +6329,19 @@ pub(super) mod checkpoint_scope_tests {
         assert_eq!(after.source_instances, before.source_instances);
         assert_eq!(after.declaration_tip, before.declaration_tip);
         assert_eq!(after.epoch, 3);
+        let initial = session
+            .prepare_notebook_generation(public, &owner, None, generation_refs(1), None)
+            .unwrap();
+        assert!(matches!(
+            session
+                .commit_notebook_generation(initial, &PublicationDecision::new(), |_| {})
+                .unwrap(),
+            DurablePublicOwnerPublication::Committed(_)
+        ));
+        assert_eq!(
+            session.public_visibility_snapshot_in(public).unwrap(),
+            after
+        );
         assert_durable_execution(&mut session, &owner, &source);
         assert!(session.prepared_mut().unwrap().unpin(target));
     }
@@ -6711,13 +6523,9 @@ pub(super) mod checkpoint_scope_tests {
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 821);
-        let public = session.fork_scope(ScopeId::ROOT).unwrap();
-        let a = session.fork_scope(public).unwrap();
-        let b = session.fork_scope(public).unwrap();
+        let a = session.fork_scope(ScopeId::ROOT).unwrap();
+        let b = session.fork_scope(ScopeId::ROOT).unwrap();
         let owner = public_owner("root/source-selection");
-        session
-            .bind_durable_public_scope(owner.clone(), public)
-            .unwrap();
         let (target_a, keys_a, _placement_a) = install(&mut session, a);
         let (target_b, keys_b, _placement_b) = install(&mut session, b);
         let (keys_a, keys_b) = (keys_a.selected_keys(), keys_b.selected_keys());
@@ -6748,29 +6556,44 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap();
         let borrowed = session.fork_scope(a).unwrap();
         let borrowed_lease = session.prepared_lexical_scope_lease(borrowed).unwrap();
-        for (scope, capture, keys) in [(a, capture_a, &keys_a), (b, capture_b, &keys_b)] {
+        // Imported closures transfer custody at capture, without selecting
+        // either donor's competing implementation for the notebook.
+        let public = session.fork_scope(ScopeId::ROOT).unwrap();
+        let source = session
+            .adopt_initial_notebook_scope_with_source(public, None)
+            .unwrap();
+        for (scope, capture) in [(a, capture_a), (b, capture_b)] {
             let frozen = session.public_visibility_snapshot_in(capture).unwrap();
-            let publication = session
-                .snapshot_publication(owner.clone(), public, scope, vec![], keys.to_vec())
-                .unwrap();
-            assert!(std::ptr::eq(
-                &*frozen.source_instances,
-                &*publication.semantic.expected_private().source_instances,
-            ));
-            let staged = publication.stage().unwrap();
-            assert!(matches!(
-                session
-                    .attempt_public_manifest(staged, &PublicationDecision::new())
-                    .map(crate::session::settled_manifest_attempt)
-                    .unwrap(),
-                PublicManifestCommit::Durable
-            ));
+            assert!(session.retain_scope_dependencies(scope, public));
             let current = session.public_visibility_snapshot_in(scope).unwrap();
             assert!(std::ptr::eq(
                 &*frozen.source_instances,
                 &*current.source_instances
             ));
         }
+        let world = DurableBindingWorld::install(
+            &mut session,
+            &owner,
+            source,
+            crate::session::world_cell_test_support::InputRecipe::minimal(),
+        );
+        let publication = world.empty_base(&mut session);
+        let private = publication.intent.private_scope();
+        assert!(selected_sources(&session, private).is_empty());
+        let observed = session.public_visibility_snapshot_in(private).unwrap();
+        assert_eq!(observed.source_instances.len(), combined);
+        assert!(std::ptr::eq(
+            &*observed.source_instances,
+            &*publication.intent.private_snapshot().source_instances
+        ));
+        assert!(matches!(
+            session
+                .attempt_public_manifest(publication.stage().unwrap(), &PublicationDecision::new())
+                .map(crate::session::settled_manifest_attempt)
+                .unwrap(),
+            PublicManifestCommit::Durable
+        ));
+        assert_eq!(session.retire_scope(private).roots_released, 0);
         assert_eq!(session.bindings.source_instances_in(public).len(), combined);
         assert!(selected_sources(&session, public).is_empty());
         let prior = session
@@ -6782,20 +6605,16 @@ pub(super) mod checkpoint_scope_tests {
             .resident_surface(&owner)
             .unwrap();
         assert_eq!(prior.source_instances.len(), combined);
-        let mut overlapping = keys_a.to_vec();
-        overlapping.reverse();
-        overlapping.extend_from_slice(&keys_a);
-        let unchanged = session
-            .snapshot_publication(owner.clone(), public, a, vec![], overlapping)
-            .unwrap();
+        let unchanged = world.empty_base(&mut session);
+        let private = unchanged.intent.private_scope();
         assert_eq!(
-            unchanged.source_keys,
-            unchanged.semantic.expected_private().source_instances
+            unchanged.intent.private_snapshot().source_instances,
+            unchanged.expected_public.source_instances
         );
         let before = session.public_visibility_snapshot_in(public).unwrap();
         assert!(std::ptr::eq(
             &*before.source_instances,
-            &*unchanged.semantic.expected_public.source_instances,
+            &*unchanged.expected_public.source_instances,
         ));
         let crate::session::PublicPublicationBaseline::Durable(overlay) = &unchanged.target else {
             panic!("expected a durable source update")
@@ -6812,6 +6631,9 @@ pub(super) mod checkpoint_scope_tests {
             staged.recovery_work(),
             crate::session::RecoveryPublicationWork::default()
         );
+
+        drop(staged);
+        assert_eq!(session.retire_scope(private).roots_released, 0);
 
         // A stale claim at the same coordinate, another machine's row and
         // absent keys must all be repaired from the current native leases.
@@ -7703,13 +7525,7 @@ pub(super) mod checkpoint_scope_tests {
                     let snapshot = session.bindings.scope_snapshot(b).unwrap();
                     let metadata = session.session_table().clone();
                     assert!(matches!(
-                        session.finish_certified_turn_in(
-                            b,
-                            None,
-                            staged,
-                            admitted_metadata,
-                            snapshot.clone()
-                        ),
+                        session.finish_certified_turn_in(b, None, staged, admitted_metadata,),
                         Err(PreparedRuntimeError::SourceScopeAdmission)
                     ));
                     assert_eq!(session.bindings.mutation_revision(), revision);
@@ -7771,29 +7587,17 @@ pub(super) mod checkpoint_scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
-        let public_a = session.fork_scope(ScopeId::ROOT).unwrap();
-        let public_b = session.fork_scope(ScopeId::ROOT).unwrap();
-        let private_a = session.fork_scope(public_a).unwrap();
-        let private_b = session.fork_scope(public_b).unwrap();
         let actor_a = public_owner("root/a");
         let actor_b = public_owner("root/b");
-        session
-            .bind_durable_public_scope(actor_a.clone(), public_a)
-            .unwrap();
-        session
-            .bind_durable_public_scope(actor_b.clone(), public_b)
-            .unwrap();
-        let base_a = session
-            .snapshot_binding_publication(actor_a.clone(), public_a, private_a, vec![])
-            .unwrap();
+        let a = DurableBindingWorld::new(&mut session, &actor_a);
+        let b = DurableBindingWorld::new(&mut session, &actor_b);
+        let public_a = a.source.scope();
+        let public_b = b.source.scope();
+        let base_a = a.empty_base(&mut session);
         let cancelled = base_a.clone().stage().unwrap();
         let refused = base_a.clone().stage().unwrap();
         let staged_a = base_a.stage().unwrap();
-        let staged_b = session
-            .snapshot_binding_publication(actor_b.clone(), public_b, private_b, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        let staged_b = b.empty_base(&mut session).stage().unwrap();
         assert!(matches!(
             session
                 .attempt_public_manifest(staged_b, &PublicationDecision::new())
@@ -7806,14 +7610,14 @@ pub(super) mod checkpoint_scope_tests {
                 .public_visibility_snapshot_in(public_b)
                 .unwrap()
                 .epoch,
-            1
+            2
         );
         assert_eq!(
             session
                 .public_visibility_snapshot_in(public_a)
                 .unwrap()
                 .epoch,
-            0
+            1
         );
         let after_b = crate::session::recovery_test_fixture::domain_state(session.lib());
         let cancellation = PublicationDecision::new();
@@ -7838,8 +7642,8 @@ pub(super) mod checkpoint_scope_tests {
             after_b
         );
         let graph = crate::session::recovery_test_fixture::graph(session.lib());
-        assert!(graph.surface(&actor_a).unwrap().is_none());
-        assert_eq!(graph.surface(&actor_b).unwrap().unwrap().epoch, 1);
+        assert_eq!(graph.surface(&actor_a).unwrap().unwrap().epoch, 1);
+        assert_eq!(graph.surface(&actor_b).unwrap().unwrap().epoch, 2);
         let a_decision = PublicationDecision::new();
         assert!(matches!(
             session
@@ -7856,10 +7660,12 @@ pub(super) mod checkpoint_scope_tests {
                 .public_visibility_snapshot_in(public_a)
                 .unwrap()
                 .epoch,
-            1
+            2
         );
         let restored = crate::session::recovery_test_fixture::graph(session.lib());
         assert_eq!(restored.public_surfaces().count(), 2);
+        assert_eq!(restored.surface(&actor_a).unwrap().unwrap().epoch, 2);
+        assert_eq!(restored.surface(&actor_b).unwrap().unwrap().epoch, 2);
         assert_eq!(
             restored
                 .public_surfaces()
@@ -7881,18 +7687,14 @@ pub(super) mod checkpoint_scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
-        let public = ScopeId::ROOT;
-        let private = session.fork_scope(public).unwrap();
         let owner = public_owner("root");
-        session
-            .bind_durable_public_scope(owner.clone(), public)
-            .unwrap();
+        let world = DurableBindingWorld::new(&mut session, &owner);
+        let public = world.source.scope();
         let public_base = session.public_visibility_snapshot_in(public).unwrap();
-        let stage = session
-            .snapshot_binding_publication(owner.clone(), public, private, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        let before = crate::session::recovery_test_fixture::domain_state(session.lib());
+        let base = world.empty_base(&mut session);
+        let private = base.intent.private_scope();
+        let stage = base.stage().unwrap();
         // Native instance-only progress may leave the declaration tip and
         // materialized names unchanged. Its owning revision still fences it.
         session.advance_public_visibility(private);
@@ -7903,17 +7705,15 @@ pub(super) mod checkpoint_scope_tests {
         let decision = PublicationDecision::new();
         assert!(matches!(
             session.attempt_public_manifest(stage, &decision).unwrap(),
-            crate::session::PublicationAttempt::Settled(PublicManifestCommit::Refused { .. })
+            crate::session::PublicationAttempt::Settled(PublicManifestCommit::Refused { error })
+                if matches!(*error, SessionError::TransitionRefused(crate::session::SessionTransitionReason::PreparedValueChanged))
         ));
         assert_eq!(decision.phase(), super::super::PublicationPhase::Running);
-        assert!(!crate::session::recovery_test_fixture::has_public_owners(
-            session.lib()
-        ));
-        let retry = session
-            .snapshot_binding_publication(owner, public, private, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        assert_eq!(
+            crate::session::recovery_test_fixture::domain_state(session.lib()),
+            before
+        );
+        let retry = world.empty_base(&mut session).stage().unwrap();
         decision.request_cancellation();
         assert!(matches!(
             session
@@ -7926,9 +7726,10 @@ pub(super) mod checkpoint_scope_tests {
             session.public_visibility_snapshot_in(public).unwrap(),
             public_base
         );
-        assert!(!crate::session::recovery_test_fixture::has_public_owners(
-            session.lib()
-        ));
+        assert_eq!(
+            crate::session::recovery_test_fixture::domain_state(session.lib()),
+            before
+        );
     }
 
     #[test]
@@ -7936,29 +7737,34 @@ pub(super) mod checkpoint_scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
-        let public = ScopeId::ROOT;
-        let private = session.fork_scope(public).unwrap();
         let owner = public_owner("root");
-        session
-            .bind_durable_public_scope(owner.clone(), public)
-            .unwrap();
-        let stage = session
-            .snapshot_binding_publication(owner.clone(), public, private, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
-        session.advance_public_visibility(public);
-        let decision = PublicationDecision::new();
+        let world = DurableBindingWorld::new(&mut session, &owner);
+        let public = world.source.scope();
+        let base = world.empty_base(&mut session);
+        let original = base.intent.clone();
+        let stage = base.stage().unwrap();
+        let sibling = world.empty_base(&mut session).stage().unwrap();
         assert!(matches!(
-            session.attempt_public_manifest(stage, &decision).unwrap(),
-            crate::session::PublicationAttempt::RestageMetadata(_)
+            session
+                .attempt_public_manifest(sibling, &PublicationDecision::new())
+                .unwrap(),
+            crate::session::PublicationAttempt::Settled(PublicManifestCommit::Durable)
         ));
+        let decision = PublicationDecision::new();
+        let crate::session::PublicationAttempt::Rebase(intent) =
+            session.attempt_public_manifest(stage, &decision).unwrap()
+        else {
+            panic!("a changed public predecessor must rebase the frozen execution")
+        };
+        assert!(Arc::ptr_eq(&intent, &original));
         assert_eq!(decision.phase(), super::super::PublicationPhase::Running);
-        let retry = session
-            .snapshot_binding_publication(owner, public, private, vec![])
+        let crate::session::ExecutionPublication::Bindings(base) = session
+            .restage_execution_publication(owner, intent)
             .unwrap()
-            .stage()
-            .unwrap();
+        else {
+            panic!("empty publication cannot require a declaration join")
+        };
+        let retry = base.stage().unwrap();
         assert!(matches!(
             session
                 .attempt_public_manifest(retry, &decision)
@@ -7969,7 +7775,7 @@ pub(super) mod checkpoint_scope_tests {
         assert_eq!(decision.phase(), super::super::PublicationPhase::Published);
         assert_eq!(
             session.public_visibility_snapshot_in(public).unwrap().epoch,
-            2
+            3
         );
     }
 
@@ -7978,21 +7784,45 @@ pub(super) mod checkpoint_scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
-        let public = ScopeId::ROOT;
-        let private = session.fork_scope(public).unwrap();
-        let owner = public_owner("root");
-        session
-            .bind_durable_public_scope(owner.clone(), public)
-            .unwrap();
-        session
+        use crate::session::world_cell_test_support::{begin_state_fixture_execution, InputRecipe};
+
+        // A durable predecessor is exhausted when staging its next owner epoch.
+        let source = session.mint_notebook_scope_with_lease(None).unwrap();
+        assert!(session
             .live_scopes
             .get_mut()
-            .insert(public, LiveScope::Unobserved(u64::MAX));
-        let stage = session
-            .snapshot_binding_publication(owner, public, private, vec![])
+            .insert(source.scope(), LiveScope::Unobserved(u64::MAX - 1))
+            .is_none());
+        let world = DurableBindingWorld::install(
+            &mut session,
+            &public_owner("root"),
+            source,
+            InputRecipe::minimal(),
+        );
+        let before = crate::session::recovery_test_fixture::domain_state(session.lib());
+        assert!(matches!(
+            world.empty_base(&mut session).stage(),
+            Err(SessionError::RecoveryManifest { .. })
+        ));
+
+        // Ephemeral staging does no storage work. The checked epoch advance
+        // still refuses before the cancellation decision can be claimed.
+        let source = session.mint_notebook_scope_with_lease(None).unwrap();
+        assert!(session
+            .live_scopes
+            .get_mut()
+            .insert(source.scope(), LiveScope::Unobserved(u64::MAX))
+            .is_none());
+        let execution =
+            begin_state_fixture_execution(&mut session, &source, &InputRecipe::minimal());
+        let intent = session.freeze_private_execution(&execution).unwrap();
+        let crate::session::ExecutionPublication::Bindings(base) = session
+            .restage_ephemeral_execution_publication(intent)
             .unwrap()
-            .stage()
-            .unwrap();
+        else {
+            panic!("expected binding-only publication")
+        };
+        let stage = base.stage().unwrap();
         let decision = PublicationDecision::new();
         assert!(matches!(
             session
@@ -8001,9 +7831,10 @@ pub(super) mod checkpoint_scope_tests {
             Err(SessionError::RecoveryManifest { .. })
         ));
         assert_eq!(decision.phase(), super::super::PublicationPhase::Running);
-        assert!(!crate::session::recovery_test_fixture::has_public_owners(
-            session.lib()
-        ));
+        assert_eq!(
+            crate::session::recovery_test_fixture::domain_state(session.lib()),
+            before
+        );
     }
 
     #[test]
@@ -8011,16 +7842,11 @@ pub(super) mod checkpoint_scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
-        let private = session.fork_scope(ScopeId::ROOT).unwrap();
         let owner = public_owner("root");
-        session
-            .bind_durable_public_scope(owner.clone(), ScopeId::ROOT)
-            .unwrap();
-        let staged = session
-            .snapshot_binding_publication(owner, ScopeId::ROOT, private, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        let world = DurableBindingWorld::new(&mut session, &owner);
+        let public = world.source.scope();
+        let before = session.public_visibility_snapshot_in(public).unwrap();
+        let staged = world.empty_base(&mut session).stage().unwrap();
         let path = recovery.store.path();
         std::fs::rename(path, path.with_extension("original")).unwrap();
         let _replacement = crate::session::RunRecoveryStore::create(path).unwrap();
@@ -8031,11 +7857,8 @@ pub(super) mod checkpoint_scope_tests {
         ));
         assert_eq!(decision.phase(), super::super::PublicationPhase::Running);
         assert_eq!(
-            session
-                .public_visibility_snapshot_in(ScopeId::ROOT)
-                .unwrap()
-                .epoch,
-            0
+            session.public_visibility_snapshot_in(public).unwrap(),
+            before
         );
     }
 
@@ -8044,30 +7867,28 @@ pub(super) mod checkpoint_scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
-        let public = ScopeId::ROOT;
-        let private = session.fork_scope(public).unwrap();
         let owner = public_owner("root");
-        session
-            .bind_durable_public_scope(owner.clone(), public)
-            .unwrap();
-        let capture = |session: &PersistentSession| {
-            session
-                .snapshot_binding_publication(owner.clone(), public, private, vec![])
-                .unwrap()
-                .stage()
-                .unwrap()
-        };
+        let world = DurableBindingWorld::new(&mut session, &owner);
+        let public = world.source.scope();
+        let base = world.empty_base(&mut session);
+        let intent = base.intent.clone();
         let version = crate::session::recovery_test_fixture::domain_state(session.lib()).revision;
-        let older = capture(&session);
+        let older = base.stage().unwrap();
         session
             .lib_mut()
-            .reserve_declaration_generation_durable()
+            .reserve_declaration_generations_durable(65)
             .unwrap();
         assert_ne!(
             crate::session::recovery_test_fixture::domain_state(session.lib()).revision,
             version
         );
-        let latest = capture(&session);
+        let crate::session::ExecutionPublication::Bindings(base) = session
+            .restage_execution_publication(owner.clone(), intent)
+            .unwrap()
+        else {
+            panic!("expected binding-only publication")
+        };
+        let latest = base.stage().unwrap();
         let before = session.public_visibility_snapshot_in(public).unwrap();
         // A separate writer advances storage without advancing this
         // session's installed graph. Restaging locally would reuse it.
@@ -8099,9 +7920,14 @@ pub(super) mod checkpoint_scope_tests {
             store.read_domain(domain).unwrap().unwrap().revision,
             refill.revision
         );
-        assert!(!crate::session::recovery_test_fixture::has_public_owners(
-            session.lib()
-        ));
+        assert_eq!(
+            store
+                .read_public_owner(domain, &owner)
+                .unwrap()
+                .unwrap()
+                .epoch,
+            before.epoch
+        );
     }
 
     #[test]
@@ -8110,36 +7936,21 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut first = publication_session(&recovery, dir.path(), 72);
         let mut second = publication_session(&recovery, dir.path(), 73);
-        let public = first.fork_scope(ScopeId::ROOT).unwrap();
-        let private = first.fork_scope(public).unwrap();
         let owner = public_owner("root/a");
-        first
-            .bind_durable_public_scope(owner.clone(), public)
-            .unwrap();
-        second
-            .bind_durable_public_scope(owner.clone(), ScopeId::ROOT)
-            .unwrap();
-        let foreign = first
-            .snapshot_binding_publication(owner.clone(), public, private, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        let world = DurableBindingWorld::new(&mut first, &owner);
+        let public = world.source.scope();
+        let other = DurableBindingWorld::new(&mut second, &owner);
+        assert_eq!(public, other.source.scope());
+        let base = world.empty_base(&mut first);
+        let foreign = base.clone().stage().unwrap();
         assert!(matches!(
             second
                 .attempt_public_manifest(foreign, &PublicationDecision::new())
                 .unwrap(),
             crate::session::PublicationAttempt::Settled(PublicManifestCommit::Refused { .. })
         ));
-        let retired = first
-            .snapshot_binding_publication(owner, public, private, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
-        let metadata = first
-            .snapshot_binding_publication(public_owner("root/a"), public, private, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        let retired = base.clone().stage().unwrap();
+        let metadata = base.stage().unwrap();
         first
             .lib_mut()
             .reserve_declaration_generations_durable(65)
@@ -8150,20 +7961,25 @@ pub(super) mod checkpoint_scope_tests {
         else {
             panic!("allocation refill requires metadata refresh")
         };
+        let before = crate::session::recovery_test_fixture::domain_state(first.lib());
         first.retire_scope(public);
         assert!(matches!(
             first.restage_publication_metadata(certified).unwrap(),
-            crate::session::PublicationAttempt::Settled(PublicManifestCommit::Refused { .. })
+            crate::session::PublicationAttempt::Settled(PublicManifestCommit::Refused { error })
+                if matches!(*error, SessionError::StaleStagedDeclaration)
         ));
         let decision = PublicationDecision::new();
         assert!(matches!(
-            first.attempt_public_manifest(retired, &decision).unwrap(),
-            crate::session::PublicationAttempt::Settled(PublicManifestCommit::Refused { .. })
+            first.attempt_public_manifest(retired, &decision),
+            Err(SessionError::SourceAdmission(
+                crate::session::SourceAdmissionError::StaleSourceLease
+            ))
         ));
         assert_eq!(decision.phase(), super::super::PublicationPhase::Running);
-        assert!(!crate::session::recovery_test_fixture::has_public_owners(
-            first.lib()
-        ));
+        assert_eq!(
+            crate::session::recovery_test_fixture::domain_state(first.lib()),
+            before
+        );
     }
 
     #[test]
@@ -8171,22 +7987,21 @@ pub(super) mod checkpoint_scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
-        let public_a = session.fork_scope(ScopeId::ROOT).unwrap();
-        let public_b = session.fork_scope(ScopeId::ROOT).unwrap();
-        let private_a = session.fork_scope(public_a).unwrap();
         let actor_a = public_owner("root/a");
         let actor_b = public_owner("root/b");
-        session
-            .bind_durable_public_scope(actor_a.clone(), public_a)
-            .unwrap();
-        session
-            .bind_durable_public_scope(actor_b.clone(), public_b)
-            .unwrap();
-        let mut foreign = session
-            .snapshot_binding_publication(actor_a.clone(), public_a, private_a, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        let a = DurableBindingWorld::new(&mut session, &actor_a);
+        let _b = DurableBindingWorld::new(&mut session, &actor_b);
+        let base = a.empty_base(&mut session);
+        assert!(matches!(
+            session.restage_execution_publication(actor_b.clone(), base.intent.clone()),
+            Err(SessionError::WrongPublicManifestTicket)
+        ));
+        assert!(matches!(
+            session.restage_ephemeral_execution_publication(base.intent.clone()),
+            Err(SessionError::WrongPublicManifestTicket)
+        ));
+        // The storage boundary also checks a staged durable owner's mapping.
+        let mut foreign = base.stage().unwrap();
         let super::super::StagedPublication::Bindings { base, .. } = &mut foreign.0 else {
             unreachable!()
         };
@@ -8195,19 +8010,13 @@ pub(super) mod checkpoint_scope_tests {
         };
         base.owner = actor_b;
         assert!(matches!(
-            session
-                .attempt_public_manifest(foreign, &PublicationDecision::new())
-                .map(crate::session::settled_manifest_attempt),
+            session.attempt_public_manifest(foreign, &PublicationDecision::new()),
             Err(SessionError::WrongPublicManifestTicket)
         ));
 
         // Materialize the initial lease before capturing this in-range control.
         session.lib_mut().reserve_join_generation_durable().unwrap();
-        let stage = session
-            .snapshot_binding_publication(actor_a, public_a, private_a, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        let stage = a.empty_base(&mut session).stage().unwrap();
         let revision = session.lib().log.publication_revision();
         session.lib_mut().reserve_join_generation_durable().unwrap();
         assert_eq!(session.lib().log.publication_revision(), revision);
@@ -8225,16 +8034,10 @@ pub(super) mod checkpoint_scope_tests {
         let cancelled_recovery =
             crate::session::recovery_test_fixture::RecoveryFixture::create(cancelled_dir.path());
         let mut cancelled = publication_session(&cancelled_recovery, cancelled_dir.path(), 72);
-        let private = cancelled.fork_scope(ScopeId::ROOT).unwrap();
         let owner = public_owner("root");
-        cancelled
-            .bind_durable_public_scope(owner.clone(), ScopeId::ROOT)
-            .unwrap();
-        let stage = cancelled
-            .snapshot_binding_publication(owner.clone(), ScopeId::ROOT, private, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        let world = DurableBindingWorld::new(&mut cancelled, &owner);
+        let before = crate::session::recovery_test_fixture::domain_state(cancelled.lib());
+        let stage = world.empty_base(&mut cancelled).stage().unwrap();
         let decision = PublicationDecision::new();
         decision.request_cancellation();
         assert!(matches!(
@@ -8244,23 +8047,18 @@ pub(super) mod checkpoint_scope_tests {
                 .unwrap(),
             PublicManifestCommit::Cancelled
         ));
-        assert!(!crate::session::recovery_test_fixture::has_public_owners(
-            cancelled.lib()
-        ));
+        assert_eq!(
+            crate::session::recovery_test_fixture::domain_state(cancelled.lib()),
+            before
+        );
 
         let failed_dir = tempfile::tempdir().unwrap();
         let failed_recovery =
             crate::session::recovery_test_fixture::RecoveryFixture::create(failed_dir.path());
         let mut failed = publication_session(&failed_recovery, failed_dir.path(), 73);
-        let private = failed.fork_scope(ScopeId::ROOT).unwrap();
-        failed
-            .bind_durable_public_scope(owner.clone(), ScopeId::ROOT)
-            .unwrap();
-        let stage = failed
-            .snapshot_binding_publication(owner, ScopeId::ROOT, private, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        let world = DurableBindingWorld::new(&mut failed, &owner);
+        let before = crate::session::recovery_test_fixture::domain_state(failed.lib());
+        let stage = world.empty_base(&mut failed).stage().unwrap();
         failed_recovery
             .store
             .inject_fault(crate::session::recovery_store::StoreFault::BeforeCommit);
@@ -8273,15 +8071,10 @@ pub(super) mod checkpoint_scope_tests {
             PublicManifestCommit::Refused { .. }
         ));
         assert_eq!(decision.phase(), super::super::PublicationPhase::Terminated);
-        assert!(failed
-            .lib()
-            .durable_graph
-            .as_ref()
-            .unwrap()
-            .graph
-            .public_surfaces()
-            .next()
-            .is_none());
+        assert_eq!(
+            crate::session::recovery_test_fixture::domain_state(failed.lib()),
+            before
+        );
     }
 
     #[test]
@@ -8292,16 +8085,11 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let owner_authority = Arc::clone(&recovery.owner);
         let mut session = publication_session(&recovery, root.path(), 74);
-        let private = session.fork_scope(ScopeId::ROOT).unwrap();
         let owner = public_owner("root/uncertain");
-        session
-            .bind_durable_public_scope(owner.clone(), ScopeId::ROOT)
-            .unwrap();
-        let staged = session
-            .snapshot_binding_publication(owner.clone(), ScopeId::ROOT, private, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
+        let world = DurableBindingWorld::new(&mut session, &owner);
+        let public = world.source.scope();
+        let before = session.public_visibility_snapshot_in(public).unwrap();
+        let staged = world.empty_base(&mut session).stage().unwrap();
         recovery.store.inject_fault(StoreFault::CommitError);
 
         let decision = PublicationDecision::new();
@@ -8331,29 +8119,29 @@ pub(super) mod checkpoint_scope_tests {
         );
         assert!(decision.claim_commit().is_none());
         assert!(recovery.store.ensure_ready().is_err());
-        assert!(session
-            .begin_durable_private_execution(&owner, ScopeId::ROOT)
-            .is_err());
-        assert!(session
-            .lib()
-            .durable_graph
-            .as_ref()
-            .unwrap()
-            .graph
-            .public_surfaces()
-            .next()
-            .is_none());
+        assert!(session.durable_public_readiness(&owner, public).is_err());
+        assert_eq!(
+            session.public_visibility_snapshot_in(public).unwrap(),
+            before
+        );
+        let graph = &session.lib().durable_graph.as_ref().unwrap().graph;
+        assert_eq!(graph.resident_surface(&owner).unwrap().epoch, before.epoch);
 
+        drop(world);
         drop(session);
         drop(recovery);
         let reopened =
             crate::session::recovery_test_fixture::RecoveryFixture::reopen(owner_authority);
         let domain = RecoveryDomainId::Session(tidepool_repr::SessionId(74));
-        assert!(reopened
-            .store
-            .read_public_owner(domain, &owner)
-            .unwrap()
-            .is_some());
+        assert_eq!(
+            reopened
+                .store
+                .read_public_owner(domain, &owner)
+                .unwrap()
+                .unwrap()
+                .epoch,
+            before.epoch + 1
+        );
     }
 
     #[test]
@@ -8490,19 +8278,21 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap()
             .unwrap();
         let b = session.mint_isolated_scope();
-        // Both views are empty. Only the isolated one may replace a notebook.
+        // All three views are empty. Only B has neither an owner nor a captured tip.
         let capture = session.fork_scope(b).unwrap();
         assert!(session.binding_tip_id(capture).is_some());
-        assert!(matches!(
-            session.prepare_notebook_generation(
-                capture,
-                &owner,
-                Some(head_a.clone()),
-                generation_refs(2),
-                None
-            ),
-            Err(SessionError::WrongPublicManifestTicket)
-        ));
+        for unavailable in [capture, a] {
+            assert!(matches!(
+                session.prepare_notebook_generation(
+                    unavailable,
+                    &owner,
+                    Some(head_a.clone()),
+                    generation_refs(2),
+                    None
+                ),
+                Err(SessionError::WrongPublicManifestTicket)
+            ));
+        }
         session.retire_scope(capture);
         let prepared = session
             .prepare_notebook_generation(b, &owner, Some(head_a.clone()), generation_refs(2), None)
@@ -8573,6 +8363,101 @@ pub(super) mod checkpoint_scope_tests {
             .read_public_owner(RecoveryDomainId::Root, &owner)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn generation_replacement_rechecks_both_ends_of_the_placement_before_commit() {
+        for claim_owner in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut session, source, owner) = bootstrap_session(root.path(), 967);
+            let initial = session
+                .prepare_notebook_generation(source.scope(), &owner, None, generation_refs(1), None)
+                .unwrap();
+            let head = initial.selection();
+            session
+                .commit_notebook_generation(initial, &PublicationDecision::new(), |_| {})
+                .unwrap();
+            let b = session.mint_isolated_scope();
+            let prepared = session
+                .prepare_notebook_generation(
+                    b,
+                    &owner,
+                    Some(head.clone()),
+                    generation_refs(2),
+                    None,
+                )
+                .unwrap();
+            let revision = session.scope_version(b).unwrap();
+            let (bound, scope) = if claim_owner {
+                (prepared.owner().clone(), session.mint_isolated_scope())
+            } else {
+                (public_owner("root/intervening"), b)
+            };
+            session
+                .bind_durable_public_scope(bound.clone(), scope)
+                .unwrap();
+            assert_eq!(session.scope_version(b), Some(revision));
+            let decision = PublicationDecision::new();
+            assert!(matches!(
+                session.commit_notebook_generation(prepared, &decision, |_| panic!(
+                    "conflicting generation published"
+                )),
+                Err(SessionError::WrongPublicManifestTicket)
+            ));
+            assert_eq!(decision.phase(), crate::session::PublicationPhase::Running);
+            assert_eq!(
+                session.active_notebook_generation(&owner).unwrap(),
+                Some(head)
+            );
+            assert_eq!(
+                session.lib().durable_public_scopes.get(&bound),
+                Some(&scope)
+            );
+        }
+    }
+
+    #[test]
+    fn superseded_generation_preserves_the_stale_epoch_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut session, source, owner) = bootstrap_session(root.path(), 968);
+        let initial = session
+            .prepare_notebook_generation(source.scope(), &owner, None, generation_refs(1), None)
+            .unwrap();
+        let head = initial.selection();
+        session
+            .commit_notebook_generation(initial, &PublicationDecision::new(), |_| {})
+            .unwrap();
+        let [winner, sibling] = [2, 3].map(|marker| {
+            let scope = session.mint_isolated_scope();
+            session
+                .prepare_notebook_generation(
+                    scope,
+                    &owner,
+                    Some(head.clone()),
+                    generation_refs(marker),
+                    None,
+                )
+                .unwrap()
+        });
+        let selected = winner.selection();
+        assert_eq!(winner.owner(), sibling.owner());
+        assert!(matches!(
+            session
+                .commit_notebook_generation(winner, &PublicationDecision::new(), |_| {})
+                .unwrap(),
+            DurablePublicOwnerPublication::Committed(_)
+        ));
+        let decision = PublicationDecision::new();
+        assert!(matches!(
+            session.commit_notebook_generation(sibling, &decision, |_| panic!("superseded generation published")),
+            Ok(DurablePublicOwnerPublication::Refused { error })
+                if matches!(*error, SessionError::RecoveryStoreRefused(crate::session::StoreRefusal::StaleEpoch))
+        ));
+        assert_eq!(decision.phase(), crate::session::PublicationPhase::Running);
+        assert_eq!(
+            session.active_notebook_generation(&owner).unwrap(),
+            Some(selected)
+        );
     }
 
     #[test]
@@ -9970,9 +9855,6 @@ impl PersistentSession {
                 })
             })
             .transpose()?;
-        let snapshot = self
-            .public_visibility_snapshot_in(scope)
-            .ok_or(SessionError::DeadScope(scope))?;
         if scope == ScopeId::ROOT
             || expected
                 .as_ref()
@@ -9980,20 +9862,29 @@ impl PersistentSession {
         {
             return Err(SessionError::WrongPublicManifestTicket);
         }
-        if expected.is_some()
-            && (self.binding_tip_id(scope).is_some()
-                || snapshot.declaration_tip.0 != 0
-                || !snapshot.bindings.is_empty()
-                || !snapshot.source_instances.is_empty()
-                || self.lib().current_exact_context_in(scope).is_some())
-        {
-            return Err(SessionError::WrongPublicManifestTicket);
-        }
-        let id = match &expected {
-            Some(head) => head.generation().next()?,
-            None => super::NotebookGenerationId::INITIAL,
+        let (owner, snapshot) = match &expected {
+            None => {
+                let owner = actor.for_notebook_generation(super::NotebookGenerationId::INITIAL);
+                let snapshot = self.validate_durable_public_admission(&owner, scope)?;
+                (owner, snapshot)
+            }
+            Some(head) => {
+                let owner = actor.for_notebook_generation(head.generation().next()?);
+                let snapshot = self
+                    .public_visibility_snapshot_in(scope)
+                    .ok_or(SessionError::DeadScope(scope))?;
+                if self.lib().durable_scope_binding(&owner, scope) != DurableScopeBinding::Vacant
+                    || self.binding_tip_id(scope).is_some()
+                    || snapshot.declaration_tip.0 != 0
+                    || !snapshot.bindings.is_empty()
+                    || !snapshot.source_instances.is_empty()
+                    || self.lib().current_exact_context_in(scope).is_some()
+                {
+                    return Err(SessionError::WrongPublicManifestTicket);
+                }
+                (owner, snapshot)
+            }
         };
-        let owner = actor.for_notebook_generation(id);
         let state = self
             .lib()
             .durable_graph
@@ -10016,15 +9907,7 @@ impl PersistentSession {
         let source_root = context.as_ref().map(|context| context.root().clone());
         let mut candidate = graph.candidate();
         let epoch = if expected.is_none() {
-            let surface = state
-                .graph
-                .surface(&owner)
-                .map_err(|e| super::recovery::graph_error(&state.path, e))?
-                .ok_or(SessionError::WrongPublicManifestTicket)?;
-            if self.lib().durable_public_scopes.get(&owner) != Some(&scope) {
-                return Err(SessionError::WrongPublicManifestTicket);
-            }
-            surface.epoch
+            snapshot.epoch
         } else {
             let mut surface = super::recovery::RecoveryPublicSurface::empty(owner.clone());
             surface.context_root = source_root;
@@ -10079,13 +9962,8 @@ impl PersistentSession {
         if !Arc::ptr_eq(target.original_source(), original_source) {
             return Err(super::SourceAdmissionError::ForeignTransaction.into());
         }
-        if !prepared.owner_stamp.matches(self.admission_owner())
-            || self.public_visibility_snapshot_in(prepared.scope).as_ref()
-                != Some(&prepared.snapshot)
-            || self.scope_version(prepared.scope).as_ref() != Some(&prepared.transition.predecessor)
-        {
-            return Err(SessionError::WrongPublicManifestTicket);
-        }
+        prepared.validate_predecessor(self)?;
+        prepared.validate_placement(self.lib())?;
         if let Some(source) = &prepared.source {
             tidepool_toolchain::timing::record_host_work(
                 tidepool_toolchain::timing::HostWorkCounter::ColdBootstrap,
@@ -10221,10 +10099,27 @@ impl PersistentSession {
                 .checkpoint()
                 .map_err(tidepool_toolchain::CompileError::from)?;
         }
+        prepared.validate_predecessor(self)?;
+        let lib = self.lib();
+        let state = lib
+            .durable_graph
+            .as_ref()
+            .ok_or(SessionError::WrongPublicManifestTicket)?;
+        if state.domain_id != prepared.domain || state.store.database_id() != prepared.database_id {
+            return Err(SessionError::WrongPublicManifestTicket);
+        }
+        if state
+            .store
+            .active_notebook_generation(state.domain_id, prepared.owner())
+            .map_err(|e| SessionError::RecoveryStore(Box::new(e)))?
+            != prepared.expected
+        {
+            return Ok(super::durable_owner_disposition(
+                super::StoreDisposition::Refused(super::StoreRefusal::StaleEpoch),
+            ));
+        }
+        prepared.validate_placement(lib)?;
         let super::PreparedNotebookGeneration {
-            owner_stamp,
-            domain: issued_domain,
-            database_id,
             mut staged,
             scope,
             snapshot,
@@ -10232,31 +10127,8 @@ impl PersistentSession {
             expected,
             source,
             transition,
+            ..
         } = prepared;
-        if !owner_stamp.matches(self.admission_owner())
-            || self.scope_version(scope).as_ref() != Some(&transition.predecessor)
-            || self.public_visibility_snapshot_in(scope).as_ref() != Some(&snapshot)
-        {
-            return Err(SessionError::WrongPublicManifestTicket);
-        }
-        let lib = self.lib();
-        let state = lib
-            .durable_graph
-            .as_ref()
-            .ok_or(SessionError::WrongPublicManifestTicket)?;
-        if state.domain_id != issued_domain || state.store.database_id() != database_id {
-            return Err(SessionError::WrongPublicManifestTicket);
-        }
-        if state
-            .store
-            .active_notebook_generation(state.domain_id, &next.owner)
-            .map_err(|e| SessionError::RecoveryStore(Box::new(e)))?
-            != expected
-        {
-            return Ok(super::durable_owner_disposition(
-                super::StoreDisposition::Refused(super::StoreRefusal::StaleEpoch),
-            ));
-        }
         // Metadata and unrelated A publications do not invalidate prepared B.
         // Rebase its exact surface on the latest graph without compiler work.
         let current = state

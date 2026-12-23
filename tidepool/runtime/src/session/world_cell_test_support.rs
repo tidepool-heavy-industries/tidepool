@@ -65,6 +65,15 @@ pub(in crate::session) struct InputRecipe {
 }
 
 impl InputRecipe {
+    pub(in crate::session) fn minimal() -> Self {
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+        Self::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            effects.include_paths().to_vec(),
+        )
+    }
+
     pub(in crate::session) fn capture(
         preamble: String,
         row: String,
@@ -207,28 +216,120 @@ pub(in crate::session) fn bootstrap_state_world_for(
     recipe: &InputRecipe,
     source: &Arc<RuntimeLexicalScopeLease>,
 ) -> Arc<tidepool_toolchain::compiler_world::CompilerWorld> {
+    with_fixture_resident(state, |resident| {
+        bootstrap_world_for(resident, recipe, source)
+    })
+}
+
+fn with_fixture_resident<T>(
+    state: &mut PersistentSession,
+    action: impl FnOnce(&mut ResidentSession<frunk::HNil, FixtureOutput>) -> T,
+) -> T {
     let mut resident = ResidentSession::from_persistent_for_test(
         frunk::HNil,
         FixtureOutput,
         std::mem::replace(state, PersistentSession::new(None, 1024)),
     );
-    let world = bootstrap_world_for(&mut resident, recipe, source);
+    let result = action(&mut resident);
+    // Prefix drops enqueue root releases. Complete the resident checkout
+    // before returning the bare machine to substrate-level assertions.
+    resident.settle_dropped_custody();
     *state = resident.state;
-    world
+    result
+}
+
+/// A durable notebook with its actual source issuer, initialized public
+/// surface and installed compiler World. Storage tests can freeze an empty
+/// execution without fabricating private writes or compiler progress.
+pub(in crate::session) struct DurableBindingWorld {
+    pub(in crate::session) source: Arc<RuntimeLexicalScopeLease>,
+    recipe: InputRecipe,
+    owner: crate::session::RecoveryPublicOwner,
+}
+
+impl DurableBindingWorld {
+    pub(in crate::session) fn new(
+        state: &mut PersistentSession,
+        owner: &crate::session::RecoveryPublicOwner,
+    ) -> Self {
+        let source = state.mint_notebook_scope_with_lease(None).unwrap();
+        Self::install(state, owner, source, InputRecipe::minimal())
+    }
+
+    pub(in crate::session) fn install(
+        state: &mut PersistentSession,
+        owner: &crate::session::RecoveryPublicOwner,
+        source: Arc<RuntimeLexicalScopeLease>,
+        recipe: InputRecipe,
+    ) -> Self {
+        assert!(matches!(
+            state
+                .initialize_durable_public_scope(owner.clone(), source.scope())
+                .unwrap(),
+            crate::session::PublicManifestCommit::Durable
+        ));
+        with_fixture_resident(state, |resident| {
+            bootstrap_public_world_for(resident, &recipe, &source, Some(owner));
+        });
+        Self {
+            source,
+            recipe,
+            owner: owner.clone(),
+        }
+    }
+
+    fn begin(&self, state: &mut PersistentSession) -> Arc<PrivateExecutionAdmission> {
+        Arc::new(
+            state_source_action(state, self.source.original_source().clone(), |state| {
+                state.begin_durable_private_execution(&self.owner, self.source.scope())
+            })
+            .unwrap(),
+        )
+    }
+
+    pub(in crate::session) fn execute(
+        &self,
+        state: &mut PersistentSession,
+        cell: &str,
+    ) -> Arc<PrivateExecutionAdmission> {
+        let execution = self.begin(state);
+        with_fixture_resident(state, |resident| {
+            execute_fixture_cell_for(resident, &self.source, &self.recipe, &execution, cell);
+        });
+        execution
+    }
+
+    pub(in crate::session) fn binding_base(
+        &self,
+        state: &mut PersistentSession,
+        execution: &PrivateExecutionAdmission,
+    ) -> crate::session::PublicManifestBase {
+        let intent = state.freeze_private_execution(execution).unwrap();
+        let crate::session::ExecutionPublication::Bindings(base) = state
+            .restage_execution_publication(self.owner.clone(), intent)
+            .unwrap()
+        else {
+            panic!("expected a binding-only World publication")
+        };
+        base
+    }
+
+    pub(in crate::session) fn empty_base(
+        &self,
+        state: &mut PersistentSession,
+    ) -> crate::session::PublicManifestBase {
+        let execution = self.begin(state);
+        self.binding_base(state, &execution)
+    }
 }
 
 pub(in crate::session) fn prepare_state_fixture_cell(
     state: &mut PersistentSession,
     execution: Arc<PrivateExecutionAdmission>,
 ) -> Result<crate::session::PrivateCellPreparation, SessionError> {
-    let mut resident = ResidentSession::from_persistent_for_test(
-        frunk::HNil,
-        FixtureOutput,
-        std::mem::replace(state, PersistentSession::new(None, 1024)),
-    );
-    let preparation = resident.prepare_private_execution(execution, None);
-    *state = resident.state;
-    preparation
+    with_fixture_resident(state, |resident| {
+        resident.prepare_private_execution(execution, None)
+    })
 }
 
 pub(in crate::session) fn parse_private_fixture_cell(
@@ -487,14 +588,14 @@ pub(in crate::session) fn observation_scaffold(
     .unwrap()
 }
 
-pub(in crate::session) fn assert_world_expression<H, O>(
+pub(in crate::session) fn observe_world_question<H, O>(
     resident: &mut ResidentSession<H, O>,
     source: &Arc<RuntimeLexicalScopeLease>,
     recipe: &InputRecipe,
     scaffold: &Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>,
-    expression: &str,
-    expected: &str,
-) where
+    question: tidepool_toolchain::compiler_world::WorldObservationQuestion,
+) -> tidepool_toolchain::inspection::ScopedReply
+where
     H: crate::DispatchEffect<O> + Send,
     O: OutputSink + Sync,
 {
@@ -502,8 +603,7 @@ pub(in crate::session) fn assert_world_expression<H, O>(
         finish_admitted_world_inspection, run_admitted_world_scope_inspection, NameScope,
         RuntimeCompileInputs,
     };
-    use tidepool_toolchain::compiler_world::{WorldObservationOutcome, WorldObservationQuestion};
-    use tidepool_toolchain::inspection::ScopedReply;
+    use tidepool_toolchain::compiler_world::WorldObservationOutcome;
     let public = source.scope();
     let pin = resident
         .capture_inspection_scope_in(
@@ -531,7 +631,7 @@ pub(in crate::session) fn assert_world_expression<H, O>(
                     owner,
                     admitted,
                     || Ok(Some(recipe.sources.clone())),
-                    WorldObservationQuestion::Expression(expression.to_owned()),
+                    question,
                     pin,
                 )
             },
@@ -543,11 +643,38 @@ pub(in crate::session) fn assert_world_expression<H, O>(
         &recipe.reference,
         source.original_source()
     ));
+    match completed.answer() {
+        WorldObservationOutcome::Answer(answer) => answer.clone(),
+        WorldObservationOutcome::Rejected(reason) => {
+            panic!("World observation rejected: {reason:?}")
+        }
+    }
+}
+
+pub(in crate::session) fn assert_world_expression<H, O>(
+    resident: &mut ResidentSession<H, O>,
+    source: &Arc<RuntimeLexicalScopeLease>,
+    recipe: &InputRecipe,
+    scaffold: &Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>,
+    expression: &str,
+    expected: &str,
+) where
+    H: crate::DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
+    use tidepool_toolchain::compiler_world::WorldObservationQuestion;
+    use tidepool_toolchain::inspection::ScopedReply;
+    let answer = observe_world_question(
+        resident,
+        source,
+        recipe,
+        scaffold,
+        WorldObservationQuestion::Expression(expression.to_owned()),
+    );
     assert!(
-        matches!(completed.answer(), WorldObservationOutcome::Answer(ScopedReply::Expression { expression: observed, display, .. })
+        matches!(&answer, ScopedReply::Expression { expression: observed, display, .. }
             if observed == expression && display.rsplit('.').next() == Some(expected)),
-        "{expression}: {:?}",
-        completed.answer()
+        "{expression}: {answer:?}",
     );
 }
 

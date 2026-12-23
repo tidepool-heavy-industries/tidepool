@@ -480,19 +480,18 @@ fn declaration_all_prospective_owners_require_same_issuance_even_for_equal_suppo
                     table.prepared_declaration_projection(Some(origin), changes),
                     Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
                 ));
-                assert!(matches!(
-                    table.prepared_scope_snapshot_in(scope, Some(origin), Some(changes)),
-                    Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
-                ));
             });
         }
+        let bare = table
+            .prepare_declaration_binding_changes_in(scope, &[])
+            .unwrap();
         without_allocations(|| {
             assert!(matches!(
-                table.prepared_scope_snapshot_in(scope, None, Some(&dx)),
+                table.prepared_declaration_projection(None, &dx),
                 Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
             ));
             assert!(matches!(
-                table.prepared_scope_snapshot_in(scope, Some(&x), None),
+                table.prepared_declaration_projection(Some(&x), &bare),
                 Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
             ));
         });
@@ -503,8 +502,10 @@ fn declaration_all_prospective_owners_require_same_issuance_even_for_equal_suppo
         assert_eq!(table.scope_count(), before_scopes);
         // A correctly paired empty or already-promoted preparation remains
         // supported through projection, commit and capture.
-        let expected = table
-            .prepared_scope_snapshot_in(scope, Some(&x), Some(&dx))
+        let (_, expected) = table
+            .prepared_declaration_projection(Some(&x), &dx)
+            .unwrap()
+            .into_scope_facts()
             .unwrap();
         let expected_visible = visible(&table, scope);
         let ready = table.reserve_declaration(Some(x), dx).unwrap();
@@ -531,7 +532,7 @@ fn declaration_prospective_owners_refuse_foreign_or_stale_bare_preparations() {
         .unwrap();
     without_allocations(|| {
         assert!(matches!(
-            table.prepared_scope_snapshot_in(scope, Some(&origin), Some(&changes)),
+            table.prepared_declaration_projection(Some(&origin), &changes),
             Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
         ));
     });
@@ -544,7 +545,7 @@ fn declaration_prospective_owners_refuse_foreign_or_stale_bare_preparations() {
     table.bind_in(scope, entry("new", 261)).unwrap();
     without_allocations(|| {
         assert!(matches!(
-            table.prepared_scope_snapshot_in(scope, Some(&origin), Some(&changes)),
+            table.prepared_declaration_projection(Some(&origin), &changes),
             Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
         ));
     });
@@ -1040,18 +1041,24 @@ proptest! {
             prop_assert_eq!(projected_changes.into_iter().collect::<BTreeMap<_, _>>(), expected_changes.clone());
             let (predicted, predicted_snapshot) = projection.into_scope_facts().unwrap();
             prop_assert_eq!(table.scope_witness(target), Some(before.clone()));
+            let mut projected_model = visible_model.clone();
+            for (name, winner) in expected_changes {
+                if let Some(id) = winner {
+                    projected_model.insert(name, id);
+                } else {
+                    projected_model.remove(&name);
+                }
+            }
+            let projected_names = predicted_snapshot.visible_bindings()
+                .map(|(name, id)| (name.0.clone(), id))
+                .collect::<BTreeMap<_, _>>();
+            prop_assert_eq!(&projected_names, &projected_model);
             if commit {
                 let ready = table.reserve_promotion(token).unwrap();
                 without_allocations(|| { ready.commit(); });
                 prop_assert_eq!(table.scope_witness(target), Some(predicted));
                 prop_assert_eq!(table.scope_snapshot(target).unwrap(), predicted_snapshot);
-                for (name, winner) in expected_changes {
-                    if let Some(id) = winner {
-                        visible_model.insert(name, id);
-                    } else {
-                        visible_model.remove(&name);
-                    }
-                }
+                visible_model = projected_model;
             } else {
                 drop(token);
                 prop_assert_eq!(table.scope_witness(target), Some(before));

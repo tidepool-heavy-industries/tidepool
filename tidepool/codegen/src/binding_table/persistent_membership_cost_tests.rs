@@ -22,6 +22,7 @@ fn admission_snapshots_share_membership_independently_of_live_readers() {
         costs.push(allocations.requested_bytes());
         let snapshot = snapshot.unwrap();
         assert!(snapshot.dependencies.ptr_eq(&captured.dependencies));
+        assert!(snapshot.names.ptr_eq(&captured.names));
         let latest = SessionVarId::from_extract(length);
         let (retired, after) = table
             .retire_owner_with_scope_snapshot(owner, latest)

@@ -2459,6 +2459,72 @@ mod selection_tests {
     }
 
     #[test]
+    fn custody_only_publication_changes_world_admission_without_selecting_a_source() {
+        let (mut machine, leases) = installed_leases();
+        let mut table = BindingTable::new();
+        let owner = ScopeId::ROOT;
+        let target = table.mint_isolated();
+        let before = table.scope_snapshot(target).unwrap();
+        assert!(before.available_sources().is_empty());
+        assert_eq!(table.scope_snapshot(target).unwrap(), before);
+
+        let attachment = NativeInstanceAttachment::installed(
+            SourceInstanceDomain::for_scope(owner),
+            NativeInstanceLease::Home(leases[0].clone()),
+        );
+        let admission = table
+            .register_source_instances_in_domains(owner, vec![attachment], &machine)
+            .ok()
+            .unwrap();
+        let installed = admission.binding_snapshot();
+        assert_eq!(installed.as_ref(), &table.scope_snapshot(owner).unwrap());
+        assert_eq!(installed.available_sources(), &admission.selected_keys());
+        let plan = table
+            .prepare_exact_publication_in(owner, target, &[], installed.available_sources())
+            .unwrap();
+        let (_, projected) = table
+            .prepared_promotion_projection(&plan)
+            .unwrap()
+            .into_scope_facts()
+            .unwrap();
+        assert_ne!(before, projected);
+        assert_eq!(projected.available_sources(), installed.available_sources());
+        assert_eq!(table.scope_snapshot(target).unwrap(), before);
+        table.reserve_promotion(plan).unwrap().commit();
+        assert!(table.selected_source_instances_in(target).is_empty());
+        assert_eq!(table.scope_snapshot(target).unwrap(), projected);
+        assert_eq!(
+            table.fork_world_execution_scope(target, &before),
+            Err(crate::binding_table::BindingPromotionError::UnverifiableSourceSelection)
+        );
+        let child = table
+            .fork_world_execution_scope(target, &projected)
+            .unwrap();
+        assert_eq!(
+            table.source_instance_keys_in(child),
+            admission.selected_keys()
+        );
+        assert!(table.selected_source_instances_in(child).is_empty());
+        for scope in [target, child] {
+            assert!(table
+                .retire_scope(scope)
+                .unwrap()
+                .source_instances
+                .is_empty());
+        }
+        assert_eq!(
+            table
+                .rollback_source_admission(owner, &admission)
+                .unwrap()
+                .len(),
+            1
+        );
+        for lease in leases {
+            assert!(machine.release(lease.handle()));
+        }
+    }
+
+    #[test]
     fn source_admission_rollback_requires_its_issuing_table() {
         let (mut machine, leases) = installed_leases();
         let scope = ScopeId::ROOT;

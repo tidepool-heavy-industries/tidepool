@@ -3667,7 +3667,6 @@ fn paired_binding_only_intent_removes_later_value_head_and_preserves_type_namesp
     };
     let after_declared = publication_captures();
     assert!(base
-        .semantic
         .expected_public
         .bindings
         .contains(&("%%".into(), value_id)));

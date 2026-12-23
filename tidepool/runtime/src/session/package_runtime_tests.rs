@@ -119,7 +119,6 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                 struct StagedFixture {
                     scope: ScopeId,
                     install: CertifiedTurnInstall,
-                    snapshot: tidepool_codegen::binding_table::BindingScopeSnapshot,
                 }
                 let [first, second, refused] = scopes.map(|scope| {
                     let resolved = session
@@ -133,11 +132,7 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                             scope,
                         )
                         .unwrap();
-                    StagedFixture {
-                        scope,
-                        install,
-                        snapshot: resolved.snapshot,
-                    }
+                    StagedFixture { scope, install }
                 });
                 let first_support = staged_apply_support(&first.install);
                 let second_support = staged_apply_support(&second.install);
@@ -159,7 +154,6 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                         Some(bootstrap),
                         first.install,
                         metadata.clone(),
-                        first.snapshot,
                     )
                     .unwrap()
                     .into_parts()
@@ -176,7 +170,6 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                     None,
                     refused.install,
                     metadata.clone(),
-                    refused.snapshot,
                 ) {
                     Err(error) => error,
                     Ok(_) => panic!("retired scope accepted its staged native batch"),
@@ -197,13 +190,7 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                     assert_program_retired(session.prepared_mut().unwrap(), program);
                 }
                 let second_program = session
-                    .finish_certified_turn_in(
-                        second.scope,
-                        None,
-                        second.install,
-                        metadata,
-                        second.snapshot,
-                    )
+                    .finish_certified_turn_in(second.scope, None, second.install, metadata)
                     .unwrap()
                     .into_parts()
                     .0;

@@ -541,6 +541,110 @@ fn frozen_exact_ids_exclude_later_ancestor_and_sibling_bindings() {
 }
 
 #[test]
+fn world_fork_rejects_hidden_name_even_when_exact_binding_survives() {
+    let mut table = BindingTable::new();
+    let parent = table.mint_isolated();
+    let id = table.bind_in(parent, entry("x", 1)).unwrap();
+    let before = table.scope_snapshot(parent).unwrap();
+    assert_eq!(table.resolve_in(parent, "x").unwrap().id, id);
+
+    let changes = table
+        .prepare_declaration_binding_changes_in(parent, &["x".into()])
+        .unwrap();
+    table.reserve_declaration(None, changes).unwrap().commit();
+    assert!(table.resolve_in(parent, "x").is_none());
+    assert_eq!(table.scope_reachable_binding_ids(parent), vec![id]);
+
+    assert_eq!(
+        table.fork_world_execution_scope(parent, &before),
+        Err(BindingPromotionError::UnverifiableSourceSelection)
+    );
+    assert_eq!(table.scope_count(), 2);
+    assert_eq!(table.lease_count(id), 0);
+    let after = table.scope_snapshot(parent).unwrap();
+    let child = table.fork_world_execution_scope(parent, &after).unwrap();
+    assert!(table.resolve_in(child, "x").is_none());
+    assert_eq!(table.scope_reachable_binding_ids(child), vec![id]);
+}
+
+#[test]
+fn local_placement_of_the_same_inherited_winner_changes_world_admission() {
+    let mut table = BindingTable::new();
+    let root = ScopeId::ROOT;
+    let id = table.bind_in(root, entry("x", 9)).unwrap();
+    let target = table.fork_scope(root).unwrap();
+    let sibling = table.fork_scope(root).unwrap();
+    let inherited = table.scope_snapshot(target).unwrap();
+    let prepared = table
+        .prepare_exact_publication_in(root, target, &[id], &[])
+        .unwrap();
+    let (_, projected) = table
+        .prepared_promotion_projection(&prepared)
+        .unwrap()
+        .into_scope_facts()
+        .unwrap();
+    assert!(inherited
+        .visible_bindings()
+        .eq(projected.visible_bindings()));
+    assert_eq!(inherited.dependencies, projected.dependencies);
+    assert_ne!(inherited, projected);
+    table.reserve_promotion(prepared).unwrap().commit();
+    assert_eq!(table.scope_snapshot(target).unwrap(), projected);
+    assert_eq!(
+        table.fork_world_execution_scope(target, &inherited),
+        Err(BindingPromotionError::UnverifiableSourceSelection)
+    );
+
+    // Earlier local writes outrank an inherited winner but cannot replace
+    // the same binding when it is already placed in this scope.
+    table.bind_in(target, entry("x", 1)).unwrap();
+    let local = table.bind_in(sibling, entry("x", 2)).unwrap();
+    assert_eq!(table.resolve_in(target, "x").unwrap().id, id);
+    assert_eq!(table.resolve_in(sibling, "x").unwrap().id, local);
+}
+
+#[test]
+fn private_selection_refuses_name_drift_at_both_freeze_and_publication() {
+    let mut table = BindingTable::new();
+    let public = table.mint_isolated();
+    let id = table.bind_in(public, entry("x", 1)).unwrap();
+    let admitted = table.scope_snapshot(public).unwrap();
+    let private = table.fork_world_execution_scope(public, &admitted).unwrap();
+    let before = table.scope_snapshot(private).unwrap();
+    let stale = table
+        .prepare_world_execution_selection_delta(private, &before)
+        .unwrap();
+    table.remove_current_in(private, "x");
+    assert_eq!(table.scope_reachable_binding_ids(private), vec![id]);
+    assert!(matches!(
+        table.prepare_world_execution_selection_delta(private, &before),
+        Err(BindingPromotionError::ConflictingSourceOrigin)
+    ));
+    let fresh_plan = table
+        .prepare_exact_publication_in(private, public, &[], &[])
+        .unwrap();
+    assert!(matches!(
+        table.prepare_world_execution_selection(private, public, &stale, fresh_plan),
+        Err(BindingPromotionError::ConflictingSourceOrigin)
+    ));
+    assert_eq!(table.scope_snapshot(public).unwrap(), admitted);
+
+    // An accepted private native suffix alone cannot publish a private mask.
+    let after = table.scope_snapshot(private).unwrap();
+    let current = table
+        .prepare_world_execution_selection_delta(private, &after)
+        .unwrap();
+    let plan = table
+        .prepare_exact_publication_in(private, public, &[], &[])
+        .unwrap();
+    let prepared = table
+        .prepare_world_execution_selection(private, public, &current, plan)
+        .unwrap();
+    table.reserve_promotion(prepared).unwrap().commit();
+    assert_eq!(table.scope_snapshot(public).unwrap(), admitted);
+}
+
+#[test]
 fn fork_refuses_dead_stale_foreign_and_exhausted_before_issuance() {
     let mut table = BindingTable::new();
     let parent = table.mint_isolated();
@@ -701,10 +805,11 @@ fn local_witness_changes_for_removed_and_hidden_names_with_retained_roots() {
         table.remove_current_in(scope, "retained");
         assert!(table.resolve_in(scope, "retained").is_none());
         let observed = table.scope_snapshot(scope).unwrap();
-        assert_eq!(
-            issued, observed,
-            "name visibility is separate from retained roots"
-        );
+        assert_eq!(issued.dependencies, observed.dependencies);
+        assert!(observed.dependencies.contains(&retained));
+        assert_eq!(issued.available_sources(), observed.available_sources());
+        assert_ne!(issued.names, observed.names);
+        assert_ne!(issued, observed);
         assert_ne!(cache, table.scope_witness(scope).unwrap());
     }
 }

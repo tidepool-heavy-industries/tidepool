@@ -153,7 +153,6 @@ pub(super) struct WorldExecutionIntent {
 /// Captured causal facts before selecting whether this attempt needs a join.
 struct CapturedDeclarationPublication {
     public: PublicManifestBase,
-    intent: Arc<FrozenWorldExecution>,
     basis: super::lexical_projection::CapturedDeclarationBasis,
     surface: AdmittedDeclarationSurface,
 }
@@ -168,7 +167,6 @@ static_assertions::assert_not_impl_any!(JoinReservation: Clone, Copy);
 pub struct DeclarationPublicationBase {
     pub(super) public: PublicManifestBase,
     reservation: JoinReservation,
-    intent: Arc<FrozenWorldExecution>,
     basis: super::lexical_projection::CapturedDeclarationBasis,
     surface: AdmittedDeclarationSurface,
     includes: Vec<PathBuf>,
@@ -421,10 +419,10 @@ fn paired_version(base: &PublicManifestBase) -> String {
     };
     let bytes = serde_json::to_vec(&serde_json::json!({
         "schema": "tidepool-paired-declaration-baseline-v4", "session": base.session.0,
-        "owner": base.owner_stamp.owner.identity(), "epoch": base.owner_stamp.epoch,
-        "target": target, "library": base.semantic.library,
-        "public": snapshot_digest(&base.semantic.expected_public), "private": snapshot_digest(base.semantic.expected_private()),
-        "public_view": base.semantic.public_view.version_fact(), "private_view": base.semantic.private_view().version_fact(),
+        "owner": base.intent.owner_stamp.owner.identity(), "epoch": base.intent.owner_stamp.epoch,
+        "target": target, "library": base.intent.library,
+        "public": snapshot_digest(&base.expected_public), "private": snapshot_digest(base.intent.private_snapshot()),
+        "public_view": base.public_view.version_fact(), "private_view": base.intent.private_view().version_fact(),
     })).expect("paired baseline contains serializable identities");
     blake3::hash(&bytes).to_hex().to_string()
 }
@@ -945,7 +943,7 @@ impl PersistentSession {
         let intent = Arc::new(FrozenWorldExecution {
             owner_stamp: admission.owner_stamp(),
             library: lib.compile_view_identity,
-            private_view: super::PublicationViewWitness::World {
+            private_view: super::PublicationViewWitness {
                 key: world.private.base.key.clone(),
                 logical: *world.private.world.logical_id(),
             },
@@ -998,11 +996,11 @@ impl PersistentSession {
     ) -> Result<ExecutionPublication, SessionError> {
         let public = self.capture_execution_target(owner, &intent)?;
         if intent.writes().is_empty()
-            && !intent.shadows_public_declaration(self.lib(), &public.semantic.expected_public)?
+            && !intent.shadows_public_declaration(self.lib(), &public.expected_public)?
         {
             return Ok(ExecutionPublication::Bindings(public));
         }
-        let captured = self.capture_declaration_target(public, intent)?;
+        let captured = self.capture_declaration_target(public)?;
         Ok(ExecutionPublication::Declarations(
             self.reserve_declaration_target(captured)?,
         ))
@@ -1023,28 +1021,26 @@ impl PersistentSession {
         intent: Arc<FrozenWorldExecution>,
     ) -> Result<DeclarationPublicationBase, SessionError> {
         let public = self.capture_execution_target(owner, &intent)?;
-        let captured = self.capture_declaration_target(public, intent)?;
+        let captured = self.capture_declaration_target(public)?;
         self.reserve_declaration_target(captured)
     }
 
     fn capture_declaration_target(
         &self,
         public: PublicManifestBase,
-        intent: Arc<FrozenWorldExecution>,
     ) -> Result<CapturedDeclarationPublication, SessionError> {
         #[cfg(test)]
         CAPTURED_DECLARATION_BASES.set(CAPTURED_DECLARATION_BASES.get() + 1);
         let basis = super::lexical_projection::CapturedDeclarationBasis::capture_public(
             self.lib(),
-            &public.semantic.expected_public,
+            &public.expected_public,
         )?;
         let mut surface = basis.surface().clone();
-        for write in intent.writes() {
+        for write in public.intent.writes() {
             surface = write.evidence.extend_source_surface(&surface)?;
         }
         Ok(CapturedDeclarationPublication {
             public,
-            intent,
             basis,
             surface,
         })
@@ -1056,11 +1052,10 @@ impl PersistentSession {
     ) -> Result<DeclarationPublicationBase, SessionError> {
         let CapturedDeclarationPublication {
             mut public,
-            intent,
             basis,
             surface,
         } = captured;
-        self.admit_source_work_in(public.semantic.expected_public.scope)?;
+        self.admit_source_work_in(public.expected_public.scope)?;
         let reserved = self.lib_mut().reserve_join_for_publication(&mut public)?;
         let expected_public_version = paired_version(&public);
         // World joins resolve only their owned interfaces and declared packages.
@@ -1070,7 +1065,6 @@ impl PersistentSession {
                 generation: reserved,
             },
             public,
-            intent,
             basis,
             surface,
             includes,
@@ -1101,37 +1095,33 @@ impl PersistentSession {
         &self,
         base: &PublicManifestBase,
     ) -> Result<bool, SessionError> {
-        if !base.owner_stamp.matches(self.admission_owner())
-            || !self.bindings().is_live(base.public_scope)
-            || !self.bindings().is_live(base.private_scope)
+        if !base.intent.owner_matches(self.admission_owner())
+            || !self.bindings().is_live(base.intent.admitted_scope())
+            || !self.bindings().is_live(base.intent.private_scope())
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
         if !self.has_lib() {
             return Err(SessionError::MissingDeclarationLibrary);
         }
-        if base.semantic.library != self.lib().compile_view_identity {
+        if base.intent.library != self.lib().compile_view_identity {
             return Err(SessionError::StaleStagedDeclaration);
         }
         if self
-            .public_visibility_snapshot_in(base.private_scope)
+            .public_visibility_snapshot_in(base.intent.private_scope())
             .as_ref()
-            != Some(base.semantic.expected_private())
-            || !base
-                .semantic
-                .private_view()
-                .is_current(self, base.private_scope)
+            != Some(base.intent.private_snapshot())
+            || !base.intent.private_view_is_current(self)
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
         Ok(self
-            .public_visibility_snapshot_in(base.public_scope)
+            .public_visibility_snapshot_in(base.intent.admitted_scope())
             .as_ref()
-            == Some(&base.semantic.expected_public)
+            == Some(&base.expected_public)
             && base
-                .semantic
                 .public_view
-                .is_current(self, base.public_scope))
+                .is_current(self, base.intent.admitted_scope()))
     }
 }
 
@@ -1160,7 +1150,7 @@ impl DeclarationPublicationBase {
         let mut exports = basis.exports().to_vec();
         let mut instances = basis.instances().clone();
         let mut families = basis.families().to_vec();
-        for write in self.intent.writes() {
+        for write in self.public.intent.writes() {
             exports.retain(|export| !write.retractions.contains(&export.head));
             for introduced in write.evidence.introduced_exports() {
                 exports.retain(|export| {
@@ -1173,7 +1163,7 @@ impl DeclarationPublicationBase {
             instances = merge_instances(&self.public.path, instances, write.evidence.instances())?;
             families.extend_from_slice(write.evidence.family_closure());
         }
-        exports.retain(|export| !self.intent.replaces_head(&export.head));
+        exports.retain(|export| !self.public.intent.replaces_head(&export.head));
         families.sort();
         families.dedup();
         Ok(PublicationSelection {
@@ -1190,17 +1180,20 @@ impl DeclarationPublicationBase {
     ) -> ProjectionReuseDecision {
         use ProjectionRecompileReason as Reason;
         let recompile = |reason| ProjectionReuseDecision::Recompile { reason };
-        if self.public.semantic.expected_public != self.intent.admitted {
+        if self.public.expected_public != self.public.intent.admitted {
             return recompile(Reason::PublicVisibilityChanged);
         }
-        if !match (self.basis.context(), self.intent.admitted_context.as_ref()) {
+        if !match (
+            self.basis.context(),
+            self.public.intent.admitted_context.as_ref(),
+        ) {
             (Some(current), Some(admitted)) => current.same_authenticated_context(admitted),
             (None, None) => true,
             _ => false,
         } {
             return recompile(Reason::PublicContextChanged);
         }
-        let (projection, surface) = match &self.intent.declarations {
+        let (projection, surface) = match &self.public.intent.declarations {
             FrozenDeclarations::Bindings => return recompile(Reason::NoAuthoredDeclarations),
             FrozenDeclarations::Declarations {
                 projection: FrozenDeclarationProjection::NeedsCertification { reason },
@@ -1213,13 +1206,13 @@ impl DeclarationPublicationBase {
             } => (projection, surface),
         };
         let receipt = projection.receipt();
-        let Some(final_write) = self.intent.writes().last() else {
+        let Some(final_write) = self.public.intent.writes().last() else {
             return recompile(Reason::NoAuthoredDeclarations);
         };
-        if final_write.generation != self.intent.private.declaration_tip {
+        if final_write.generation != self.public.intent.private.declaration_tip {
             return recompile(Reason::FinalDeclarationChanged {
                 projected: final_write.generation,
-                current: self.intent.private.declaration_tip,
+                current: self.public.intent.private.declaration_tip,
             });
         }
         if selection.exports != canonical_exports(receipt.exports()) {
@@ -1234,7 +1227,7 @@ impl DeclarationPublicationBase {
         if surface != &self.surface {
             return recompile(Reason::SourceSurfaceChanged);
         }
-        if let Err(reason) = self.intent.check_projection_originals(projection) {
+        if let Err(reason) = self.public.intent.check_projection_originals(projection) {
             return recompile(reason);
         }
         ProjectionReuseDecision::Reuse {
@@ -1246,7 +1239,7 @@ impl DeclarationPublicationBase {
         self.reservation.generation
     }
     pub fn intent(&self) -> &Arc<FrozenWorldExecution> {
-        &self.intent
+        &self.public.intent
     }
 
     pub fn certify(
@@ -1282,6 +1275,7 @@ impl DeclarationPublicationBase {
         tracing::debug!(target: "exomonad_harness::timing", ?reason,
             "certify new declaration join");
         let authored = self
+            .public
             .intent
             .writes()
             .iter()
@@ -1319,7 +1313,7 @@ impl DeclarationPublicationBase {
             })
         };
         let mut writes = Vec::new();
-        for write in self.intent.writes() {
+        for write in self.public.intent.writes() {
             writes.push(DeclarationWrite {
                 generation: write.generation.0,
                 module: anchor(&module_owner(&write.evidence))?,
@@ -1334,13 +1328,20 @@ impl DeclarationPublicationBase {
                 .declaration()
                 .map(|tip| anchor(&tip.owner))
                 .transpose()?,
-            private_base: self.intent.private_base.as_ref().map(anchor).transpose()?,
+            private_base: self
+                .public
+                .intent
+                .private_base
+                .as_ref()
+                .map(anchor)
+                .transpose()?,
             private_tip: self
+                .public
                 .intent
                 .writes()
                 .last()
                 .map(|write| module_owner(&write.evidence))
-                .or_else(|| self.intent.private_base.clone())
+                .or_else(|| self.public.intent.private_base.clone())
                 .as_ref()
                 .map(anchor)
                 .transpose()?,
@@ -1396,7 +1397,7 @@ impl AcceptedDeclarationPublication {
         self.base.reservation.generation
     }
     pub fn intent(&self) -> &Arc<FrozenWorldExecution> {
-        &self.base.intent
+        &self.base.public.intent
     }
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
         let base = &self.base;
@@ -1440,6 +1441,7 @@ impl AcceptedDeclarationPublication {
                 .map(super::certified_recovery_export)
                 .collect();
             let mut implementation_refs = base
+                .public
                 .intent
                 .writes()
                 .iter()
@@ -1489,7 +1491,7 @@ impl AcceptedDeclarationPublication {
                 .ok_or(SessionError::WrongPublicManifestTicket)?;
             surface.set_live_visibility(
                 public.session,
-                write_base.binding_updates(&public.semantic.expected_public),
+                write_base.binding_updates(&public.expected_public),
                 &declaration.declared_names,
                 write_base.final_source_instances.clone(),
             );
@@ -1518,7 +1520,7 @@ impl AcceptedDeclarationPublication {
         let receipt = self.evidence.composition().join();
         let previous = base.basis.declaration().map(|tip| &tip.turn);
         let template = previous
-            .or_else(|| base.intent.writes().first().map(|write| &write.turn))
+            .or_else(|| base.public.intent.writes().first().map(|write| &write.turn))
             .ok_or(SessionError::StaleStagedDeclaration)?;
         // The accepted join already selects the exact export heads. Only the
         // value annotations and authored imports still need to be composed.
@@ -1543,7 +1545,7 @@ impl AcceptedDeclarationPublication {
             retracts: Vec::new(),
             parent: None,
         };
-        for write in base.intent.writes() {
+        for write in base.public.intent.writes() {
             if !write.turn.retracts.is_empty() {
                 turn.value_types.retain(|name, _| {
                     !write
@@ -1557,6 +1559,7 @@ impl AcceptedDeclarationPublication {
             turn.workbench_imports.extend(&write.turn.workbench_imports);
         }
         let private_owners = base
+            .public
             .intent
             .writes()
             .iter()
@@ -1574,7 +1577,11 @@ impl AcceptedDeclarationPublication {
             .flat_map(|export| std::iter::once(&export.head).chain(export.children.iter()))
             .filter(|identity| {
                 identity.namespace != ExportNamespace::Type
-                    && !base.intent.binding_names.contains(&identity.occurrence)
+                    && !base
+                        .public
+                        .intent
+                        .binding_names
+                        .contains(&identity.occurrence)
             })
             .map(|identity| identity.occurrence.clone())
             .collect::<Vec<_>>();
@@ -1591,12 +1598,14 @@ impl AcceptedDeclarationPublication {
         turn.value_types
             .retain(|name, _| values.contains(name.as_str()));
         let source_domain_owners = base
+            .public
             .intent
             .writes()
             .iter()
             .map(|write| write.evidence.product().home_code_owner())
             .collect();
         let native_sources = base
+            .public
             .intent
             .writes()
             .iter()
@@ -1618,7 +1627,7 @@ impl AcceptedDeclarationPublication {
 
 impl RejectedDeclarationPublication {
     pub fn intent(&self) -> &Arc<FrozenWorldExecution> {
-        &self.base.intent
+        &self.base.public.intent
     }
 }
 
@@ -1630,11 +1639,11 @@ impl SessionLib {
     ) -> bool {
         self.log.is_reserved(declaration.generation)
             && declaration.joined.turn.parent.is_none()
-            && self.scope_tip(ticket.public_scope)
-                == ticket.semantic.expected_public.declaration_tip
-            && self.tips.contains_key(&ticket.public_scope)
+            && self.scope_tip(ticket.intent.admitted_scope())
+                == ticket.expected_public.declaration_tip
+            && self.tips.contains_key(&ticket.intent.admitted_scope())
             && self.source_selections_preserved(
-                ticket.public_scope,
+                ticket.intent.admitted_scope(),
                 Some(declaration.joined.evidence.composition().context()),
             )
             && declaration
