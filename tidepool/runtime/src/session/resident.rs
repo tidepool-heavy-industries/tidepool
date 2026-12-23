@@ -5435,6 +5435,26 @@ where
         })
     }
 
+    /// Issue work for the installed public association while its session is held.
+    pub fn prepare_published_host_cell(
+        &mut self,
+        scope: ScopeId,
+    ) -> Result<super::HostCellPreparation, SessionError> {
+        self.settle_dropped_custody();
+        let residency = self.acquire_session_residency();
+        self.state.prepare_published_host_cell(scope, residency)
+    }
+
+    /// Issue parser custody only for a checked private constructor.
+    pub fn prepare_private_host_cell(
+        &mut self,
+        preparation: Arc<super::PrivateHostCarrierPreparation>,
+    ) -> Result<super::HostCellPreparation, SessionError> {
+        self.settle_dropped_custody();
+        let residency = self.acquire_session_residency();
+        self.state.prepare_private_host_cell(preparation, residency)
+    }
+
     /// Admit one compiler-issued binder reserved for a native host payload.
     pub fn admit_world_planned_host_carrier(
         &mut self,

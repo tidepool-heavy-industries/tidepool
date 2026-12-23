@@ -494,6 +494,7 @@ fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
     .unwrap();
     let mut resident =
         ResidentSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024 * 1024, Some(library));
+    let other = resident.mint_notebook_scope_with_lease(None).unwrap();
     let scope = resident.mint_notebook_scope_with_lease(None).unwrap();
     bootstrap_world_for(&mut resident, &recipe, &scope);
     let mut foreign = ResidentSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
@@ -558,75 +559,75 @@ fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
         "foreignCarrier <- pure (7 :: Int)",
         &crate::session::SourceImports::default(),
     );
-    let settled = scope
-        .with_source_compiler_transaction(
-            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            crate::CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |owner, _| {
-                crate::session::turn::prepare_world_cell_plan_admitted(
-                    owner,
-                    crate::session::turn::WorldCellPreparation::Host {
-                        target: crate::session::turn::HostCellTarget::Published {
-                            scope: scope.scope(),
-                            world: snapshot.world().clone(),
-                        },
-                        residency: foreign.acquire_session_residency(),
-                    },
-                    specification.clone(),
-                )
-            },
-        )
-        .unwrap();
-    let plan = crate::session::turn::finish_world_cell_plan_admitted(settled).unwrap();
     let before_reservation = facts(&resident, scope.scope());
-    let refused_reservation = source_action(
-        &mut resident,
-        scope.original_source().clone(),
-        |resident, _| {
-            resident.state.admit_world_planned_host_carrier(
-                plan,
-                "foreignCarrier".into(),
-                HostBindingType::TEXT,
-                [0; 32],
-            )
-        },
-    );
+    let token = foreign.acquire_session_residency();
     assert!(matches!(
-        refused_reservation,
+        resident
+            .state
+            .prepare_published_host_cell(scope.scope(), token),
         Err(SessionError::ForeignSessionResidency)
     ));
-    assert_eq!(
-        facts(&resident, scope.scope()),
-        before_reservation,
-        "foreign custody must refuse before burning identities or changing receiver visibility"
-    );
+    assert_eq!(foreign.external_custody_count(), 0);
+    assert_eq!(resident.external_custody_count(), 1);
 
-    // The same receiver and actual plan path can reserve when its own lease is
-    // supplied, so the observations above detect a check moved after allocation.
-    let settled = scope
-        .with_source_compiler_transaction(
-            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            crate::CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |owner, _| {
-                crate::session::turn::prepare_world_cell_plan_admitted(
-                    owner,
-                    crate::session::turn::WorldCellPreparation::Host {
-                        target: crate::session::turn::HostCellTarget::Published {
-                            scope: scope.scope(),
-                            world: snapshot.world().clone(),
-                        },
-                        residency: resident.acquire_session_residency(),
-                    },
-                    specification,
-                )
-            },
-        )
-        .unwrap();
-    let plan = crate::session::turn::finish_world_cell_plan_admitted(settled).unwrap();
+    let parse = |resident: &mut ResidentSession<frunk::HNil, EmptyOutput>,
+                 original: &Arc<crate::session::RuntimeOriginalSource>| {
+        let host = resident.prepare_published_host_cell(scope.scope()).unwrap();
+        original
+            .with_source_compiler_transaction(
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                crate::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |owner, _| {
+                    crate::session::turn::prepare_world_cell_plan_admitted(
+                        owner,
+                        crate::session::turn::WorldCellPreparation::Host(host),
+                        specification.clone(),
+                    )
+                },
+            )
+            .unwrap()
+    };
+    let crossed = parse(&mut resident, other.original_source());
+    assert_eq!(
+        *crossed.close(),
+        crate::CompilerTransactionClose::NotStarted,
+        "a live but different original cannot start the host parser"
+    );
+    assert!(matches!(
+        crate::session::turn::finish_world_cell_plan_admitted(crossed),
+        Err(crate::session::WorldInspectionError::Runtime(
+            crate::RuntimeError::Session(SessionError::SourceAdmission(
+                crate::session::SourceAdmissionError::DifferentOriginalSource
+            ))
+        ))
+    ));
+    assert_eq!(resident.external_custody_count(), 1);
+    let plan = crate::session::turn::finish_world_cell_plan_admitted(parse(
+        &mut resident,
+        scope.original_source(),
+    ))
+    .unwrap();
+    let foreign_start = foreign.state.val_gen();
+    assert!(matches!(
+        foreign.state.admit_world_planned_host_carrier(
+            plan,
+            "foreignCarrier".into(),
+            HostBindingType::TEXT,
+            [0; 32]
+        ),
+        Err(SessionError::ForeignSessionResidency)
+    ));
+    assert_eq!(foreign.state.val_gen(), foreign_start);
+    assert_eq!(resident.external_custody_count(), 1);
+    assert_eq!(facts(&resident, scope.scope()), before_reservation);
+
+    let plan = crate::session::turn::finish_world_cell_plan_admitted(parse(
+        &mut resident,
+        scope.original_source(),
+    ))
+    .unwrap();
     let admitted = source_action(
         &mut resident,
         scope.original_source().clone(),

@@ -3035,27 +3035,14 @@ impl std::ops::Deref for SettledCellProgram {
 /// private cell has a readiness snapshot, even without an input.
 pub enum WorldCellPreparation {
     Private(super::PrivateCellPreparation),
-    Host {
-        target: HostCellTarget,
-        residency: super::ResidentSessionResidency,
-    },
-}
-
-/// A published carrier uses the scope's held World. A private carrier also
-/// pins the constructor and host frontier that selected its World.
-pub enum HostCellTarget {
-    Published {
-        scope: tidepool_codegen::scope::ScopeId,
-        world: Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
-    },
-    Private(Arc<super::PrivateHostCarrierPreparation>),
+    Host(super::HostCellPreparation),
 }
 
 impl WorldCellPreparation {
     pub fn residency(&self) -> &super::ResidentSessionResidency {
         match self {
             Self::Private(preparation) => preparation.snapshot().residency(),
-            Self::Host { residency, .. } => residency,
+            Self::Host(preparation) => preparation.residency(),
         }
     }
 }
@@ -3100,14 +3087,11 @@ pub fn prepare_world_cell_plan_admitted(
                 .admit_parser(source)
                 .map_err(crate::RuntimeError::from)?,
         ),
-        WorldCellPreparation::Host { target, .. } => {
-            source.admit(None).map_err(crate::RuntimeError::from)?;
-            let world = match target {
-                HostCellTarget::Published { world, .. } => world,
-                HostCellTarget::Private(preparation) => preparation.world(),
-            };
-            (world, None)
-        }
+        WorldCellPreparation::Host(host) => (
+            host.admit_parser(source)
+                .map_err(crate::RuntimeError::from)?,
+            None,
+        ),
     };
     let command = extract_cmd()?;
     let endpoint = bind_extract_cmd(&command)?;
@@ -7238,7 +7222,7 @@ prepare_cell_program_admitted(owner, admission, report)
             effects.row().to_owned(),
             effects.include_paths().to_vec(),
         );
-        let world = crate::session::world_cell_test_support::bootstrap_world_for(
+        crate::session::world_cell_test_support::bootstrap_world_for(
             &mut resident,
             &recipe,
             &source,
@@ -7253,13 +7237,9 @@ prepare_cell_program_admitted(owner, admission, report)
                 |owner, _| {
                     prepare_world_cell_plan_admitted(
                         owner,
-                        WorldCellPreparation::Host {
-                            target: HostCellTarget::Published {
-                                scope,
-                                world: world.clone(),
-                            },
-                            residency: resident.acquire_session_residency(),
-                        },
+                        WorldCellPreparation::Host(
+                            resident.prepare_published_host_cell(scope).unwrap(),
+                        ),
                         crate::session::world_cell_test_support::world_recipe(&specification),
                     )
                 },

@@ -504,6 +504,44 @@ impl PrivateCellPreparation {
     }
 }
 
+/// A checked carrier borrows the exact original and target that issued its
+/// World. Only the resident session can combine these with work custody.
+pub struct HostCellPreparation {
+    target: HostCellTarget,
+    custody: super::inspection::InspectionWorldCustody,
+}
+
+enum HostCellTarget {
+    Published(Arc<super::inspection::InspectionWorldAssociation>),
+    Private(Arc<PrivateHostCarrierPreparation>),
+}
+
+impl HostCellTarget {
+    fn association(&self) -> &Arc<super::inspection::InspectionWorldAssociation> {
+        match self {
+            Self::Published(association) => association,
+            Self::Private(preparation) => &preparation.association,
+        }
+    }
+}
+
+impl HostCellPreparation {
+    pub(super) fn residency(&self) -> &super::ResidentSessionResidency {
+        &self.custody.residency
+    }
+
+    pub(super) fn admit_parser(
+        &self,
+        source: &super::RuntimeSourceCompilerTransaction,
+    ) -> Result<&Arc<tidepool_toolchain::compiler_world::CompilerWorld>, SessionError> {
+        source.admit_original(
+            &self.custody.original_source,
+            Some(self.custody.target.clone()),
+        )?;
+        Ok(&self.target.association().world)
+    }
+}
+
 /// An idle carrier reconciles accepted host deltas before capture; an active
 /// program retains its exact parked predecessor.
 pub struct PrivateHostCarrierPreparation {
@@ -1093,7 +1131,11 @@ impl PendingActivationMount {
 impl Drop for PendingActivationMount {
     fn drop(&mut self) {
         if let Some(write) = self.0.take() {
-            let _ = write.abandon();
+            let binding = write.binder.var_id;
+            if let Err(error) = write.abandon() {
+                tracing::error!(target: "tidepool::session::private_host_mount",
+                    ?binding, %error, "unmounted activation lost its pending host slot");
+            }
         }
     }
 }
@@ -5050,6 +5092,65 @@ impl PersistentSession {
             })
             .collect()
     }
+    fn published_host_association(
+        &self,
+        scope: ScopeId,
+    ) -> Result<&Arc<super::inspection::InspectionWorldAssociation>, SessionError> {
+        if self
+            .source_lease_in(scope)?
+            .private_lifecycle
+            .get()
+            .is_some()
+        {
+            return Err(SessionError::WorldCellRequiresServicePreparation);
+        }
+        self.require_lib()?
+            .tips
+            .get(&scope)
+            .and_then(|state| state.inspection_world.live())
+            .ok_or(SessionError::MissingPublishedCompilerWorld(scope))
+    }
+
+    pub(super) fn prepare_published_host_cell(
+        &self,
+        scope: ScopeId,
+        residency: super::ResidentSessionResidency,
+    ) -> Result<HostCellPreparation, SessionError> {
+        residency.validate_for(self)?;
+        let association = self.published_host_association(scope)?;
+        let base = &association.base;
+        let custody = base.acquire_custody(residency)?;
+        if base.scope != scope
+            || !self.retained_world_base_is_current(base, &base.source, &custody.original_source)?
+        {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        Ok(HostCellPreparation {
+            target: HostCellTarget::Published(association.clone()),
+            custody,
+        })
+    }
+
+    pub(super) fn prepare_private_host_cell(
+        &self,
+        preparation: Arc<PrivateHostCarrierPreparation>,
+        residency: super::ResidentSessionResidency,
+    ) -> Result<HostCellPreparation, SessionError> {
+        residency.validate_for(self)?;
+        if !matches!(
+            &preparation.constructor,
+            PrivateHostConstructor::Checked { .. }
+        ) {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        self.validate_private_host_carrier(&preparation)?;
+        let custody = preparation.association.base.acquire_custody(residency)?;
+        Ok(HostCellPreparation {
+            target: HostCellTarget::Private(preparation),
+            custody,
+        })
+    }
+
     pub(super) fn prepare_private_host_carrier(
         &mut self,
         execution: Arc<PrivateExecutionAdmission>,
@@ -7416,22 +7517,23 @@ impl PersistentSession {
         expected: super::resident::HostBindingType,
         authority_digest: [u8; 32],
     ) -> Result<CellAdmissionWork, SessionError> {
-        use super::turn::{HostCellTarget, WorldCellPreparation};
-        let (plan, WorldCellPreparation::Host { target, residency }) = plan.into_parts() else {
+        let (
+            plan,
+            super::turn::WorldCellPreparation::Host(HostCellPreparation { target, custody }),
+        ) = plan.into_parts()
+        else {
             return Err(SessionError::StaleStagedDeclaration);
         };
-        residency.validate_for(self)?;
-        let (scope, private_preparation) = match target {
-            HostCellTarget::Published { scope, .. } => {
-                if self
-                    .source_lease_in(scope)?
-                    .private_lifecycle
-                    .get()
-                    .is_some()
-                {
-                    return Err(SessionError::WorldCellRequiresServicePreparation);
+        custody.residency.validate_for(self)?;
+        self.reap_admission_leases();
+        let scope = target.association().base.scope;
+        let (published, private_preparation) = match target {
+            HostCellTarget::Published(captured) => {
+                let current = self.published_host_association(scope)?;
+                if !Arc::ptr_eq(&current.world, &captured.world) {
+                    return Err(SessionError::StaleStagedDeclaration);
                 }
-                (scope, None)
+                (captured, None)
             }
             HostCellTarget::Private(preparation) => {
                 self.validate_private_host_carrier(&preparation)?;
@@ -7439,33 +7541,16 @@ impl PersistentSession {
                 {
                     return Err(SessionError::StaleStagedDeclaration);
                 }
-                (preparation.scope(), Some(preparation))
+                (preparation.association.clone(), Some(preparation))
             }
         };
         if plan.operand().is_some() {
             return Err(SessionError::StaleStagedDeclaration);
         }
         use tidepool_toolchain::cell_plan::ParsedCellPlanKind as Kind;
-        self.reap_admission_leases();
-        let library = self.require_lib()?;
         if !self.scope_tree().is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
-        let original_source = self
-            .source_transaction
-            .as_ref()
-            .ok_or(super::SourceAdmissionError::MissingTransaction)?
-            .source
-            .clone();
-        let published = match &private_preparation {
-            Some(preparation) => preparation.association.clone(),
-            None => library
-                .tips
-                .get(&scope)
-                .and_then(|state| state.inspection_world.live())
-                .cloned()
-                .ok_or(SessionError::MissingPublishedCompilerWorld(scope))?,
-        };
         let shape_refusal = plan
             .items()
             .iter()
@@ -7488,15 +7573,11 @@ impl PersistentSession {
         if let Some(reason) = shape_refusal {
             return Err(self.host_carrier_refusal(scope, reason));
         }
-        let prepared_world = private_preparation
-            .as_ref()
-            .map_or(&published.world, |preparation| preparation.world());
-        if !Arc::ptr_eq(plan.world().restoration(), prepared_world.restoration())
-            || plan.world().logical_id() != prepared_world.logical_id()
+        if !Arc::ptr_eq(plan.world().restoration(), published.world.restoration())
+            || plan.world().logical_id() != published.world.logical_id()
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        let retained_scope = self.prepared_lexical_scope_lease(scope)?;
         let session = self.lib().session_id();
         self.reserve_world_cell(
             scope,
@@ -7508,13 +7589,13 @@ impl PersistentSession {
                 authority_digest,
                 private_preparation,
             },
-            retained_scope,
-            original_source,
+            custody.target,
+            custody.original_source,
             published.base.source.clone(),
             session,
             published,
             None,
-            residency,
+            custody.residency,
         )
     }
 

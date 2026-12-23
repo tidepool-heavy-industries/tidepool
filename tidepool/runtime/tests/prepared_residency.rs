@@ -184,7 +184,7 @@ impl CheckedExecution {
     ) -> tidepool_runtime::session::PreparedHostCarrier {
         use tidepool_runtime::session::{
             turn::{
-                finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted, HostCellTarget,
+                finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted,
                 WorldCellPreparation,
             },
             HostCarrier,
@@ -241,10 +241,9 @@ impl CheckedExecution {
                 |owner, _| {
                     prepare_world_cell_plan_admitted(
                         owner,
-                        WorldCellPreparation::Host {
-                            target: HostCellTarget::Private(preparation),
-                            residency: session.acquire_session_residency(),
-                        },
+                        WorldCellPreparation::Host(
+                            session.prepare_private_host_cell(preparation).unwrap(),
+                        ),
                         specification,
                     )
                 },

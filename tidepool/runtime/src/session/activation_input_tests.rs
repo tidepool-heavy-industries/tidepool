@@ -1894,10 +1894,9 @@ fn parse_host_fixture_cell(
             |owner, _| {
                 turn::prepare_world_cell_plan_admitted(
                     owner,
-                    turn::WorldCellPreparation::Host {
-                        target: turn::HostCellTarget::Private(preparation),
-                        residency: resident.acquire_session_residency(),
-                    },
+                    turn::WorldCellPreparation::Host(
+                        resident.prepare_private_host_cell(preparation).unwrap(),
+                    ),
                     specification,
                 )
             },

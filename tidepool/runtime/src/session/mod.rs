@@ -159,14 +159,14 @@ pub use persistent::{
 
 pub use admission::{
     CapturedCheckpointScope, CellAdmissionWork, DiscardedPrivateBinding, DiscardedPrivateWrites,
-    HostCarrierAdmissionFailure, PendingHostValueWrite, PrivateCellPreparation,
-    PrivateExecutionAdmission, PrivateExecutionCleanup, PrivateExecutionCleanupProgress,
-    PrivateHostCarrierPreparation, PrivatePreparationSnapshot, PrivatePreparationWork,
-    ReservedNotebookScope, ResidentSessionWork, RuntimeCellAdmission, RuntimeCheckedItemAdmission,
-    RuntimeCheckedPrefix, RuntimeCheckedPrefixSnapshot, RuntimeCheckedReturnOwner,
-    RuntimeDurablePublicReadiness, RuntimeHostBindingAdmission, RuntimeLexicalScopeLease,
-    RuntimeOriginalSource, RuntimeScopeDisposal, SupersededCompilerProgress,
-    SupersededPrivateExecution, UnpublishedNotebookScope,
+    HostCarrierAdmissionFailure, HostCellPreparation, PendingHostValueWrite,
+    PrivateCellPreparation, PrivateExecutionAdmission, PrivateExecutionCleanup,
+    PrivateExecutionCleanupProgress, PrivateHostCarrierPreparation, PrivatePreparationSnapshot,
+    PrivatePreparationWork, ReservedNotebookScope, ResidentSessionWork, RuntimeCellAdmission,
+    RuntimeCheckedItemAdmission, RuntimeCheckedPrefix, RuntimeCheckedPrefixSnapshot,
+    RuntimeCheckedReturnOwner, RuntimeDurablePublicReadiness, RuntimeHostBindingAdmission,
+    RuntimeLexicalScopeLease, RuntimeOriginalSource, RuntimeScopeDisposal,
+    SupersededCompilerProgress, SupersededPrivateExecution, UnpublishedNotebookScope,
 };
 pub use paired_publication::FrozenWorldExecution;
 pub use paired_publication::{

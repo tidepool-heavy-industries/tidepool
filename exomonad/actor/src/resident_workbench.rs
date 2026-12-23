@@ -11561,99 +11561,113 @@ where
             .private_execution
             .as_ref()
             .map(|execution| execution.admission.clone());
-        let (operation, reused) = self
-            .access
-            .with_compiler_machine(context.clone(), move |session, context, _, _| {
-                let residency = session.acquire_session_residency();
-                let prototype = match request {
-                    JsonCarrierRequest::Observed(prototype) => Some(prototype),
-                    JsonCarrierRequest::Discover(_) => session
-                        .host_binding_prototype(HostBindingType::JSON_VALUE, authority_digest),
-                };
-                let private_carrier = private_execution
-                    .map(|execution| {
-                        session.prepare_private_host_carrier(
-                            execution,
-                            authority_digest,
+        let (residency, plan) =
+            self.access
+                .with_compiler_machine(context.clone(), move |session, context, _, _| {
+                    let residency = session.acquire_session_residency();
+                    let prototype = match request {
+                        JsonCarrierRequest::Observed(prototype) => Some(prototype),
+                        JsonCarrierRequest::Discover(_) => session
+                            .host_binding_prototype(HostBindingType::JSON_VALUE, authority_digest),
+                    };
+                    let private_carrier = private_execution
+                        .map(|execution| {
+                            session.prepare_private_host_carrier(
+                                execution,
+                                authority_digest,
+                                prototype.clone(),
+                            )
+                        })
+                        .transpose()
+                        .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
+                    let Some(prototype) = prototype else {
+                        let plan =
+                            match private_carrier {
+                                Some(carrier) => CheckedHostTarget::Private(
+                                    session.prepare_private_host_cell(carrier).map_err(
+                                        |error| ResidentActorWorkbenchError::Resident(error.into()),
+                                    )?,
+                                ),
+                                None => CheckedHostTarget::Published,
+                            };
+                        return Ok((residency, JsonCarrierPlan::Check(plan)));
+                    };
+                    let admission = match private_carrier {
+                        Some(preparation) => {
+                            session.admit_private_host_binding_interface(preparation, reuse_binding)
+                        }
+                        None => session.admit_host_binding_interface(
+                            context.placement.lexical_scope,
+                            reuse_binding,
                             prototype.clone(),
-                        )
-                    })
-                    .transpose()
-                    .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
-                let operation = HostOperation {
-                    private: private_carrier,
-                    residency,
-                };
-                let Some(prototype) = prototype else {
-                    return Ok((operation, None));
-                };
-                let admission = match operation.private.as_ref() {
-                    Some(preparation) => session
-                        .admit_private_host_binding_interface(preparation.clone(), reuse_binding),
-                    None => session.admit_host_binding_interface(
-                        context.placement.lexical_scope,
-                        reuse_binding,
-                        prototype.clone(),
-                    ),
-                }
-                .map_err(ResidentActorWorkbenchError::Resident)?;
-                let lease = session.lease_bindings(&[]);
-                Ok((
-                    operation,
-                    Some((
-                        admission,
-                        prototype,
-                        CellPreparationLease {
-                            _bindings: lease,
-                            _input: None,
-                            _checked_prefix: None,
+                        ),
+                    }
+                    .map_err(ResidentActorWorkbenchError::Resident)?;
+                    let lease = session.lease_bindings(&[]);
+                    Ok((
+                        residency,
+                        JsonCarrierPlan::Reuse {
+                            admission,
+                            prototype,
+                            dependencies: CellPreparationLease {
+                                _bindings: lease,
+                                _input: None,
+                                _checked_prefix: None,
+                            },
                         },
-                    )),
-                ))
-            })
-            .await?;
-        if let Some((admission, prototype, dependencies)) = reused {
-            let mut cancel_on_drop = CancelCompilerTransactionOnDrop(None);
-            let compiler_work =
-                crate::capabilities::CompilerOwnerScope::current().and_then(|scope| {
-                    scope
-                        .with_source_dependency(context.source_dependency())
-                        .admit_work()
-                })?;
-            let compiler_work = compiler_work.for_resident_work(ReusedHostInterfaceWork {
-                admission: admission.clone(),
-                operation: operation.clone(),
-            });
-            cancel_on_drop.0 = Some(compiler_work.control());
-            #[cfg(test)]
-            let compiler_probe = host_residency_probe::capture(
-                host_residency_probe::Stage::ReusedInterface,
-                compiler_work.control(),
-            );
-            let interface = crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
-                #[cfg(test)]
-                let _finished = host_residency_probe::finished(&compiler_probe);
-                compiler_work.run(|work, settlement| {
-                    #[cfg(test)]
-                    host_residency_probe::block(&compiler_probe);
-                    tidepool_toolchain::artifacts::issue_host_binding_interface(
-                        work.admission.interface_request(),
-                        settlement,
-                    )
-                    .map_err(ResidentActorWorkbenchError::Compile)
+                    ))
                 })
-            }))
-            .await
-            .map_err(ResidentActorWorkbenchError::Join)??;
-            cancel_on_drop.0 = None;
-            let carrier = HostCarrier::from_interface(admission, interface)
-                .map_err(ResidentActorWorkbenchError::Resident)?;
-            return Ok(PreparedJsonInput {
-                carrier,
-                dependencies,
+                .await?;
+        let checked_target = match plan {
+            JsonCarrierPlan::Reuse {
+                admission,
                 prototype,
-            });
-        }
+                dependencies,
+            } => {
+                let mut cancel_on_drop = CancelCompilerTransactionOnDrop(None);
+                let compiler_work =
+                    crate::capabilities::CompilerOwnerScope::current().and_then(|scope| {
+                        scope
+                            .with_source_dependency(context.source_dependency())
+                            .admit_work()
+                    })?;
+                let compiler_work = compiler_work.for_resident_work(ReusedHostInterfaceWork {
+                    admission: admission.clone(),
+                    residency: residency.clone(),
+                });
+                cancel_on_drop.0 = Some(compiler_work.control());
+                #[cfg(test)]
+                let compiler_probe = host_residency_probe::capture(
+                    host_residency_probe::Stage::ReusedInterface,
+                    compiler_work.control(),
+                );
+                let interface =
+                    crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
+                        #[cfg(test)]
+                        let _finished = host_residency_probe::finished(&compiler_probe);
+                        compiler_work.run(|work, settlement| {
+                            #[cfg(test)]
+                            host_residency_probe::block(&compiler_probe);
+                            tidepool_toolchain::artifacts::issue_host_binding_interface(
+                                work.admission.interface_request(),
+                                settlement,
+                            )
+                            .map_err(ResidentActorWorkbenchError::Compile)
+                        })
+                    }))
+                    .await
+                    .map_err(ResidentActorWorkbenchError::Join)??;
+                cancel_on_drop.0 = None;
+                let carrier = HostCarrier::from_interface(admission, interface)
+                    .map_err(ResidentActorWorkbenchError::Resident)?;
+                return Ok(PreparedJsonInput {
+                    carrier,
+                    dependencies,
+                    prototype,
+                });
+            }
+            JsonCarrierPlan::Check(target) => target,
+        };
         let cell = format!(
             "{binding} <- pure (({}) :: {})",
             JSON_INPUT_ANCHOR, JSON_INPUT_TYPE_NAME
@@ -11667,9 +11681,8 @@ where
             CellPreparationPurpose::HostCarrier {
                 binding: binding.clone(),
                 expected: HostBindingType::JSON_VALUE,
-                operation: operation.clone(),
+                target: checked_target,
             },
-            None,
         ))
         .await?;
         let PreparedCell {
@@ -11749,8 +11762,10 @@ where
             context,
             cell_source,
             authority,
-            CellPreparationPurpose::PrivateExecution(execution),
-            leased_input,
+            CellPreparationPurpose::PrivateExecution {
+                execution,
+                leased_input,
+            },
         )
         .await
     }
@@ -11759,12 +11774,10 @@ where
         &self,
         context: &crate::ActorSessionContext,
         cell_source: String,
-        purpose: &CellPreparationPurpose,
-        input: Option<&HostInputRetirement>,
+        environment: CellRecipeEnvironment<'_>,
     ) -> Result<Arc<tidepool_extract_cmd::WorldCellRecipe>, ResidentActorWorkbenchError> {
-        let pure_host_carrier = matches!(purpose, CellPreparationPurpose::HostCarrier { .. });
         let mut source = self.access.source.config.clone().for_workbench(context);
-        if let Some(lease) = input {
+        if let CellRecipeEnvironment::Authored(Some(lease)) = environment {
             let input = lease.mounted_input();
             source
                 .workbench_imports
@@ -11775,10 +11788,9 @@ where
             )
             .into();
         }
-        let effects = if pure_host_carrier {
-            "'[]"
-        } else {
-            context.haskell_effects_alias.expression()
+        let effects = match environment {
+            CellRecipeEnvironment::Host => "'[]",
+            CellRecipeEnvironment::Authored(_) => context.haskell_effects_alias.expression(),
         };
         let preamble = cell_module_preamble(
             &hide_preamble_exports(
@@ -11809,22 +11821,28 @@ where
         cell_source: String,
         authority: Arc<crate::resident_actor::WorkbenchCompilationAuthority>,
         purpose: CellPreparationPurpose,
-        leased_input: Option<HostInputRetirement>,
     ) -> Result<(CellCheck, PreparedCell), ResidentActorWorkbenchError> {
-        if purpose
-            .execution()
-            .is_some_and(|execution| context.placement.lexical_scope != execution.private_scope)
-            || context.source_layer.as_ref() != authority.source().include_paths()
-        {
+        if context.source_layer.as_ref() != authority.source().include_paths() {
             return Err(ResidentActorWorkbenchError::ActorProtocol(
-                "checked cell preparation requires its admitted context and source revision".into(),
+                "checked cell preparation requires its admitted source revision".into(),
             ));
         }
-        let specification =
-            self.world_cell_recipe(&context, cell_source, &purpose, leased_input.as_ref())?;
-        use tidepool_runtime::session::turn::{HostCellTarget, WorldCellPreparation};
-        let (preparation, leased_input) = match &purpose {
-            CellPreparationPurpose::PrivateExecution(execution) => {
+        use tidepool_runtime::session::turn::WorldCellPreparation;
+        let (preparation, reservation, specification) = match purpose {
+            CellPreparationPurpose::PrivateExecution {
+                execution,
+                leased_input,
+            } => {
+                if context.placement.lexical_scope != execution.private_scope {
+                    return Err(ResidentActorWorkbenchError::ActorProtocol(
+                        "checked cell preparation requires its admitted execution scope".into(),
+                    ));
+                }
+                let specification = self.world_cell_recipe(
+                    &context,
+                    cell_source,
+                    CellRecipeEnvironment::Authored(leased_input.as_ref()),
+                )?;
                 let runtime_execution = execution.admission.clone();
                 let (preparation, leased_input) = self
                     .access
@@ -11841,38 +11859,47 @@ where
                         Ok((preparation, leased_input))
                     })
                     .await?;
-                (WorldCellPreparation::Private(preparation), leased_input)
+                (
+                    WorldCellPreparation::Private(preparation),
+                    CellReservation::Private {
+                        execution,
+                        leased_input,
+                    },
+                    specification,
+                )
             }
-            CellPreparationPurpose::HostCarrier { operation, .. } if leased_input.is_none() => {
-                let target = match &operation.private {
-                    Some(preparation) => HostCellTarget::Private(preparation.clone()),
-                    None => {
-                        let world = self
-                            .access
+            CellPreparationPurpose::HostCarrier {
+                binding,
+                expected,
+                target,
+            } => {
+                let specification =
+                    self.world_cell_recipe(&context, cell_source, CellRecipeEnvironment::Host)?;
+                let preparation = match target {
+                    CheckedHostTarget::Private(preparation) => preparation,
+                    CheckedHostTarget::Published => {
+                        self.access
                             .with_compiler_world(
                                 context.clone(),
                                 ActorWorldCapture::JsonCarrier,
-                                |_, _, world| Ok(world),
+                                |session, context, _| {
+                                    session
+                                        .prepare_published_host_cell(
+                                            context.placement.lexical_scope,
+                                        )
+                                        .map_err(|error| {
+                                            ResidentActorWorkbenchError::Resident(error.into())
+                                        })
+                                },
                             )
-                            .await?;
-                        HostCellTarget::Published {
-                            scope: context.placement.lexical_scope,
-                            world,
-                        }
+                            .await?
                     }
                 };
                 (
-                    WorldCellPreparation::Host {
-                        target,
-                        residency: operation.residency.clone(),
-                    },
-                    None,
+                    WorldCellPreparation::Host(preparation),
+                    CellReservation::Host { binding, expected },
+                    specification,
                 )
-            }
-            CellPreparationPurpose::HostCarrier { .. } => {
-                return Err(ResidentActorWorkbenchError::ActorProtocol(
-                    "a cell input requires its private execution owner".into(),
-                ))
             }
         };
         let mut cancel_on_drop = CancelCompilerTransactionOnDrop(None);
@@ -11919,16 +11946,20 @@ where
         let (admission, leased_input) = self
             .access
             .with_compiler_machine(context.clone(), move |session, _, _, _| {
-                let admitted = match purpose {
-                    CellPreparationPurpose::HostCarrier {
-                        binding, expected, ..
-                    } => session.admit_world_planned_host_carrier(
-                        plan,
-                        binding,
-                        expected,
-                        authority_digest,
+                let (admitted, leased_input) = match reservation {
+                    CellReservation::Host { binding, expected } => (
+                        session.admit_world_planned_host_carrier(
+                            plan,
+                            binding,
+                            expected,
+                            authority_digest,
+                        ),
+                        None,
                     ),
-                    CellPreparationPurpose::PrivateExecution(execution) => {
+                    CellReservation::Private {
+                        execution,
+                        leased_input,
+                    } => {
                         let admit =
                             |write: Option<&tidepool_runtime::session::PendingHostValueWrite>| {
                                 session.admit_world_planned_cell_with_input(
@@ -11937,10 +11968,11 @@ where
                                     write,
                                 )
                             };
-                        match leased_input.as_ref() {
+                        let admitted = match leased_input.as_ref() {
                             Some(input) => input.with_write(admit),
                             None => admit(None),
-                        }
+                        };
+                        (admitted, leased_input)
                     }
                 };
                 let admission = admitted.map_err(|error| {
@@ -17478,43 +17510,56 @@ impl From<tidepool_runtime::session::resident::BindingLease> for CellPreparation
     }
 }
 
-#[derive(Clone)]
-struct HostOperation {
-    private: Option<Arc<tidepool_runtime::session::PrivateHostCarrierPreparation>>,
+enum JsonCarrierPlan {
+    Reuse {
+        admission: Arc<tidepool_runtime::session::RuntimeHostBindingAdmission>,
+        prototype: Arc<HostBindingPrototype>,
+        dependencies: CellPreparationLease,
+    },
+    Check(CheckedHostTarget),
+}
+
+struct ReusedHostInterfaceWork {
+    admission: Arc<tidepool_runtime::session::RuntimeHostBindingAdmission>,
     residency: tidepool_runtime::session::ResidentSessionResidency,
 }
-impl crate::termination::ResidentCompilerWork for HostOperation {
+impl crate::termination::ResidentCompilerWork for ReusedHostInterfaceWork {
     fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
         &self.residency
     }
 }
 
-struct ReusedHostInterfaceWork {
-    admission: Arc<tidepool_runtime::session::RuntimeHostBindingAdmission>,
-    operation: HostOperation,
+enum CheckedHostTarget {
+    Published,
+    Private(tidepool_runtime::session::HostCellPreparation),
 }
-impl crate::termination::ResidentCompilerWork for ReusedHostInterfaceWork {
-    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
-        &self.operation.residency
-    }
+
+enum CellRecipeEnvironment<'a> {
+    Authored(Option<&'a HostInputRetirement>),
+    Host,
 }
 
 enum CellPreparationPurpose {
-    PrivateExecution(Arc<ExecutionPrivateScope>),
+    PrivateExecution {
+        execution: Arc<ExecutionPrivateScope>,
+        leased_input: Option<HostInputRetirement>,
+    },
     HostCarrier {
         binding: String,
         expected: HostBindingType,
-        operation: HostOperation,
+        target: CheckedHostTarget,
     },
 }
 
-impl CellPreparationPurpose {
-    fn execution(&self) -> Option<&Arc<ExecutionPrivateScope>> {
-        match self {
-            Self::PrivateExecution(execution) => Some(execution),
-            Self::HostCarrier { .. } => None,
-        }
-    }
+enum CellReservation {
+    Private {
+        execution: Arc<ExecutionPrivateScope>,
+        leased_input: Option<HostInputRetirement>,
+    },
+    Host {
+        binding: String,
+        expected: HostBindingType,
+    },
 }
 
 impl<H, O> ResidentMachineAccess<H, O>
@@ -22876,8 +22921,7 @@ pub(crate) mod request_tests {
             .world_cell_recipe(
                 context,
                 source.into(),
-                &CellPreparationPurpose::PrivateExecution(execution.clone()),
-                Some(&input),
+                CellRecipeEnvironment::Authored(Some(&input)),
             )
             .unwrap();
         let expected_close = match &boundary {
@@ -23981,7 +24025,7 @@ pub(crate) mod request_tests {
                     let mut calibration = context.clone();
                     calibration.placement.lexical_scope = session.mint_scope(context.placement.lexical_scope).unwrap();
                     let view = actor_compile_view(session, &calibration, source)?;
-                    let _ = source.inspection_provenance(session, context, tidepool_runtime::session::NameScope::Current);
+                    source.inspection_provenance(session, context, tidepool_runtime::session::NameScope::Current)?;
                     session.capture_inspection_inputs(view.session_view())
                         .map_err(|error| ResidentActorWorkbenchError::Resident(ResidentError::Session(error)))?;
                     Ok(())
