@@ -1583,22 +1583,152 @@ impl ExactHostBindingPrototype {
         self.digest
     }
 
+    /// Select the exact rows needed by this prototype after the issuing
+    /// environment has been authenticated against the recipient.
+    fn project(
+        self: &Arc<Self>,
+        context: &crate::declaration_context::ExactDeclarationContext,
+    ) -> Result<PreparedHostType, CompileError> {
+        let types = match &self.evidence {
+            BindingInterfaceEvidence::HostBuilt { .. } => {
+                context.select_original_type_interfaces(&[], &[&self.signature])?
+            }
+            BindingInterfaceEvidence::OriginalLiveInput { witness } => {
+                context.select_original_type_interfaces(&[witness], &[])?
+            }
+        };
+        Ok(PreparedHostType {
+            prototype: self.clone(),
+            types: Arc::new(types),
+        })
+    }
+
+    /// A direct machine session may have no declarations yet.
+    pub fn prepare_in_declarations(
+        self: &Arc<Self>,
+        base: Option<&crate::declaration_context::ExactDeclarationContext>,
+    ) -> Result<PreparedHostType, CompileError> {
+        match base {
+            None => Ok(PreparedHostType {
+                prototype: self.clone(),
+                types: self.type_interfaces.clone(),
+            }),
+            Some(base) => {
+                let context = base.clone().extend_type_interfaces(&self.type_interfaces)?;
+                self.project(&context)
+            }
+        }
+    }
+}
+
+/// One receiving World and the precise constructor prototypes prepared
+/// together against it. Authority equality cannot add a later prototype.
+pub struct PreparedHostTypes {
+    world: Arc<crate::compiler_world::CompilerWorld>,
+    prepared: Vec<PreparedHostType>,
+}
+
+impl PreparedHostTypes {
+    pub fn world(&self) -> &Arc<crate::compiler_world::CompilerWorld> {
+        &self.world
+    }
+
+    pub fn get(&self, prototype: &Arc<ExactHostBindingPrototype>) -> Option<&PreparedHostType> {
+        self.prepared
+            .iter()
+            .find(|prepared| Arc::ptr_eq(&prepared.prototype, prototype))
+    }
+}
+
+impl crate::compiler_world::CompilerWorld {
+    pub fn prepare_host_types(
+        self: &Arc<Self>,
+        prototypes: &[Arc<ExactHostBindingPrototype>],
+    ) -> Result<PreparedHostTypes, CompileError> {
+        let inputs = prototypes
+            .iter()
+            .map(|prototype| prototype.type_interfaces.clone())
+            .collect::<Vec<_>>();
+        let world = self.with_type_interfaces(&inputs)?;
+        let prepared = prototypes
+            .iter()
+            .map(|prototype| prototype.project(world.host_binding_context()))
+            .collect::<Result<_, _>>()?;
+        Ok(PreparedHostTypes { world, prepared })
+    }
+
+    pub fn prepare_activation_type(
+        &self,
+        prototype: &Arc<ExactHostBindingPrototype>,
+    ) -> Result<PreparedHostType, CompileError> {
+        // A scaffold imports all observed inputs as one group. Reuse its
+        // closed primary only for the prototype it actually admitted.
+        if self
+            .observed_input_prototype()
+            .is_some_and(|observed| Arc::ptr_eq(observed, prototype))
+        {
+            return prototype.project(self.host_binding_context());
+        }
+        prototype.prepare_in_declarations(Some(self.host_binding_context()))
+    }
+}
+
+/// A fresh binding has the sender's checked type and the receiver's exact
+/// dependencies. The sender retains the original value and display evidence.
+#[derive(Clone, Debug)]
+pub struct PreparedHostType {
+    prototype: Arc<ExactHostBindingPrototype>,
+    types: Arc<crate::declaration_context::SelectedTypeInterfaces>,
+}
+
+impl PreparedHostType {
+    pub fn interface_request(
+        self,
+        admission: [u8; 32],
+        generation: tidepool_repr::Generation,
+        binding: String,
+    ) -> Result<Arc<HostBindingInterfaceRequest>, CompileError> {
+        if admission == [0; 32] || generation.0 == 0 || binding.is_empty() {
+            return Err(failure("invalid host interface reservation"));
+        }
+        Ok(Arc::new(HostBindingInterfaceRequest {
+            prepared: self,
+            admission,
+            generation,
+            binding,
+        }))
+    }
+}
+
+/// One reservation's compiler input. Only this request's own response can
+/// settle it, even if another request produces identical bytes.
+#[derive(Debug)]
+pub struct HostBindingInterfaceRequest {
+    prepared: PreparedHostType,
+    admission: [u8; 32],
+    generation: tidepool_repr::Generation,
+    binding: String,
+}
+
+impl HostBindingInterfaceRequest {
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    pub fn generation(&self) -> tidepool_repr::Generation {
+        self.generation
+    }
+
     pub(crate) fn prepare_interface_offer(
         self: &Arc<Self>,
         producer: &[u8],
-        admission: [u8; 32],
-        generation: u64,
-        binding: &str,
     ) -> Result<HostBindingInterfaceOffer, CompileError> {
-        if admission == [0; 32]
-            || generation == 0
-            || binding.is_empty()
-            || crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(producer)
-                .sha256()
-                != self.producer
+        if crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(producer)
+            .sha256()
+            != self.prepared.prototype.producer
         {
             return Err(failure(
-                "host interface offer differs from its original producer or reservation",
+                "host interface offer differs from its original producer",
             ));
         }
         let directory = Arc::new(ValueInterfaceDirectory(Arc::new(
@@ -1608,21 +1738,22 @@ impl ExactHostBindingPrototype {
         )));
         let mut input_resources = tidepool_extract_cmd::CompilerInputResources::default();
         input_resources.add_directory(Arc::clone(&directory.0));
-        let request = self
-            .type_interfaces
+        let compilation = self
+            .prepared
+            .types
             .prepare_compilation(&directory.0.path().join("inputs"), producer)?
             .materialize(&mut input_resources)?;
         let value = array([
             text("TPHOSTBINDINGINTERFACE"),
             text("2"),
-            text(hex(&self.producer)),
-            text(hex(&admission)),
-            Value::Integer(generation.into()),
-            text(binding),
-            encode_signature(&self.signature),
-            text(request.manifest.to_string_lossy()),
+            text(hex(&self.prepared.prototype.producer)),
+            text(hex(&self.admission)),
+            Value::Integer(self.generation.0.into()),
+            text(&self.binding),
+            encode_signature(&self.prepared.prototype.signature),
+            text(compilation.manifest.to_string_lossy()),
             text(directory.0.path().to_string_lossy()),
-            self.purpose_offer(),
+            self.prepared.prototype.purpose_offer(),
         ]);
         let mut encoded = Vec::new();
         ciborium::ser::into_writer(&value, &mut encoded).expect("host offer encodes to memory");
@@ -1630,56 +1761,53 @@ impl ExactHostBindingPrototype {
             return Err(failure("host interface offer exceeds byte bound"));
         }
         Ok(HostBindingInterfaceOffer {
-            prototype: self.clone(),
+            request: self.clone(),
             directory,
-            request,
+            compilation,
             input_resources,
             encoded,
-            admission,
-            generation,
-            binding: binding.to_owned(),
         })
     }
 }
 
 pub(crate) struct HostBindingInterfaceOffer {
-    prototype: Arc<ExactHostBindingPrototype>,
+    request: Arc<HostBindingInterfaceRequest>,
     pub(crate) directory: Arc<ValueInterfaceDirectory>,
-    pub(crate) request: crate::declaration_context::ExactCompilationRequest,
+    pub(crate) compilation: crate::declaration_context::ExactCompilationRequest,
     pub(crate) input_resources: tidepool_extract_cmd::CompilerInputResources,
     pub(crate) encoded: Vec<u8>,
-    admission: [u8; 32],
-    generation: u64,
-    binding: String,
 }
 
 /// One compiler-issued fresh interface. This certifies host binding identity,
 /// not execution of an authored Haskell cell or its placeholder.
 #[derive(Debug)]
 pub struct ExactHostBindingInterface {
-    prototype: Arc<ExactHostBindingPrototype>,
-    admission: [u8; 32],
-    generation: u64,
+    request: Arc<HostBindingInterfaceRequest>,
     binder: Value,
     interface: Arc<CheckedValueArtifact>,
-    original_input_type: Option<CanonicalInputTypeWitness>,
+    // GHC independently recaptures the witness. Its native signature is not
+    // a canonical fingerprint, so preserve the receipt for the mount check.
+    issued_input_type: Option<CanonicalInputTypeWitness>,
 }
 
 impl ExactHostBindingInterface {
+    pub fn issued_for(&self, request: &Arc<HostBindingInterfaceRequest>) -> bool {
+        Arc::ptr_eq(&self.request, request)
+    }
     pub fn purpose(&self) -> BindingInterfacePurpose {
-        self.prototype.purpose()
+        self.prototype().purpose()
     }
     pub fn original_input_type(&self) -> Option<&CanonicalInputTypeWitness> {
-        self.original_input_type.as_ref()
+        self.issued_input_type.as_ref()
     }
     pub fn prototype(&self) -> &Arc<ExactHostBindingPrototype> {
-        &self.prototype
+        &self.request.prepared.prototype
     }
     pub fn admission_digest(&self) -> [u8; 32] {
-        self.admission
+        self.request.admission
     }
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.request.generation.0
     }
     pub fn binder(&self) -> &Value {
         &self.binder
@@ -1694,7 +1822,9 @@ impl HostBindingInterfaceOffer {
         self,
         receipt: &[u8],
     ) -> Result<Arc<ExactHostBindingInterface>, CompileError> {
-        self.request.validate_artifacts()?;
+        self.compilation.validate_artifacts()?;
+        let request = self.request;
+        let prototype = &request.prepared.prototype;
         if receipt.len() > 4 << 20 {
             return Err(failure("binding interface receipt exceeds byte bound"));
         }
@@ -1706,14 +1836,14 @@ impl HostBindingInterfaceOffer {
         }
         let fields = row(&decoded, 12)?;
         let mut signature = Vec::new();
-        ciborium::ser::into_writer(&encode_signature(&self.prototype.signature), &mut signature)
+        ciborium::ser::into_writer(&encode_signature(&prototype.signature), &mut signature)
             .expect("signature encodes to memory");
         if string(&fields[0])? != "TPHOSTBINDINGINTERFACERECEIPT"
             || string(&fields[1])? != "2"
             || string(&fields[2])? != hash(&self.encoded)
-            || string(&fields[3])? != hex(&self.prototype.producer)
-            || string(&fields[4])? != hex(&self.admission)
-            || fields[5] != Value::Integer(self.generation.into())
+            || string(&fields[3])? != hex(&prototype.producer)
+            || string(&fields[4])? != hex(&request.admission)
+            || fields[5] != Value::Integer(request.generation.0.into())
             || string(&fields[8])? != hash(&signature)
         {
             return Err(failure(
@@ -1721,11 +1851,11 @@ impl HostBindingInterfaceOffer {
             ));
         }
         let binder = row(&fields[6], 7)?;
-        let owner = tidepool_repr::SessionModule::val(tidepool_repr::Generation(self.generation));
-        if string(&binder[0])? != self.binding || string(&binder[2])? != owner.module_name() {
+        let owner = tidepool_repr::SessionModule::val(request.generation);
+        if string(&binder[0])? != request.binding || string(&binder[2])? != owner.module_name() {
             return Err(failure("binding interface has another reserved binder"));
         }
-        let original_input_type = match &self.prototype.evidence {
+        let issued_input_type = match &prototype.evidence {
             BindingInterfaceEvidence::HostBuilt { original_binder } => {
                 let original = row(original_binder, 7)?;
                 if fields[11] != array([text("host-built")])
@@ -1765,7 +1895,7 @@ impl HostBindingInterfaceOffer {
         let bytes: Arc<[u8]> = output.interface.clone().into();
         let digest = hash(&bytes);
         let certificate = output.certify(
-            self.prototype.producer,
+            prototype.producer,
             owner,
             Some([
                 string(&fields[7])?,
@@ -1773,9 +1903,9 @@ impl HostBindingInterfaceOffer {
                 string(&fields[10])?,
             ]),
         )?;
-        let context = self
-            .prototype
-            .type_interfaces
+        let context = request
+            .prepared
+            .types
             .with_host_value_interfaces(std::slice::from_ref(&certificate))?;
         let (row, type_interfaces) =
             crate::declaration_context::RetainedArtifactMaterialization::capture_checked_value(
@@ -1794,22 +1924,20 @@ impl HostBindingInterfaceOffer {
                 bytes,
                 path,
             },
-            authority: (self.prototype.producer, Sha256::digest(receipt).into()),
+            authority: (prototype.producer, Sha256::digest(receipt).into()),
             certified_interface: certificate.clone(),
             type_interfaces,
             compiler_support,
             source_lexical: Vec::new(),
             template_imports: None,
             row,
-            original_interface_prototype: Some(self.prototype.clone()),
+            original_interface_prototype: Some(prototype.clone()),
         });
         Ok(Arc::new(ExactHostBindingInterface {
-            prototype: self.prototype,
-            admission: self.admission,
-            generation: self.generation,
+            request,
             binder: fields[6].clone(),
             interface,
-            original_input_type,
+            issued_input_type,
         }))
     }
 }

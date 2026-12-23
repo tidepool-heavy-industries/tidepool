@@ -2199,6 +2199,21 @@ impl CompilerWorld {
         self.restoration.inputs.bindings.query_scope
     }
 
+    pub(crate) fn host_binding_context(&self) -> &ExactDeclarationContext {
+        self.restoration.primary_inputs.context()
+    }
+
+    pub(crate) fn observed_input_prototype(
+        &self,
+    ) -> Option<&Arc<crate::checked_cell::ExactHostBindingPrototype>> {
+        self.restoration
+            .inputs
+            .lexical
+            .observation
+            .as_ref()?
+            .input_prototype()
+    }
+
     pub fn logical_id(&self) -> &[u8; 32] {
         &self.restoration.logical_id
     }

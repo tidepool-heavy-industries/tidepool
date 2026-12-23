@@ -1717,10 +1717,7 @@ fn issued_captured_input(
 fn issued_captured_input_with_private(
     resident: &mut TestSession,
     input: RuntimeActivationInput,
-    private: Option<(
-        &Arc<crate::session::PrivateExecutionAdmission>,
-        &Arc<crate::session::PrivatePreparationSnapshot>,
-    )>,
+    private: Option<&Arc<crate::session::PrivatePreparationSnapshot>>,
 ) -> (RuntimeActivationInputAdmission, InputInterface) {
     let scope = resident.run_context().lexical_scope;
     let witness = input.input_type_witness.clone();
@@ -1729,22 +1726,16 @@ fn issued_captured_input_with_private(
     let visibility = resident.public_visibility_snapshot_in(scope).unwrap();
     let owner = source_action_with_original(resident, input.original_source(), |resident, _| {
         match private {
-            Some((execution, snapshot)) => {
-                resident.admit_activation_input_for_execution(execution, snapshot, input)
-            }
+            Some(snapshot) => resident.admit_activation_input_for_execution(snapshot, input),
             None => resident.admit_activation_input_in(scope, input),
         }
         .expect("reserve one original live input without authored checking")
     });
-    let reservation = owner.reservation();
     let requests = tidepool_toolchain::artifacts::host_binding_interface_request_count();
     let submissions = tidepool_extract_cmd::extract_spawn_count();
     let interface = tidepool_testing::with_settlement(|settlement| {
         tidepool_toolchain::artifacts::issue_host_binding_interface(
-            reservation.prototype().clone(),
-            reservation.digest(),
-            reservation.generation().0,
-            reservation.binding(),
+            owner.interface_request(),
             settlement,
         )
     })
@@ -1761,7 +1752,8 @@ fn issued_captured_input_with_private(
         visibility,
         "interface issuance cannot publish its reserved binder",
     );
-    assert!(Arc::ptr_eq(interface.prototype(), reservation.prototype()));
+    assert!(interface.issued_for(owner.interface_request()));
+    assert!(Arc::ptr_eq(interface.prototype(), &owner.input.prototype));
     let original = interface
         .original_input_type()
         .expect("live-input purpose receipt");
@@ -1791,7 +1783,7 @@ fn mount_original(
         .handle_slot(original_handle)
         .unwrap()
         .addr() as usize;
-    let reservation = owner.reservation().clone();
+    let reservation = owner.reservation.clone();
     let certificate = interface.value_interface_certificate();
     let handles = resident.value_handle_count();
     let roots = resident.persistent_roots_count();
@@ -4059,7 +4051,7 @@ fn activation_mount_refuses_a_released_live_handle_before_reservation_consumptio
         .unwrap();
     let raw = input.custody.handle.unwrap();
     let (owner, interface) = issued_captured_input(&mut resident, input);
-    let reservation = owner.reservation().clone();
+    let reservation = owner.reservation.clone();
     let visibility = resident
         .public_visibility_snapshot_in(resident.public_scope())
         .unwrap();
@@ -6998,19 +6990,10 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     .unwrap();
     let (snapshot, operand) = preparation.into_parts();
     assert!(operand.is_none());
-    let (input, interface) = issued_captured_input_with_private(
-        &mut resident,
-        captured,
-        Some((&activation_execution, snapshot.facts())),
-    );
+    let (input, interface) =
+        issued_captured_input_with_private(&mut resident, captured, Some(snapshot.facts()));
     let mounted = source_action(&mut resident, |resident, settlement| {
-        resident.mount_activation_input_for_execution(
-            input,
-            interface,
-            settlement,
-            &activation_execution,
-            snapshot.facts(),
-        )
+        resident.mount_activation_input(input, interface, settlement)
     })
     .unwrap();
     drop(snapshot);
@@ -7208,8 +7191,40 @@ fn activation_input_staging_does_not_publish_a_reserved_interface() {
     );
     let mut resident = fixture.fresh();
     let (owner, interface) = parked_input_owner(&fixture, &mut resident);
-    let certificate = interface.value_interface_certificate();
+    let reservation = &owner.reservation;
     let view = resident.compile_view_in(resident.public_scope()).unwrap();
+    let other = interface
+        .prototype()
+        .prepare_in_declarations(view.exact_declaration_context().map(Arc::as_ref))
+        .unwrap()
+        .interface_request(
+            interface.admission_digest(),
+            owner.interface_request().generation(),
+            owner.interface_request().binding().to_owned(),
+        )
+        .unwrap();
+    let independent = tidepool_testing::with_settlement(|settlement| {
+        tidepool_toolchain::artifacts::issue_host_binding_interface(&other, settlement)
+    })
+    .unwrap();
+    assert_eq!(
+        independent.value_interface_certificate().bytes_owned(),
+        interface.value_interface_certificate().bytes_owned()
+    );
+    assert!(
+        matches!(
+            resident
+                .state
+                .consume_binding_interface(reservation, &independent),
+            Err(SessionError::StaleStagedDeclaration)
+        ),
+        "the same slot, type and compiler bytes cannot substitute an independently issued request"
+    );
+    resident
+        .state
+        .validate_binding_interface(reservation, &interface)
+        .unwrap();
+    let certificate = interface.value_interface_certificate();
     let path = view
         .session_root()
         .join(certificate.owner().relative_hi_path());
@@ -7322,7 +7337,7 @@ fn activation_input_interface_staging_io_failure_precedes_root_consumption() {
     ] {
         let mut resident = fixture.fresh();
         let (owner, interface) = parked_input_owner(&fixture, &mut resident);
-        let reservation = owner.reservation().clone();
+        let reservation = owner.reservation.clone();
         let certificate = interface.value_interface_certificate();
         let path = resident
             .compile_view_in(resident.public_scope())
@@ -7409,7 +7424,7 @@ fn activation_input_mount_observes_invocation_and_resource_cancellation_before_t
     for invocation in [true, false] {
         let mut resident = fixture.fresh();
         let (owner, interface) = parked_input_owner(&fixture, &mut resident);
-        let reservation = owner.reservation().clone();
+        let reservation = owner.reservation.clone();
         let certificate = interface.value_interface_certificate();
         let path = resident
             .compile_view_in(resident.public_scope())
@@ -7493,16 +7508,18 @@ fn activation_input_mount_fences_owner_epoch_visibility_and_consumed_reservation
     ] {
         let mut resident = fixture.fresh();
         let (owner, interface) = parked_input_owner(&fixture, &mut resident);
-        let reservation = owner.reservation().clone();
+        let reservation = owner.reservation.clone();
         match fence {
             Fence::OwnerEpoch => {}
             Fence::Visibility => resident
                 .resident
                 .advance_public_visibility(resident.public_source.scope()),
-            Fence::Consumed => resident
-                .state
-                .consume_binding_interface(&reservation, &interface)
-                .unwrap(),
+            Fence::Consumed => {
+                resident
+                    .state
+                    .consume_binding_interface(&reservation, &interface)
+                    .unwrap();
+            }
             Fence::ForeignSession => {
                 let destination_root = tempfile::tempdir().unwrap();
                 let mut destination =
@@ -7806,10 +7823,30 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
             .clone()
     };
     let carrier = checked_text_host_carrier(&mut resident, &recipe, &execution, "acceptedHost");
+    let before_retention = source_action(&mut resident, |resident, _| {
+        resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+    })
+    .unwrap();
     resident.retain_host_binding_prototype(&carrier).unwrap();
     let prototype = resident
         .host_binding_prototype(HostBindingType::TEXT, [19; 32])
         .unwrap();
+    let generation = resident.state.val_gen();
+    let crossed = source_action(&mut resident, |resident, _| {
+        resident.admit_private_host_binding_interface(
+            before_retention,
+            "laterPrototype".into(),
+            prototype.clone(),
+        )
+    });
+    assert!(
+        matches!(
+            crossed,
+            Err(ResidentError::Session(SessionError::StaleStagedDeclaration))
+        ),
+        "a matching authority digest cannot add a prototype to an earlier preparation"
+    );
+    assert_eq!(resident.state.val_gen(), generation);
     let before_ready = world(&resident);
     let mut accepted = source_action(&mut resident, |resident, settlement| {
         resident.mount_private_visible_host_input(
@@ -7896,10 +7933,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     .unwrap();
     let interface = source_action(&mut resident, |_, settlement| {
         tidepool_toolchain::artifacts::issue_host_binding_interface(
-            prototype.compiler().clone(),
-            admission.digest(),
-            admission.generation().0,
-            admission.binding(),
+            admission.interface_request(),
             settlement,
         )
     })
@@ -10073,19 +10107,10 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
     .unwrap();
     let (snapshot, operand) = preparation.into_parts();
     assert!(operand.is_none());
-    let (input, interface) = issued_captured_input_with_private(
-        &mut resident,
-        first,
-        Some((&execution, snapshot.facts())),
-    );
+    let (input, interface) =
+        issued_captured_input_with_private(&mut resident, first, Some(snapshot.facts()));
     let mounted = source_action(&mut resident, |resident, settlement| {
-        resident.mount_activation_input_for_execution(
-            input,
-            interface,
-            settlement,
-            &execution,
-            snapshot.facts(),
-        )
+        resident.mount_activation_input(input, interface, settlement)
     })
     .unwrap();
     let first_binding = mounted.binding();
@@ -10121,7 +10146,7 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
     let interface_requests = tidepool_toolchain::artifacts::host_binding_interface_request_count();
     let parked = resident.parked_count();
     let refused = source_action(&mut resident, |resident, _| {
-        resident.admit_activation_input_for_execution(&execution, snapshot.facts(), second)
+        resident.admit_activation_input_for_execution(snapshot.facts(), second)
     });
     assert!(
         matches!(refused, Err(ResidentError::Session(SessionError::HostBindingNameCollision {

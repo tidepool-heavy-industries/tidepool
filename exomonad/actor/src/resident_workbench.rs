@@ -10966,18 +10966,10 @@ where
                         .map_err(ResidentError::Session)?;
                     reject_activation_declaration(session, context.placement.lexical_scope)?;
                     let owner = session
-                        .admit_activation_input_for_execution(
-                            &_private_owner.admission,
-                            snapshot.facts(),
-                            input,
-                        )
+                        .admit_activation_input_for_execution(snapshot.facts(), input)
                         .map_err(ResidentActorWorkbenchError::Resident)?;
-                    let reservation = owner.reservation();
                     let interface = tidepool_toolchain::artifacts::issue_host_binding_interface(
-                        reservation.prototype().clone(),
-                        reservation.digest(),
-                        reservation.generation().0,
-                        reservation.binding(),
+                        owner.interface_request(),
                         settlement,
                     )
                     .map_err(|error| {
@@ -10987,13 +10979,7 @@ where
                         }
                     })?;
                     let mounted = session
-                        .mount_activation_input_for_execution(
-                            owner,
-                            interface,
-                            settlement,
-                            &_private_owner.admission,
-                            snapshot.facts(),
-                        )
+                        .mount_activation_input(owner, interface, settlement)
                         .map_err(ResidentActorWorkbenchError::Resident)?;
                     let binding = mounted.binding();
                     let committed =
@@ -11608,13 +11594,8 @@ where
                 compiler_work.run(|work, settlement| {
                     #[cfg(test)]
                     host_residency_probe::block(&compiler_probe);
-                    let original_admission = &work.admission;
-                    let prototype = original_admission.prototype();
                     tidepool_toolchain::artifacts::issue_host_binding_interface(
-                        prototype.compiler().clone(),
-                        original_admission.digest(),
-                        original_admission.generation().0,
-                        original_admission.binding(),
+                        work.admission.interface_request(),
                         settlement,
                     )
                     .map_err(ResidentActorWorkbenchError::Compile)

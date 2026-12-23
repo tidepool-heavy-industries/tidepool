@@ -8,6 +8,7 @@ use tidepool_codegen::binding_table::{BindingTipId, SourceLeaseKey};
 use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::execution_schema::SymbolIdentity;
 use tidepool_repr::Generation;
+use tidepool_toolchain::checked_cell::{HostBindingInterfaceRequest, PreparedHostTypes};
 use tidepool_toolchain::compiler_world::{
     CompletedPrivateCompilerProgress, PrivateCheckedItemProgress, PrivateHostBindingProgress,
     PrivateSettledFrontier,
@@ -470,7 +471,7 @@ impl PrivateCellPreparation {
 pub struct PrivateHostCarrierPreparation {
     execution: Arc<PrivateExecutionAdmission>,
     association: Arc<super::inspection::InspectionWorldAssociation>,
-    prepared_world: Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
+    types: PreparedHostTypes,
     authority_digest: [u8; 32],
     mode: PrivateCarrierMode,
 }
@@ -482,7 +483,7 @@ enum PrivateCarrierMode {
 
 impl PrivateHostCarrierPreparation {
     pub fn world(&self) -> &Arc<tidepool_toolchain::compiler_world::CompilerWorld> {
-        &self.prepared_world
+        self.types.world()
     }
 
     pub(super) fn scope(&self) -> ScopeId {
@@ -491,6 +492,10 @@ impl PrivateHostCarrierPreparation {
 }
 
 impl PrivatePreparationSnapshot {
+    pub(super) fn execution(&self) -> &Arc<PrivateExecutionAdmission> {
+        &self.execution
+    }
+
     pub fn world(&self) -> &Arc<tidepool_toolchain::compiler_world::CompilerWorld> {
         &self.association.world
     }
@@ -586,11 +591,22 @@ impl CertifiedPrivateValueProof {
 }
 
 enum BindingInterfaceTarget {
-    Fresh,
+    Direct(ScopeId),
+    PrivateHost(Arc<PrivateHostCarrierPreparation>),
     Activation {
-        execution: Arc<PrivateExecutionAdmission>,
+        snapshot: Arc<PrivatePreparationSnapshot>,
         predecessor: ActivationBindingPredecessor,
     },
+}
+
+impl BindingInterfaceTarget {
+    fn scope(&self) -> ScopeId {
+        match self {
+            Self::Direct(scope) => *scope,
+            Self::PrivateHost(preparation) => preparation.scope(),
+            Self::Activation { snapshot, .. } => snapshot.execution().private_scope(),
+        }
+    }
 }
 
 enum ActivationBindingPredecessor {
@@ -606,54 +622,58 @@ enum ActivationBindingPredecessor {
 
 /// One thin-interface slot with its issued native binding target.
 /// Issuance cannot consume this reservation or publish a binding.
-pub struct RuntimeBindingInterfaceReservation {
+pub(super) struct RuntimeBindingInterfaceReservation {
     owner: Arc<RuntimeAdmissionOwner>,
     owner_epoch: u64,
-    pub(super) scope: ScopeId,
     pub(super) session_root: PathBuf,
     visibility: PublicVisibilitySnapshot,
     view_digest: [u8; 32],
-    pub(super) generation: Generation,
-    pub(super) binding: String,
-    pub(super) prototype: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
-    digest: [u8; 32],
+    pub(super) request: Arc<HostBindingInterfaceRequest>,
     consumed: std::sync::atomic::AtomicBool,
     target: BindingInterfaceTarget,
 }
 
 impl RuntimeBindingInterfaceReservation {
-    pub fn digest(&self) -> [u8; 32] {
-        self.digest
+    pub(super) fn scope(&self) -> ScopeId {
+        self.target.scope()
     }
-    pub fn generation(&self) -> Generation {
-        self.generation
-    }
-    pub fn binding(&self) -> &str {
-        &self.binding
-    }
-    pub fn prototype(&self) -> &Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype> {
-        &self.prototype
+
+    pub(super) fn activation_snapshot(&self) -> Option<&Arc<PrivatePreparationSnapshot>> {
+        match &self.target {
+            BindingInterfaceTarget::Activation { snapshot, .. } => Some(snapshot),
+            BindingInterfaceTarget::Direct(_) | BindingInterfaceTarget::PrivateHost(_) => None,
+        }
     }
 }
 
-/// A host builder keeps its representation and executable owner separately
-/// from the shared type-interface reservation.
+/// The exclusive checkout has spent the reservation. Installing a native host
+/// constructor can register source owners and advance visibility. Check the
+/// term placement at binding time without reusing the pre-install World key.
+pub(super) struct ConsumedBindingInterface<'a>(&'a RuntimeBindingInterfaceReservation);
+
+impl<'a> ConsumedBindingInterface<'a> {
+    pub(super) fn reserved(&self) -> &'a RuntimeBindingInterfaceReservation {
+        self.0
+    }
+
+    pub(super) fn validate_placement(
+        &self,
+        session: &PersistentSession,
+    ) -> Result<(), SessionError> {
+        session.validate_binding_placement(self.0.request.binding(), &self.0.target)
+    }
+}
+
+/// The host builder's executable owner remains independent of the fresh
+/// interface's receiving compiler environment.
 pub struct RuntimeHostBindingAdmission {
-    reservation: Arc<RuntimeBindingInterfaceReservation>,
+    pub(super) reservation: Arc<RuntimeBindingInterfaceReservation>,
     pub(super) prototype: Arc<super::resident::HostBindingPrototype>,
-    private_preparation: Option<Arc<PrivateHostCarrierPreparation>>,
-}
-
-impl std::ops::Deref for RuntimeHostBindingAdmission {
-    type Target = RuntimeBindingInterfaceReservation;
-    fn deref(&self) -> &Self::Target {
-        &self.reservation
-    }
 }
 
 impl RuntimeHostBindingAdmission {
-    pub fn prototype(&self) -> &Arc<super::resident::HostBindingPrototype> {
-        &self.prototype
+    pub fn interface_request(&self) -> &Arc<HostBindingInterfaceRequest> {
+        &self.reservation.request
     }
 }
 
@@ -698,30 +718,21 @@ impl PersistentSession {
             return Err(SessionError::WorldCellRequiresServicePreparation);
         }
         self.admit_binding_interface_target(
-            scope,
             binding,
             prototype,
             authority_digest,
-            BindingInterfaceTarget::Fresh,
+            BindingInterfaceTarget::Direct(scope),
         )
     }
 
     pub(super) fn admit_activation_binding_interface(
         &mut self,
-        execution: Arc<PrivateExecutionAdmission>,
-        snapshot: &PrivatePreparationSnapshot,
+        snapshot: &Arc<PrivatePreparationSnapshot>,
         prototype: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
         authority_digest: [u8; 32],
     ) -> Result<Arc<RuntimeBindingInterfaceReservation>, SessionError> {
+        let execution = snapshot.execution();
         execution.ensure_snapshot_current(snapshot)?;
-        if !Arc::ptr_eq(&snapshot.execution, &execution)
-            || !Arc::ptr_eq(
-                &self.current_private_world_association(&execution)?,
-                snapshot.association(),
-            )
-        {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
         let binding = super::resident::RuntimeActivationInput::binding_name().to_owned();
         let predecessor = match self.resolve_in(execution.private_scope(), &binding) {
             None => ActivationBindingPredecessor::Fresh,
@@ -749,12 +760,11 @@ impl PersistentSession {
             }
         };
         self.admit_binding_interface_target(
-            execution.private_scope(),
             binding,
             prototype,
             authority_digest,
             BindingInterfaceTarget::Activation {
-                execution,
+                snapshot: snapshot.clone(),
                 predecessor,
             },
         )
@@ -762,52 +772,66 @@ impl PersistentSession {
 
     fn admit_binding_interface_target(
         &mut self,
-        scope: ScopeId,
         binding: String,
         prototype: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
         authority_digest: [u8; 32],
         target: BindingInterfaceTarget,
     ) -> Result<Arc<RuntimeBindingInterfaceReservation>, SessionError> {
+        let scope = target.scope();
         if !self.scope_tree().is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         self.admit_source_work_in(scope)?;
-        self.validate_binding_target(scope, &binding, &target)?;
-        let (generation, _) = self.reserve_value_generations(1)?;
+        self.validate_binding_target(&binding, &target)?;
         let visibility = self
             .public_visibility_snapshot_in(scope)
             .ok_or(SessionError::StaleStagedDeclaration)?;
-        let view_digest = self
-            .compile_view_digest_in(scope)
+        let view = self
+            .scoped_compile_view_in(scope)
             .ok_or(SessionError::StaleStagedDeclaration)?;
-        let session_root = self
-            .compile_view_in(scope)
-            .ok_or(SessionError::StaleStagedDeclaration)?
-            .session_root()
-            .to_path_buf();
+        let view_digest = view.digest();
         let owner_epoch = self.admission_owner().epoch();
         let mut digest = blake3::Hasher::new();
-        digest.update(b"TidepoolRuntimeBindingInterface2");
+        digest.update(b"TidepoolRuntimeBindingInterface3");
         digest.update(self.admission_owner().identity.as_bytes());
         digest.update(&owner_epoch.to_le_bytes());
         digest.update(&scope.0.to_le_bytes());
         digest.update(&view_digest);
-        digest.update(&generation.0.to_le_bytes());
         digest.update(&(binding.len() as u64).to_le_bytes());
         digest.update(binding.as_bytes());
         digest.update(&prototype.digest());
         digest.update(&authority_digest);
+        let prepared = match &target {
+            BindingInterfaceTarget::Direct(_) => {
+                digest.update(b"direct");
+                prototype.prepare_in_declarations(view.projection().exact_context.as_deref())?
+            }
+            BindingInterfaceTarget::PrivateHost(preparation) => {
+                digest.update(b"private-host");
+                digest.update(preparation.world().logical_id());
+                preparation
+                    .types
+                    .get(&prototype)
+                    .ok_or(SessionError::StaleStagedDeclaration)?
+                    .clone()
+            }
+            BindingInterfaceTarget::Activation { snapshot, .. } => {
+                digest.update(b"activation");
+                digest.update(snapshot.world().logical_id());
+                snapshot.world().prepare_activation_type(&prototype)?
+            }
+        };
+        let (generation, _) = self.reserve_value_generations(1)?;
+        digest.update(&generation.0.to_le_bytes());
+        let request =
+            prepared.interface_request(*digest.finalize().as_bytes(), generation, binding)?;
         Ok(Arc::new(RuntimeBindingInterfaceReservation {
             owner: self.admission_owner().clone(),
             owner_epoch,
-            scope,
-            session_root,
+            session_root: view.projection().root.clone(),
             visibility,
             view_digest,
-            generation,
-            binding,
-            prototype,
-            digest: *digest.finalize().as_bytes(),
+            request,
             consumed: std::sync::atomic::AtomicBool::new(false),
             target,
         }))
@@ -819,7 +843,16 @@ impl PersistentSession {
         binding: String,
         prototype: Arc<super::resident::HostBindingPrototype>,
     ) -> Result<Arc<RuntimeHostBindingAdmission>, SessionError> {
-        self.admit_host_binding_interface_with_preparation(scope, binding, prototype, None)
+        let reservation = self.admit_binding_interface(
+            scope,
+            binding,
+            prototype.compiler().clone(),
+            prototype.authority_digest(),
+        )?;
+        Ok(Arc::new(RuntimeHostBindingAdmission {
+            reservation,
+            prototype,
+        }))
     }
 
     pub(super) fn admit_private_host_binding_interface(
@@ -828,64 +861,50 @@ impl PersistentSession {
         binding: String,
         prototype: Arc<super::resident::HostBindingPrototype>,
     ) -> Result<Arc<RuntimeHostBindingAdmission>, SessionError> {
-        self.validate_private_host_carrier(&preparation)?;
         if prototype.authority_digest() != preparation.authority_digest {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        self.admit_host_binding_interface_with_preparation(
-            preparation.scope(),
-            binding,
-            prototype,
-            Some(preparation),
-        )
-    }
-
-    fn admit_host_binding_interface_with_preparation(
-        &mut self,
-        scope: ScopeId,
-        binding: String,
-        prototype: Arc<super::resident::HostBindingPrototype>,
-        private_preparation: Option<Arc<PrivateHostCarrierPreparation>>,
-    ) -> Result<Arc<RuntimeHostBindingAdmission>, SessionError> {
-        if private_preparation.is_none()
-            && self
-                .source_lease_in(scope)?
-                .private_lifecycle
-                .get()
-                .is_some()
-        {
-            return Err(SessionError::WorldCellRequiresServicePreparation);
-        }
         let reservation = self.admit_binding_interface_target(
-            scope,
             binding,
             prototype.compiler().clone(),
             prototype.authority_digest(),
-            BindingInterfaceTarget::Fresh,
+            BindingInterfaceTarget::PrivateHost(preparation),
         )?;
         Ok(Arc::new(RuntimeHostBindingAdmission {
             reservation,
             prototype,
-            private_preparation,
         }))
     }
 
     fn validate_binding_target(
         &self,
-        scope: ScopeId,
         binding: &str,
         target: &BindingInterfaceTarget,
     ) -> Result<(), SessionError> {
-        let BindingInterfaceTarget::Activation {
-            execution,
-            predecessor,
-        } = target
-        else {
-            return self.validate_fresh_host_binding_in(scope, binding);
+        if let BindingInterfaceTarget::PrivateHost(preparation) = target {
+            self.validate_private_host_carrier(preparation)?;
+        }
+        self.validate_binding_placement(binding, target)
+    }
+
+    fn validate_binding_placement(
+        &self,
+        binding: &str,
+        target: &BindingInterfaceTarget,
+    ) -> Result<(), SessionError> {
+        let scope = target.scope();
+        let (snapshot, predecessor) = match target {
+            BindingInterfaceTarget::Direct(_) | BindingInterfaceTarget::PrivateHost(_) => {
+                return self.validate_fresh_host_binding_in(scope, binding);
+            }
+            BindingInterfaceTarget::Activation {
+                snapshot,
+                predecessor,
+            } => (snapshot, predecessor),
         };
+        let execution = snapshot.execution();
         execution.ensure_open()?;
         if binding != super::resident::RuntimeActivationInput::binding_name()
-            || scope != execution.private_scope()
             || !Arc::ptr_eq(&execution.owner, self.admission_owner())
             || execution.owner_epoch != self.admission_owner().epoch()
             || self
@@ -896,7 +915,12 @@ impl PersistentSession {
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        self.current_private_world_association(execution)?;
+        if !Arc::ptr_eq(
+            &self.current_private_world_association(execution)?,
+            snapshot.association(),
+        ) {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
         let current = self.resolve_in(scope, binding);
         let valid = match (predecessor, current) {
             (ActivationBindingPredecessor::Fresh, None) => true,
@@ -926,13 +950,6 @@ impl PersistentSession {
         }
     }
 
-    pub(super) fn validate_binding_interface_target(
-        &self,
-        admission: &RuntimeBindingInterfaceReservation,
-    ) -> Result<(), SessionError> {
-        self.validate_binding_target(admission.scope, &admission.binding, &admission.target)
-    }
-
     pub(super) fn validate_binding_interface(
         &self,
         admission: &RuntimeBindingInterfaceReservation,
@@ -940,28 +957,26 @@ impl PersistentSession {
     ) -> Result<(), SessionError> {
         if !Arc::ptr_eq(&admission.owner, self.admission_owner())
             || admission.owner_epoch != self.admission_owner().epoch()
-            || !Arc::ptr_eq(interface.prototype(), &admission.prototype)
-            || interface.admission_digest() != admission.digest
-            || interface.generation() != admission.generation().0
-            || interface.value_interface_certificate().owner()
-                != tidepool_repr::SessionModule::val(admission.generation)
-            || self.public_visibility_snapshot_in(admission.scope).as_ref()
+            || !interface.issued_for(&admission.request)
+            || self
+                .public_visibility_snapshot_in(admission.scope())
+                .as_ref()
                 != Some(&admission.visibility)
-            || self.compile_view_digest_in(admission.scope) != Some(admission.view_digest)
+            || self.compile_view_digest_in(admission.scope()) != Some(admission.view_digest)
             || admission
                 .consumed
                 .load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        self.validate_binding_interface_target(admission)
+        self.validate_binding_target(admission.request.binding(), &admission.target)
     }
 
-    pub(super) fn consume_binding_interface(
+    pub(super) fn consume_binding_interface<'a>(
         &self,
-        admission: &RuntimeBindingInterfaceReservation,
+        admission: &'a RuntimeBindingInterfaceReservation,
         interface: &tidepool_toolchain::checked_cell::ExactHostBindingInterface,
-    ) -> Result<(), SessionError> {
+    ) -> Result<ConsumedBindingInterface<'a>, SessionError> {
         self.validate_binding_interface(admission, interface)?;
         admission
             .consumed
@@ -972,18 +987,7 @@ impl PersistentSession {
                 std::sync::atomic::Ordering::Acquire,
             )
             .map_err(|_| SessionError::StaleStagedDeclaration)?;
-        Ok(())
-    }
-
-    pub(super) fn consume_host_binding_interface(
-        &self,
-        admission: &RuntimeHostBindingAdmission,
-        interface: &tidepool_toolchain::checked_cell::ExactHostBindingInterface,
-    ) -> Result<(), SessionError> {
-        if let Some(preparation) = &admission.private_preparation {
-            self.validate_private_host_carrier(preparation)?;
-        }
-        self.consume_binding_interface(&admission.reservation, interface)
+        Ok(ConsumedBindingInterface(admission))
     }
 }
 impl CertifiedPrivateValueWrite {
@@ -1017,6 +1021,24 @@ pub struct PendingHostValueWrite {
     private_mount: Option<PrivateHostMount>,
 }
 
+/// Until the native mount succeeds, dropping this registration abandons
+/// only the pending host slot. The mounted write then owns settlement.
+pub(super) struct PendingActivationMount(Option<PreparedActivationMountWrite>);
+
+impl PendingActivationMount {
+    pub(super) fn mounted(mut self) -> PreparedActivationMountWrite {
+        self.0.take().expect("one private activation registration")
+    }
+}
+
+impl Drop for PendingActivationMount {
+    fn drop(&mut self) {
+        if let Some(write) = self.0.take() {
+            let _ = write.abandon();
+        }
+    }
+}
+
 /// Prevalidated activation receipt recipe retained across the native mount.
 /// Only a committed mount supplies its actual root and successor association.
 pub(super) struct PreparedActivationMountWrite {
@@ -1029,6 +1051,17 @@ pub(super) struct PreparedActivationMountWrite {
 }
 
 impl PreparedActivationMountWrite {
+    pub(super) fn before(&self) -> &Arc<super::inspection::InspectionWorldAssociation> {
+        &self.before
+    }
+
+    pub(super) fn abandon(self) -> Result<(), SessionError> {
+        self.execution.settle_pending_host(
+            tidepool_repr::SessionVarId::from_extract(self.binder.var_id),
+            PendingHostKind::Visible,
+        )
+    }
+
     pub(super) fn committed(
         self,
         root_id: u64,
@@ -1174,11 +1207,12 @@ impl PendingHostValueWrite {
 
     pub(super) fn prepare_activation_mount(
         session: &PersistentSession,
-        execution: Arc<PrivateExecutionAdmission>,
+        snapshot: &PrivatePreparationSnapshot,
         binder: &super::BoundBinder,
         interface: Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>,
-        before: Arc<super::inspection::InspectionWorldAssociation>,
-    ) -> Result<PreparedActivationMountWrite, SessionError> {
+    ) -> Result<PendingActivationMount, SessionError> {
+        let execution = snapshot.execution();
+        let before = snapshot.association();
         let certified =
             super::turn::decode_bound_binder(interface.binder()).map_err(SessionError::Compile)?;
         if !Arc::ptr_eq(&execution.owner, session.admission_owner())
@@ -1188,21 +1222,26 @@ impl PendingHostValueWrite {
                 .tips
                 .get(&execution.private_scope())
                 .and_then(|tip| tip.inspection_world.live())
-                .is_none_or(|live| !Arc::ptr_eq(live, &before))
+                .is_none_or(|live| !Arc::ptr_eq(live, before))
             || certified.name != binder.name
             || certified.var_id != binder.var_id
             || certified.module != binder.module
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        Ok(PreparedActivationMountWrite {
+        let write = PreparedActivationMountWrite {
             owner: session.admission_owner().clone(),
             owner_epoch: session.admission_owner().epoch(),
-            execution,
+            execution: execution.clone(),
             binder: binder.clone(),
             interface,
-            before,
-        })
+            before: before.clone(),
+        };
+        execution.register_pending_host(
+            tidepool_repr::SessionVarId::from_extract(binder.var_id),
+            PendingHostKind::Visible,
+        )?;
+        Ok(PendingActivationMount(Some(write)))
     }
 
     pub(super) fn id(&self) -> tidepool_repr::SessionVarId {
@@ -4998,7 +5037,7 @@ impl PersistentSession {
         &mut self,
         execution: Arc<PrivateExecutionAdmission>,
         authority_digest: [u8; 32],
-        type_interfaces: &[Arc<tidepool_toolchain::declaration_join::SelectedTypeInterfaces>],
+        prototypes: &[Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>],
     ) -> Result<Arc<PrivateHostCarrierPreparation>, SessionError> {
         let ready = matches!(
             execution.state.lock().authored,
@@ -5031,11 +5070,11 @@ impl PersistentSession {
         drop(state);
         // Host constructor compilation borrows its retained prototype TYPE owners.
         // This request-local projection never advances the authored SOURCE basis.
-        let prepared_world = association.world.with_type_interfaces(type_interfaces)?;
+        let types = association.world.prepare_host_types(prototypes)?;
         Ok(Arc::new(PrivateHostCarrierPreparation {
             execution,
             association,
-            prepared_world,
+            types,
             authority_digest,
             mode,
         }))

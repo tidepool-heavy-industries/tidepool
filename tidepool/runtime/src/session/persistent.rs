@@ -581,6 +581,10 @@ pub(super) struct CachedCompileView {
 }
 
 impl CachedCompileView {
+    pub(super) fn projection(&self) -> &super::view::CompileViewProjection {
+        &self.view.projection
+    }
+
     pub(super) fn matches_key(&self, key: &CompileViewKey) -> bool {
         self.key.as_ref() == Some(key)
     }
@@ -2293,7 +2297,7 @@ impl PersistentSession {
         })
     }
 
-    fn scoped_compile_view_in(&self, scope: ScopeId) -> Option<Arc<CachedCompileView>> {
+    pub(super) fn scoped_compile_view_in(&self, scope: ScopeId) -> Option<Arc<CachedCompileView>> {
         if !self.scopes.is_live(scope) {
             return None;
         }

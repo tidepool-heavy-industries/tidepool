@@ -162,12 +162,11 @@ pub use admission::{
     HostCarrierAdmissionFailure, PendingHostValueWrite, PrivateCellPreparation,
     PrivateExecutionAdmission, PrivateExecutionCleanup, PrivateExecutionCleanupProgress,
     PrivateHostCarrierPreparation, PrivatePreparationSnapshot, PrivatePreparationWork,
-    ReservedNotebookScope, ResidentSessionWork, RuntimeBindingInterfaceReservation,
-    RuntimeCellAdmission, RuntimeCheckedItemAdmission, RuntimeCheckedPrefix,
-    RuntimeCheckedPrefixSnapshot, RuntimeCheckedReturnOwner, RuntimeDurablePublicReadiness,
-    RuntimeHostBindingAdmission, RuntimeLexicalScopeLease, RuntimeOriginalSource,
-    RuntimeScopeDisposal, RuntimeWorldCellOperand, SupersededCompilerProgress,
-    SupersededPrivateExecution, UnpublishedNotebookScope,
+    ReservedNotebookScope, ResidentSessionWork, RuntimeCellAdmission, RuntimeCheckedItemAdmission,
+    RuntimeCheckedPrefix, RuntimeCheckedPrefixSnapshot, RuntimeCheckedReturnOwner,
+    RuntimeDurablePublicReadiness, RuntimeHostBindingAdmission, RuntimeLexicalScopeLease,
+    RuntimeOriginalSource, RuntimeScopeDisposal, RuntimeWorldCellOperand,
+    SupersededCompilerProgress, SupersededPrivateExecution, UnpublishedNotebookScope,
 };
 pub use paired_publication::FrozenWorldExecution;
 pub use paired_publication::{

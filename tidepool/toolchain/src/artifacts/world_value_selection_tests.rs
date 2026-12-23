@@ -1952,16 +1952,31 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
         "the actual JsonValue prototype has nonempty HOME TYPE dependencies"
     );
     let mut interfaces = Vec::new();
+    let prepared = world
+        .prepare_host_types(std::slice::from_ref(&prototype))
+        .unwrap();
+    let independent = crate::checked_cell::ExactHostBindingPrototype::from_checked(
+        original.items()[0].native().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(independent.digest(), prototype.digest());
+    assert!(
+        prepared.get(&independent).is_none(),
+        "a fresh prototype needs its own preparation"
+    );
+    let selected = prepared.get(&prototype).unwrap();
     for (generation, binding) in [(902, "hostFirst"), (903, "hostSecond")] {
-        let (interface, _) = settle(|| {
-            issue_host_binding_interface(
-                prototype.clone(),
+        let request = selected
+            .clone()
+            .interface_request(
                 [29; 32],
-                generation,
-                binding,
-                &mut |_| {},
+                tidepool_repr::Generation(generation),
+                binding.to_owned(),
             )
-        });
+            .unwrap();
+        let (interface, _) = settle(|| issue_host_binding_interface(&request, &mut |_| {}));
+        assert!(interface.issued_for(&request));
+        assert!(Arc::ptr_eq(interface.prototype(), &prototype));
         let value = interface.value_interface_certificate();
         assert_eq!(value.type_product().dependencies().len(), expected.len());
         for dependency in value.type_product().dependencies().values() {
@@ -1994,6 +2009,7 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
             .leaf_binding()
     );
     drop(warmed);
+    drop(prepared);
     drop(original);
     drop(prototype);
     let interface = interfaces.remove(0);

@@ -1293,9 +1293,8 @@ enum HostCarrierOrigin {
     },
 }
 
-#[derive(Clone, Copy)]
 enum HostBindingReservation<'a> {
-    Interface(&'a super::RuntimeBindingInterfaceReservation),
+    Interface(super::admission::ConsumedBindingInterface<'a>),
     Carrier(&'a super::RuntimeCheckedItemAdmission),
 }
 
@@ -1307,17 +1306,18 @@ impl HostBindingReservation<'_> {
         binding: &str,
     ) -> Result<(), SessionError> {
         match self {
-            Self::Interface(reservation) => state.validate_binding_interface_target(reservation),
+            Self::Interface(consumed) => consumed.validate_placement(state),
             Self::Carrier(_) => state.validate_fresh_host_binding_in(scope, binding),
         }
     }
 
-    fn matches(self, scope: ScopeId, generation: Generation, binder: &BoundBinder) -> bool {
+    fn matches(&self, scope: ScopeId, generation: Generation, binder: &BoundBinder) -> bool {
         match self {
-            Self::Interface(reservation) => {
-                reservation.scope == scope
-                    && reservation.generation() == generation
-                    && reservation.binding() == binder.name
+            Self::Interface(consumed) => {
+                let reservation = consumed.reserved();
+                reservation.scope() == scope
+                    && reservation.request.generation() == generation
+                    && reservation.request.binding() == binder.name
             }
             Self::Carrier(admission) => {
                 admission.prefix().admission().lexical_scope() == scope
@@ -1342,24 +1342,6 @@ struct HostBindingInstall<'a> {
 enum PrivateHostBinding<'a> {
     Hidden(&'a Arc<super::PrivateExecutionAdmission>),
     Visible(&'a Arc<super::PrivateExecutionAdmission>),
-}
-
-/// Registration owns only the pre-mount reservation. The committed receipt
-/// takes over before this guard can release a physically mounted binding.
-struct PendingActivationMount {
-    execution: Arc<super::PrivateExecutionAdmission>,
-    binding: SessionVarId,
-    mounted: bool,
-}
-
-impl Drop for PendingActivationMount {
-    fn drop(&mut self) {
-        if !self.mounted {
-            let _ = self
-                .execution
-                .settle_pending_host(self.binding, super::admission::PendingHostKind::Visible);
-        }
-    }
 }
 
 impl<'a> PrivateHostBinding<'a> {
@@ -1615,7 +1597,9 @@ impl HostCarrier {
     pub fn session_root(&self) -> Result<&Path, ResidentError> {
         match &self.origin {
             HostCarrierOrigin::Checked { admission, .. } => Ok(admission.snapshot().session_root()),
-            HostCarrierOrigin::Interface { admission, .. } => Ok(&admission.session_root),
+            HostCarrierOrigin::Interface { admission, .. } => {
+                Ok(&admission.reservation.session_root)
+            }
             HostCarrierOrigin::Reusable(_) => Err(ResidentError::UnsupportedCheckedTurn),
         }
     }
@@ -1628,14 +1612,9 @@ impl HostCarrier {
     ) -> Result<Self, ResidentError> {
         let binder =
             super::turn::decode_bound_binder(proof.binder()).map_err(SessionError::Compile)?;
-        if !Arc::ptr_eq(proof.prototype(), admission.prototype.compiler())
-            || proof.admission_digest() != admission.digest()
-            || proof.generation() != admission.generation().0
-            || binder.name != admission.binding()
-            || binder.module != SessionModule::val(admission.generation()).module_name()
+        if !proof.issued_for(admission.interface_request())
+            || !Arc::ptr_eq(proof.prototype(), admission.prototype.compiler())
             || binder.var_id != session_var_id(&binder.module, &binder.name)
-            || proof.value_interface_certificate().owner()
-                != SessionModule::val(admission.generation())
         {
             return Err(ResidentError::UnsupportedCheckedTurn);
         }
@@ -2042,19 +2021,17 @@ static_assertions::assert_not_impl_any!(RuntimeResultParcel: Clone, Copy);
 
 /// One affine original input paired with a fresh type-interface reservation.
 pub struct RuntimeActivationInputAdmission {
-    reservation: Arc<super::RuntimeBindingInterfaceReservation>,
+    reservation: Arc<super::admission::RuntimeBindingInterfaceReservation>,
     run_context: SessionRunContext,
-    private: Option<(
-        Arc<super::PrivateExecutionAdmission>,
-        Arc<super::PrivatePreparationSnapshot>,
-    )>,
     // Private preparation can release native source work before the input drops.
     input: RuntimeActivationInput,
 }
 
 impl RuntimeActivationInputAdmission {
-    pub fn reservation(&self) -> &Arc<super::RuntimeBindingInterfaceReservation> {
-        &self.reservation
+    pub fn interface_request(
+        &self,
+    ) -> &Arc<tidepool_toolchain::checked_cell::HostBindingInterfaceRequest> {
+        &self.reservation.request
     }
 }
 
@@ -5379,14 +5356,13 @@ where
 
     pub fn admit_activation_input_for_execution(
         &mut self,
-        execution: &Arc<super::PrivateExecutionAdmission>,
         snapshot: &Arc<super::PrivatePreparationSnapshot>,
         input: RuntimeActivationInput,
     ) -> Result<RuntimeActivationInputAdmission, ResidentError> {
         self.admit_activation_input_impl(
-            execution.private_scope(),
+            snapshot.execution().private_scope(),
             input,
-            Some((execution, snapshot)),
+            Some(snapshot),
         )
     }
 
@@ -5394,10 +5370,7 @@ where
         &mut self,
         scope: ScopeId,
         input: RuntimeActivationInput,
-        private: Option<(
-            &Arc<super::PrivateExecutionAdmission>,
-            &Arc<super::PrivatePreparationSnapshot>,
-        )>,
+        private: Option<&Arc<super::PrivatePreparationSnapshot>>,
     ) -> Result<RuntimeActivationInputAdmission, ResidentError> {
         self.settle_dropped_custody();
         if !Arc::ptr_eq(&input.custody.cleanup.0, &self.custody_cleanup) {
@@ -5434,8 +5407,7 @@ where
         digest.update(&self.run_context.principal.identity.to_le_bytes());
         digest.update(&self.run_context.principal.incarnation.to_le_bytes());
         let reservation = match private {
-            Some((execution, snapshot)) => self.state.admit_activation_binding_interface(
-                execution.clone(),
+            Some(snapshot) => self.state.admit_activation_binding_interface(
                 snapshot,
                 input.prototype.clone(),
                 *digest.finalize().as_bytes(),
@@ -5450,7 +5422,6 @@ where
         Ok(RuntimeActivationInputAdmission {
             reservation,
             run_context: self.run_context,
-            private: private.map(|(execution, snapshot)| (execution.clone(), snapshot.clone())),
             input,
         })
     }
@@ -5583,14 +5554,14 @@ where
         authority_digest: [u8; 32],
     ) -> Result<Arc<super::PrivateHostCarrierPreparation>, SessionError> {
         self.settle_dropped_custody();
-        let type_interfaces = self
+        let prototypes = self
             .host_binding_prototypes
             .iter()
             .filter(|prototype| prototype.authority_digest == authority_digest)
-            .map(|prototype| prototype.compiler.type_interfaces().clone())
+            .map(|prototype| prototype.compiler.clone())
             .collect::<Vec<_>>();
         self.state
-            .prepare_private_host_carrier(execution, authority_digest, &type_interfaces)
+            .prepare_private_host_carrier(execution, authority_digest, &prototypes)
     }
 
     pub fn admit_world_planned_private_host_carrier(
@@ -7392,53 +7363,11 @@ where
         interface: Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<MountedActivationInput, ResidentError> {
-        let private = owner.private.clone();
-        self.mount_activation_input_impl(
-            owner,
-            interface,
-            settlement,
-            private
-                .as_ref()
-                .map(|(execution, snapshot)| (execution, snapshot)),
-        )
-    }
-
-    /// Mount a request input into the exact current private preparation.
-    pub fn mount_activation_input_for_execution(
-        &mut self,
-        owner: RuntimeActivationInputAdmission,
-        interface: Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-        execution: &Arc<super::PrivateExecutionAdmission>,
-        snapshot: &Arc<super::PrivatePreparationSnapshot>,
-    ) -> Result<MountedActivationInput, ResidentError> {
-        if owner
-            .private
-            .as_ref()
-            .is_none_or(|(original_execution, original_snapshot)| {
-                !Arc::ptr_eq(original_execution, execution)
-                    || !Arc::ptr_eq(original_snapshot, snapshot)
-            })
-        {
-            return Err(SessionError::StaleStagedDeclaration.into());
-        }
-        self.mount_activation_input(owner, interface, settlement)
-    }
-
-    fn mount_activation_input_impl(
-        &mut self,
-        owner: RuntimeActivationInputAdmission,
-        interface: Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-        private: Option<(
-            &Arc<super::PrivateExecutionAdmission>,
-            &Arc<super::PrivatePreparationSnapshot>,
-        )>,
-    ) -> Result<MountedActivationInput, ResidentError> {
         self.settle_dropped_custody();
         let reservation = &owner.reservation;
-        let scope = reservation.scope;
-        let generation = reservation.generation;
+        let scope = reservation.scope();
+        let generation = reservation.request.generation();
+        let private = reservation.activation_snapshot();
         let invalid = |reason| ResidentError::InvalidActivationInput {
             site: owner.input.site,
             reason,
@@ -7473,7 +7402,7 @@ where
         }
         let binder =
             super::turn::decode_bound_binder(interface.binder()).map_err(SessionError::Compile)?;
-        if binder.name != reservation.binding
+        if binder.name != reservation.request.binding()
             || binder.module != SessionModule::val(generation).module_name()
             || binder.var_id != session_var_id(&binder.module, &binder.name)
             || binder.host_authority.is_some()
@@ -7481,26 +7410,10 @@ where
             return Err(invalid(ActivationInputRefusal::BinderIdentity));
         }
         let binding = SessionVarId::from_extract(binder.var_id);
-        let private_before = private
-            .map(|(execution, snapshot)| {
-                execution.ensure_snapshot_current(snapshot)?;
-                if scope != execution.private_scope() {
-                    return Err(SessionError::StaleStagedDeclaration);
-                }
-                let association = self
-                    .state
-                    .lib()
-                    .tips
-                    .get(&scope)
-                    .and_then(|tip| tip.inspection_world.live())
-                    .filter(|association| Arc::ptr_eq(association, snapshot.association()))
-                    .cloned()
-                    .ok_or(SessionError::StaleStagedDeclaration)?;
-                Ok(association)
-            })
-            .transpose()?;
+        if let Some(snapshot) = private {
+            snapshot.execution().ensure_snapshot_current(snapshot)?;
+        }
         self.state.validate_new_binding_ids([binding])?;
-        self.state.validate_binding_interface_target(reservation)?;
         let raw = owner
             .input
             .custody
@@ -7525,31 +7438,17 @@ where
             .state
             .source_lease_in(scope)
             .map_err(SessionError::SourceAdmission)?;
-        let prepared_write = match private {
-            Some((execution, _)) => Some(super::PendingHostValueWrite::prepare_activation_mount(
-                &self.state,
-                execution.clone(),
-                &binder,
-                interface.clone(),
-                private_before
-                    .as_ref()
-                    .expect("validated private activation")
-                    .clone(),
-            )?),
-            None => None,
-        };
-        let mut pending = private
-            .map(|(execution, _)| {
-                execution
-                    .register_pending_host(binding, super::admission::PendingHostKind::Visible)?;
-                Ok::<_, SessionError>(PendingActivationMount {
-                    execution: execution.clone(),
-                    binding,
-                    mounted: false,
-                })
+        let pending = private
+            .map(|snapshot| {
+                super::PendingHostValueWrite::prepare_activation_mount(
+                    &self.state,
+                    snapshot,
+                    &binder,
+                    interface.clone(),
+                )
             })
             .transpose()?;
-        owner
+        let consumed = owner
             .input
             .original_source
             .with_open_target(&target, || {
@@ -7559,35 +7458,27 @@ where
             .map_err(SessionError::SourceAdmission)??;
         let binding_capture = self
             .mount_activation_binding_prepared(
-                scope,
                 &binder,
-                generation,
-                reservation,
+                consumed,
                 owner.input.custody,
                 staged,
                 settlement,
-                private.map(|(execution, _)| PrivateHostBinding::Visible(execution)),
             )
             .map_err(|source| ResidentError::ActivationInputConsumed {
                 binding,
                 source: Box::new(source),
             })?;
-        if let Some(pending) = pending.as_mut() {
-            pending.mounted = true;
-        }
-        if let Some(prepared_write) = prepared_write {
-            let before = private_before.expect("validated private activation");
+        if let Some(pending) = pending {
+            let prepared_write = pending.mounted();
             let HostBindingCapture::Private(binding_commit) = binding_capture else {
                 self.retire_binding_owner_settled(binding);
-                if let Some((execution, _)) = private {
-                    execution
-                        .settle_pending_host(binding, super::admission::PendingHostKind::Visible)?;
-                }
+                prepared_write.abandon()?;
                 return Err(ResidentError::ActivationInputConsumed {
                     binding,
                     source: Box::new(ResidentError::UnsupportedCheckedTurn),
                 });
             };
+            let before = prepared_write.before();
             let binding_snapshot = binding_commit.snapshot;
             let key = self
                 .state
@@ -7825,12 +7716,17 @@ where
         else {
             return Err(ResidentError::UnsupportedCheckedTurn);
         };
+        let reservation = &admission.reservation;
         if !carrier.representation.matches_payload(&payload)
-            || self.run_context.lexical_scope != admission.scope
+            || self.run_context.lexical_scope != reservation.scope()
         {
             return Err(ResidentError::UnsupportedCheckedTurn);
         }
-        self.validate_host_mount_geometry(admission.scope, binder, admission.generation)?;
+        self.validate_host_mount_geometry(
+            reservation.scope(),
+            binder,
+            reservation.request.generation(),
+        )?;
         let staged = self
             .state
             .stage_checked_value_interface(proof.value_interface_certificate())?;
@@ -7838,17 +7734,16 @@ where
         if self.state.mount_cancelled(self.run_context.resource_scope) {
             return Err(PreparedRuntimeError::Cancelled.into());
         }
-        self.state
-            .consume_host_binding_interface(admission, proof)?;
+        let consumed = self.state.consume_binding_interface(reservation, proof)?;
         let representation = carrier.representation;
         let binding_capture = self.mount_host_value_with_interface_in(
-            admission.scope,
+            reservation.scope(),
             binder,
-            admission.generation,
+            reservation.request.generation(),
             carrier.code(),
             Some((
                 HostBindingInstall {
-                    reservation: HostBindingReservation::Interface(admission),
+                    reservation: HostBindingReservation::Interface(consumed),
                     interface: staged,
                     private_input,
                 },
@@ -7859,18 +7754,18 @@ where
         )?;
         match super::PendingHostValueWrite::mounted_host_interface(
             &self.state,
-            admission.scope,
+            reservation.scope(),
             binder,
             proof.clone(),
         ) {
             Ok(write) => Ok((write, binding_capture)),
             Err(error) => {
                 self.retire_failed_host_capture(
-                    admission.scope,
+                    reservation.scope(),
                     SessionVarId::from_extract(binder.var_id),
                     binding_capture,
                 )?;
-                self.reap_evicted_stub_sources_in(&admission.session_root);
+                self.reap_evicted_stub_sources_in(&reservation.session_root);
                 Err(error.into())
             }
         }
@@ -8744,14 +8639,11 @@ where
     /// Transfer an admitted activation input to its compiler-typed binding.
     fn mount_activation_binding_prepared(
         &mut self,
-        scope: ScopeId,
         binder: &BoundBinder,
-        gen: Generation,
-        reservation: &super::RuntimeBindingInterfaceReservation,
+        consumed: super::admission::ConsumedBindingInterface<'_>,
         custody: RootCustody,
         staged_interface: super::persistent::StagedCheckedValueInterface,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-        private_input: Option<PrivateHostBinding<'_>>,
     ) -> Result<HostBindingCapture, ResidentError> {
         custody.checked_handle(&self.custody_cleanup)?;
         let transfer = custody.into_transfer();
@@ -8766,14 +8658,17 @@ where
         };
         // `bind_prepared` owns the handle from here, releasing it on failure.
         transfer.commit();
+        let reservation = consumed.reserved();
         self.bind_prepared(
-            scope,
-            gen,
+            reservation.scope(),
+            reservation.request.generation(),
             &[(binder, handle)],
             PreparedBindingInstall::Host(HostBindingInstall {
-                reservation: HostBindingReservation::Interface(reservation),
+                reservation: HostBindingReservation::Interface(consumed),
                 interface: staged_interface,
-                private_input,
+                private_input: reservation
+                    .activation_snapshot()
+                    .map(|snapshot| PrivateHostBinding::Visible(snapshot.execution())),
             }),
             &provenance,
             settlement,

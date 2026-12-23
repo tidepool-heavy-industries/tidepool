@@ -57,33 +57,29 @@ pub fn host_binding_interface_request_count() -> u64 {
     HOST_BINDING_INTERFACE_REQUESTS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Issue one fresh type-only binding interface from original compiler type evidence.
-/// The prototype supplies all HOME interfaces. No source search path participates.
+/// Issue one fresh interface using only the reservation's selected TYPE inputs.
 pub fn issue_host_binding_interface(
-    prototype: Arc<crate::checked_cell::ExactHostBindingPrototype>,
-    admission: [u8; 32],
-    generation: u64,
-    binding: &str,
+    request: &Arc<crate::checked_cell::HostBindingInterfaceRequest>,
     settlement: &mut dyn FnMut(tidepool_extract_cmd::CompilerTransactionClose),
 ) -> Result<Arc<crate::checked_cell::ExactHostBindingInterface>, CompileError> {
-    let _span = tracing::debug_span!("host_binding_interface", generation, binding).entered();
+    let _span = tracing::debug_span!(
+        "host_binding_interface",
+        generation = request.generation().0,
+        binding = request.binding()
+    )
+    .entered();
     let mut command = ExtractCmd::new().map_err(|error| CompileError::Io(error.into()))?;
     let bound = command.bind().map_err(CompileError::CompilerEndpoint)?;
     let endpoint = crate::toolchain::AdmittedCompilerEndpoint::from_bound(bound)
         .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
-    let mut offer = prototype.prepare_interface_offer(
-        endpoint.identity().producer_bytes(),
-        admission,
-        generation,
-        binding,
-    )?;
+    let mut offer = request.prepare_interface_offer(endpoint.identity().producer_bytes())?;
     let root = offer.directory.0.path();
     let manifest = root.join("host-binding-interface.cbor");
     let receipt = root.join("host-binding-interface-receipt.cbor");
     std::fs::write(&manifest, &offer.encoded)?;
     command
         .input(&manifest)
-        .session_artifacts(&offer.request.manifest)
+        .session_artifacts(&offer.compilation.manifest)
         .declaration_join(&manifest)
         .declaration_join_out(&receipt);
     crate::paths::apply_admitted_build_products_dir(&mut command, &endpoint);

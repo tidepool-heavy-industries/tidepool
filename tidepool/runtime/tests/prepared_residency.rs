@@ -205,10 +205,7 @@ impl CheckedExecution {
             .unwrap();
             let interface = source_action(session, &self.source, |_, report| {
                 tidepool_toolchain::artifacts::issue_host_binding_interface(
-                    prototype.compiler().clone(),
-                    admission.digest(),
-                    admission.generation().0,
-                    admission.binding(),
+                    admission.interface_request(),
                     report,
                 )
             })
