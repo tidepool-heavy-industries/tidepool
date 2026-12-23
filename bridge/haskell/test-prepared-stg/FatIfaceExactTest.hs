@@ -53,11 +53,11 @@ import Tidepool.FatIface
   ( FatIfaceLookup(..)
   , FatIfaceMissing(..)
   , FatIfaceComponentLookup(..)
-  , fatOriginalOwner, fatComponentBindings, fatComponentAllBinders, fatComponentOrdinals
+  , fatOriginalOwner, fatComponentBindings, fatComponentAllBinders, fatComponentOrdinal, fatComponentOrdinals
   , fatSelectionVersion, fatSelectionComponents
   , fatSelectionDemandedGroupCount, fatSelectionPreparedGroupCount
   , lookupFatIfaceExact, lookupFatIfaceBodies
-  , lookupFatIfaceComponents, privateOriginalDependencies
+  , lookupFatIfaceComponents, privateOriginalGraph, privateOriginalDependencies
   , readHomeInterface, readPackageInterface, newFatIfaceCache
   , ownerInterfaceEntries, newOwnerInterfaceCache, freezeOwnerInterfaceCache, thawOwnerInterfaceCache
   , lookupOwnerInterface, sameOwnerInterfaceContext, evictOwnerInterfaceMatching
@@ -808,6 +808,8 @@ verifyPrivateClosure (PrivateOriginalFixture fixture (PrivateNames fatIdentityNa
   assertPrivateScope privateCallerName privateResult
   privateOwner <- maybe (fail "private scope fixture has no owner") pure
     (nameModule_maybe privateCallerName)
+  let countEdges groups = sum (map Set.size (IntMap.elems
+        (privateOriginalDependencies (privateOriginalGraph privateOwner (IntMap.fromList (zip [0..] groups))))))
   foreignResult <- lookupFatIfaceExact hsc cache foreignAbsName
   case foreignResult of
     FatIfaceFound groups -> do
@@ -816,7 +818,7 @@ verifyPrivateClosure (PrivateOriginalFixture fixture (PrivateNames fatIdentityNa
             , identifier <- nonDetEltsUniqSet (exprSomeFreeVars (\identifier -> isId identifier && isFCallId identifier) rhs)]
       assert (not (null calls) && all (not . isExternalName . varName) calls)
         "compiled FFI fixture did not decode a genuine internal-name operation Id"
-      _ <- evaluate (sum (map Set.size (IntMap.elems (privateOriginalDependencies privateOwner (IntMap.fromList (zip [0..] groups))))))
+      _ <- evaluate (countEdges groups)
       pure ()
     other -> fail ("compiled FFI original failed admission: " ++ showLookup other)
   privateGroups <- case privateResult of
@@ -826,8 +828,7 @@ verifyPrivateClosure (PrivateOriginalFixture fixture (PrivateNames fatIdentityNa
     let withoutHelper = [group | group <- privateGroups
           , all ((/= "privateHelper") . occNameString . nameOccName . varName) (groupBinders group)]
     assert (length withoutHelper < length privateGroups) "orphan control did not remove the genuine private group"
-    refused <- try (evaluate (sum (map Set.size
-      (IntMap.elems (privateOriginalDependencies privateOwner (IntMap.fromList (zip [0..] withoutHelper))))))) :: IO (Either ErrorCall Int)
+    refused <- try (evaluate (countEdges withoutHelper)) :: IO (Either ErrorCall Int)
     case refused of
       Left _ -> pure ()
       Right _ -> fail "private original census accepted a genuinely dangling decoded GlobalId"
@@ -853,38 +854,50 @@ verifyPrivateClosure (PrivateOriginalFixture fixture (PrivateNames fatIdentityNa
     "loaded fat interface did not distinguish an absent binding"
 
 verifyComponentSelection :: PrivateOriginalFixture -> IO ()
-verifyComponentSelection (PrivateOriginalFixture fixture (PrivateNames _ privateCallerName _ _ _ _) wholeCore) = do
+verifyComponentSelection (PrivateOriginalFixture fixture
+    (PrivateNames identity privateCallerName diamond foreignAbs recA recB) wholeCore) = do
   hsc <- freshFixtureEnvironment fixture
   cache <- newFatIfaceCache
   privateOwner <- maybe (fail "private fixture lost its actual owner") pure (nameModule_maybe privateCallerName)
-  componentResult <- lookupFatIfaceComponents hsc cache privateOwner [privateCallerName]
-  case componentResult of
-    FatIfaceComponents selection -> do
-      let components = fatSelectionComponents selection
-          census = case components of
-            component : _ -> fatComponentAllBinders component
-            [] -> []
-          componentBinders = concatMap
-            (concatMap groupBinders . IntMap.elems . fatComponentBindings) components
-          censusNames = map varName census
-          componentNames = map varName componentBinders
-          selectedGroupCount = sum
-            (map (length . fatComponentOrdinals) components)
-      assert (fatOriginalOwner (fatSelectionVersion selection) == privateOwner)
-        "component selection changed its full defining owner"
-      assert (fatSelectionDemandedGroupCount selection ==
-          demandedOriginalGroups privateCallerName (zip [0..] wholeCore))
-        "component demand count disagreed with actual local Core references"
-      assert (fatSelectionPreparedGroupCount selection == selectedGroupCount)
-        "prepared group count disagreed with the canonical component roster"
-      assert (privateCallerName `elem` censusNames && privateCallerName `elem` componentNames)
-        "component selection lost its original actual binder"
-      assert (any ((== "privateHelper") . occNameString . nameOccName) censusNames
-          && any ((== "privateHelper") . occNameString . nameOccName) componentNames)
-        "component selection lost the original private helper binder"
-    FatIfaceComponentsMissing reason -> fail ("component selection refused fixture root: " ++ show reason)
-    FatIfaceComponentsLoadFailure owner reason -> fail
-      ("component selection could not load " ++ moduleNameString (moduleName owner) ++ ": " ++ reason)
+  -- privateSecond also calls privateHelper. None of these demands needs
+  -- its definition, but every one needs its weak component for CorePrep.
+  forM_ [ [privateCallerName], [identity,privateCallerName,foreignAbs]
+        , [recA,recB,privateCallerName], [privateCallerName,diamond,privateCallerName] ] $ \roots -> do
+    exact <- lookupFatIfaceBodies hsc cache privateOwner roots
+    componentResult <- lookupFatIfaceComponents hsc cache privateOwner roots
+    case componentResult of
+      FatIfaceComponents selection -> do
+        let components = fatSelectionComponents selection
+            census = case components of
+              component : _ -> fatComponentAllBinders component
+              [] -> []
+            componentBinders = concatMap
+              (concatMap groupBinders . IntMap.elems . fatComponentBindings) components
+            censusNames = map varName census
+            componentNames = map varName componentBinders
+            anchors = map fatComponentOrdinal components
+            selectedGroupCount = sum
+              (map (length . fatComponentOrdinals) components)
+        assert (fatOriginalOwner (fatSelectionVersion selection) == privateOwner)
+          "component selection changed its full defining owner"
+        let directed = demandedOriginalGroups roots (zip [0..] wholeCore)
+            rows = IntMap.unions (map fatComponentBindings components)
+            inOrder = traverse (\index -> map varName . groupBinders <$> IntMap.lookup index rows) directed
+        assert (fatSelectionDemandedGroupCount selection == length directed && not (null directed)
+            && length directed < selectedGroupCount && inOrder == Just (foundNames exact))
+          "exact demand, original order or weak component cover disagreed with the directed Core oracle"
+        assert (fatSelectionPreparedGroupCount selection == selectedGroupCount
+            && selectedGroupCount == IntMap.size rows
+            && anchors == Set.toAscList (Set.fromList anchors))
+          "repeated or reordered roots changed the canonical component roster"
+        assert (privateCallerName `elem` censusNames && privateCallerName `elem` componentNames)
+          "component selection lost its original actual binder"
+        assert (any ((== "privateHelper") . occNameString . nameOccName) censusNames
+            && any ((== "privateHelper") . occNameString . nameOccName) componentNames)
+          "component selection lost the original private helper binder"
+      FatIfaceComponentsMissing reason -> fail ("component selection refused fixture root: " ++ show reason)
+      FatIfaceComponentsLoadFailure owner reason -> fail
+        ("component selection could not load " ++ moduleNameString (moduleName owner) ++ ": " ++ reason)
 
 verifyPreparedReuse :: PrivateOriginalFixture -> IO ()
 verifyPreparedReuse (PrivateOriginalFixture fixture (PrivateNames fatIdentityName privateCallerName privateDiamondName _ _ _) _) = do
@@ -1349,12 +1362,12 @@ groupBinders (Rec pairs) = map fst pairs
 
 -- Walk the original Core directly using a list of actual binder identities,
 -- independently of the production ordinal and weak-component indexes.
-demandedOriginalGroups :: Name -> [(Int, CoreBind)] -> Int
-demandedOriginalGroups requested groups = Set.size (walk Set.empty roots)
+demandedOriginalGroups :: [Name] -> [(Int, CoreBind)] -> [Int]
+demandedOriginalGroups requested groups = Set.toAscList (walk Set.empty roots)
   where
     owners = [(varName binder, ordinal)
       | (ordinal, binding) <- groups, binder <- groupBinders binding]
-    roots = [ordinal | (name, ordinal) <- owners, name == requested]
+    roots = [ordinal | (name, ordinal) <- owners, elem name requested]
     edges = [(ordinal, target)
       | (ordinal, binding) <- groups
       , rhs <- case binding of NonRec _ body -> [body]; Rec pairs -> map snd pairs

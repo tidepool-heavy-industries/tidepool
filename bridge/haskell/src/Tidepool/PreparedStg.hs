@@ -144,7 +144,7 @@ import Tidepool.Timing (readTimingEnabled, timePhase, timeModuleDetailPhase, emi
 import Tidepool.TypePolicy (TypeGraph, emptyTypeGraph)
 import Tidepool.FatIface
   ( ExactInterfaceFailure(..), readHomeInterface, readCapturedDefiningInterface
-  , CoreOutline, CoreComponent, finalizedCoreOutline, selectCoreComponents
+  , CoreOutline, CoreComponent, finalizedCoreOutline, coreComponentForName
   , FatOriginalVersion, fatOriginalOwner, fatOriginalFingerprints, fatComponentVersion
   , fatComponentOrdinals, fatComponentOrdinal, fatComponentBindings, fatComponentReservedSpellings
   , FatIfaceSelection, fatSelectionVersion, fatSelectionComponents
@@ -479,9 +479,7 @@ homeUnitFor plan symbol = do
 homeUnitForName :: HomePlan -> Name -> Maybe HomeUnit
 homeUnitForName plan name
   | Set.member name (homeWorkers plan) = Just (HomeWorkers plan)
-  | otherwise = do
-      (_, [component]) <- selectCoreComponents (homeCore plan) [name]
-      pure (HomeBindings plan component)
+  | otherwise = HomeBindings plan <$> coreComponentForName (homeCore plan) name
 
 homeConstructorWorkers :: HomePlan -> Maybe HomeUnit
 homeConstructorWorkers plan

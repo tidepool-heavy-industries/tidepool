@@ -460,16 +460,21 @@ verifyHomePreparation context environment summary original root eager eagerGroup
     forM_ (preparedBindingGroups body) $ \(slot,view) ->
       assert (slots view == [slot] && not (pmHasOriginalRoster view))
         "binding view lost its assigned slot or acquired a complete roster"
-  let sourceNames = Set.fromList (map varName (bindersOfBinds (cg_binds (finalizedTidyGuts original))))
-      localNames = Map.unions (map pmStableTopSpellings ordered)
-  assert (not (Set.null (Set.intersection (Map.keysSet localNames) sourceNames))
-      && not (Map.null (Map.withoutKeys localNames sourceNames)))
-    "HOME fixture lost private anchors or floated STG helpers"
-  forM_ ordered $ \body -> forM_ (Map.keys (pmStableTopSpellings body)) $ \name ->
-    assert (if Set.member name sourceNames
-      then (homeUnitKey <$> homeUnitForName plan name) == pmHomeUnit body
-      else not (isJust (homeUnitForName plan name)))
-      "generated STG helper and original private Core identities were confused"
+  forM_ [(plan,ordered),(restored,reversed)] $ \(issuer,units) -> do
+    let originalBinds = cg_binds (finalizedTidyGuts (homePlanOriginal issuer))
+        sourceNames = Set.fromList (map varName (bindersOfBinds originalBinds))
+        localNames = Map.unions (map pmStableTopSpellings units)
+    assert (not (Set.null (Set.intersection (Map.keysSet localNames) sourceNames))
+        && not (Map.null (Map.withoutKeys localNames sourceNames)))
+      "HOME fixture lost private anchors or floated STG helpers"
+    forM_ units $ \body -> forM_ (concatMap (Projection.topBinders . fst) (pmBindings body)) $ \binder -> do
+      let name = varName binder
+      unless (isExternalName name) $ do
+        assert (Map.member name (pmStableTopSpellings body) && not (isJust (preparedExpectedEntry body binder)))
+          "an internal top lost its spelling or acquired a public declaration"
+        let expected = if Set.member name sourceNames then pmHomeUnit body else Nothing
+        assert ((homeUnitKey <$> homeUnitForName issuer name) == expected)
+          "generated STG helper and original private Core identities were confused"
   freshGroups <- requireRight (projected ordered)
   replayed <- requireRight (projected reversed)
   assert (length freshGroups == Set.size (Set.fromList (coordinates freshGroups))
@@ -490,7 +495,7 @@ verifyHomePreparation context environment summary original root eager eagerGroup
   viaPublic <- prepare plan (root "throughPublic")
   forward <- requireRight (projected [viaPublic])
   let references = map Wire.globalIdentity (concatMap (Wire.projectedGlobals . Wire.projectedBody) forward)
-  assert (pmHomeUnit viaPublic /= pmHomeUnit firstA && null (ids viaPublic)
+  assert (valid viaPublic [firstA] && pmHomeUnit viaPublic /= pmHomeUnit firstA && null (ids viaPublic)
       && elem (Projection.projectionEntry context) references
       && notElem (Projection.projectionEntry context) (concatMap Wire.projectedBinders forward))
     "a same-owner public reference disappeared or silently supplied its definition"

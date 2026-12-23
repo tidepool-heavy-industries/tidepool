@@ -12,12 +12,13 @@ module Tidepool.FatIface
   , OwnerInterfaceSnapshot, mergeOwnerInterfaceSnapshots, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot, lookupOwnerInterfaceSnapshot
   , FatIfaceLookup(..), FatIfaceMissing(..), lookupFatIfaceExact, lookupFatIfaceBodies
   , FatOriginalVersion, fatOriginalOwner, fatOriginalFingerprints
-  , CoreOutline, CoreComponent, finalizedCoreOutline, selectCoreComponents
+  , CoreOutline, CoreComponent, finalizedCoreOutline, coreComponentForName, selectCoreComponents
   , FatIfaceComponent, fatComponentVersion, fatComponentOrdinals
   , fatComponentBindings, fatComponentAllBinders, fatComponentOrdinal, fatComponentReservedSpellings
   , FatIfaceSelection, fatSelectionVersion, fatSelectionComponents
   , fatSelectionDemandedGroupCount, fatSelectionPreparedGroupCount
-  , FatIfaceComponentLookup(..), lookupFatIfaceComponents, privateOriginalDependencies
+  , FatIfaceComponentLookup(..), lookupFatIfaceComponents
+  , PrivateGraph, privateOriginalGraph, privateOriginalDependencies
   , ExactInterfaceFailure(..), readHomeInterface, readPackageInterface, findPackageInterfaceFile, readCapturedDefiningInterface
   , OwnerInterfaceContext, ownerInterfaceModIface, ownerInterfaceLocation, ownerInterfaceBytes, ownerInterfaceTyCons, ownerInterfaceEntries
   , sameOwnerInterfaceContext, ownerInterfaceMatchesOriginal, OwnerInterfaceCache, newOwnerInterfaceCache
@@ -30,7 +31,7 @@ import GHC.Core (CoreBind, Bind(..))
 import GHC.Core.FVs (exprSomeFreeVars)
 import GHC.Core.TyCon (TyCon)
 import GHC.Driver.Env (HscEnv, hsc_NC, hsc_dflags, hsc_FC, hsc_HUG, hsc_units, hsc_home_unit_maybe, hsc_home_unit, hsc_HPT)
-import GHC.Types.Name (Name, nameModule_maybe, isExternalName, nameOccName)
+import GHC.Types.Name (Name, nameModule_maybe, isExternalName, nameOccName, nameUnique)
 import GHC.Types.Name.Occurrence (occNameString)
 import qualified Data.Text as Text
 import GHC.Types.Var (Id, isId, isLocalId)
@@ -38,7 +39,7 @@ import GHC.Types.Id (isFCallId, isPrimOpId_maybe)
 import Data.Maybe (isJust)
 import GHC.Types.Var (varName)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
-import GHC.Types.Var.Env (emptyVarEnv, extendVarEnv, lookupVarEnv)
+import GHC.Types.Var.Env (VarEnv, emptyVarEnv, extendVarEnv, lookupVarEnv, lookupVarEnv_Directly)
 import GHC.Unit.Types (Module, moduleUnit, moduleName, mkModule, toUnitId)
 import GHC.Unit.Module.ModGuts (CgGuts(..))
 import Tidepool.NameCacheIdentity (nameCacheIdentity)
@@ -78,6 +79,8 @@ import Tidepool.FatIface.Internal qualified as Shared
 import Tidepool.ExtractUtil (trySynchronous)
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (newIORef)
+import Data.List.NonEmpty (NonEmpty(..))
+import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
 import qualified Data.IntMap.Strict as IntMap
 import qualified Data.IntSet as IntSet
@@ -121,7 +124,7 @@ type FatIfaceComponent = CoreComponent FatOriginalVersion
 
 data CoreComponent source = CoreComponent
   { fatComponentVersion :: !source
-  , fatComponentOrdinals :: ![Int]
+  , componentOrdinals :: !(NonEmpty Int)
   , fatComponentBindings :: !(IntMap.IntMap CoreBind)
   , fatComponentAllBinders :: ![Id]
   -- Shared by every component. Only forcing a private spelling needs this
@@ -129,10 +132,11 @@ data CoreComponent source = CoreComponent
   , fatComponentReservedSpellings :: Set.Set Text.Text
   }
 
+fatComponentOrdinals :: CoreComponent source -> [Int]
+fatComponentOrdinals = NonEmpty.toList . componentOrdinals
+
 fatComponentOrdinal :: CoreComponent source -> Int
-fatComponentOrdinal component = case fatComponentOrdinals component of
-  ordinal : _ -> ordinal
-  [] -> error "FatIfaceComponent invariant: empty ordinal roster"
+fatComponentOrdinal = NonEmpty.head . componentOrdinals
 
 data FatIfaceSelection = FatIfaceSelection
   { fatSelectionVersion :: !FatOriginalVersion
@@ -164,26 +168,26 @@ lookupFatIfaceBodies :: HscEnv -> FatIfaceCache -> Module -> [Name] -> IO FatIfa
 lookupFatIfaceBodies hscEnv cache owner requested = do
   outcome <- lookupModuleOutcome hscEnv cache owner
   pure $ case outcome of
-    FatIfaceBindings outline -> case traverse (\name -> Map.lookup name (outlineNames outline)) requested of
+    FatIfaceBindings outline -> case traverse (originalOrdinal outline) requested of
       Nothing -> FatIfaceMissing BindingAbsent
       Just roots ->
         -- The ordinal index already defines original order. Visit only the
         -- selected closure, even for a singleton in a large package module.
         case traverse (\ordinal -> IntMap.lookup ordinal (outlineGroups outline))
-            (IntSet.toAscList (originalClosure (outlineDependencies outline) roots)) of
+            (IntSet.toAscList (originalClosure (outlineGraph outline) roots)) of
           Just bodies -> FatIfaceFound bodies
           Nothing -> FatIfaceLoadFailure owner "selected ordinal missing from original binding index"
     FatIfaceNoExtraDeclarations -> FatIfaceMissing NoExtraDeclarations
     FatIfaceLoadFailureOutcome reason -> FatIfaceLoadFailure owner reason
 
-originalClosure :: IntMap.IntMap [Int] -> [Int] -> IntSet.IntSet
-originalClosure dependencies = close IntSet.empty
+originalClosure :: PrivateGraph -> [Int] -> IntSet.IntSet
+originalClosure graph = close IntSet.empty
   where
     close seen [] = seen
     close seen (ordinal : pending)
       | ordinal `IntSet.member` seen = close seen pending
       | otherwise = close (IntSet.insert ordinal seen)
-          (IntMap.findWithDefault [] ordinal dependencies ++ pending)
+          (Set.foldr (:) pending (IntMap.findWithDefault Set.empty ordinal (privateOriginalDependencies graph)))
 
 -- | Resolve requested roots and retain each root's full canonical private
 -- dependency component. The demand count follows actual local Id references;
@@ -358,24 +362,14 @@ renderExactInterfaceFailure failure = case failure of
   ExactInterfaceFinderFailure reason -> reason
   ExactInterfaceReadFailure reason -> reason
 
--- | Every member of an authoritative Rec group has the same original ordinal.
-bindingsToMap :: [CoreBind] -> Map.Map Name Int
-bindingsToMap = foldl' addBind Map.empty . zip [0..]
-  where
-    addBind m (ordinal, NonRec binder _) = Map.insert (varName binder) ordinal m
-    addBind m (ordinal, Rec pairs) = foldl' (\m' (binder, _) -> Map.insert (varName binder) ordinal m') m pairs
-
 -- | The complete defining Core determines component membership. A live
 -- finalized HOME owner and a decoded fat interface share that calculation,
 -- while retaining distinct evidence for subsequent preparation.
 data CoreOutline source = CoreOutline
   { outlineSource :: !source
   , outlineGroups :: !(IntMap.IntMap CoreBind)
-  , outlineNames :: !(Map.Map Name Int)
-  , outlineDependencies :: IntMap.IntMap [Int]
-  , outlinePrivateDependencies :: IntMap.IntMap [Int]
-  , outlineComponentOf :: !(IntMap.IntMap Int)
-  , outlineComponents :: !(IntMap.IntMap (CoreComponent source))
+  , outlineGraph :: !PrivateGraph
+  , outlineComponentOf :: !(IntMap.IntMap (CoreComponent source))
   }
 
 finalizedCoreOutline :: FinalizedModule -> CoreOutline FinalizedModule
@@ -383,56 +377,63 @@ finalizedCoreOutline original =
   let guts = finalizedTidyGuts original
   in indexOriginalBindings (cg_module guts) original (cg_binds guts)
 
+-- The recorded Names and the actual Ids in Core edges use the same GHC
+-- Unique in this original. It never enters a durable coordinate.
+originalOrdinal :: CoreOutline source -> Name -> Maybe Int
+originalOrdinal outline = lookupVarEnv_Directly (graphBinders (outlineGraph outline)) . nameUnique
+
+coreComponentForName :: CoreOutline source -> Name -> Maybe (CoreComponent source)
+coreComponentForName outline name = do
+  ordinal <- originalOrdinal outline name
+  IntMap.lookup ordinal (outlineComponentOf outline)
+
 -- Directed demand is smaller than the weak components needed by CorePrep.
 -- Missing roots refuse the complete query, including mixed valid/absent roots.
 selectCoreComponents :: CoreOutline source -> [Name] -> Maybe (Int,[CoreComponent source])
 selectCoreComponents outline requested = do
-  roots <- traverse (\name -> Map.lookup name (outlineNames outline)) requested
-  anchors <- traverse (\ordinal -> IntMap.lookup ordinal (outlineComponentOf outline)) roots
-  components <- traverse (\anchor -> IntMap.lookup anchor (outlineComponents outline))
-    (IntSet.toAscList (IntSet.fromList anchors))
-  let demanded = originalClosure (outlinePrivateDependencies outline) roots
-  pure (IntSet.size demanded,components)
+  roots <- traverse (originalOrdinal outline) requested
+  selected <- traverse (\ordinal -> IntMap.lookup ordinal (outlineComponentOf outline)) roots
+  let demanded = originalClosure (outlineGraph outline) roots
+      components = IntMap.fromList [(fatComponentOrdinal part,part) | part <- selected]
+  pure (IntSet.size demanded,IntMap.elems components)
 
 indexOriginalBindings :: Module -> source -> [CoreBind] -> CoreOutline source
 indexOriginalBindings owner version coreBinds =
-  CoreOutline version groups names dependencies privateDependencies componentOf components
+  CoreOutline version groups graph checked
   where
-    groups = IntMap.fromList (zip [0..] coreBinds)
-    names = bindingsToMap coreBinds
+    groups = IntMap.fromDistinctAscList (zip [0..] coreBinds)
+    graph = privateOriginalGraph owner groups
     allBinders = concatMap groupBinders coreBinds
     reserved = Set.fromList (map (Text.pack . occNameString . nameOccName . varName) allBinders)
-    legacyDependencySets = IntMap.mapWithKey legacyPrivateDependencies groups
-    legacyPrivateDependencies _ binding = Set.fromList
-      [ dependency
-      | rhs <- case binding of NonRec _ body -> [body]; Rec pairs -> map snd pairs
-      , identifier <- nonDetEltsUniqSet (exprSomeFreeVars privateId rhs)
-      , Just dependency <- [Map.lookup (varName identifier) names] ]
-    privateId identifier = isId identifier && not (isExternalName (varName identifier))
-    dependencies = IntMap.map Set.toAscList legacyDependencySets
-    localDependencySets = privateOriginalDependencies owner groups
-    privateDependencies = IntMap.map Set.toAscList localDependencySets
-    rosters = map Set.toAscList $ Shared.privateComponents
-      (Map.fromList (IntMap.toAscList localDependencySets))
-    componentOrdinals = IntMap.fromList
-      [ (ordinal, componentOrdinal)
-      | roster@(componentOrdinal:_) <- rosters
-      , ordinal <- roster ]
-    componentOf = validateCrossComponentEdges localDependencySets componentOrdinals `seq` componentOrdinals
-    components = IntMap.fromList
-      [ (componentOrdinal, CoreComponent version roster
-          (IntMap.restrictKeys groups (IntSet.fromList roster)) allBinders reserved)
-      | roster@(componentOrdinal:_) <- rosters ]
+    -- Exact recovery takes a directed closure. CorePrep needs the enclosing
+    -- weak components. Both consume the same checked graph of private edges.
+    dependencies = privateOriginalDependencies graph
+    rosters = Shared.privateComponents (Map.fromDistinctAscList (IntMap.toAscList dependencies))
+    componentOf = IntMap.fromList
+      [ (ordinal,part)
+      | roster <- rosters
+      , members@(anchor:rest) <- [Set.toAscList roster]
+      , let part = CoreComponent version (anchor :| rest)
+              (IntMap.restrictKeys groups (IntSet.fromDistinctAscList members)) allBinders reserved
+      , ordinal <- members ]
+    checked = validateCrossComponentEdges dependencies componentOf `seq` componentOf
 
--- | Private scope edges from actual original Ids. The result carries no Core
--- admission: callers still need the owning decoded original/version. Operation
--- Ids are reconstructed by IfaceToCore and lower directly to STG operations;
--- their internal Names do not denote a missing original top-level definition.
-privateOriginalDependencies :: Module -> IntMap.IntMap CoreBind -> IntMap.IntMap (Set.Set Int)
-privateOriginalDependencies owner groups = IntMap.map dependencies groups
+-- The original Id census and private edge relation are issued together.
+-- This index carries no admission. Selection still needs its original owner.
+data PrivateGraph = PrivateGraph
+  { graphBinders :: !(VarEnv Int)
+  , privateOriginalDependencies :: !(IntMap.IntMap (Set.Set Int))
+  }
+
+privateOriginalGraph :: Module -> IntMap.IntMap CoreBind -> PrivateGraph
+privateOriginalGraph owner groups = PrivateGraph census (IntMap.map dependencies groups)
   where
-    census = foldl' (\known (identifier, ordinal) -> extendVarEnv known identifier ordinal) emptyVarEnv
-      [(identifier, ordinal) | (ordinal, binding) <- IntMap.toAscList groups, identifier <- groupBinders binding]
+    -- Every member of an authoritative Rec group has the same ordinal.
+    census = IntMap.foldlWithKey' addGroup emptyVarEnv groups
+    addGroup known ordinal binding =
+      foldl' (\index binder -> extendVarEnv index binder ordinal) known (groupBinders binding)
+
+    -- IfaceToCore reconstructs operation Ids without a defining Core body.
     -- Fat Core also gives ordinary private tops GlobalIds with internal Names.
     -- Their edges still resolve through the complete defining binder census.
     needsOriginalScope identifier = isId identifier
@@ -454,7 +455,7 @@ privateOriginalDependencies owner groups = IntMap.map dependencies groups
                 ++ "; primop=" ++ show (isJust (isPrimOpId_maybe identifier))) ]
 
 validateCrossComponentEdges
-  :: IntMap.IntMap (Set.Set Int) -> IntMap.IntMap Int -> ()
+  :: IntMap.IntMap (Set.Set Int) -> IntMap.IntMap (CoreComponent source) -> ()
 validateCrossComponentEdges dependencies componentOf =
   IntMap.foldlWithKey' validateGroup () dependencies
   where
@@ -462,7 +463,7 @@ validateCrossComponentEdges dependencies componentOf =
     validateEdge source () target =
       case (IntMap.lookup source componentOf, IntMap.lookup target componentOf) of
         (Just sourceComponent, Just targetComponent)
-          | sourceComponent == targetComponent -> ()
+          | fatComponentOrdinal sourceComponent == fatComponentOrdinal targetComponent -> ()
           | otherwise -> error "fat interface private graph split an actual-local top reference"
         _ -> error "fat interface private graph omitted an original binder ordinal"
 
