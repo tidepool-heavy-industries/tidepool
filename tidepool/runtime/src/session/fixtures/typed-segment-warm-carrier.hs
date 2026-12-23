@@ -1,2 +1,2 @@
-warmCarrierResult <- pure (Carrier.lateCarrierDouble (Carrier.lateCarrierIncrement baselinePlannedValue))
+warmCarrierResult <- pure (Carrier.lateCarrierDouble baselinePlannedValue)
 segmentRecord warmCarrierResult

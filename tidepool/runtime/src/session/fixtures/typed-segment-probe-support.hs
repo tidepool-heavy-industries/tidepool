@@ -33,7 +33,23 @@ lateCarrierIncrement value = value P.+ 1
 
 {-# OPAQUE lateCarrierDouble #-}
 lateCarrierDouble :: Int -> Int
-lateCarrierDouble value = value P.* 2 P.+ 1
+lateCarrierDouble value = addPair value (P.fst carrierSeeds)
+
+-- Swapping these same-typed lazy fields would change the recorded answer.
+{-# OPAQUE carrierSeeds #-}
+carrierSeeds :: (Int, Int)
+carrierSeeds = (lateCarrierTextLength "tag", lateCarrierTextLength "unused")
+
+-- Only the private recursive group requests the exported increment.
+{-# OPAQUE addPair #-}
+addPair :: Int -> Int -> Int
+addPair n acc
+  | n P.<= 0 = acc P.+ (2 P.* n)
+  | P.otherwise = addSecond (n P.- 1) (lateCarrierIncrement acc)
+
+{-# OPAQUE addSecond #-}
+addSecond :: Int -> Int -> Int
+addSecond n acc = addPair n (lateCarrierIncrement acc)
 
 {-# OPAQUE lateCarrierNegate #-}
 lateCarrierNegate :: Int -> Int
