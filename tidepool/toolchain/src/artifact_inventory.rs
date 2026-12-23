@@ -13051,21 +13051,17 @@ mod tests {
             .prepare_compilation(directory.path(), producer)
             .unwrap();
         let inputs = request.compiler_inputs();
+        let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
         let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
             inputs,
-            &crate::recovery_artifacts::PackageInterfaceValidation::default().inventory,
+            &validation.inventory,
         )
         .unwrap();
         let chosen = inputs.artifacts();
         let inventory = chosen.inventory();
         assert!(chosen.selected_native_groups().is_empty());
         let fixed = inventory
-            .bind_segment(
-                chosen,
-                vec![native.clone()],
-                &selection,
-                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-            )
+            .bind_segment(chosen, vec![native.clone()], &selection, &mut validation)
             .unwrap();
         assert!(!fixed
             .captured_stage()
@@ -13074,7 +13070,6 @@ mod tests {
             .contains_key(&id));
 
         let result = {
-            let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
             let (prepared, accepted) = source_target_data(&[(&native, 7)]);
             let observed = crate::certified_products::AuthenticatedTargetImports::issue(
                 &prepared,
@@ -13091,16 +13086,93 @@ mod tests {
                 &BTreeMap::new(),
                 &mut validation,
             )
-        }
-        .map(|admitted| admitted.artifacts().clone());
+        };
+        // The reconstructed input retained an offer, without a direct target choice.
+        assert!(
+            matches!(&result, Err(CompileError::ArtifactInventory(error))
+            if matches!(&error.native_refusal, Some(NativeAdmissionRefusal::RootChoiceMissing { owner })
+                if *owner == native.descriptor.owner)),
+            "{result:?}"
+        );
+
+        // A fresh consumer needs an actual dependency edge. Only its issued
+        // child can enter the target's executable closure.
+        let consumer = Arc::new(issued_native_groups_in_unit(
+            "fixture",
+            producer_sha256,
+            "HiddenCarrierConsumer",
+            vec![0x43],
+            vec![(7, vec![issued_source(&native, 7)])],
+            &[&native],
+            &BTreeMap::new(),
+        ));
+        let stage = crate::certified_products::tests::issue_retained_core_consumer_fixture(
+            inputs,
+            Arc::clone(&consumer),
+            &mut validation,
+        );
         if competing {
-            assert!(matches!(result, Err(CompileError::ArtifactInventory(error))
-                if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact } if artifact == id)));
-        } else {
-            let demanded = result.expect("one issued group retains its recorded hidden carrier");
-            let group = *left_groups.first().unwrap();
-            assert!(demanded.roots().contains(&InventoryNodeKey::Group(group)));
+            let error = stage
+                .err()
+                .expect("competing issuers require a prior choice");
+            assert!(
+                matches!(&error, CompileError::ArtifactInventory(error)
+                if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact } if artifact == id)),
+                "{error:?}"
+            );
+            return;
         }
+        let stage = stage.expect("one issued carrier satisfies the fresh dependency");
+        let ArtifactPayload::Original(product) = &consumer.payload else {
+            unreachable!()
+        };
+        let accepted =
+            [crate::certified_products::tests::retained_core_target_observation(product, 7)];
+        let prepared = crate::certified_products::tests::prepared_target_fixture(&accepted);
+        let observed = crate::certified_products::AuthenticatedTargetImports::issue(
+            &prepared,
+            &accepted,
+            &validation.inventory,
+        )
+        .unwrap();
+        let target = inventory
+            .select_native_target(
+                stage.physical_cohort(),
+                observed,
+                None,
+                None,
+                &[],
+                &BTreeMap::new(),
+                &mut validation,
+            )
+            .unwrap();
+        let demanded = target.artifacts();
+        let child = *left_groups.first().unwrap();
+        let [parent] = demanded
+            .roots()
+            .iter()
+            .filter_map(|node| match node {
+                InventoryNodeKey::Group(group) => Some(*group),
+                _ => None,
+            })
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("only the caller is a root")
+        };
+        assert_eq!(parent.binding.artifact(), consumer.descriptor.id);
+        assert_eq!(demanded.capture_graph_selection().native_groups, {
+            let mut expected = [parent, child];
+            expected.sort();
+            expected
+        });
+        assert!(demanded.binding_dependencies().contains(&(
+            InventoryNodeKey::Group(parent),
+            InventoryNodeKey::Group(child),
+            ArtifactDependency::NativeGroup {
+                dependent_ordinal: 7,
+                required_ordinal: 7
+            },
+        )));
     }
 
     #[test]
@@ -13121,91 +13193,20 @@ mod tests {
         Arc<tidepool_repr::execution_schema::PreparedProgram>,
         Vec<crate::certified_products::AcceptedGlobal>,
     ) {
-        let symbols = exports
+        use crate::certified_products::tests::{
+            prepared_target_fixture, source_target_observations,
+        };
+        let sources = exports
             .iter()
             .map(|(entry, ordinal)| {
                 let ArtifactPayload::Original(product) = &entry.payload else {
                     panic!("actual native fixture")
                 };
-                let definitions =
-                    crate::certified_products::original_native_group_definitions(product, *ordinal)
-                        .unwrap();
-                let mut contracts = definitions.export_contracts();
-                let contract = contracts.next().unwrap().unwrap();
-                assert!(
-                    contracts.next().is_none(),
-                    "single-export fixture requires an explicit symbol for a multi-export group"
-                );
-                (*entry, *ordinal, contract.identity.clone())
+                (product, *ordinal)
             })
             .collect::<Vec<_>>();
-        source_target_data_for_symbols(&symbols)
-    }
-
-    pub(super) fn source_target_data_for_symbols(
-        exports: &[(
-            &ArtifactEntry,
-            u32,
-            tidepool_repr::execution_schema::SymbolIdentity,
-        )],
-    ) -> (
-        Arc<tidepool_repr::execution_schema::PreparedProgram>,
-        Vec<crate::certified_products::AcceptedGlobal>,
-    ) {
-        use crate::certified_products::{AcceptedGlobal, ReceiptImportOwner};
-        use tidepool_repr::execution_schema::{
-            testing, Atom, ExprFrame, GlobalDecl, GlobalId, ResultContract, SignatureId, ValueRef,
-        };
-        let mut wire = testing::wire_program();
-        let mut accepted = Vec::new();
-        let mut returned = Vec::new();
-        let mut result_reps = Vec::new();
-        for (entry, ordinal, symbol) in exports {
-            let ArtifactPayload::Original(product) = &entry.payload else {
-                panic!("actual native fixture")
-            };
-            let definitions =
-                crate::certified_products::original_native_group_definitions(product, *ordinal)
-                    .unwrap();
-            let contract = definitions
-                .export_contracts()
-                .map(Result::unwrap)
-                .find(|contract| contract.identity == symbol)
-                .expect("actual exported fixture symbol");
-            let signature = contract.entry_signature.cloned();
-            let entry_signature = signature.as_ref().map(|signature| {
-                let id = SignatureId(wire.signatures.len() as u32);
-                wire.signatures.push(signature.clone());
-                id
-            });
-            returned.push(Atom::Ref(ValueRef::Global(GlobalId(
-                wire.globals.len() as u32
-            ))));
-            result_reps.push(contract.rep);
-            wire.globals.push(GlobalDecl {
-                identity: contract.identity.clone(),
-                rep: contract.rep,
-                entry_signature,
-                required_evaluated: contract.evaluated,
-                required_generation: None,
-            });
-            accepted.push(AcceptedGlobal {
-                identity: contract.identity.clone(),
-                rep: contract.rep,
-                entry_signature: signature,
-                required_evaluated: contract.evaluated,
-                owner: ReceiptImportOwner::Source {
-                    unit: product.owner().unit.clone(),
-                    module: product.owner().module.clone(),
-                    module_version: Some(product.owner().module_version.clone()),
-                    original_ordinal: *ordinal,
-                    binder: contract.identity.clone(),
-                },
-            });
-        }
-        wire.signatures[0].results = ResultContract::Returns(result_reps);
-        wire.expressions.nodes[0] = ExprFrame::Return(returned);
-        (Arc::new(testing::prepare(wire).unwrap()), accepted)
+        let accepted = source_target_observations(&sources);
+        (prepared_target_fixture(&accepted), accepted)
     }
 
     #[test]
@@ -13870,6 +13871,39 @@ mod tests {
                 .is_err());
             assert_eq!(inventory.metrics().issued_scope_nodes, rows_before_refusal);
         }
+    }
+
+    fn select_retained_target(
+        admitted: &ArtifactView,
+        inherited: &crate::certified_products::CertifiedSourceSelection,
+        root: &ArtifactEntry,
+        ordinal: u32,
+    ) -> ArtifactView {
+        let inventory = admitted.inventory();
+        let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+        let fixed = inventory
+            .bind_segment(admitted, vec![], inherited, &mut validation)
+            .unwrap();
+        let (prepared, accepted) = source_target_data(&[(root, ordinal)]);
+        let observed = crate::certified_products::AuthenticatedTargetImports::issue(
+            &prepared,
+            &accepted,
+            &validation.inventory,
+        )
+        .unwrap();
+        inventory
+            .select_native_target(
+                fixed.captured_stage().physical_cohort(),
+                observed,
+                None,
+                Some(&inventory.empty_view()),
+                &[],
+                &BTreeMap::new(),
+                &mut validation,
+            )
+            .unwrap()
+            .artifacts()
+            .clone()
     }
 
     fn retained_source_selection(
@@ -17460,22 +17494,7 @@ mod tests {
         let ArtifactPayload::Original(product) = &entry.payload else {
             unreachable!()
         };
-        let occurrence = if entry.native_group_ordinals.len() == 1 && ordinal == 7 {
-            "entry".into()
-        } else {
-            format!("entry_{ordinal}")
-        };
-        crate::certified_products::PendingImportOwner::Source {
-            owner: product.owner().clone(),
-            original_ordinal: ordinal,
-            binder: tidepool_repr::execution_schema::SymbolIdentity {
-                unit: product.owner().unit.clone(),
-                module: product.owner().module.clone(),
-                namespace: "value".into(),
-                occurrence,
-                record_parent: None,
-            },
-        }
+        crate::certified_products::tests::source_import(product, ordinal)
     }
 
     fn native_scope_fixture() -> (ArtifactEntry, ArtifactEntry, ArtifactEntry) {
@@ -18920,37 +18939,7 @@ mod tests {
                     scopes_before
                 );
 
-                let fixed = inventory
-                    .bind_segment(
-                        &admitted,
-                        vec![],
-                        &inherited,
-                        &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-                    )
-                    .unwrap();
-                let closed = {
-                    let mut validation =
-                        crate::recovery_artifacts::PackageInterfaceValidation::default();
-                    let (prepared, accepted) = source_target_data(&[(&root, 12)]);
-                    let observed = crate::certified_products::AuthenticatedTargetImports::issue(
-                        &prepared,
-                        &accepted,
-                        &validation.inventory,
-                    )
-                    .unwrap();
-                    inventory.select_native_target(
-                        fixed.captured_stage().physical_cohort(),
-                        observed,
-                        None,
-                        Some(&inventory.empty_view()),
-                        &[],
-                        &BTreeMap::new(),
-                        &mut validation,
-                    )
-                }
-                .unwrap()
-                .artifacts()
-                .clone();
+                let closed = select_retained_target(&admitted, &inherited, &root, 12);
                 assert_new_target(&closed);
                 assert_eq!(
                     closed.namespace().contains_key(&child.descriptor.id),
@@ -19291,7 +19280,6 @@ mod tests {
 
     #[test]
     fn private_native_closure_keeps_hidden_interfaces_without_sibling_group_demand() {
-        let mut observations = Vec::new();
         for hidden_interfaces in [true, false] {
             let inventory = ArtifactInventory::default();
             let extra =
@@ -19365,60 +19353,68 @@ mod tests {
             receipt
                 .with_new_product_dependencies(&issuer.metadata_snapshot(), &facts)
                 .unwrap();
-            for (joined, projected) in [
+            let inherited = retained_source_selection(&issuer, &projection);
+            for joined in [
                 issuer.merge_fixture_selections(&sibling).unwrap(),
                 sibling.merge_fixture_selections(&issuer).unwrap(),
-            ]
-            .into_iter()
-            .flat_map(|view| [(view.clone(), false), (view, true)])
-            {
-                let admitted = if projected {
-                    inventory.admit_projected_with_native_requirements(
-                        &joined,
-                        vec![Arc::new(root.clone())],
-                        &projection,
-                        &facts,
-                    )
-                } else {
-                    inventory.admit_certified_with_demand(
-                        &joined,
-                        vec![Arc::new(root.clone())],
-                        NativeArtifactDemand::ScopeInterfaces,
-                        &receipt,
-                    )
-                };
-                let result =
-                    admitted.and_then(|view| view.select_admission_roots(vec![root.descriptor.id]));
-                match result {
-                    Ok(selected) => {
-                        assert_eq!(selected.capture_graph_selection().native_groups, expected);
-                        assert!(!selected.artifact_ids().contains(&extra.descriptor.id));
-                        assert_eq!(selected.namespace().len(), projection.roles().len() + 1);
-                        let cold = ArtifactInventory::default();
-                        let reopened = cold
-                            .recover_selection(
-                                &cold.empty_view(),
-                                selected.entries(),
-                                &selected.capture_graph_selection(),
-                                &selected.binding_dependencies(),
-                            )
-                            .unwrap();
+            ] {
+                for projected in [false, true] {
+                    let entries = vec![Arc::new(root.clone())];
+                    let interfaces = if projected {
+                        inventory.admit_projected_with_native_requirements(
+                            &joined,
+                            entries,
+                            &projection,
+                            &facts,
+                        )
+                    } else {
+                        inventory.admit_certified_with_demand(
+                            &joined,
+                            entries,
+                            NativeArtifactDemand::ScopeInterfaces,
+                            &receipt,
+                        )
+                    }
+                    .unwrap();
+                    // Only the retained input issued these groups. Neither
+                    // interface projection can publish them as fresh output.
+                    assert!(interfaces
+                        .select_admission_roots(vec![root.descriptor.id])
+                        .is_err());
+                    let selected = select_retained_target(&interfaces, &inherited, &root, 12);
+                    let check_target = |target: &ArtifactView| {
+                        assert_eq!(target.selected_native_binding_rows().1, expected);
+                        let held = target.capture_graph_selection();
                         assert_eq!(
-                            reopened.capture_graph_selection(),
-                            selected.capture_graph_selection()
+                            held.native_groups,
+                            joined.capture_graph_selection().native_groups
                         );
-                        observations.push(true);
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "native_closure hidden_interfaces={hidden_interfaces} projected={projected}: {error:?}"
-                        );
-                        observations.push(false);
-                    }
+                        assert!(!target.namespace().contains_key(&extra.descriptor.id));
+                        assert_eq!(target.namespace().len(), projection.roles().len() + 1);
+                        let state = target.lease.inventory.0.lock().unwrap();
+                        assert!(!target
+                            .selected_nodes(&state)
+                            .iter()
+                            .any(|node| node.artifact() == extra.descriptor.id));
+                    };
+                    check_target(&selected);
+                    let cold = ArtifactInventory::default();
+                    let reopened = cold
+                        .recover_selection(
+                            &cold.empty_view(),
+                            selected.entries(),
+                            &selected.capture_graph_selection(),
+                            &selected.binding_dependencies(),
+                        )
+                        .unwrap();
+                    check_target(&reopened);
+                    assert_eq!(
+                        reopened.capture_graph_selection(),
+                        selected.capture_graph_selection()
+                    );
                 }
             }
         }
-        assert_eq!(observations, vec![true; 8]);
     }
 
     #[test]

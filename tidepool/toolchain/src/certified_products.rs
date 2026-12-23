@@ -19019,7 +19019,10 @@ pub(crate) mod tests {
         support
     }
 
-    fn source_import(product: &CertifiedRecoveryProduct, ordinal: u32) -> PendingImportOwner {
+    pub(crate) fn source_import(
+        product: &CertifiedRecoveryProduct,
+        ordinal: u32,
+    ) -> PendingImportOwner {
         let group = product.original_native().group(ordinal).unwrap();
         let [binder] = group.group.binders() else {
             panic!("source import fixture requires one exact binder")
@@ -19031,7 +19034,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn source_target_observations(
+    pub(crate) fn source_target_observations(
         sources: &[(&CertifiedRecoveryProduct, u32)],
     ) -> Vec<AcceptedGlobal> {
         sources
@@ -19040,6 +19043,13 @@ pub(crate) mod tests {
                 source_target_observation(product, *ordinal, ReceiptSourceVersion::Original)
             })
             .collect()
+    }
+
+    pub(crate) fn retained_core_target_observation(
+        product: &CertifiedRecoveryProduct,
+        ordinal: u32,
+    ) -> AcceptedGlobal {
+        source_target_observation(product, ordinal, ReceiptSourceVersion::RetainedCore)
     }
 
     fn source_target_observation(
@@ -19073,7 +19083,7 @@ pub(crate) mod tests {
     }
 
     // This fixture constructs validated syntax, not target admission or grants.
-    fn prepared_target_fixture(observations: &[AcceptedGlobal]) -> Arc<PreparedProgram> {
+    pub(crate) fn prepared_target_fixture(observations: &[AcceptedGlobal]) -> Arc<PreparedProgram> {
         let mut wire = testing::wire_program();
         wire.globals = observations
             .iter()
