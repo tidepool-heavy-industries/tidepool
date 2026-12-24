@@ -875,7 +875,10 @@ fn commit_receipt_returns_exact_utf8_paths_for_unusual_names() {
         .expect("register");
     monitor.reconcile(&id).expect("priming reconcile");
 
-    let odd = "odd dir/雪\n\t\"quote\"\\back";
+    let odd = "odd dir/雪\n\t\"quote\"*";
+    // The fixture must stage the literal path, even when a glob would match both.
+    w.write_file("odd dir/雪\n\t\"quote\"decoy", "untracked")
+        .unwrap();
     w.commit_file(odd, "bytes", "odd path")
         .expect("commit odd path");
     let events = monitor.reconcile(&id).expect("reconcile");

@@ -136,7 +136,8 @@ impl ScriptedWriter<'_> {
         self.git.try_run(
             &self.cwd,
             &[
-                std::ffi::OsStr::new("add"),
+                std::ffi::OsStr::new("--literal-pathspecs"),
+                "add".as_ref(),
                 "--".as_ref(),
                 rel.as_ref().as_os_str(),
             ],
