@@ -2,6 +2,9 @@
 //! Prepared GC and observation borrow their exact-start admission owner. The
 //! invocation boxes this owner, clears the machine-state borrow at teardown,
 //! and remains !Send so compiled-code custody stays on its owning thread.
+//! The host operation reports each returned error through runtime_error.
+//! Writing it to the generated call's pending outcome here would make a
+//! refused host reservation outlive its operation.
 
 use crate::{
     context::VMContext,
@@ -15,7 +18,7 @@ use tidepool_heap::{
         DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace, StableReference,
     },
     execution_descriptor::{DescriptorTraceError, ObjectDescriptor},
-    external_storage::ExternalPayloadOwner,
+    external_storage::{ExternalPayloadOwner, ExternalStorageValidationError},
     gc::{
         promotion::{
             compact_descriptor_arenas, promote_and_fixup, PromotionDiagnostic, PromotionFailure,
@@ -60,6 +63,8 @@ pub(crate) struct PreparedArenas {
     frozen_bytes: usize,
     /// The whole destination remains allocated even if few objects survive.
     reserved_bytes: usize,
+    #[cfg(test)]
+    pub(crate) fail_reservation: Option<super::CopyReservation>,
 }
 
 impl std::ops::Deref for PreparedArenas {
@@ -80,8 +85,17 @@ impl PreparedArenas {
     }
 
     pub(crate) fn reserve_destination(&mut self) -> Result<(), RuntimeError> {
+        #[cfg(test)]
+        let count = if self.fail_reservation == Some(super::CopyReservation::Destination) {
+            self.fail_reservation = None;
+            usize::MAX
+        } else {
+            1
+        };
+        #[cfg(not(test))]
+        let count = 1;
         self.arenas
-            .try_reserve(1)
+            .try_reserve(count)
             .map_err(|_| RuntimeError::HeapOverflow)
     }
 
@@ -113,6 +127,12 @@ impl PreparedArenas {
         self.reserved_bytes -= arena.allocation_range().len();
         self.frozen_bytes -= self.last().map_or(0, DescriptorArena::bytes_used);
         Some(arena)
+    }
+
+    fn retire_tail(&mut self, machine: &MachineState) {
+        let tail = self.pop().expect("registered compaction arena");
+        let range = tail.allocation_range();
+        machine.retire_old_space_arena(range.start as *const u8, range.end as *const u8);
     }
 
     fn finish_compaction(&mut self) {
@@ -282,9 +302,8 @@ impl super::OldSpace {
         }
         if before_bytes == 0 {
             // Empty arenas hold no object any slot could name.
-            while let Some(arena) = self.prepared_arenas.pop() {
-                let range = arena.allocation_range();
-                machine.retire_old_space_arena(range.start as *const u8, range.end as *const u8);
+            while !self.prepared_arenas.is_empty() {
+                self.prepared_arenas.retire_tail(machine);
             }
             return Ok(PreparedCompactionStats::default());
         }
@@ -350,26 +369,39 @@ impl super::OldSpace {
             let arena = DescriptorArena::reserve(before_bytes, &mut prepared.space)
                 .map_err(preparation_error)?;
             self.prepared_arenas.reserve_destination()?;
-            // Ownership/range publication precede mutation; a failed
-            // destination remains owned but is never observed.
+            // Register before the first possible forward. Only preparation
+            // refusal proves the destination is still unreferenced.
             let range = arena.allocation_range();
             machine.register_old_space_arena(range.start as *const u8, range.end as *const u8);
             machine.arm_write_barrier();
+            let external_handles = payloads.wrapper_count();
+            // Exercise the copier's real fallible reserve after registration
+            // without exhausting the process allocator.
+            #[cfg(test)]
+            let external_handles = match self.prepared_arenas.fail_reservation.take() {
+                Some(super::CopyReservation::CompactionScratch) => usize::MAX,
+                _ => external_handles,
+            };
             let (retiring, destination) = self.prepared_arenas.begin_copy(arena);
             let copied = compact_descriptor_arenas(
                 &roots,
                 &retiring,
-                payloads.wrapper_count(),
+                external_handles,
                 destination,
                 &mut prepared.space,
                 Some(&nursery),
                 machine,
             )
-            .map_err(|error| promotion_error(error, &snapshot, &classes))?;
+            .map_err(|error| {
+                if matches!(error, PromotionFailure::Preparation(_)) {
+                    self.prepared_arenas.retire_tail(machine);
+                }
+                promotion_error(error, &snapshot, &classes)
+            })?;
 
             // The copy succeeded: the retiring arenas hold only forwarding
             // headers, so nothing below may leave them installed.
-            payloads.commit(&copied.compacted_external_payloads);
+            payloads.commit(copied.external_payloads());
             for (start, end) in retiring_ranges {
                 machine.retire_old_space_arena(start, end);
             }
@@ -377,9 +409,7 @@ impl super::OldSpace {
             self.prepared_arenas.finish_compaction();
             if copied.bytes_copied == 0 {
                 // Nothing is live in old space: keep no empty arena either.
-                let empty = self.prepared_arenas.pop().expect("compaction destination");
-                let range = empty.allocation_range();
-                machine.retire_old_space_arena(range.start as *const u8, range.end as *const u8);
+                self.prepared_arenas.retire_tail(machine);
                 return Ok(PreparedCompactionStats {
                     before_bytes,
                     after_bytes: 0,
@@ -410,9 +440,6 @@ impl super::OldSpace {
             })
         })();
         machine.put_gc_state(state);
-        if let Err(cause) = &outcome {
-            machine.set_first_cause(cause.clone());
-        }
         outcome
     }
 
@@ -574,9 +601,6 @@ impl super::OldSpace {
             Ok(())
         })();
         machine.put_gc_state(state);
-        if let Err(cause) = &outcome {
-            machine.set_first_cause(cause.clone());
-        }
         outcome
     }
 }
@@ -663,7 +687,10 @@ unsafe fn scan_nursery_edges(
 
 fn preparation_error(error: DescriptorTraceError) -> RuntimeError {
     match error {
-        DescriptorTraceError::MetadataAllocation => RuntimeError::HeapOverflow,
+        DescriptorTraceError::MetadataAllocation
+        | DescriptorTraceError::ExternalPayload(
+            ExternalStorageValidationError::BookkeepingAllocation,
+        ) => RuntimeError::HeapOverflow,
         cause => RuntimeError::PromotionPreparation(cause),
     }
 }
@@ -748,9 +775,24 @@ mod tests {
     }
 
     #[test]
-    fn promotion_preparation_preserves_the_external_owner_refusal_before_forwarding() {
-        use tidepool_heap::external_storage::ExternalStorageValidationError;
+    fn copy_bookkeeping_allocation_is_reusable_only_before_forwarding() {
+        for cause in [
+            DescriptorTraceError::MetadataAllocation,
+            DescriptorTraceError::ExternalPayload(
+                ExternalStorageValidationError::BookkeepingAllocation,
+            ),
+        ] {
+            assert_eq!(preparation_error(cause.clone()), RuntimeError::HeapOverflow);
+            let incomplete = post_copy_failure(cause);
+            assert_eq!(
+                incomplete.machine_disposition(),
+                crate::machine_state::MachineDisposition::Unavailable
+            );
+        }
+    }
 
+    #[test]
+    fn promotion_preparation_preserves_the_external_owner_refusal_before_forwarding() {
         let target = tidepool_repr::execution_schema::testing::target();
         let wrapper =
             Arc::new(ObjectDescriptor::external(ExternalStorageKind::BoxedArray, &target).unwrap());
@@ -793,10 +835,8 @@ mod tests {
                 }
             ))
         );
-        let failure = machine.current_failure().unwrap();
-        assert_eq!(failure.cause, refusal);
         assert_eq!(
-            failure.disposition,
+            refusal.machine_disposition(),
             crate::machine_state::MachineDisposition::Unavailable
         );
         assert_eq!(root, start);

@@ -2717,7 +2717,7 @@ pub struct PreparedEngine {
 
 /// One snapshot per successful collection. A refused or skipped collection
 /// leaves the original pressure visible at the next quiescent point.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct CollectionBaseline {
     completed: u64,
     survivors: CollectionPressure,
@@ -2731,24 +2731,41 @@ enum CollectionTrigger {
     DescriptorCount,
 }
 
+/// The decision and its measured inputs belong to one pressure sample.
+struct CollectionCheck {
+    trigger: Option<CollectionTrigger>,
+    arenas: usize,
+    programs: usize,
+    descriptors: usize,
+    arena_bytes: usize,
+    external_bytes: usize,
+    instance_bytes: usize,
+}
+
 impl CollectionBaseline {
+    fn live_bytes(self) -> Option<usize> {
+        (self.completed != 0).then_some(self.survivors.used_arena_bytes)
+    }
+
     /// Amortize a scan over up to 1/16 of the surviving library. A small
     /// session still collects every four installations. A large one can
     /// accumulate at most four waves of eight single-program displays.
     /// Parcel imports may add arenas without installing a single image.
-    fn trigger(&self, current: CollectionPressure) -> Option<CollectionTrigger> {
+    fn check(self, current: CollectionPressure) -> CollectionCheck {
         const MIN_INSTALLS: usize = 4;
         const MAX_GROWTH: usize = 32;
         const GROWTH_BYTES: usize = 1024 * 1024;
         let live = self.survivors;
         let added = current.programs - live.programs;
         let descriptors = current.descriptor_rows - live.descriptor_rows;
-        let arenas = current.old_arenas - live.old_arenas;
+        // Compaction can release arenas before the last nursery collection
+        // refuses retirement. Program metadata is only released on success.
+        let arenas = current.old_arenas.saturating_sub(live.old_arenas);
 
         // Charge a MiB of combined growth, including before the first
         // collection. A percentage of a few live words is too small to
         // justify scanning thousands of programs after one tiny promotion.
-        let arena_bytes = current.arena_bytes - live.arena_bytes;
+        let arena_bytes = current.arena_bytes.saturating_sub(live.arena_bytes);
         let external_bytes = current.external_bytes.saturating_sub(live.external_bytes);
         let instance_bytes = current.instance_bytes - live.instance_bytes;
         let trigger = if arena_bytes + external_bytes + instance_bytes >= GROWTH_BYTES {
@@ -2764,20 +2781,15 @@ impl CollectionBaseline {
         } else {
             None
         };
-        tracing::debug!(target: "exomonad_harness::timing",
-            timing_kind = "collection_pressure",
-            completed = self.completed,
-            trigger = ?trigger,
-            new_arenas = arenas,
-            new_programs = added,
-            new_descriptors = descriptors,
-            new_arena_bytes = arena_bytes,
-            new_external_bytes = external_bytes,
-            new_instance_bytes = instance_bytes,
-            current_old_bytes = current.used_arena_bytes,
-            previous_live_bytes = live.used_arena_bytes,
-            "native collection pressure since last major");
-        trigger
+        CollectionCheck {
+            trigger,
+            arenas,
+            programs: added,
+            descriptors,
+            arena_bytes,
+            external_bytes,
+            instance_bytes,
+        }
     }
 }
 
@@ -5012,15 +5024,36 @@ impl PreparedEngine {
     /// A failed collection can leave the old and new arenas partially
     /// retired. Surface the machine's latched failure before sampling it.
     pub fn quiesce_and_collect(&mut self) -> Result<MajorCollectionOutcome, PreparedRuntimeError> {
-        if self.disposition() == MachineDisposition::Reusable
-            && self
-                .last_major
-                .trigger(self.machine.collection_pressure())
-                .is_none()
-        {
-            return Ok(MajorCollectionOutcome::NotDue);
+        if self.disposition() != MachineDisposition::Reusable {
+            return self.quiesce_and_collect_now();
         }
-        self.quiesce_and_collect_now()
+        let before = self.last_major;
+        let current = self.machine.collection_pressure();
+        let check = before.check(current);
+        let result = match check.trigger {
+            Some(_) => self.quiesce_and_collect_now(),
+            None => Ok(MajorCollectionOutcome::NotDue),
+        };
+        // Admission, parcel import and turn completion all come through here.
+        // A refused collection may leave the machine unreadable.
+        tracing::debug!(target: "exomonad_harness::timing",
+            timing_kind = "collection_pressure",
+            completed = before.completed,
+            trigger = ?check.trigger,
+            new_arenas = check.arenas,
+            new_programs = check.programs,
+            new_descriptors = check.descriptors,
+            new_arena_bytes = check.arena_bytes,
+            new_external_bytes = check.external_bytes,
+            new_instance_bytes = check.instance_bytes,
+            current_old_bytes = current.used_arena_bytes,
+            previous_live_bytes = before.live_bytes(),
+            outcome = ?result.as_ref().ok(),
+            failed = result.is_err(),
+            major_collections = self.last_major.completed,
+            last_major_live_old_bytes = self.last_major.live_bytes(),
+            "native collection decision and outcome");
+        result
     }
 
     /// Force the between-turn quiescent point regardless of
@@ -6568,6 +6601,26 @@ pub(super) mod tests {
             completed: 1,
             survivors: live,
         };
+        assert_eq!(CollectionBaseline::default().live_bytes(), None);
+        assert_eq!(baseline.live_bytes(), Some(live.used_arena_bytes));
+        let trigger = |current| baseline.check(current).trigger;
+        // Compaction can finish before the final nursery collection is
+        // interrupted. Smaller arenas are not new pressure, and the previous
+        // successful baseline still applies to the other resources.
+        let compacted = CollectionPressure {
+            old_arenas: 0,
+            arena_bytes: 0,
+            used_arena_bytes: 0,
+            ..live
+        };
+        assert_eq!(trigger(compacted), None);
+        assert_eq!(
+            trigger(CollectionPressure {
+                programs: live.programs + 32,
+                ..compacted
+            }),
+            Some(CollectionTrigger::ProgramCount)
+        );
         for n in 0..=32 {
             let tiny = CollectionPressure {
                 programs: live.programs + n,
@@ -6577,11 +6630,11 @@ pub(super) mod tests {
                 ..live
             };
             assert_eq!(
-                baseline.trigger(tiny),
+                trigger(tiny),
                 (n == 32).then_some(CollectionTrigger::ProgramCount)
             );
             assert_eq!(
-                baseline.trigger(CollectionPressure {
+                trigger(CollectionPressure {
                     old_arenas: 1 + n,
                     ..live
                 }),
@@ -6589,7 +6642,7 @@ pub(super) mod tests {
             );
         }
         assert_eq!(
-            baseline.trigger(CollectionPressure {
+            trigger(CollectionPressure {
                 programs: 3204,
                 descriptor_rows: 8885 + 555,
                 ..live
@@ -6597,7 +6650,7 @@ pub(super) mod tests {
             None
         );
         assert_eq!(
-            baseline.trigger(CollectionPressure {
+            trigger(CollectionPressure {
                 programs: 3204,
                 descriptor_rows: 8885 + 556,
                 ..live
@@ -6609,19 +6662,21 @@ pub(super) mod tests {
             external_bytes: live.external_bytes + 512 * 1024 - 1,
             ..live
         };
-        assert_eq!(baseline.trigger(almost), None);
+        assert_eq!(trigger(almost), None);
         assert_eq!(
-            baseline.trigger(CollectionPressure {
+            trigger(CollectionPressure {
                 arena_bytes: 65,
                 ..almost
             }),
             Some(CollectionTrigger::Storage)
         );
         assert_eq!(
-            CollectionBaseline::default().trigger(CollectionPressure {
-                arena_bytes: 1024 * 1024,
-                ..Default::default()
-            }),
+            CollectionBaseline::default()
+                .check(CollectionPressure {
+                    arena_bytes: 1024 * 1024,
+                    ..Default::default()
+                })
+                .trigger,
             Some(CollectionTrigger::Storage)
         );
     }

@@ -7,6 +7,13 @@ mod prepared;
 
 pub(crate) use prepared::PreparedCompactionStats;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyReservation {
+    Destination,
+    CompactionScratch,
+}
+
 /// Internal physical view of a registered root cell. Its owning ledger or
 /// frame must remain alive throughout every use.
 #[derive(Copy, Clone, Debug)]

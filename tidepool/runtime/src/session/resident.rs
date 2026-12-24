@@ -9215,14 +9215,7 @@ where
         self.observe_native_phase("before_collection");
         if let Some(engine) = self.state.prepared_mut() {
             if engine.disposition() == tidepool_codegen::machine::MachineDisposition::Reusable {
-                let result = engine.quiesce_and_collect();
-                tracing::debug!(target: "exomonad_harness::timing",
-                    timing_kind = "native_collection", outcome = ?result.as_ref().ok(),
-                    failed = result.is_err(), current_old_bytes = engine.current_old_bytes(),
-                    last_major_live_old_bytes = (engine.heap_stats().gc_count > 0).then(|| engine.old_bytes()),
-                    major_collections = engine.heap_stats().gc_count,
-                    "native collection observation");
-                if let Err(error) = result {
+                if let Err(error) = engine.quiesce_and_collect() {
                     measurement.finish(false);
                     return Err(ResidentError::turn_finalization(outcome, error.into()));
                 }

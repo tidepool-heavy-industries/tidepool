@@ -203,12 +203,29 @@ pub unsafe fn promote_and_fixup<'d>(
     })
 }
 
-#[derive(Debug)]
-pub struct CompactionResult {
+/// The collector has already recorded the unique live payloads. Borrow that
+/// selection until the owner settles it so the next walk cannot overwrite it.
+pub struct CompactionResult<'space> {
     /// Bytes of live descriptor objects now sealed in the destination arena.
     pub bytes_copied: usize,
-    /// Payloads authenticated while copying the live graph.
-    pub compacted_external_payloads: Vec<(usize, ExternalStorageKind)>,
+    descriptors: &'space DescriptorSpace,
+}
+
+impl CompactionResult<'_> {
+    pub fn external_payloads(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (usize, ExternalStorageKind)> + '_ {
+        self.descriptors.visited_external_payloads()
+    }
+}
+
+impl std::fmt::Debug for CompactionResult<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactionResult")
+            .field("bytes_copied", &self.bytes_copied)
+            .field("external_payloads", &self.external_payloads().len())
+            .finish()
+    }
 }
 
 /// Evacuate every object reachable from `roots` out of `source` into one
@@ -230,15 +247,15 @@ pub struct CompactionResult {
 /// authentication and exclusivity contract. On success the caller retires the
 /// source allocations without a fallible step; on `Incomplete` it must not
 /// execute, observe or discard either space.
-pub unsafe fn compact_descriptor_arenas(
+pub unsafe fn compact_descriptor_arenas<'space>(
     roots: &[*mut *mut u8],
     source: &dyn DescriptorSourceSpace,
     external_handles: usize,
     destination: &mut DescriptorArena,
-    descriptors: &mut DescriptorSpace,
+    descriptors: &'space mut DescriptorSpace,
     admitted: Option<&dyn DescriptorOldSpace>,
     external: &dyn ExternalPayloadOwner,
-) -> Result<CompactionResult, PromotionFailure> {
+) -> Result<CompactionResult<'space>, PromotionFailure> {
     use PromotionFailure::{Incomplete, Preparation};
     let copied = raw::prepare_descriptor_copy_from_space(
         roots,
@@ -256,22 +273,12 @@ pub unsafe fn compact_descriptor_arenas(
             descriptors,
         ))
     })?;
-    let mut compacted_external_payloads = Vec::new();
-    let payload_count = descriptors.visited_external_payloads().count();
-    compacted_external_payloads
-        .try_reserve(payload_count)
-        .map_err(|_| {
-            Incomplete(PromotionDiagnostic::post_copy(
-                DescriptorTraceError::MetadataAllocation,
-            ))
-        })?;
-    compacted_external_payloads.extend(descriptors.visited_external_payloads());
     destination
         .seal(copied.bytes_copied, descriptors)
         .map_err(|cause| Incomplete(PromotionDiagnostic::post_copy(cause)))?;
     Ok(CompactionResult {
         bytes_copied: copied.bytes_copied,
-        compacted_external_payloads,
+        descriptors,
     })
 }
 

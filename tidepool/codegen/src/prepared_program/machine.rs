@@ -2859,7 +2859,12 @@ fn collect_on(
     let status = CallStatus::from_raw(i64::from(raw))
         .map_err(|_| runtime_error(machine, crate::host_fns::bad_pointer()))?;
     if status != CallStatus::Success || machine.prepared_call_status() != CallStatus::Success {
-        return Err(runtime_error_for_status(machine, status));
+        // This host call into the collector has returned. Consume its pending
+        // status here: a builder or major collection need not be inside a
+        // generated entry. An integrity failure stays latched on the machine.
+        let failure = runtime_error_for_status(machine, status);
+        machine.end_prepared_call();
+        return Err(failure);
     }
     Ok(())
 }
@@ -4874,6 +4879,96 @@ mod tests {
             (0, 1),
             "the refused promotion must destroy its actually allocated candidate cell"
         );
+    }
+
+    #[test]
+    fn failed_copy_reservation_can_be_retried_without_an_intervening_entry() {
+        let (mut machine, program) = machine();
+        machine.pin(program).unwrap();
+        let build = |machine: &mut PreparedMachine<'_>| {
+            machine.managed_builder(|mut builder| {
+                let bytes = builder.bytes(b"survivor")?;
+                builder.finish(RealmId::ROOT, bytes)
+            })
+        };
+        let expect_refused = |error: ExecutionError| {
+            assert!(
+                matches!(
+                    error,
+                    ExecutionError::Runtime(MachineFailure {
+                        cause: RuntimeError::HeapOverflow,
+                        disposition: MachineDisposition::Reusable,
+                    })
+                ),
+                "{error:?}"
+            );
+        };
+        let roots = machine.total_persistent_roots();
+        use crate::old_space::CopyReservation;
+        machine.old_space.prepared_arenas.fail_reservation = Some(CopyReservation::Destination);
+        expect_refused(build(&mut machine).unwrap_err());
+        assert_eq!(machine.total_persistent_roots(), roots);
+        assert_eq!(machine.handle_count(), 0);
+        assert_eq!(machine.old_bytes_live(), 0);
+        let value = build(&mut machine).expect("retry promotion");
+        let live = machine.old_bytes_live();
+        assert!(live > 0);
+
+        let pressure = machine.collection_pressure();
+        let ranges = machine.machine.old_space_arena_ranges();
+        for point in [
+            CopyReservation::Destination,
+            CopyReservation::CompactionScratch,
+            CopyReservation::CompactionScratch,
+        ] {
+            machine.old_space.prepared_arenas.fail_reservation = Some(point);
+            let token = machine.quiesce().unwrap();
+            expect_refused(machine.collect_major(token).unwrap_err());
+            assert_eq!(machine.collection_pressure(), pressure, "{point:?}");
+            assert_eq!(
+                machine.machine.old_space_arena_ranges(),
+                ranges,
+                "{point:?}"
+            );
+        }
+        let token = machine.quiesce().unwrap();
+        machine.collect_major(token).expect("retry compaction");
+        assert!(matches!(
+            machine.observe_handle(program, value, RunOptions::default().observation_budget).unwrap(),
+            tidepool_bridge::HaskellValue::Lit(tidepool_repr::Literal::LitByteArray(ref bytes)) if bytes == b"survivor"
+        ));
+        assert!(machine.release(value));
+        assert_eq!(machine.total_persistent_roots(), roots);
+    }
+
+    #[test]
+    fn interrupted_retirement_can_be_retried_after_compaction() {
+        let (mut machine, program) = machine();
+        let value = machine
+            .managed_builder(|mut builder| {
+                let bytes = builder.bytes(b"unreachable")?;
+                builder.finish(RealmId::ROOT, bytes)
+            })
+            .unwrap();
+        assert!(machine.release(value));
+        assert!(machine.old_bytes_live() > 0);
+        machine.fail_prepared_at(
+            crate::prepared_control::PreparedSafepoint::Allocation,
+            3,
+            RuntimeError::Cancelled,
+        );
+        let token = machine.quiesce().unwrap();
+        assert!(matches!(
+            machine.collect_major(token),
+            Err(ExecutionError::Runtime(MachineFailure {
+                cause: RuntimeError::Cancelled,
+                disposition: MachineDisposition::Reusable,
+            }))
+        ));
+        assert_eq!(machine.old_bytes_live(), 0);
+        let token = machine.quiesce().unwrap();
+        let receipt = machine.collect_major(token).expect("retry retirement");
+        assert!(receipt.programs.contains(&program));
     }
 
     #[test]

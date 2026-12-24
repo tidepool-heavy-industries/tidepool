@@ -266,7 +266,7 @@ impl tracing::field::Visit for SummaryHeader {
             "timing_kind" => {
                 self.kind = match value {
                     "invocation_summary" => TimingKind::Invocation,
-                    "collection_pressure" | "native_collection" => TimingKind::Collection,
+                    "collection_pressure" => TimingKind::Collection,
                     _ => TimingKind::Other,
                 }
             }

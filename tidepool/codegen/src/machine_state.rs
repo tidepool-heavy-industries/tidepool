@@ -381,8 +381,8 @@ impl<'a> RetiringPayloads<'a> {
 
     /// Commit only after a successful copy with exclusive machine access.
     /// No storage mutation or collection can intervene after preflight.
-    pub(crate) fn commit(mut self, copied: &[(usize, ExternalStorageKind)]) {
-        for &(address, _) in copied {
+    pub(crate) fn commit(mut self, copied: impl IntoIterator<Item = (usize, ExternalStorageKind)>) {
+        for (address, _) in copied {
             self.owners.remove(&(address as *mut u8));
         }
         for (address, owner) in self.owners {
@@ -4508,7 +4508,7 @@ mod tests {
         retiring.source(boxed, BoxedArray).unwrap();
         retiring.nursery_alias(bytes);
         retiring.nursery_alias(boxed);
-        retiring.commit(&[boxed_payload]);
+        retiring.commit([boxed_payload]);
         check(boxed_cost);
         let minor = ms
             .plan_external_minor_sweep(&HashSet::from([replacement]))
@@ -4528,7 +4528,7 @@ mod tests {
 
         let mut retiring = RetiringPayloads::new(&ms);
         retiring.source(boxed, BoxedArray).unwrap();
-        retiring.commit(&[]);
+        retiring.commit([]);
         check(0);
         let stats = ms.external_storage_stats();
         assert_eq!(stats.live_objects, 0);
