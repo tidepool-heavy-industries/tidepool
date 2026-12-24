@@ -297,16 +297,13 @@ fn with_host_interpreters(
     mut forest: ResidentForest<ExomonadHandlerStack, CapturedOutput>,
     source_layers: Option<exomonad_actor::ActorSourceLayerResolver>,
     config: &ActorHostConfig,
-    runtime: &embedded_harness::EmbeddedHarnessRuntime,
+    service: &embedded_service::EmbeddedService,
     recovery: Arc<exomonad_actor::ActorRecoveryJournal>,
-    models: Arc<dyn exomonad_actor::CellModelFactory>,
-) -> Result<ResidentForest<ExomonadHandlerStack, CapturedOutput>, Box<dyn std::error::Error>> {
+) -> ResidentForest<ExomonadHandlerStack, CapturedOutput> {
     if let Some(layers) = source_layers {
         forest.set_source_layers(layers);
     }
-    runtime
-        .configure_context_models(config)
-        .map_err(runtime_error)?;
+    let runtime = &service.runtime;
     let mut forest = forest
         .with_conversation_reader(embedded_reflect::run_conversation_reader(
             runtime.store(),
@@ -322,13 +319,13 @@ fn with_host_interpreters(
             recovery,
         ));
     forest.set_jev_backend(jev_backend(config));
-    Ok(forest
-        .with_cell_model_factory(models)
+    forest
+        .with_cell_model_factory(cell_model::admitted_factory(service))
         .with_form_host(form_output::host(
             runtime.store(),
             runtime.run_identity().to_owned(),
             runtime.output_control_handle(),
-        )))
+        ))
 }
 
 #[derive(Clone)]
@@ -2245,10 +2242,9 @@ async fn run_owned(
         forest,
         interpreted_source_layers,
         &config,
-        &embedded_service.runtime,
+        &embedded_service,
         actor_recovery.clone(),
-        cell_model::admitted_factory(&embedded_service, settings, &config),
-    )?;
+    );
     forest.track_resource_release();
     let forest = Arc::new(forest);
     let recovered_root = durable_root_identity(&prior_actor_records, accepted_source.as_deref())

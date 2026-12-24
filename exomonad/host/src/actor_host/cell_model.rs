@@ -7,7 +7,7 @@ use exomonad_actor::{
     ModelReq,
 };
 use harness::{
-    engine::ResponsesTransport, invocation::Limits, model::Effort, store::Store, transport::Auth,
+    engine::ResponsesTransport, invocation::Limits, store::Store, transport::Auth,
     turn::JobScheduler,
 };
 use tidepool_effect::{DeferredEffect, Response};
@@ -15,56 +15,58 @@ use tidepool_handlers::handlers::model::ModelService;
 use tidepool_repr::{DataConTable, PrincipalId};
 use tidepool_runtime::session::WorkbenchExecutionId;
 
-use super::{embedded_service::EmbeddedService, ActorHostConfig};
+use super::{embedded_harness::EmbeddedHarnessRuntime, embedded_service::EmbeddedService};
 use crate::{
-    exomonad::EmbeddedLaunchConfig,
+    exomonad::model_catalog::{ResolvedCatalog, ResolvedModel},
     model_turn::{CellModelService, ModelPolicy},
 };
 
-pub(super) struct EmbeddedCellModelFactory<A, C> {
+type ProviderTransport<C> = dyn Fn(&str) -> Result<C, String> + Send + Sync;
+
+struct EmbeddedCellModelFactory<A, C> {
     runtime: tokio::runtime::Handle,
     store: Arc<Store>,
     scheduler: Arc<JobScheduler>,
-    launch_config: Option<Arc<ActorHostConfig>>,
-    selection: Arc<crate::model_turn::SelectedTransport<C>>,
+    catalog: Option<Arc<ResolvedCatalog>>,
+    transport: Arc<ProviderTransport<C>>,
     auth: PhantomData<fn() -> A>,
 }
 
 impl<A: Auth + 'static, C: ResponsesTransport + 'static> EmbeddedCellModelFactory<A, C> {
-    pub(super) fn new(
+    fn new(
         store: Arc<Store>,
         scheduler: Arc<JobScheduler>,
-        selection: Arc<crate::model_turn::SelectedTransport<C>>,
+        catalog: Option<Arc<ResolvedCatalog>>,
+        transport: impl Fn(&str) -> Result<C, String> + Send + Sync + 'static,
     ) -> Self {
         Self {
             runtime: tokio::runtime::Handle::current(),
             store,
             scheduler,
-            launch_config: None,
-            selection,
+            catalog,
+            transport: Arc::new(transport),
             auth: PhantomData,
         }
     }
+
     fn selected_transport(
         &self,
         descriptor: &ActorDescriptor,
     ) -> Result<Arc<crate::model_turn::SelectedTransport<C>>, String> {
-        let selection = self.selection.clone();
         let catalog = self
-            .launch_config
-            .as_ref()
-            .and_then(|config| config.workspace_inputs.as_ref())
-            .and_then(|workspace| workspace.model_catalog.clone())
+            .catalog
+            .clone()
             .ok_or("no frozen model catalog is admitted")?;
         let permissions = descriptor.capabilities().model_permissions().clone();
+        let transport = self.transport.clone();
         Ok(Arc::new(move |choice| {
-            admitted_catalog_model(&catalog, &permissions, choice)?;
-            selection(choice)
+            let selected = admitted_catalog_model(&catalog, &permissions, choice)?;
+            Ok((
+                transport(&selected.provider)?,
+                selected.model.value().to_owned(),
+                super::reasoning_effort(&choice.reasoning),
+            ))
         }))
-    }
-    fn with_launch_config(mut self, config: &ActorHostConfig) -> Self {
-        self.launch_config = Some(Arc::new(config.clone()));
-        self
     }
 }
 
@@ -184,93 +186,46 @@ impl CellModelBinding for RefusedCellModelBinding {
     }
 }
 
-pub(super) fn admitted_factory(
-    service: &EmbeddedService,
-    settings: &EmbeddedLaunchConfig,
-    config: &ActorHostConfig,
-) -> Arc<dyn CellModelFactory> {
+pub(super) fn admitted_factory(service: &EmbeddedService) -> Arc<dyn CellModelFactory> {
     #[cfg(test)]
     if let Some(transport) = service.test_transport() {
-        let catalog = config
-            .workspace_inputs
-            .as_ref()
-            .and_then(|workspace| workspace.model_catalog.clone());
-        return Arc::new(
-            EmbeddedCellModelFactory::<RunAuth, _>::new(
-                service.runtime.store(),
-                service.runtime.scheduler(),
-                Arc::new(move |choice| {
-                    let selected = catalog_model(
-                        catalog
-                            .as_ref()
-                            .ok_or("no frozen model catalog is admitted")?,
-                        choice,
-                    )?;
-                    Ok((
-                        transport.clone(),
-                        selected.model.value().to_owned(),
-                        super::reasoning_effort(&choice.reasoning),
-                    ))
-                }),
-            )
-            .with_launch_config(config),
-        );
+        return Arc::new(EmbeddedCellModelFactory::<RunAuth, _>::new(
+            service.runtime.store(),
+            service.runtime.scheduler(),
+            service
+                .runtime
+                .model_catalog()
+                .map(|models| models.catalog.clone()),
+            move |_| Ok(transport.clone()),
+        ));
     }
-    admitted_runtime_factory(&service.runtime, settings, config)
+    admitted_runtime_factory(&service.runtime)
 }
 
-pub(super) fn admitted_runtime_factory(
-    runtime: &super::embedded_harness::EmbeddedHarnessRuntime,
-    settings: &EmbeddedLaunchConfig,
-    config: &ActorHostConfig,
+fn admitted_runtime_factory(
+    runtime: &EmbeddedHarnessRuntime,
 ) -> Arc<EmbeddedCellModelFactory<RunAuth, harness::transport::ResponsesClient<RunAuth>>> {
-    let _ = settings;
-    let catalog = config
-        .workspace_inputs
-        .as_ref()
-        .and_then(|workspace| workspace.model_catalog.clone());
-    let providers = runtime.inference_providers().cloned();
-    Arc::new(
-        EmbeddedCellModelFactory::<RunAuth, _>::new(
-            runtime.store(),
-            runtime.scheduler(),
-            Arc::new(move |choice| {
-                catalog_transport(
-                    catalog
-                        .as_ref()
-                        .ok_or("no frozen model catalog is admitted")?,
-                    providers
-                        .as_ref()
-                        .ok_or("no provider registry is admitted")?,
-                    choice,
-                )
-            }),
-        )
-        .with_launch_config(config),
-    )
-}
-
-fn catalog_transport(
-    catalog: &crate::exomonad::model_catalog::ResolvedCatalog,
-    providers: &std::collections::BTreeMap<String, RunAuth>,
-    selection: &tidepool_bridge_effects::ModelSelectionEnvelope,
-) -> Result<(harness::transport::ResponsesClient<RunAuth>, String, Effort), String> {
-    let selected = catalog_model(catalog, selection)?;
-    let auth = providers
-        .get(&selected.provider)
-        .ok_or("model provider is unavailable")?
-        .clone();
-    Ok((
-        harness::transport::ResponsesClient::new(auth),
-        selected.model.value().to_owned(),
-        super::reasoning_effort(&selection.reasoning),
+    let models = runtime.model_catalog();
+    let providers = models.map(|models| models.providers.clone());
+    Arc::new(EmbeddedCellModelFactory::new(
+        runtime.store(),
+        runtime.scheduler(),
+        models.map(|models| models.catalog.clone()),
+        move |provider| {
+            let auth = providers
+                .as_ref()
+                .and_then(|providers| providers.get(provider))
+                .ok_or("model provider is unavailable")?;
+            Ok(harness::transport::ResponsesClient::new(auth.clone()))
+        },
     ))
 }
 
-fn catalog_model<'a>(
-    catalog: &'a crate::exomonad::model_catalog::ResolvedCatalog,
+fn admitted_catalog_model<'a>(
+    catalog: &'a ResolvedCatalog,
+    permissions: &ModelPermissions,
     selection: &tidepool_bridge_effects::ModelSelectionEnvelope,
-) -> Result<&'a crate::exomonad::model_catalog::ResolvedModel, String> {
+) -> Result<&'a ResolvedModel, String> {
     if selection.catalog_identity != catalog.identity {
         return Err("model choice belongs to another frozen catalog".into());
     }
@@ -281,15 +236,6 @@ fn catalog_model<'a>(
     if !selected.allowed_efforts.contains(&selection.reasoning) {
         return Err("model effort is not admitted by this profile".into());
     }
-    Ok(selected)
-}
-
-fn admitted_catalog_model<'a>(
-    catalog: &'a crate::exomonad::model_catalog::ResolvedCatalog,
-    permissions: &ModelPermissions,
-    selection: &tidepool_bridge_effects::ModelSelectionEnvelope,
-) -> Result<&'a crate::exomonad::model_catalog::ResolvedModel, String> {
-    let selected = catalog_model(catalog, selection)?;
     let identity = AdmittedModelIdentity::new(
         catalog.identity.clone(),
         selection.key.clone(),

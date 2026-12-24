@@ -2,9 +2,12 @@ use super::super::test_campaign::{
     committed_display_text, dispatch_haskell_script, dispatch_haskell_script_result, TestCampaign,
 };
 use super::*;
-use exomonad_actor::{Model, Reasoning};
+use crate::actor_host::embedded_harness::RunModelCatalog;
+use exomonad_actor::{ActorCapabilities, ActorPlacement, Model, ModelGrant, Reasoning};
+use exomonad_tool::{ModelFamily, ModelOperation, ModelPermission};
 use harness::{
     item::Item,
+    model::Effort,
     transport::{ResponsesRequest, ResponsesTurn, TransportError, Usage},
 };
 use serde_json::json;
@@ -283,25 +286,12 @@ async fn campaign_configured(
     let retained = Arc::new(Mutex::new(None));
     let catalog = fixture_catalog().resolve().unwrap();
     let selected_transport = script.clone();
-    let mut inner = EmbeddedCellModelFactory::<Offline, _>::new(
+    let inner = EmbeddedCellModelFactory::<Offline, _>::new(
         store.clone(),
         Arc::new(JobScheduler::new(4).unwrap()),
-        Arc::new(move |choice| {
-            let selected = catalog_model(&catalog, choice)?;
-            Ok((
-                Script(selected_transport.clone()),
-                selected.model.value().to_owned(),
-                super::super::reasoning_effort(&choice.reasoning),
-            ))
-        }),
+        Some(Arc::new(catalog)),
+        move |_| Ok(Script(selected_transport.clone())),
     );
-    let (_storage, mut factory_config) = policy_config();
-    factory_config
-        .workspace_inputs
-        .as_mut()
-        .unwrap()
-        .model_catalog = Some(fixture_catalog().resolve().unwrap());
-    inner.launch_config = Some(Arc::new(factory_config));
     let factory = Arc::new(HoldingFactory {
         inner,
         retained: retained.clone(),
@@ -491,9 +481,16 @@ async fn record_actor_model_calls_retain_one_binding_and_retire_it_after_typed_r
                     tidepool_runtime::session::WorkbenchFailurePoint::InputUnit { index: 0 }
                 );
                 assert_eq!(failure.total, 1);
+                let mismatch = exomonad_actor::ModelPermissionError::EffectMismatch {
+                    missing_permissions_for: vec![exomonad_actor::ActorEffectKey::ModelCallOpenAI],
+                    undeclared_permissions_for: vec![],
+                };
                 assert_eq!(
                     failure.detail,
-                    "actor protocol violation: declared model effects differ from model permissions"
+                    exomonad_actor::ResidentActorWorkbenchError::ActorProtocol(
+                        mismatch.to_string()
+                    )
+                    .to_string()
                 );
                 let receipt = failure
                     .receipts
@@ -736,77 +733,30 @@ async fn resident_parked_model_allows_another_cell_and_cancels_without_late_prov
         .await;
 }
 
-fn policy_config() -> (tempfile::TempDir, ActorHostConfig) {
-    let storage = tempfile::tempdir().unwrap();
-    let workspace = serde_json::from_value(json!({
-        "include": [], "modules": [], "prompts": {}, "models": {
-            "fast":"admitted-model", "luna":"configured-luna",
-            "sol":"configured-sol", "astra":"configured-astra",
-            "sol-twin":"configured-sol", "unrelated":"unadmitted-model"
-        },
-        "files": {}, "config": "", "library_identity": "", "runtime_orchestration": ""
-    }))
-    .unwrap();
-    let config = ActorHostConfig {
-        run_id: "model-policy-test".into(),
-        systemd_slice: None,
-        source_exclude: vec![],
-        source_import: Default::default(),
-        command_resources: None,
-        exomonad_executable: Default::default(),
-        workspace_inputs: Some(workspace),
-        workspace: Default::default(),
-        haskell_root: Default::default(),
-        run_directory: tidepool_atomic_write::DirectoryAnchor::open_existing(storage.path())
-            .unwrap(),
-        root_binding_path: Default::default(),
-
-        embedded: None,
-        inference_auth: None,
-        tmux_session: String::new(),
-        model: Model::for_backend(exomonad_actor::Backend::OpenAIPlan, "default-model"),
-        reasoning: exomonad_actor::Reasoning::OpenAIReasoning(
-            exomonad_actor::OpenAIReasoning::OpenAIMedium,
-        ),
-
-        pane_environment: Default::default(),
-        jev: None,
-    };
-    (storage, config)
-}
-
-#[tokio::test]
-async fn typed_cell_model_selection_checks_actor_grants_before_provider_work() {
-    use exomonad_actor::{ActorCapabilities, ActorPlacement, ModelGrant, ModelPermissions};
-    use exomonad_tool::{ModelFamily, ModelOperation, ModelPermission};
-    let (_storage, mut config) = policy_config();
-    let catalog = fixture_catalog().resolve().unwrap();
-    config.workspace_inputs.as_mut().unwrap().model_catalog = Some(catalog.clone());
-    let choice = tidepool_bridge_effects::ModelSelectionEnvelope {
-        catalog_identity: catalog.identity.clone(),
-        key: catalog.primary.clone(),
-        reasoning: catalog.models[&catalog.primary].reasoning,
-    };
-    let selected = &catalog.models[&catalog.primary];
-    let identity = AdmittedModelIdentity::new(
-        catalog.identity.clone(),
-        catalog.primary.clone(),
-        selected.provider.clone(),
-        selected.model.clone(),
-    )
-    .unwrap();
-    let permission = ModelPermission {
-        operation: ModelOperation::ModelCall,
-        family: ModelFamily::OpenAI,
-    };
-    let permissions = ModelPermissions::new(vec![ModelGrant::new(
-        permission,
-        identity,
-        vec![choice.reasoning],
-    )
-    .unwrap()])
-    .unwrap();
-    let descriptor = ActorDescriptor::new(
+fn descriptor_for_catalog(catalog: &ResolvedCatalog) -> ActorDescriptor {
+    let grants = catalog
+        .models
+        .iter()
+        .map(|(key, model)| {
+            let identity = AdmittedModelIdentity::new(
+                catalog.identity.clone(),
+                key.clone(),
+                model.provider.clone(),
+                model.model.clone(),
+            )
+            .unwrap();
+            ModelGrant::new(
+                ModelPermission {
+                    operation: ModelOperation::ModelCall,
+                    family: identity.family(),
+                },
+                identity,
+                model.allowed_efforts.clone(),
+            )
+            .unwrap()
+        })
+        .collect();
+    ActorDescriptor::new(
         "selected-cell",
         ActorPlacement {
             session: tidepool_repr::SessionId(1),
@@ -814,21 +764,28 @@ async fn typed_cell_model_selection_checks_actor_grants_before_provider_work() {
             lexical_scope: tidepool_codegen::scope::ScopeId::ROOT,
         },
     )
-    .with_capabilities(ActorCapabilities::default().with_model_permissions(permissions));
+    .with_capabilities(
+        ActorCapabilities::default().with_model_permissions(ModelPermissions::new(grants).unwrap()),
+    )
+}
+
+#[tokio::test]
+async fn typed_cell_model_selection_checks_actor_grants_before_provider_work() {
+    let catalog = fixture_catalog().resolve().unwrap();
+    let choice = tidepool_bridge_effects::ModelSelectionEnvelope {
+        catalog_identity: catalog.identity.clone(),
+        key: catalog.primary.clone(),
+        reasoning: catalog.models[&catalog.primary].reasoning,
+    };
+    let descriptor = descriptor_for_catalog(&catalog);
     let script = Arc::new(ScriptState::default());
     let transport = script.clone();
     let factory = EmbeddedCellModelFactory::<Offline, Script>::new(
         Arc::new(Store::memory().unwrap()),
         Arc::new(JobScheduler::new(1).unwrap()),
-        Arc::new(move |choice| {
-            Ok((
-                Script(transport.clone()),
-                "test-model".into(),
-                super::super::reasoning_effort(&choice.reasoning),
-            ))
-        }),
-    )
-    .with_launch_config(&config);
+        Some(Arc::new(catalog)),
+        move |_| Ok(Script(transport.clone())),
+    );
     let selection = factory.selected_transport(&descriptor).unwrap();
     let denied = factory
         .selected_transport(
@@ -898,14 +855,16 @@ async fn typed_cell_model_selection_checks_actor_grants_before_provider_work() {
     );
 }
 
-#[test]
-fn catalog_transport_binds_selected_provider_and_rejects_foreign_choices() {
-    use crate::exomonad::model_catalog::{ProviderConfig, ResolvedCatalog, ResolvedModel};
+#[tokio::test]
+async fn catalog_transport_binds_selected_provider_and_rejects_foreign_choices() {
+    use crate::exomonad::model_catalog::ProviderConfig;
     use exomonad_actor::{ArgonEffort, Backend, DeepSeekReasoning};
     use harness::transport::{ResponsesProtocol, ResponsesRoute};
     use std::collections::BTreeMap;
     use tidepool_bridge_effects::ModelSelectionEnvelope;
-    let store = Arc::new(Store::memory().unwrap());
+    let run = tempfile::tempdir().unwrap();
+    let runtime = EmbeddedHarnessRuntime::open(run.path(), 1).unwrap();
+    let store = runtime.store();
     let provider = |backend| ProviderConfig {
         backend,
         credential_file: None,
@@ -961,8 +920,43 @@ fn catalog_transport_binds_selected_provider_and_rejects_foreign_choices() {
         key: "argon".into(),
         reasoning: Reasoning::ArgonReasoning(ArgonEffort::EffortHigh),
     };
-    // The primary is DeepSeek; an explicit Argon selection must create Gemini's client.
-    let (client, model, effort) = catalog_transport(&catalog, &providers, &choice).unwrap();
+    let descriptor = descriptor_for_catalog(&catalog);
+    let catalog = Arc::new(catalog);
+    let configure = |runtime: &EmbeddedHarnessRuntime, available| {
+        runtime
+            .configure_inference(
+                providers["deepseek"].clone(),
+                Some(RunModelCatalog {
+                    catalog: catalog.clone(),
+                    providers: Arc::new(available),
+                }),
+            )
+            .unwrap();
+    };
+    let missing_run = tempfile::tempdir().unwrap();
+    let missing = EmbeddedHarnessRuntime::open(missing_run.path(), 1).unwrap();
+    missing
+        .configure_inference(providers["deepseek"].clone(), None)
+        .unwrap();
+    assert!(admitted_runtime_factory(&missing)
+        .selected_transport(&descriptor)
+        .is_err());
+    let partial_run = tempfile::tempdir().unwrap();
+    let partial = EmbeddedHarnessRuntime::open(partial_run.path(), 1).unwrap();
+    configure(
+        &partial,
+        BTreeMap::from([("deepseek".into(), providers["deepseek"].clone())]),
+    );
+    let unavailable = admitted_runtime_factory(&partial)
+        .selected_transport(&descriptor)
+        .unwrap();
+    assert!(unavailable(&choice).is_err());
+    configure(&runtime, providers.clone());
+    let selection = admitted_runtime_factory(&runtime)
+        .selected_transport(&descriptor)
+        .unwrap();
+    // An explicit Argon selection must use Gemini even with DeepSeek as primary.
+    let (client, model, effort) = selection(&choice).unwrap();
     assert_eq!(
         client.response_contract().unwrap(),
         (
@@ -978,11 +972,7 @@ fn catalog_transport_binds_selected_provider_and_rejects_foreign_choices() {
         ..choice.clone()
     };
     assert_eq!(
-        catalog_transport(&catalog, &providers, &flash)
-            .unwrap()
-            .0
-            .response_contract()
-            .unwrap(),
+        selection(&flash).unwrap().0.response_contract().unwrap(),
         (ResponsesRoute::DeepSeek, ResponsesProtocol::Standard)
     );
     for invalid in [
@@ -999,21 +989,8 @@ fn catalog_transport_binds_selected_provider_and_rejects_foreign_choices() {
             ..choice.clone()
         },
     ] {
-        assert!(catalog_transport(&catalog, &providers, &invalid).is_err());
+        assert!(selection(&invalid).is_err());
     }
-    assert!(catalog_transport(&catalog, &BTreeMap::new(), &choice).is_err());
-    let run = tempfile::tempdir().unwrap();
-    let runtime =
-        super::super::embedded_harness::EmbeddedHarnessRuntime::open(run.path(), 1).unwrap();
-    runtime
-        .configure_inference(providers["deepseek"].clone())
-        .unwrap();
-    runtime.configure_providers(providers).unwrap();
-    let (_storage, mut config) = policy_config();
-    config.model = Model::DeepSeekFlash;
-    config.reasoning = flash.reasoning;
-    config.workspace_inputs.as_mut().unwrap().model_catalog = Some(catalog.clone());
-    runtime.configure_context_models(&config).unwrap();
     let permission = exomonad_actor::ConversationPermission::new(
         AdmittedModelIdentity::new(
             catalog.identity.clone(),
@@ -1080,10 +1057,7 @@ async fn catalog_selected_model_calls_use_distinct_provider_http_and_refuse_ungr
     use crate::exomonad::model_catalog::{
         InferenceConfig, ModelConfig, ProfileConfig, ProviderConfig,
     };
-    use exomonad_actor::{
-        ActorCapabilities, ActorPlacement, Backend, ModelGrant, ModelPermissions,
-    };
-    use exomonad_tool::{ModelFamily, ModelOperation, ModelPermission};
+    use exomonad_actor::Backend;
     use std::{collections::BTreeMap, io::Write, os::unix::fs::OpenOptionsExt};
     use tidepool_bridge_effects::ModelSelectionEnvelope;
 
@@ -1192,52 +1166,18 @@ async fn catalog_selected_model_calls_use_distinct_provider_http_and_refuse_ungr
         .iter()
         .map(|(key, auth)| (key.clone(), auth.admission().unwrap().contract().clone()))
         .collect::<BTreeMap<_, _>>();
+    let descriptor = descriptor_for_catalog(&catalog);
+    let catalog = Arc::new(catalog);
     runtime
-        .configure_inference(auth["executor"].clone())
+        .configure_inference(
+            auth["executor"].clone(),
+            Some(RunModelCatalog {
+                catalog: catalog.clone(),
+                providers: Arc::new(auth),
+            }),
+        )
         .unwrap();
-    runtime.configure_providers(auth).unwrap();
-    let (_storage, mut config) = policy_config();
-    config.model = Model::DeepSeekFlash;
-    config.reasoning = catalog.models["executor"].reasoning;
-    config.workspace_inputs.as_mut().unwrap().model_catalog = Some(catalog.clone());
-    let settings = toml::from_str(
-        "provider='deepseek'\nlisten='127.0.0.1:0'\ncompaction_input_tokens=2_048\n",
-    )
-    .unwrap();
-    let factory = admitted_runtime_factory(&runtime, &settings, &config);
-    let permissions = ModelPermissions::new(
-        catalog
-            .models
-            .iter()
-            .map(|(key, model)| {
-                ModelGrant::new(
-                    ModelPermission {
-                        operation: ModelOperation::ModelCall,
-                        family: ModelFamily::DeepSeek,
-                    },
-                    AdmittedModelIdentity::new(
-                        catalog.identity.clone(),
-                        key.clone(),
-                        model.provider.clone(),
-                        model.model.clone(),
-                    )
-                    .unwrap(),
-                    vec![model.reasoning],
-                )
-                .unwrap()
-            })
-            .collect(),
-    )
-    .unwrap();
-    let descriptor = ActorDescriptor::new(
-        "http-selected",
-        ActorPlacement {
-            session: tidepool_repr::SessionId(1),
-            resource_scope: tidepool_codegen::suspension::RealmId(1),
-            lexical_scope: tidepool_codegen::scope::ScopeId::ROOT,
-        },
-    )
-    .with_capabilities(ActorCapabilities::default().with_model_permissions(permissions));
+    let factory = admitted_runtime_factory(&runtime);
     let selected = factory.selected_transport(&descriptor).unwrap();
     let denied = factory
         .selected_transport(

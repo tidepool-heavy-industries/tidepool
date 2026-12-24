@@ -182,6 +182,18 @@ pub(super) fn embedded_admission_error(error: KernelCallFailure) -> EmbeddedErro
     }
 }
 
+/// The catalog and the provider instances selected from it enter service
+/// together. Conversations and cells share the same frozen resolution.
+pub(super) struct RunModelCatalog {
+    pub(super) catalog: Arc<crate::exomonad::model_catalog::ResolvedCatalog>,
+    pub(super) providers: Arc<std::collections::BTreeMap<String, super::run_auth::RunAuth>>,
+}
+
+struct RunInference {
+    primary: super::run_auth::RunAuth,
+    models: Option<RunModelCatalog>,
+}
+
 /// One harness owner for the existing run directory. The default
 /// Codex launch never opens this Store; the embedding owner calls `open` when
 /// it admits a bound conversation.
@@ -191,9 +203,7 @@ pub(super) struct EmbeddedHarnessRuntime {
     scheduler: Arc<JobScheduler>,
     output_observer: Arc<OnceLock<harness::server::ServerControl>>,
     recovery: OnceLock<Arc<super::embedded_recovery::EmbeddedApplicationRecovery>>,
-    context_models: Arc<OnceLock<Arc<super::ActorHostConfig>>>,
-    inference_auth: OnceLock<super::run_auth::RunAuth>,
-    inference_providers: OnceLock<std::collections::BTreeMap<String, super::run_auth::RunAuth>>,
+    inference: OnceLock<RunInference>,
     #[cfg(test)]
     admission_test_hooks: OnceLock<Arc<EmbeddedAdmissionTestHooks>>,
 }
@@ -206,9 +216,7 @@ impl EmbeddedHarnessRuntime {
             run: super::runtime_namespace(run_root),
             output_observer: Arc::new(OnceLock::new()),
             recovery: OnceLock::new(),
-            context_models: Arc::new(OnceLock::new()),
-            inference_auth: OnceLock::new(),
-            inference_providers: OnceLock::new(),
+            inference: OnceLock::new(),
             #[cfg(test)]
             admission_test_hooks: OnceLock::new(),
             store,
@@ -219,42 +227,34 @@ impl EmbeddedHarnessRuntime {
         })
     }
 
-    pub(super) fn configure_inference(&self, auth: super::run_auth::RunAuth) -> Result<(), String> {
-        self.inference_auth
-            .set(auth)
-            .map_err(|_| "run inference already configured".to_owned())
-    }
-    pub(super) fn configure_providers(
+    pub(super) fn configure_inference(
         &self,
-        providers: std::collections::BTreeMap<String, super::run_auth::RunAuth>,
+        primary: super::run_auth::RunAuth,
+        models: Option<RunModelCatalog>,
     ) -> Result<(), String> {
-        self.inference_providers
-            .set(providers)
-            .map_err(|_| "run providers already configured".into())
+        self.inference
+            .set(RunInference { primary, models })
+            .map_err(|_| "run inference already configured".into())
     }
-    pub(super) fn inference_providers(
-        &self,
-    ) -> Option<&std::collections::BTreeMap<String, super::run_auth::RunAuth>> {
-        self.inference_providers.get()
+
+    pub(super) fn model_catalog(&self) -> Option<&RunModelCatalog> {
+        self.inference.get()?.models.as_ref()
     }
+
     pub(super) fn inference_auth(&self) -> &super::run_auth::RunAuth {
-        self.inference_auth
+        &self
+            .inference
             .get()
             .expect("run inference configured before model admission")
+            .primary
     }
+
     pub(super) fn conversation_auth(
         &self,
         permission: &exomonad_actor::ConversationPermission,
     ) -> Result<super::run_auth::RunAuth, String> {
-        let config = self
-            .context_models
-            .get()
-            .ok_or("no admitted model catalog")?;
-        let catalog = config
-            .workspace_inputs
-            .as_ref()
-            .and_then(|workspace| workspace.model_catalog.as_ref())
-            .ok_or("no admitted model catalog")?;
+        let models = self.model_catalog().ok_or("no admitted model catalog")?;
+        let catalog = &models.catalog;
         let identity = permission.model();
         let selected = catalog
             .models
@@ -275,9 +275,9 @@ impl EmbeddedHarnessRuntime {
                 "conversation permission exceeds the frozen catalog's reasoning efforts".into(),
             );
         }
-        let auth = self
-            .inference_providers()
-            .and_then(|providers| providers.get(identity.provider()))
+        let auth = models
+            .providers
+            .get(identity.provider())
             .ok_or("conversation provider is unavailable")?;
         if auth.backend() != identity.model().backend() {
             return Err("conversation transport differs from the admitted model family".into());
@@ -299,22 +299,6 @@ impl EmbeddedHarnessRuntime {
         self.admission_test_hooks
             .set(hooks)
             .map_err(|_| "embedded admission test hooks were already configured".into())
-    }
-
-    pub(super) fn configure_context_models(
-        &self,
-        config: &super::ActorHostConfig,
-    ) -> Result<(), String> {
-        if config.model.backend() != self.inference_auth().backend()
-            || config.reasoning.backend() != config.model.backend()
-        {
-            return Err(
-                "run model and reasoning differ from the admitted transport backend".into(),
-            );
-        }
-        self.context_models
-            .set(Arc::new(config.clone()))
-            .map_err(|_| "context inference policy already configured".into())
     }
 
     pub(super) fn configure_output_observer(

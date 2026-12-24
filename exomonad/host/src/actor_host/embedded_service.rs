@@ -336,14 +336,22 @@ impl EmbeddedService {
                 runtime.run_identity().to_owned(),
             )?,
         };
-        if let Some(catalog) = catalog {
+        if auth.backend() != settings.provider {
+            return Err(
+                "run model and reasoning differ from the admitted transport backend".into(),
+            );
+        }
+        let models = catalog.map(|catalog| {
             providers.insert(
                 catalog.models[&catalog.primary].provider.clone(),
                 auth.clone(),
             );
-            runtime.configure_providers(providers)?;
-        }
-        runtime.configure_inference(auth)?;
+            super::embedded_harness::RunModelCatalog {
+                catalog: Arc::new(catalog.clone()),
+                providers: Arc::new(providers),
+            }
+        });
+        runtime.configure_inference(auth, models)?;
         // Only this exclusive host startup can prove native continuations
         // from the previous process no longer exist. Ordinary Store reads
         // must preserve live mounted forms.
