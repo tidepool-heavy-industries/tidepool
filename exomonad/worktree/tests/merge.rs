@@ -48,6 +48,57 @@ fn add_worktree(repo: &TestRepo, branch: &str, base: &str) -> std::path::PathBuf
     path
 }
 
+enum WorkspaceStatus {
+    Default,
+    IgnoreDirty,
+}
+
+fn stage_workspace_submodule(
+    repo: &TestRepo,
+    workspace_upstream: &TestRepo,
+    workspace_base: &GitOid,
+    status: WorkspaceStatus,
+) {
+    let ignore = match status {
+        WorkspaceStatus::Default => "",
+        WorkspaceStatus::IgnoreDirty => "\tignore = dirty\n",
+    };
+    repo.writer()
+        .write_file(
+            ".gitmodules",
+            &format!(
+                "[submodule \"exomonad-workspace\"]\n\tpath = .exomonad/workspace\n\turl = {}\n{ignore}",
+                workspace_upstream.path().display()
+            ),
+        )
+        .expect("write .gitmodules");
+    repo.git()
+        .try_run(
+            repo.path(),
+            &[
+                "clone",
+                "-q",
+                workspace_upstream.path().to_str().unwrap(),
+                ".exomonad/workspace",
+            ],
+        )
+        .expect("clone workspace into project source");
+    repo.git()
+        .try_run(
+            repo.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},.exomonad/workspace", workspace_base.as_str()),
+            ],
+        )
+        .expect("record base workspace gitlink");
+    repo.writer()
+        .stage(".gitmodules")
+        .expect("stage .gitmodules");
+}
+
 #[test]
 fn divergent_merge_lands_a_merge_commit() {
     let repo = TestRepo::init().expect("init repo");
@@ -221,40 +272,12 @@ fn gitlink_only_conflict_reports_both_nested_commits_without_resolving_them() {
     repo.writer()
         .commit_file("README.md", "base\n", "base commit")
         .expect("base commit");
-    repo.writer()
-        .write_file(
-            ".gitmodules",
-            &format!(
-                "[submodule \"exomonad-workspace\"]\n\tpath = .exomonad/workspace\n\turl = {}\n",
-                workspace_repo.path().display()
-            ),
-        )
-        .expect("write .gitmodules");
-    repo.git()
-        .try_run(
-            repo.path(),
-            &[
-                "clone",
-                "-q",
-                workspace_repo.path().to_str().unwrap(),
-                ".exomonad/workspace",
-            ],
-        )
-        .expect("clone source workspace");
-    repo.git()
-        .try_run(
-            repo.path(),
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                &format!("160000,{},.exomonad/workspace", workspace_base.as_str()),
-            ],
-        )
-        .expect("record base workspace gitlink");
-    repo.writer()
-        .stage(".gitmodules")
-        .expect("stage .gitmodules");
+    stage_workspace_submodule(
+        &repo,
+        &workspace_repo,
+        &workspace_base,
+        WorkspaceStatus::Default,
+    );
     repo.writer()
         .commit_file("project-base.txt", "base\n", "record workspace submodule")
         .expect("commit workspace submodule");
@@ -414,40 +437,12 @@ fn merge_fetches_a_child_only_workspace_commit_before_merging_its_gitlink() {
     repo.writer()
         .commit_file("README.md", "project base\n", "project base")
         .expect("project base commit");
-    repo.writer()
-        .write_file(
-            ".gitmodules",
-            &format!(
-                "[submodule \"exomonad-workspace\"]\n\tpath = .exomonad/workspace\n\turl = {}\n",
-                workspace_upstream.path().display()
-            ),
-        )
-        .expect("write .gitmodules");
-    repo.git()
-        .try_run(
-            repo.path(),
-            &[
-                "clone",
-                "-q",
-                workspace_upstream.path().to_str().unwrap(),
-                ".exomonad/workspace",
-            ],
-        )
-        .expect("clone workspace into project source");
-    repo.git()
-        .try_run(
-            repo.path(),
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                &format!("160000,{},.exomonad/workspace", workspace_base.as_str()),
-            ],
-        )
-        .expect("record source workspace gitlink");
-    repo.writer()
-        .stage(".gitmodules")
-        .expect("stage .gitmodules");
+    stage_workspace_submodule(
+        &repo,
+        &workspace_upstream,
+        &workspace_base,
+        WorkspaceStatus::Default,
+    );
     repo.writer()
         .commit_file("project.txt", "base\n", "record workspace submodule")
         .expect("commit workspace submodule");
@@ -604,40 +599,12 @@ fn workspace_checkout_failure_reports_the_landed_merge() {
         repo.writer()
             .commit_file("README.md", "project base\n", "project base")
             .expect("project base commit");
-        repo.writer()
-            .write_file(
-                ".gitmodules",
-                &format!(
-                    "[submodule \"exomonad-workspace\"]\n\tpath = .exomonad/workspace\n\turl = {}\n\tignore = dirty\n",
-                    workspace_repo.path().display()
-                ),
-            )
-            .expect("write .gitmodules");
-        repo.git()
-            .try_run(
-                repo.path(),
-                &[
-                    "clone",
-                    "-q",
-                    workspace_repo.path().to_str().unwrap(),
-                    ".exomonad/workspace",
-                ],
-            )
-            .expect("clone base workspace");
-        repo.git()
-            .try_run(
-                repo.path(),
-                &[
-                    "update-index",
-                    "--add",
-                    "--cacheinfo",
-                    &format!("160000,{},.exomonad/workspace", workspace_base.as_str()),
-                ],
-            )
-            .expect("record base gitlink");
-        repo.writer()
-            .stage(".gitmodules")
-            .expect("stage .gitmodules");
+        stage_workspace_submodule(
+            &repo,
+            &workspace_repo,
+            &workspace_base,
+            WorkspaceStatus::IgnoreDirty,
+        );
         repo.writer()
             .commit_file("project.txt", "base\n", "record workspace")
             .expect("project commit");
