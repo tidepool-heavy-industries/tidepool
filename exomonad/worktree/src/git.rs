@@ -98,24 +98,30 @@ pub enum GitStatusError {
     NonUtf8Path(Vec<u8>),
 }
 
+/// Git emits no fields for empty output. Otherwise the final NUL leaves
+/// an empty suffix. Consume only that suffix, preserving empty records and
+/// checking framing before decoding any path.
+fn nul_terminated_fields(bytes: &[u8]) -> Result<impl Iterator<Item = &[u8]>, GitPathError> {
+    let mut fields = bytes.split(|&byte| byte == 0);
+    match fields.next_back() {
+        Some([]) => Ok(fields),
+        _ => Err(GitPathError::MissingTerminator),
+    }
+}
+
+fn path_text(path: &[u8]) -> Result<&str, GitPathError> {
+    if path.is_empty() {
+        return Err(GitPathError::Empty);
+    }
+    std::str::from_utf8(path).map_err(|_| GitPathError::NonUtf8Path(path.to_vec()))
+}
+
 /// Decode the byte protocol before any path enters a text-based consumer.
 /// Refuse incomplete records and invalid UTF-8 rather than merging distinct
 /// filesystem names through replacement characters.
 pub fn parse_porcelain_v1_z(bytes: &[u8]) -> Result<Vec<StatusEntry<'_>>, GitStatusError> {
     use GitStatusError::Malformed;
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let body = bytes
-        .strip_suffix(&[0])
-        .ok_or(Malformed("missing final NUL"))?;
-    fn path_text(path: &[u8]) -> Result<&str, GitStatusError> {
-        if path.is_empty() {
-            return Err(Malformed("empty path"));
-        }
-        std::str::from_utf8(path).map_err(|_| GitStatusError::NonUtf8Path(path.to_vec()))
-    }
-    let mut fields = body.split(|byte| *byte == 0);
+    let mut fields = nul_terminated_fields(bytes)?;
     let mut entries = Vec::new();
     while let Some(record) = fields.next() {
         if record.len() < 4 || record[2] != b' ' {
@@ -152,34 +158,28 @@ pub fn parse_porcelain_v1_z(bytes: &[u8]) -> Result<Vec<StatusEntry<'_>>, GitSta
 /// Refusal from decoding a NUL-terminated Git path protocol.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 enum GitPathError {
-    #[error("malformed NUL-delimited Git path records: {0}")]
-    Malformed(&'static str),
+    #[error("malformed NUL-delimited Git path records: missing final NUL")]
+    MissingTerminator,
+    #[error("malformed NUL-delimited Git path records: empty path record")]
+    Empty,
     #[error("Git path is not valid UTF-8: {0:02x?}")]
     NonUtf8Path(Vec<u8>),
 }
 
-/// Decode NUL-terminated path records exactly. Git `-z` path protocols emit
-/// raw path bytes; a missing terminator, empty record, or invalid UTF-8 is
-/// refused rather than merged through replacement characters into another
-/// path identity.
-fn parse_nul_records(bytes: &[u8]) -> Result<Vec<String>, GitPathError> {
-    use GitPathError::Malformed;
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let body = bytes
-        .strip_suffix(&[0])
-        .ok_or(Malformed("missing final NUL"))?;
-    let mut paths = Vec::new();
-    for path in body.split(|byte| *byte == 0) {
-        if path.is_empty() {
-            return Err(Malformed("empty path record"));
+impl From<GitPathError> for GitStatusError {
+    fn from(error: GitPathError) -> Self {
+        match error {
+            GitPathError::MissingTerminator => Self::Malformed("missing final NUL"),
+            GitPathError::Empty => Self::Malformed("empty path"),
+            GitPathError::NonUtf8Path(bytes) => Self::NonUtf8Path(bytes),
         }
-        let path =
-            std::str::from_utf8(path).map_err(|_| GitPathError::NonUtf8Path(path.to_vec()))?;
-        paths.push(path.to_owned());
     }
-    Ok(paths)
+}
+
+fn parse_nul_records(bytes: &[u8]) -> Result<Vec<String>, GitPathError> {
+    nul_terminated_fields(bytes)?
+        .map(|field| path_text(field).map(str::to_owned))
+        .collect()
 }
 
 std::thread_local! {
@@ -1951,11 +1951,14 @@ mod status_tests {
         use super::{parse_nul_records, GitPathError};
         assert!(parse_nul_records(b"").unwrap().is_empty());
         assert_eq!(parse_nul_records(b"a\0 b\n\0").unwrap(), ["a", " b\n"]);
-        for bytes in [b"a".as_slice(), b"\0", b"a\0\0", b"a\0b"] {
-            assert!(matches!(
+        for bytes in [b"a".as_slice(), b"a\0b"] {
+            assert_eq!(
                 parse_nul_records(bytes),
-                Err(GitPathError::Malformed(_))
-            ));
+                Err(GitPathError::MissingTerminator)
+            );
+        }
+        for bytes in [b"\0".as_slice(), b"a\0\0"] {
+            assert_eq!(parse_nul_records(bytes), Err(GitPathError::Empty));
         }
         assert!(matches!(
             parse_nul_records(b"a\0\xff\0"),
@@ -2005,6 +2008,33 @@ mod status_tests {
     }
 
     #[test]
+    fn path_decode_errors_retain_offending_bytes_and_framing_wins() {
+        use super::{parse_nul_records, GitPathError};
+        assert_eq!(
+            parse_nul_records(b"ok\0bad-\xff\xfe\0"),
+            Err(GitPathError::NonUtf8Path(b"bad-\xff\xfe".to_vec()))
+        );
+        assert_eq!(
+            parse_porcelain_v1_z(b"R  new\0old-\xff\0"),
+            Err(GitStatusError::NonUtf8Path(b"old-\xff".to_vec()))
+        );
+        assert_eq!(
+            parse_porcelain_v1_z(b"?? bad-\xc3\0"),
+            Err(GitStatusError::NonUtf8Path(b"bad-\xc3".to_vec()))
+        );
+        assert_eq!(
+            parse_nul_records(b"\xff"),
+            Err(GitPathError::MissingTerminator)
+        );
+        for bytes in [b"R  new\0old".as_slice(), b"?? bad-\xff\0?? incomplete"] {
+            assert_eq!(
+                parse_porcelain_v1_z(bytes),
+                Err(GitStatusError::Malformed("missing final NUL"))
+            );
+        }
+    }
+
+    #[test]
     fn porcelain_refuses_malformed_or_truncated_records() {
         for bytes in [
             &b"M  file"[..],
@@ -2018,7 +2048,6 @@ mod status_tests {
             &b"?? \0"[..],
             &b"R  new\0"[..],
             &b" C new\0\0"[..],
-            &b"R  new\0old"[..],
             &b"?? file\0\0"[..],
         ] {
             assert!(
