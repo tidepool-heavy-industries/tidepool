@@ -1,3 +1,6 @@
+import qualified Cartridges.Advice as Advice
+import qualified Tidepool.Agent.Contract as Agent
+import qualified Tidepool.Command.Tools as Command
 import qualified TurnContext as Context
 import qualified Tidepool.Effects.Core as Core
 import qualified TurnEvents as Events
@@ -21,6 +24,15 @@ let (_, window, retained) = Context.history "late" (Right (issued : replicate 8 
 let sample = Json.object ["current" Json..= Context.activity 4 1200 (Core.TurnMessage Core.RoleAssistant "Done" : items), "previous" Json..= [earlier], "instructions" Json..= retained, "changes" Json..= clip "+ test"]
 let (names, queryPlan) = Events.plan sample
 let (bare, _) = Events.plan (Json.object ["current" Json..= Context.activity 4 1200 items])
+let (pending, _) = Events.plan (Json.object ["current" Json..= Context.activity 1 1200 [Core.TurnToolCall "a" "haskell" "pure ()"]])
+let (report, _) = Events.plan (Json.object ["current" Json..= Context.activity 1 1200 [Core.TurnMessage Core.RoleAssistant "Done"]])
+let shell command = Agent.ToolCall "bash" (Json.object ["cmd" Json..= Json.String command])
+let call = shell "set -e\ncat > test.py"
+let result facts = Agent.ToolResult "bash" Nothing 1 facts "passed"
+let receipt clean = result (Json.toJSON (Command.ObservedCommand "s" Command.Finished (Just True) (Just (Command.OutcomeExited 0)) (Just clean) (Just 6) (Just 0) 1 True))
+let success = receipt Command.CleanupClean
+Agent.Annotated "kept" <- Advice.after (Just (\_ _ -> pure (Agent.Annotated "kept"))) call success
+Agent.NoAnnotation <- Advice.after Nothing call (result Json.Null)
 let gated = ["engineering_completion_claim", "engineering_scope_drift", "tidepool_exact_origin"] :: [Text]
 Right ready <- pure (J.prepareQuery J.jevLatest queryPlan)
 [onlyGroup] <- pure (J.queryGroups ready)
@@ -41,6 +53,11 @@ let checks =
       , ("history_anchor", reflected == ("recent", [earlier], [clip "Fix the parser"]))
       , ("older_task", window == replicate 6 earlier && retained == [clip "Fix the parser"])
       , ("gating", all (`elem` names) gated && all (`notElem` bare) gated && Events.validLabels bare)
+      , ("tool_groups", "exomonad_jev_fanout" `notElem` names && "exomonad_jev_fanout" `elem` pending && "exomonad_retained_read" `elem` names && "exomonad_retained_read" `notElem` pending)
+      , ("result_groups", "engineering_check_failure" `elem` names && "engineering_check_failure" `notElem` pending && "engineering_verification" `notElem` report)
+      , ("advice_gate", Advice.eligible call success && not (Advice.eligible call (receipt Command.CleanupUnknown)) && not (Advice.eligible call (result Json.Null)))
+      , ("no_fabricated_edit", "engineering_diagnostic_response" `notElem` report && "engineering_recovery_confirmed" `notElem` pending)
+      , ("skip_one_line", not (Advice.eligible (shell "cat test.py\n") success))
       , ("missing_anchor", Context.history "other" (Right [past]) == ("anchor_missing", [], []))
       , ("unavailable", Context.history "now" (Left Core.ReflectUnbound) == ("unbound", [], []))
       , ("cartridge_labels", Events.validLabels names)

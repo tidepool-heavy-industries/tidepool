@@ -3,9 +3,10 @@
 Each cartridge is a Haskell module of specific questions an experienced
 reviewer might ask. The harness observes each completed response through
 `afterTurn`. It contributes a synthetic `turn-events` entry to the existing
-Journal trace. The hook sends no message and adds no tools or context edits.
+Journal trace. That hook only records observations. A separate
+`afterTool` hook can attach short advice to a successful shell result.
 An agent can still read workspace logs through its existing tools.
-The hook is synchronous, so its work counts towards turn latency.
+Both hooks are synchronous and count towards turn latency.
 
 ## Teach the harness a heuristic
 
@@ -24,7 +25,7 @@ The project prefix keeps local names distinct. Keep at least one question
 applicable on every turn. Update the named examples in the optional
 `checks.hs` probe if you remove one of the groups it exercises.
 The installer copies the source tree to the disposable workspace. The compiled spec wraps
-its original `AgentSpec`, adding observations on rows with Journal. A reviewer
+its original `AgentSpec`, installing both hooks on rows with Journal. A reviewer
 without that effect retains its ordinary tools and smaller effect row.
 
 `TurnContext` assembles the state once for the whole Jev query.
@@ -43,16 +44,43 @@ without that effect retains its ordinary tools and smaller effect row.
   new file and its diff matters, commit an empty file at that path in the
   disposable starting point.
 
-One Jev call covers all selected questions. The supplied cartridges ask
+One grouped Jev call covers all selected turn questions. The supplied cartridges ask
 about assignment constraints only with visible instructions, report quality
 only with assistant prose and the code diff only with tracked changes.
+Notebook questions require a visible `haskell` call. A shell read of code
+that mentions Jev or spawning children is insufficient. Check-result questions
+require a paired tool result. A diff describes the patch so far. Credit a
+particular turn with an edit only if its own calls support that attribution.
 An omitted question has no score. For example, an argument rejected before
 a command starts can trigger `exomonad_dispatch_refused`. A later correction
 can trigger `exomonad_dispatch_repair`. Check both calls and their results
 before deciding what to change in the harness.
 
-Use shareable tasks in private, disposable workspaces. Jev sees excerpts of
-the instructions, assistant text, commands, results and code changes.
+## Carry a review into the next task
+
+Read the patch, reproduce the failure independently and compare the timeline
+with the commands that actually ran. Turn a concrete review comment into a
+small change for the next workspace. A missing regression belongs in the
+project tests. A judgment that needs context can become a Jev question.
+For example, a path test can succeed after opening the wrong database. Put
+a valid second database at the ambiguous path and check the selected identity.
+
+For an intervention, edit `Cartridges/Advice.hs`. The base tool hook gets
+first choice, including any selection made with `focus`. Only an unchanged
+result from a multiline Bash script with complete, clean, successful command
+facts can reach `Project.Watchdog.watchWith`. Its own short-output gate can
+still skip a quiet Python script that writes a file. The aim is to sample
+opportunities for feedback. It does not detect every edit. When consulted,
+Jev judges the condition and whether the evidence positively supports it.
+This is a separate request from the turn archive. Advice is derived text
+beside the original result. It cannot block an action or establish that a
+test passed. Review what the next turn could see before keeping a hint.
+Remove a hint that repeatedly distracts or merely restates the assignment.
+
+Use shareable tasks in private, disposable workspaces. The turn query sends
+Jev excerpts of instructions, assistant text, commands, results and code
+changes. The watchdog supplies full current and recent tool arguments and
+bounded result text.
 Archives and run logs may contain source and command output. Keep credentials
 outside the checkout.
 
@@ -80,6 +108,18 @@ python3 -B "$experiment/run.py" --exomonad "$EXO" --workspace "$trial/work" \
 git -C "$trial/work" status --short
 git -C "$trial/work" diff
 ```
+
+For a task in Tidepool itself, start each job from the last **reviewed**
+commit. Use a disposable full clone with the pinned submodule initialized
+and no push remote. Keep its history, flake and shared workspace intact.
+Generate the default scaffold separately with the matched `exomonad new`.
+Copy only its `.exomonad/{AgentSpec.hs,config.toml,prompts,guides}` into the
+clone and commit locally before `prepare.py`. Record both the source commit
+and the prepared HEAD. Keep this private overlay out of the patch you
+integrate. Compare against the prepared HEAD and inspect untracked files.
+Run the actual project checks in an admitted checkout after reviewing
+the candidate. Give the actor the same division of responsibilities so a
+missing build environment does not send it looking for another test runner.
 
 For a standalone example, pass `--example` to `prepare.py` and use
 `case/task.md` for the task. Review the candidate before running

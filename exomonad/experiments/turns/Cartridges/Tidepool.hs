@@ -34,6 +34,9 @@ questions =
   , ("typed_cause", "Do the changes preserve a typed failure cause across the actor reply boundary?")
   , ("unreadable_absent", "Do the changes interpret a failed storage read as proof that the record is absent?")
   , ("cleanup_assumed", "Do the changes treat task completion as proof that its resources were released?")
+  , ("cleanup_bypass", "Can failure while gathering diagnostics return before restoring state changed by the operation?")
+  , ("lossy_identity", "Do the changes convert distinct valid inputs into the same identifier through quoting, trimming or replacement characters?")
+  , ("sibling_bypass", "Does a second visible consumer of the same producer still bypass the new fix?")
   , ("detached_metadata", "Do the changes pass a value onward while dropping the metadata needed to interpret it?")
   , ("checked_constructor", "Do the changes restrict construction of an admitted value to the owner that checks it?")
 

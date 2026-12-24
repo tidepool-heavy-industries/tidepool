@@ -19,10 +19,20 @@ questions input = concat
   , named "engineering" [q | hasInstructions, q <- Engineering.assignment]
   , named "engineering" [q | hasText ["current", "assistant", "text"], q <- Engineering.reports]
   , named "tidepool" [q | hasText ["changes", "text"], q <- Tidepool.questions]
-  , named "exomonad" Exomonad.questions
+  , named "engineering" [q | not (null calls), q <- Engineering.checks]
+  , named "engineering" [q | hasResults, q <- Engineering.results]
+  , named "exomonad" [q | not (null calls), q <- Exomonad.calls]
+  , named "exomonad" [q | hasResults, q <- Exomonad.results]
+  , named "exomonad" [q | invoked "haskell", q <- Exomonad.notebook]
+  , named "exomonad" [q | any invoked ["bash", "write_stdin", "read_output", "cancel_command"], q <- Exomonad.commands]
   ]
   where
     named family = map (\(key, prompt) -> (family <> "_" <> key, prompt))
+    calls = case field ["current", "calls"] input of
+      Just (Array xs) -> xs
+      _ -> []
+    invoked tool = any ((== Just (String tool)) . field ["tool"]) calls
+    hasResults = any (maybe False (/= Null) . field ["result"]) calls
     hasInstructions = case field ["instructions"] input of
       Just (Array (_:_)) -> True
       _ -> False
