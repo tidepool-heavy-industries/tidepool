@@ -466,12 +466,13 @@ fn is_ancestor(
 mod tests {
     use super::{gitlink_conflict_report, unmerged_entries};
 
+    fn report(records: &[String]) -> Option<String> {
+        gitlink_conflict_report(&unmerged_entries(records).expect("valid stages"))
+    }
+
     #[test]
     fn incomplete_or_mixed_stages_do_not_advise_a_gitlink_merge() {
         let mut records = vec![format!("160000 {} 2\ta", "1".repeat(40))];
-        let report = |records: &[String]| {
-            gitlink_conflict_report(&unmerged_entries(records).expect("valid stages"))
-        };
         assert_eq!(report(&records), None);
         records.push(format!("160000 {} 3\ta", "2".repeat(40)));
         assert!(report(&records).is_some());
@@ -482,5 +483,27 @@ mod tests {
             unmerged_entries(&records).is_none(),
             "duplicate target stage"
         );
+    }
+
+    #[test]
+    fn several_gitlink_paths_require_valid_stages_for_every_path() {
+        let [a_target, a_source, z_base, z_target, z_source] =
+            ["1", "2", "3", "4", "5"].map(|digit| digit.repeat(40));
+        // Interleave a both-added conflict at a with a three-stage conflict at z.
+        let mut records = vec![
+            format!("160000 {z_source} 3\tz"),
+            format!("160000 {a_target} 2\ta"),
+            format!("160000 {z_base} 1\tz"),
+            format!("160000 {a_source} 3\ta"),
+            format!("160000 {z_target} 2\tz"),
+        ];
+        let expected = format!(
+            "a (target {a_target}, source {a_source}), z (target {z_target}, source {z_source})"
+        );
+        assert_eq!(report(&records), Some(expected));
+
+        // One incomplete path suppresses guidance for the whole conflict.
+        records.push(format!("160000 {a_target} 2\tm"));
+        assert_eq!(report(&records), None);
     }
 }
