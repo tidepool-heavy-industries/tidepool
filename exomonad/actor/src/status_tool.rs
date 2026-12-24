@@ -61,12 +61,6 @@ pub(crate) enum StatusView {
     Operation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StatusDiscovery {
-    Recovery,
-    Bindings,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatusArguments {
@@ -150,7 +144,7 @@ pub(crate) fn declaration() -> HostedTool {
         implementation: Default::default(),
         effect_keys: Vec::new(),
         name: STATUS_TOOL.into(),
-        description: "Inspect this actor and its workbench without running a Haskell cell. Use view=changed for compact roster rows changed since your last changed/summary/all call. In the strict provider schema, null means omit an optional field: view=null selects changed; unused operation and after must be null. Host callers may omit these fields; the first call shows the full compact roster. summary/all shows every compact row. Choose {\"view\":\"recovery\"} for replayed declarations and losses after machine replacement; bindings for currently available names; live for retained command jobs and binding provenance; watches for watch states and pending responses; revisions for checkout, assignment and active source identities/drift; detailed for provider health and expanded actor state; lineage for ancestry; trace for provider usage and prompt identity. Use view=operation without operation to discover exact references (unfinalized first; 32 per page; pass next_after as after). Supply an operation reference with full origin, request_id and call_id to read execution, native finalization, durable settlement and delivery independently, without awaiting a notebook cell. Status does not acknowledge watches or retrieve settled values; use pollWatch/pollResponse for those values.".into(),
+        description: "Inspect this actor and its workbench without running a Haskell cell. Use view=changed for compact roster rows changed since your last changed/summary/all call. In the strict provider schema, null means omit an optional field: view=null selects changed; unused operation and after must be null. Host callers may omit these fields; the first call shows the full compact roster. summary/all shows every compact row. Choose {\"view\":\"recovery\"} for the current scope's declaration tip and unavailable bindings after machine replacement; bindings for currently available names; live for retained command jobs and binding provenance; watches for watch states and pending responses; revisions for checkout, assignment and active source identities/drift; detailed for provider health and expanded actor state; lineage for ancestry; trace for provider usage and prompt identity. Use view=operation without operation to discover exact references (unfinalized first; 32 per page; pass next_after as after). Supply an operation reference with full origin, request_id and call_id to read execution, native finalization, durable settlement and delivery independently, without awaiting a notebook cell. Status does not acknowledge watches or retrieve settled values; use pollWatch/pollResponse for those values.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {

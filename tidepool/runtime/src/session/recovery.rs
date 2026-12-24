@@ -145,29 +145,60 @@ pub(crate) fn graph_error(path: &Path, error: RecoveryError) -> SessionError {
     }
 }
 
-/// Declaration evidence restored under its original module identity.
-/// Native execution still requires each demanded original binding lease.
+/// The lexical interface selected by a single live scope. A current join
+/// may incorporate recovered declarations without itself being restored.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RestoredDeclaration {
-    pub generation: u64,
-    pub module: String,
+pub enum DeclarationRecoveryTip {
+    Empty,
+    Current(tidepool_repr::Generation),
+    Restored {
+        generation: tidepool_repr::Generation,
+        root: tidepool_toolchain::declaration_join::ExactModuleIdentity,
+    },
 }
 
-/// A durable binding winner whose native value belonged to the prior machine.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnavailableBinding {
-    pub name: String,
-    pub session: u64,
-    pub variable: u64,
+/// A visible binding winner whose native value belonged to a prior machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnavailableBinding<'a> {
+    pub name: &'a str,
+    pub session: tidepool_repr::SessionId,
+    pub variable: tidepool_repr::SessionVarId,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Retained lexical evidence at capture time. Reading this report never
+/// opens the graph, compiles a cell, or keeps the storage owner alive.
+#[derive(Debug)]
 pub struct DeclarationRecoveryReport {
-    pub source_session: u64,
-    pub successor_session: u64,
-    pub restored: Vec<RestoredDeclaration>,
-    pub unavailable_bindings: Vec<UnavailableBinding>,
-    pub durability_unconfirmed: bool,
+    /// The session that created the domain, possibly several restarts ago.
+    pub source_session: tidepool_repr::SessionId,
+    pub successor_session: tidepool_repr::SessionId,
+    pub tip: DeclarationRecoveryTip,
+    pub(super) unavailable: super::lexical_projection::UnavailableBindings,
+    pub(super) store: super::recovery_store::StoreStatusObserver,
+}
+
+impl DeclarationRecoveryReport {
+    /// Name order follows the retained lexical map.
+    pub fn unavailable_bindings(&self) -> impl Iterator<Item = UnavailableBinding<'_>> {
+        self.unavailable
+            .iter()
+            .map(|(name, id)| UnavailableBinding {
+                name,
+                session: tidepool_repr::SessionId(id.session),
+                variable: tidepool_repr::SessionVarId::from_extract(id.variable),
+            })
+    }
+
+    #[must_use]
+    pub fn unavailable_binding_count(&self) -> usize {
+        self.unavailable.len()
+    }
+
+    /// Sample the volatile owner state after releasing the machine. This
+    /// does not revalidate the retained evidence or read the database.
+    pub async fn store_status(&self) -> super::NativeStoreStatus {
+        self.store.status().await
+    }
 }
 
 #[cfg(test)]

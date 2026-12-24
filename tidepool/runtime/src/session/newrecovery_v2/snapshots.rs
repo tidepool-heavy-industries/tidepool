@@ -729,6 +729,7 @@ impl RecoveryGraph {
     pub(crate) fn lineage(&self) -> u64 {
         self.lineage
     }
+    #[cfg(test)]
     pub(crate) fn node_ids(&self) -> impl Iterator<Item = Generation> + '_ {
         self.nodes.keys().copied().map(Generation)
     }

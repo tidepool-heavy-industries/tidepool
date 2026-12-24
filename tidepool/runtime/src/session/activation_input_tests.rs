@@ -298,7 +298,7 @@ pub(in crate::session) fn run_historical_original_recovery_fixture() {
 
 use super::world_cell_test_support::{
     bootstrap_world_for, fixture_cell_recipe, parse_private_fixture_cell, plan_fixture_cell_for,
-    source_action_with_original, InputRecipe,
+    source_action_with_original, FixtureOutput as EmptyOutput, InputRecipe,
 };
 use super::*;
 use crate::session::prepared::tests::{assert_isolated_apply_support, assert_no_turn_scaffolds};
@@ -325,19 +325,6 @@ fn same_selected_input_contexts(
                 .get(site)
                 .is_some_and(|other| input.same_selected_acquisitions(other))
         })
-}
-
-#[derive(Clone)]
-struct EmptyOutput;
-
-impl OutputSink for EmptyOutput {
-    fn drain(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn snapshot(&self) -> Vec<String> {
-        Vec::new()
-    }
 }
 
 type RuntimeTestSession = ResidentSession<frunk::HNil, EmptyOutput>;
@@ -7612,6 +7599,111 @@ fn checked_text_host_carrier(
     .unwrap();
     let images = carrier.image_request().prepare().unwrap();
     carrier.with_images(images).unwrap()
+}
+
+#[test]
+fn recovery_report_tracks_visible_and_hidden_private_host_overlays_until_retirement() {
+    use super::exact_recovery_acceptance_tests as recovery;
+    use crate::session::{
+        recovery_test_fixture::RecoveryFixture, HostInputVisibility, UnavailableBinding,
+    };
+
+    tidepool_testing::eval_harness::require_extract();
+    let effects = TestEffectSurface::minimal(&[]).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let storage = RecoveryFixture::create(root.path());
+    let owner = recovery::owner(1);
+    let mut world = recovery::recovery_world(
+        recovery::library(4444, &storage, effects.include_paths()),
+        &effects,
+        Some(owner.clone()),
+    );
+    let execution = recovery::begin_recovery_execution(&mut world);
+    recovery::complete_recovery_cell(
+        &mut world,
+        &execution,
+        "seed :: Int\nseed = 17\noverlay <- pure seed",
+    );
+    recovery::publish_recovery_world(&mut world, &execution, owner.clone());
+    let lost = UnavailableBinding {
+        name: "overlay",
+        session: SessionId(4444),
+        variable: world
+            .resident
+            .current_binding_in(world.source.scope(), "overlay")
+            .unwrap()
+            .0,
+    };
+    drop(execution);
+    drop(world);
+
+    let reopened = RecoveryFixture::reopen(storage.owner.clone());
+    let world = recovery::reopen_recovery_world(
+        recovery::library(4445, &reopened, effects.include_paths()),
+        &effects,
+        &owner,
+    );
+    let mut resident = TestSession {
+        resident: world.resident,
+        public_source: world.source,
+    };
+    let public = resident.public_scope();
+    let assert_loss = |resident: &TestSession, scope, expected: &[UnavailableBinding<'_>]| {
+        let report = resident
+            .declaration_recovery_report_in(scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.unavailable_binding_count(), expected.len());
+        assert_eq!(report.unavailable_bindings().collect::<Vec<_>>(), expected);
+    };
+    for visibility in [HostInputVisibility::Visible, HostInputVisibility::Hidden] {
+        let execution = begin_fixture_execution(&mut resident);
+        let private = execution.private_scope();
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: private,
+                ..resident.public_context()
+            })
+            .unwrap();
+        assert_loss(&resident, private, &[lost]);
+        let carrier =
+            checked_text_host_carrier(&mut resident, &world.recipe, &execution, lost.name);
+        let mut mounted = source_action(&mut resident, |resident, _| {
+            resident.mount_private_host_input(
+                visibility,
+                &execution,
+                &carrier,
+                HostPayload::Text("fresh"),
+            )
+        })
+        .unwrap();
+        let visible = visibility == HostInputVisibility::Visible;
+        assert_eq!(
+            resident
+                .binding_names_in(private)
+                .iter()
+                .any(|name| name == lost.name),
+            visible
+        );
+        assert_loss(
+            &resident,
+            private,
+            if visible {
+                &[]
+            } else {
+                std::slice::from_ref(&lost)
+            },
+        );
+        assert_loss(&resident, public, &[lost]);
+        resident
+            .retire_private_host_binding_lease(&mut mounted)
+            .unwrap();
+        assert_loss(&resident, private, &[lost]);
+        resident.set_run_context(resident.public_context()).unwrap();
+        resident.retire_scope(private);
+        assert!(matches!(resident.declaration_recovery_report_in(private),
+            Err(SessionError::DeadScope(dead)) if dead == private));
+    }
 }
 
 #[test]

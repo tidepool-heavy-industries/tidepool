@@ -11897,22 +11897,26 @@ where
         ))
     }
 
-    pub(crate) async fn status_discovery(
+    pub(crate) async fn recovery_status(
         &self,
         context: crate::ActorSessionContext,
-        discovery: crate::status_tool::StatusDiscovery,
     ) -> Result<String, ResidentActorWorkbenchError> {
-        match discovery {
-            crate::status_tool::StatusDiscovery::Recovery => {
-                self.access
-                    .with_machine(context, |session, _, _| Ok(render_recovery_status(session)))
-                    .await
-            }
-            crate::status_tool::StatusDiscovery::Bindings => self.binding_status(context).await,
-        }
+        let report = self
+            .access
+            .with_machine(context, |session, context, _| {
+                Ok(session
+                    .declaration_recovery_report_in(context.placement.lexical_scope)
+                    .map_err(ResidentError::Session)?)
+            })
+            .await?;
+        let Some(report) = report else {
+            return Ok("declaration recovery is not configured".into());
+        };
+        let status = report.store_status().await;
+        Ok(render_recovery_status(&report, status))
     }
 
-    async fn binding_status(
+    pub(crate) async fn binding_status(
         &self,
         context: crate::ActorSessionContext,
     ) -> Result<String, ResidentActorWorkbenchError> {
@@ -13079,6 +13083,42 @@ where
         tracing::info!(actor = ?context.actor, continuation = %cont_id,
             remaining_cell_holes = current.len(), "actor continuation custody transferred");
         Ok(Some(target))
+    }
+
+    /// The host still holds the startup claim. A missing or busy machine
+    /// cannot establish an empty scope. Never activate one to answer this.
+    pub(crate) fn recovery_summary(
+        &self,
+        context: &crate::ActorSessionContext,
+        owner: &tidepool_runtime::session::RuntimeDurablePublicReadiness,
+    ) -> Result<NotebookRecoverySummary, ResidentActorWorkbenchError> {
+        let lease = context.source_dependency().source_lease()?;
+        let scope = context.placement.lexical_scope;
+        self.access
+            .machines
+            .peek(context.placement.session, |session| {
+                if !owner.is_current()
+                    || owner.session() != context.placement.session
+                    || owner.scope() != scope
+                {
+                    return Err(ResidentActorWorkbenchError::PublicOwner(
+                        crate::ActorPublicOwnerRefusal::WrongOwner,
+                    ));
+                }
+                session.validate_lexical_scope_lease(scope, &lease)?;
+                let report = session
+                    .declaration_recovery_report_in(scope)
+                    .map_err(ResidentError::Session)?
+                    .ok_or(ResidentActorWorkbenchError::PublicOwner(
+                        crate::ActorPublicOwnerRefusal::NotReady,
+                    ))?;
+                Ok(NotebookRecoverySummary::from(&report))
+            })
+            .ok_or_else(|| {
+                ResidentActorWorkbenchError::ActorProtocol(
+                    "committed root machine is unavailable for recovery observation".into(),
+                )
+            })?
     }
 
     /// Establish this exact actor scope before application readiness.
@@ -17719,32 +17759,74 @@ fn render_binding_status(bindings: &[tidepool_runtime::session::WorkbenchBinding
         .join("\n")
 }
 
-fn render_recovery_status<H, O>(session: &ResidentSession<H, O>) -> String
-where
-    H: DispatchEffect<O> + Send,
-    O: OutputSink + Sync,
-{
-    let Some(report) = session.declaration_recovery_report() else {
-        return "declaration recovery is not configured".into();
+/// The declaration tip visible to a resumed notebook. Generations are
+/// scoped to that notebook, never a count of replayed declarations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotebookRecoveryTip {
+    Empty,
+    Restored(u64),
+    Current(u64),
+}
+
+/// A bounded startup notice. Binding names remain in the actor's status view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NotebookRecoverySummary {
+    pub tip: NotebookRecoveryTip,
+    pub unavailable_bindings: usize,
+}
+
+impl From<&tidepool_runtime::session::DeclarationRecoveryReport> for NotebookRecoverySummary {
+    fn from(report: &tidepool_runtime::session::DeclarationRecoveryReport) -> Self {
+        use tidepool_runtime::session::DeclarationRecoveryTip;
+        let tip = match &report.tip {
+            DeclarationRecoveryTip::Empty => NotebookRecoveryTip::Empty,
+            DeclarationRecoveryTip::Current(generation) => {
+                NotebookRecoveryTip::Current(generation.0)
+            }
+            DeclarationRecoveryTip::Restored { generation, .. } => {
+                NotebookRecoveryTip::Restored(generation.0)
+            }
+        };
+        Self {
+            tip,
+            unavailable_bindings: report.unavailable_binding_count(),
+        }
+    }
+}
+
+fn render_recovery_status(
+    report: &tidepool_runtime::session::DeclarationRecoveryReport,
+    status: tidepool_runtime::session::NativeStoreStatus,
+) -> String {
+    use tidepool_runtime::session::{DeclarationRecoveryTip, NativeStoreStatus};
+    let summary = NotebookRecoverySummary::from(report);
+    let tip = match summary.tip {
+        NotebookRecoveryTip::Empty => "empty".to_owned(),
+        NotebookRecoveryTip::Current(generation) => format!("current:{generation}"),
+        NotebookRecoveryTip::Restored(generation) => format!("restored:{generation}"),
+    };
+    let store = match status {
+        NativeStoreStatus::Ready => "ready",
+        NativeStoreStatus::Pending => "pending",
+        NativeStoreStatus::Installing => "installing",
+        NativeStoreStatus::Fenced(_) => "fenced",
     };
     let mut lines = vec![format!(
-                "declaration recovery: source_session={}; successor_session={}; restored={}; unavailable_bindings={}; durability_unconfirmed={}",
-                report.source_session,
-                report.successor_session,
-                report.restored.len(),
-                report.unavailable_bindings.len(),
-                report.durability_unconfirmed,
-            )];
-    lines.extend(report.restored.iter().map(|item| {
-        format!(
+        "source_session={}; successor_session={}; tip={tip}; store={store}; unavailable_bindings={}",
+        report.source_session, report.successor_session, summary.unavailable_bindings,
+    )];
+    if let DeclarationRecoveryTip::Restored { generation, root } = &report.tip {
+        lines.push(format!(
             "restored generation {} module {}",
-            item.generation, item.module
-        )
-    }));
-    lines.extend(report.unavailable_bindings.iter().map(|item| {
+            generation.0, root.module
+        ));
+    }
+    lines.extend(report.unavailable_bindings().map(|item| {
         format!(
             "unavailable binding {} session {} variable {}",
-            item.name, item.session, item.variable
+            item.name,
+            item.session,
+            item.variable.raw()
         )
     }));
     lines.join("\n")
@@ -24223,20 +24305,11 @@ pub(crate) mod request_tests {
             compiler_query::ScopedWorldInspection::Unsupported(_)
         ));
         assert_eq!(
-            workbench
-                .status_discovery(
-                    context.clone(),
-                    crate::status_tool::StatusDiscovery::Recovery
-                )
-                .await
-                .unwrap(),
+            workbench.recovery_status(context.clone()).await.unwrap(),
             "declaration recovery is not configured"
         );
         assert_eq!(
-            workbench
-                .status_discovery(context, crate::status_tool::StatusDiscovery::Bindings)
-                .await
-                .unwrap(),
+            workbench.binding_status(context).await.unwrap(),
             "no persistent bindings"
         );
         assert_eq!(tidepool_extract_cmd::extract_spawn_count(), spawns);
@@ -24295,7 +24368,7 @@ pub(crate) mod request_tests {
                 Ok(())
             }).await.unwrap();
             let spawns = tidepool_extract_cmd::extract_spawn_count();
-            let text = fixture.workbench.status_discovery(fixture.public.clone(), crate::status_tool::StatusDiscovery::Bindings).await.unwrap();
+            let text = fixture.workbench.binding_status(fixture.public.clone()).await.unwrap();
             assert!(text.contains("statusRace :: Int [live value]"), "{text}");
             assert_eq!(tidepool_extract_cmd::extract_spawn_count(), spawns,
                 "the actual published value's retained display requires no compiler query");

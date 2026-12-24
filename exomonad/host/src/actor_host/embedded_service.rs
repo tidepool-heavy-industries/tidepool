@@ -874,7 +874,7 @@ where
                 .ok_or("zero compaction input threshold")?,
         )
         .map_err(|error| error.to_string())?;
-    let engine = match runtime.output_observer() {
+    let engine = match runtime.output_observer(&round_control) {
         Some(observer) => engine.with_output_observer(observer),
         None => engine,
     };

@@ -19,7 +19,7 @@ use super::{SessionError, SessionLib};
 /// A prior machine's value winners still shadow inherited unqualified names.
 /// A scope can share its entire declaration tip with an unshadowed sibling.
 /// Keep the original identities so that a fresh capture can publish them again.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct UnavailableBindings(Option<imbl::OrdMap<String, RecoveryBindingId>>);
 
 impl UnavailableBindings {
@@ -37,6 +37,17 @@ impl UnavailableBindings {
 
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_none()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |bindings| bindings.len())
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, RecoveryBindingId)> {
+        self.0
+            .iter()
+            .flat_map(|bindings| bindings.iter())
+            .map(|(name, id)| (name.as_str(), *id))
     }
 
     pub(super) fn names(&self) -> impl Iterator<Item = &String> {

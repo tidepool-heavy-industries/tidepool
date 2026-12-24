@@ -303,6 +303,7 @@ async fn cancelled_prefix_with_order(order: Option<CancellationOrder>) {
                     .unwrap(),
                     identity: identity.clone(),
                     issuer: campaign.actor.identity(),
+                    recovery_notice: None,
                     snapshot: Arc::new(installation.request_snapshot().unwrap()),
                     store: store.clone(),
                     initial_reasoning: installation.inference_reasoning(),

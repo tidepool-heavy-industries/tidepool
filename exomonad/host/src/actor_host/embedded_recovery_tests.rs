@@ -87,9 +87,9 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
 
     async fn create(
         &self,
-        request: harness::transport::PreparedProviderRequest,
+        prepared: harness::transport::PreparedProviderRequest,
     ) -> Result<ResponsesTurn, TransportError> {
-        let request = request.request().clone();
+        let request = prepared.request().clone();
         let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         std::fs::write(
             self.root.join(format!("{}.calls", self.phase)),
@@ -110,9 +110,19 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
             std::fs::write(
                 self.root
                     .join(format!("{}.request-{count}.json", self.phase)),
-                serde_json::to_vec(&request).unwrap(),
+                serde_json::to_vec(&(prepared.request_id(), &request)).unwrap(),
             )
             .unwrap();
+            // Lose the first response before any output escapes. Harness retries
+            // that exact input without a new Send or an extra application wake.
+            let count = if self.phase == "coherent-recovered" {
+                if count == 1 {
+                    return harness::transport::sse::ResponseAssembly::default().finish();
+                }
+                count - 1
+            } else {
+                count
+            };
             use RecoveryObservation::{Cell, Status};
             let sources: &[(&str, RecoveryObservation)] = if self.phase == "coherent-original" {
                 &[
@@ -978,6 +988,37 @@ async fn production_startup_and_cold_successor_preserve_bound_conversation_witho
     finish_fixture(retained_root);
 }
 
+fn user_texts<'a>(items: impl IntoIterator<Item = &'a harness::item::Item>) -> Vec<&'a str> {
+    items
+        .into_iter()
+        .filter(|item| item.0["type"] == "message" && item.0["role"] == "user")
+        .map(|item| item.0["content"].as_str().unwrap())
+        .collect()
+}
+
+fn assert_recovery_notice<'a>(
+    request: &'a harness::transport::ResponsesRequest,
+    retained_users: &[&str],
+) -> &'a str {
+    let users = user_texts(&request.input);
+    let (&notice, preceding) = users.split_last().expect("resumed provider request");
+    assert_eq!(preceding, retained_users);
+    assert!(
+        notice.starts_with("[Notebook recovery] The host restarted."),
+        "{notice}"
+    );
+    assert!(
+        notice.contains("Check external effects before repeating them."),
+        "{notice}"
+    );
+    assert_eq!(
+        request.input.last(),
+        Some(&harness::item::Item::user_text(notice))
+    );
+    assert_eq!(request.tools_allowed, None);
+    notice
+}
+
 #[tokio::test]
 async fn production_persona_crash_preserves_edited_context_without_reinitialization() {
     use std::os::unix::process::ExitStatusExt;
@@ -1150,28 +1191,12 @@ async fn production_persona_crash_preserves_edited_context_without_reinitializat
         &std::fs::read(root.join("persona-recovered.request.json")).unwrap(),
     )
     .unwrap();
-    let user_texts = |items: &[harness::item::Item]| {
-        items
-            .iter()
-            .filter(|item| item.0["type"] == "message" && item.0["role"] == "user")
-            .map(|item| item.0["content"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
-    };
     let projected = store
         .embedded_conversation_history(&current_identity)
         .unwrap();
-    assert_eq!(
-        user_texts(&request.input),
-        user_texts(
-            &projected
-                .history
-                .iter()
-                .map(|(_, _, item)| item.clone())
-                .collect::<Vec<_>>()
-        )
-    );
-    let actual_users = user_texts(&request.input);
+    let actual_users = user_texts(projected.history.iter().map(|(_, _, item)| item));
     assert_eq!(actual_users.len(), 3);
+    assert_recovery_notice(&request, &actual_users);
     assert!(actual_users[0].ends_with(edited));
     assert!(actual_users[0].contains("persona-memory-updated"));
     assert!(!actual_users[0].contains("changed-after-crash"));
@@ -1220,10 +1245,24 @@ async fn coherent_recovery_history(fault: InstallerFault) {
     input(first["address"].as_str().unwrap(), &identity_a, None).await;
     cell_settled(root, "coherent-original", &mut original).await;
     settled_frontier(root, &identity_a).await;
-    let request_b: harness::transport::ResponsesRequest = serde_json::from_slice(
-        &std::fs::read(root.join("coherent-original.request-4.json")).unwrap(),
-    )
-    .unwrap();
+    let recorded_request = |phase: &str,
+                            attempt: u32|
+     -> (
+        harness::model::RequestId,
+        harness::transport::ResponsesRequest,
+    ) {
+        serde_json::from_slice(
+            &std::fs::read(root.join(format!("coherent-{phase}.request-{attempt}.json"))).unwrap(),
+        )
+        .unwrap()
+    };
+    let (_, fresh) = recorded_request("original", 1);
+    let fresh_users = user_texts(&fresh.input);
+    assert_eq!(fresh_users.last(), Some(&"continue retained conversation"));
+    assert!(fresh_users
+        .iter()
+        .all(|text| !text.starts_with("[Notebook recovery]")));
+    let (_, request_b) = recorded_request("original", 4);
     assert!(request_b
         .instructions
         .contains(include_str!("fixtures/coherent_reload_prompt_b.md")));
@@ -1321,10 +1360,20 @@ async fn coherent_recovery_history(fault: InstallerFault) {
         );
         variables[0]
     };
+    let before_values = status("coherent-recovered.before-values");
     assert_eq!(
-        loss(&status("coherent-recovered.before-values")),
+        loss(&before_values),
         loss(&status("coherent-recovered.after-values"))
     );
+    let restored: u64 = before_values
+        .lines()
+        .next()
+        .unwrap()
+        .split(';')
+        .find_map(|field| field.trim().strip_prefix("tip=restored:"))
+        .unwrap_or_else(|| panic!("missing restored declaration tip: {before_values}"))
+        .parse()
+        .unwrap();
     let bindings = status("coherent-recovered.live-values");
     let names: Vec<_> = bindings
         .lines()
@@ -1338,29 +1387,46 @@ async fn coherent_recovery_history(fault: InstallerFault) {
         !names.contains(&"bOnly"),
         "the predecessor heap value is unavailable live: {bindings}"
     );
-    let request_recovered: harness::transport::ResponsesRequest = serde_json::from_slice(
-        &std::fs::read(root.join("coherent-recovered.request-1.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(request_recovered.instructions, request_b.instructions);
-    let user_texts = |request: &harness::transport::ResponsesRequest| {
-        request
-            .input
-            .iter()
-            .filter(|item| item.0["type"] == "message" && item.0["role"] == "user")
-            .map(|item| item.0["content"].clone())
-            .collect::<Vec<_>>()
-    };
-    let retained_users = user_texts(&request_b);
-    let resumed_users = user_texts(&request_recovered);
+    let (interrupted_id, interrupted) = recorded_request("recovered", 1);
+    let (completed_id, completed) = recorded_request("recovered", 2);
+    let (_, following) = recorded_request("recovered", 3);
+    let store = harness::store::Store::open(run.join("harness/store.sqlite")).unwrap();
+    assert_ne!(interrupted_id, completed_id);
     assert_eq!(
-        &resumed_users[..retained_users.len()],
-        retained_users.as_slice()
+        store.provider_response_state(&interrupted_id).unwrap(),
+        Some(harness::store::ProviderResponseState::Interrupted)
     );
-    assert_eq!(resumed_users.len(), retained_users.len() + 1);
-    assert!(!serde_json::to_string(&resumed_users)
-        .unwrap()
-        .contains("memory-C"));
+    assert_eq!(
+        store.provider_response_state(&completed_id).unwrap(),
+        Some(harness::store::ProviderResponseState::Completed)
+    );
+    let mut users = user_texts(&request_b.input);
+    users.push("continue retained conversation");
+    assert!(users.iter().all(|text| !text.contains("memory-C")));
+    for request in [&interrupted, &completed] {
+        assert_eq!(request.instructions, request_b.instructions);
+        assert_eq!(request.tools, request_b.tools);
+        assert_eq!(
+            assert_recovery_notice(request, &users),
+            format!(
+                "[Notebook recovery] The host restarted. Restored declaration generation {restored}. \
+                 One prior binding is unavailable. Check external effects before repeating them. \
+                 See status views recovery and bindings."
+            )
+        );
+    }
+    assert_eq!(
+        user_texts(&following.input),
+        users,
+        "notice retired after the first completed response"
+    );
+    let projected = store.embedded_conversation_history(&identity_b).unwrap();
+    assert_eq!(
+        user_texts(projected.history.iter().map(|(_, _, item)| item)),
+        users,
+        "only the real Send enters retained conversation history"
+    );
+    drop(store);
     let after =
         exomonad_actor::ActorRecoveryJournal::read_observed(&run.join("actor-lifecycle.v2.jsonl"))
             .unwrap();

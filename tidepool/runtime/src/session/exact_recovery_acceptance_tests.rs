@@ -239,7 +239,7 @@ impl RecoverySuccessorAuthority for TestSuccessor {
     }
 }
 
-fn library(id: u64, recovery: &RecoveryFixture, include: &[PathBuf]) -> SessionLib {
+pub(super) fn library(id: u64, recovery: &RecoveryFixture, include: &[PathBuf]) -> SessionLib {
     let artifact_root = recovery.store.path().parent().unwrap().join("compiler");
     let mut lib = SessionLib::open(SessionId(id), &artifact_root)
         .unwrap()
@@ -249,7 +249,7 @@ fn library(id: u64, recovery: &RecoveryFixture, include: &[PathBuf]) -> SessionL
     lib
 }
 
-fn reopen_recovery_world(
+pub(super) fn reopen_recovery_world(
     lib: SessionLib,
     effects: &TestEffectSurface,
     owner: &RecoveryPublicOwner,
@@ -290,6 +290,13 @@ fn reopen_recovery_world(
     }
 }
 
+fn store_status(report: &DeclarationRecoveryReport) -> NativeStoreStatus {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(report.store_status())
+}
+
 #[test]
 fn recovered_binding_losses_follow_subsequent_public_winners() {
     tidepool_testing::eval_harness::require_extract();
@@ -309,15 +316,14 @@ fn recovered_binding_losses_follow_subsequent_public_winners() {
         "seedValue :: Int\nseedValue = 17\nstillLost <- pure seedValue\nnewValue <- pure seedValue\nnewDecl <- pure seedValue",
     );
     publish_recovery_world(&mut original, &execution, owner.clone());
-    let original_loss = |name: &str| UnavailableBinding {
-        name: name.to_owned(),
-        session: original.resident.state.lib().session_id().0,
+    let original_loss = |name: &'static str| UnavailableBinding {
+        name,
+        session: original.resident.state.lib().session_id(),
         variable: original
             .resident
             .current_binding_in(original.source.scope(), name)
             .unwrap()
-            .0
-            .raw(),
+            .0,
     };
     let still_lost = original_loss("stillLost");
     let replaced_value = original_loss("newValue");
@@ -334,10 +340,12 @@ fn recovered_binding_losses_follow_subsequent_public_winners() {
     assert_eq!(
         successor
             .resident
-            .declaration_recovery_report()
+            .declaration_recovery_report_in(scope)
             .unwrap()
-            .unavailable_bindings,
-        [replaced_decl, replaced_value, still_lost.clone()]
+            .unwrap()
+            .unavailable_bindings()
+            .collect::<Vec<_>>(),
+        [replaced_decl, replaced_value, still_lost]
     );
     let execution = begin_recovery_execution(&mut successor);
     complete_recovery_cell(
@@ -345,33 +353,40 @@ fn recovered_binding_losses_follow_subsequent_public_winners() {
         &execution,
         "newDecl :: Int\nnewDecl = 23\nnewValue <- pure (newDecl + 1)",
     );
-    publish_recovery_world(&mut successor, &execution, owner);
+    publish_recovery_world(&mut successor, &execution, owner.clone());
     assert_eq!(
         successor
             .resident
-            .declaration_recovery_report()
+            .declaration_recovery_report_in(scope)
             .unwrap()
-            .unavailable_bindings,
-        [still_lost.clone()]
+            .unwrap()
+            .unavailable_bindings()
+            .collect::<Vec<_>>(),
+        [still_lost]
     );
     let new_loss = UnavailableBinding {
-        name: "newValue".into(),
-        session: successor.resident.state.lib().session_id().0,
+        name: "newValue",
+        session: successor.resident.state.lib().session_id(),
         variable: successor
             .resident
             .current_binding_in(scope, "newValue")
             .unwrap()
-            .0
-            .raw(),
+            .0,
     };
     drop(execution);
     drop(successor);
     let third = RecoveryFixture::reopen(recovery.owner.clone());
+    let mut recovered =
+        PersistentSession::new(Some(library(4433, &third, effects.include_paths())), 1024);
+    let scope = recovered.recover_public_scope(&owner).unwrap();
+    let report = recovered
+        .declaration_recovery_report_in(scope)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.source_session, SessionId(4431));
+    assert_eq!(report.successor_session, SessionId(4433));
     assert_eq!(
-        library(4433, &third, effects.include_paths())
-            .declaration_recovery_report()
-            .unwrap()
-            .unavailable_bindings,
+        report.unavailable_bindings().collect::<Vec<_>>(),
         [new_loss, still_lost]
     );
 }
@@ -405,11 +420,14 @@ fn recovered_names_do_not_capture_generated_cell_support() {
         &effects,
         &owner,
     );
-    let lost = world.resident.declaration_recovery_report().unwrap();
+    let lost = world
+        .resident
+        .declaration_recovery_report_in(world.source.scope())
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        lost.unavailable_bindings
-            .iter()
-            .map(|binding| binding.name.as_str())
+        lost.unavailable_bindings()
+            .map(|binding| binding.name)
             .collect::<Vec<_>>(),
         ["id", "pure"]
     );
@@ -654,9 +672,9 @@ fn captured_value_shadow_cannot_reveal_a_retired_declaration_on_recovery() {
         winner
     );
     let loss = UnavailableBinding {
-        name: "answer".into(),
-        session: world.resident.state.lib().session_id().0,
-        variable: winner.raw(),
+        name: "answer",
+        session: world.resident.state.lib().session_id(),
+        variable: winner,
     };
     drop(execution);
     drop(world);
@@ -669,25 +687,19 @@ fn captured_value_shadow_cannot_reveal_a_retired_declaration_on_recovery() {
         &effects,
         &captured,
     );
-    // The recovery report deduplicates equal losses across owners.
     let check_loss = |world: &RecoveryWorld, owner: &RecoveryPublicOwner| {
         let surface = graph(world.resident.state.lib())
             .surface(owner)
             .unwrap()
             .unwrap();
         let lost = surface.bindings.get("answer").unwrap();
-        assert_eq!((lost.session, lost.variable), (loss.session, loss.variable));
+        assert_eq!(
+            (lost.session, lost.variable),
+            (loss.session.0, loss.variable.raw())
+        );
     };
     check_loss(&world, &joined);
     check_loss(&world, &captured);
-    assert_eq!(
-        world
-            .resident
-            .declaration_recovery_report()
-            .unwrap()
-            .unavailable_bindings,
-        std::slice::from_ref(&loss)
-    );
     let scaffold = Arc::new(observation_scaffold(&world.recipe, Vec::new()));
     let query = NameQuery {
         scope: NameScope::Current,
@@ -729,6 +741,13 @@ fn captured_value_shadow_cannot_reveal_a_retired_declaration_on_recovery() {
             .current_decl_heads_in(scope)
             .into_iter()
             .any(|(name, _)| name == "answer");
+        let report = world
+            .resident
+            .declaration_recovery_report_in(scope)
+            .unwrap()
+            .unwrap();
+        let unavailable = report.unavailable_bindings().collect::<Vec<_>>();
+        assert_eq!(report.unavailable_binding_count(), unavailable.len());
         if owner == &before {
             assert!(
                 matches!(&answer, ScopedReply::Type(info) if info.identifier.name == "answer"),
@@ -736,7 +755,13 @@ fn captured_value_shadow_cannot_reveal_a_retired_declaration_on_recovery() {
             );
             assert!(listed);
             exported.unwrap();
+            assert_eq!(
+                unavailable,
+                [],
+                "the selected scope still exports answer despite its sibling's loss"
+            );
         } else {
+            assert_eq!(unavailable, [loss]);
             assert_eq!(
                 answer,
                 ScopedReply::Error(QueryError::Unknown(query.clone())),
@@ -747,6 +772,7 @@ fn captured_value_shadow_cannot_reveal_a_retired_declaration_on_recovery() {
                 matches!(exported, Err(ExactExportError::UnknownExport { name, .. }) if name == "answer")
             );
         }
+        source
     };
     for owner in [&before, &joined, &captured] {
         check_scope(&mut world, owner);
@@ -825,10 +851,10 @@ fn captured_value_shadow_cannot_reveal_a_retired_declaration_on_recovery() {
         &effects,
         &captured,
     );
-    for owner in [&recaptured, &captured] {
-        check_loss(&world, owner);
-        check_scope(&mut world, owner);
-    }
+    check_loss(&world, &recaptured);
+    check_loss(&world, &captured);
+    let sibling = check_scope(&mut world, &recaptured);
+    check_scope(&mut world, &captured);
     let replacement = begin_recovery_execution(&mut world);
     complete_recovery_cell(
         &mut world,
@@ -854,6 +880,30 @@ fn captured_value_shadow_cannot_reveal_a_retired_declaration_on_recovery() {
         .unwrap();
     assert!(!surface.bindings.contains_key("answer"));
     check_loss(&world, &recaptured);
+    let current = world.source.scope();
+    let report = world
+        .resident
+        .declaration_recovery_report_in(current)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report.tip,
+        DeclarationRecoveryTip::Current(world.resident.state.lib().scope_tip(current))
+    );
+    assert_eq!(report.unavailable_binding_count(), 0);
+    let sibling_report = world
+        .resident
+        .declaration_recovery_report_in(sibling.scope())
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(sibling_report.tip, DeclarationRecoveryTip::Restored { generation, .. }
+        if generation == world.resident.state.lib().scope_tip(sibling.scope()))
+    );
+    assert_eq!(
+        sibling_report.unavailable_bindings().collect::<Vec<_>>(),
+        [loss]
+    );
 }
 
 #[test]
@@ -1336,17 +1386,12 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
     let recovery_owner = recovery.owner.clone();
     let recovered_library = library(4403, &recovery, effects.include_paths());
     let mut consumer = PersistentSession::new(Some(recovered_library), 1024 * 1024);
-    let report = consumer.lib().declaration_recovery_report().unwrap();
-    assert_eq!(report.successor_session, 4403);
-    assert!(report
-        .restored
-        .iter()
-        .any(|tip| tip.generation == spec.declaration_tip));
-    assert!(!report.durability_unconfirmed);
-    assert!(report
-        .unavailable_bindings
-        .iter()
-        .all(|binding| binding.session != 4403));
+    let root = consumer
+        .declaration_recovery_report_in(ScopeId::ROOT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.tip, DeclarationRecoveryTip::Empty);
+    assert_eq!(root.unavailable_binding_count(), 0);
     assert_eq!(consumer.lib().scope_tip(ScopeId::ROOT), Generation(0));
     // Ordinary minting creates an explicit G0 tip: successor transfer must
     // replace it with the recovered tip, not use inheritance-only seeding.
@@ -1385,6 +1430,27 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
             .unwrap(),
         PublicManifestCommit::Durable
     ));
+    let report = consumer
+        .declaration_recovery_report_in(public)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.successor_session, SessionId(4403));
+    assert_eq!(
+        report.tip,
+        DeclarationRecoveryTip::Restored {
+            generation: Generation(spec.declaration_tip),
+            root: consumer
+                .lib()
+                .current_recovered_declaration_in(public)
+                .unwrap()
+                .root()
+                .clone(),
+        }
+    );
+    assert_eq!(store_status(&report), NativeStoreStatus::Ready);
+    assert!(report
+        .unavailable_bindings()
+        .all(|binding| binding.session != SessionId(4403)));
     assert!(consumer.recover_public_scope(&owner(1)).is_err());
     let before = published_recovery_state(&recovery);
     let snapshot = consumer.public_visibility_snapshot_in(public).unwrap();
@@ -1411,6 +1477,14 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
     let captured = consumer.recover_public_scope(&owner(45)).unwrap();
     let captured_tip = consumer.lib().scope_tip(captured);
     assert_ne!(captured_tip, Generation(spec.declaration_tip));
+    let report = consumer
+        .declaration_recovery_report_in(captured)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(report.tip, DeclarationRecoveryTip::Restored { generation, .. }
+        if generation == captured_tip)
+    );
     assert_same_content(&recovery, &before);
     let view = consumer.compile_view_in(public).unwrap();
     let context = view.exact_declaration_context().unwrap().clone();
@@ -1736,10 +1810,20 @@ fn successor_transfer_fences_old_admissions_after_commit_or_commit_error() {
                 crate::session::SessionTransitionReason::OwnerChanged
             ))
         ));
+        let report = session
+            .declaration_recovery_report_in(target)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.tip, DeclarationRecoveryTip::Empty);
+        assert_eq!(report.unavailable_binding_count(), 0);
         if uncertain {
             assert!(matches!(
                 outcome,
                 PublicManifestCommit::RecoveryRequired { .. }
+            ));
+            assert!(matches!(
+                store_status(&report),
+                NativeStoreStatus::Fenced(_)
             ));
             assert_eq!(session.public_visibility_snapshot_in(target), Some(before));
             assert!(recovery.store.ensure_ready().is_err());
@@ -1766,6 +1850,7 @@ fn successor_transfer_fences_old_admissions_after_commit_or_commit_error() {
             ));
         } else {
             assert!(matches!(outcome, PublicManifestCommit::Durable));
+            assert_eq!(store_status(&report), NativeStoreStatus::Ready);
             assert!(session.recover_public_scope(&owner(1)).is_err());
             assert_eq!(
                 session
@@ -1795,6 +1880,10 @@ fn initial_public_owner_survives_restart_before_first_cell() {
     let reopened = RecoveryFixture::reopen(recovery.owner.clone());
     let mut session = PersistentSession::new(Some(library(4431, &reopened, &[])), 1024);
     assert!(graph(session.lib()).node_ids().next().is_none());
+    let retired = session.mint_isolated_scope();
+    session.retire_scope(retired);
+    assert!(matches!(session.declaration_recovery_report_in(retired),
+        Err(SessionError::DeadScope(scope)) if scope == retired));
     let target = session.mint_isolated_scope();
     assert!(matches!(
         session
@@ -1812,6 +1901,19 @@ fn initial_public_owner_survives_restart_before_first_cell() {
         PublicManifestCommit::Durable
     ));
     assert!(graph(session.lib()).node_ids().next().is_none());
+    let work = reopened.store.work().unwrap();
+    let report = session
+        .declaration_recovery_report_in(target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.tip, DeclarationRecoveryTip::Empty);
+    assert_eq!(report.unavailable_binding_count(), 0);
+    assert_eq!(store_status(&report), NativeStoreStatus::Ready);
+    let transition = reopened.store.begin_native_transition().unwrap();
+    assert_eq!(store_status(&report), NativeStoreStatus::Pending);
+    transition.complete_blocking().unwrap();
+    assert_eq!(store_status(&report), NativeStoreStatus::Ready);
+    assert_eq!(reopened.store.work().unwrap(), work);
     assert_eq!(reopened.state().allocation_ceiling, Generation(0));
     let successor = reopened
         .store
@@ -1838,6 +1940,14 @@ fn initial_public_owner_survives_restart_before_first_cell() {
             .declaration_tip(),
         Generation(0)
     );
+    drop(session);
+    drop(reopened);
+    assert!(
+        matches!(store_status(&report), NativeStoreStatus::Fenced(error)
+        if error.kind == StoreErrorKind::RecoveryRequired)
+    );
+    assert_eq!(report.tip, DeclarationRecoveryTip::Empty);
+    assert_eq!(recovery.store.status(), NativeStoreStatus::Ready);
 }
 
 #[test]

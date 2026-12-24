@@ -13438,6 +13438,25 @@ impl ActorGraphNode {
     }
 }
 
+/// The native binding capability and the observation of its exact lexical
+/// scope, captured together before the host consumes the startup claim.
+pub struct CommittedRoot {
+    readiness: Arc<tidepool_runtime::session::RuntimeDurablePublicReadiness>,
+    summary: crate::NotebookRecoverySummary,
+}
+
+impl CommittedRoot {
+    #[must_use]
+    pub fn summary(&self) -> crate::NotebookRecoverySummary {
+        self.summary
+    }
+
+    #[must_use]
+    pub fn into_readiness(self) -> Arc<tidepool_runtime::session::RuntimeDurablePublicReadiness> {
+        self.readiness
+    }
+}
+
 /// Host-owned routing and resident execution domain. Every root uses the same
 /// machine registry, heap, request registry, lineage and deployment channel.
 /// Supervision and resource retirement remain local to each admitted tree.
@@ -13635,13 +13654,12 @@ where
             .map_err(ResidentActorWorkbenchError::ActorProtocol)
     }
 
-    pub async fn committed_public_readiness(
+    /// Observe this claim's committed placement before application startup.
+    /// No provider transition or compiler work is admitted by this read.
+    pub async fn committed_root(
         &self,
         claim: &crate::RootBindingOperationClaim,
-    ) -> Result<
-        Arc<tidepool_runtime::session::RuntimeDurablePublicReadiness>,
-        ResidentActorWorkbenchError,
-    > {
+    ) -> Result<CommittedRoot, ResidentActorWorkbenchError> {
         let snapshot = self
             .lifecycle_for(claim.successor_actor())
             .await?
@@ -13651,20 +13669,25 @@ where
                     "binding resident allocation is absent".into(),
                 )
             })?;
-        snapshot
+        let owner = snapshot
             .public_owner
             .ready()
-            .and_then(|owner| owner.native_readiness())
-            .filter(|native| {
-                native.durable_owner() == claim.successor_owner()
-                    && native.session() == claim.successor_placement().session
-                    && native.scope() == claim.successor_placement().lexical_scope
-            })
-            .ok_or_else(|| {
-                ResidentActorWorkbenchError::ActorProtocol(
-                    "binding has no matching committed native capability".into(),
-                )
-            })
+            .ok_or(ActorPublicOwnerRefusal::NotReady)?;
+        if !owner.matches_context(&snapshot.context)
+            || owner.actor() != claim.successor_actor()
+            || owner.placement() != claim.successor_placement()
+            || owner.durable() != Some(claim.successor_owner())
+        {
+            return Err(ActorPublicOwnerRefusal::WrongOwner.into());
+        }
+        let readiness = owner
+            .native_readiness()
+            .ok_or(ActorPublicOwnerRefusal::NotReady)?;
+        let summary = self
+            .environment
+            .runner
+            .recovery_summary(&snapshot.context, &readiness)?;
+        Ok(CommittedRoot { readiness, summary })
     }
 
     pub async fn bind_durable_root_public_owner(

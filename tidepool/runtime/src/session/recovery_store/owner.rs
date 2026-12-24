@@ -261,6 +261,40 @@ impl Drop for OwnerHandle {
         let _ = self.sender.send(Command::Shutdown);
     }
 }
+/// Observation may outlive machine checkout. It must not hold a run open.
+#[derive(Debug)]
+pub(in crate::session) struct StoreStatusObserver {
+    path: Arc<PathBuf>,
+    handle: std::sync::Weak<OwnerHandle>,
+}
+
+impl StoreStatusObserver {
+    pub(in crate::session) async fn status(&self) -> NativeStoreStatus {
+        let stopped = || {
+            NativeStoreStatus::Fenced(store_error(
+                &self.path,
+                StoreErrorKind::RecoveryRequired,
+                "native owner stopped",
+            ))
+        };
+        let Some(handle) = self.handle.upgrade() else {
+            return stopped();
+        };
+        let (reply, result) = tokio::sync::oneshot::channel();
+        if handle
+            .sender
+            .send(Command::Status {
+                reply: Reply::Async(reply),
+            })
+            .is_err()
+        {
+            return stopped();
+        }
+        drop(handle);
+        result.await.unwrap_or_else(|_| stopped())
+    }
+}
+
 enum OpenMode {
     Create,
     Open,
@@ -568,21 +602,14 @@ impl RunRecoveryStore {
             .recv()
             .unwrap_or_else(|_| NativeStoreStatus::Fenced(self.stopped()))
     }
-    pub async fn status_async(&self) -> NativeStoreStatus {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        if self
-            .handle
-            .sender
-            .send(Command::Status {
-                reply: Reply::Async(reply),
-            })
-            .is_err()
-        {
-            return NativeStoreStatus::Fenced(self.stopped());
+    pub(in crate::session) fn status_observer(&self) -> StoreStatusObserver {
+        StoreStatusObserver {
+            path: self.path.clone(),
+            handle: Arc::downgrade(&self.handle),
         }
-        result
-            .await
-            .unwrap_or_else(|_| NativeStoreStatus::Fenced(self.stopped()))
+    }
+    pub async fn status_async(&self) -> NativeStoreStatus {
+        self.status_observer().status().await
     }
     pub fn is_recovery_required(&self) -> bool {
         matches!(self.status(), NativeStoreStatus::Fenced(_))

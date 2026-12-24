@@ -2383,17 +2383,25 @@ async fn run_owned(
         }
         #[cfg(test)]
         embedded_recovery_tests::startup_checkpoint("manifest");
-        let installed = forest
-            .committed_public_readiness(&claim)
+        let committed = forest
+            .committed_root(&claim)
             .await
             .map_err(|error| runtime_error(error.to_string()))?;
+        // A root can die during admission, before it has a conversation to resume.
+        let root_attachment = if intent.store_predecessor.is_some() {
+            embedded_harness::RootAttachment::resumed(committed.summary())
+        } else if recovered_root.is_some() {
+            embedded_harness::RootAttachment::InterruptedStartup
+        } else {
+            embedded_harness::RootAttachment::Initial
+        };
         let origin = match admission {
             Some(admission) => embedded_recovery::EmbeddedBindingOrigin::Successor(admission),
             None => embedded_recovery::EmbeddedBindingOrigin::Fresh,
         };
         claim
             .finish_binding(
-                installed,
+                committed.into_readiness(),
                 Arc::new(embedded_recovery::EmbeddedRootBinding {
                     lease: Arc::clone(&host_incarnation),
                     journal: Arc::clone(&actor_recovery),
@@ -2447,7 +2455,7 @@ async fn run_owned(
                     root: root_actor.identity(),
                     root_binding_path: config.root_binding_path.clone(),
                     accepted_source: accepted_source.clone(),
-                    recovered_root: recovered_root.is_some(),
+                    root_attachment,
                 },
             ))
             .map_err(runtime_error)?;

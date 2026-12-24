@@ -72,6 +72,13 @@ its final source/view check before any type metadata is retained. A changed
 view refuses without retry. Structured unknown or unsupported answers leave a
 missing type unavailable; operational failures, including compiler diagnostics
 for these compiler-issued expressions, remain failures.
-Recovery status uses only the resident machine and never starts compiler work.
 This bindings view currently has no pagination; it enriches only that visible
 listing, never a recovery or changed-status history.
+
+Recovery status selects the inspecting actor's live lexical scope. It reports
+one declaration tip (empty, restored or current) and the names whose winning
+values belonged to an earlier machine. A visible private input hides a loss
+only while it occupies that name. Captured siblings keep their own selections.
+After checkout ends, the view samples the native store owner's phase separately.
+It neither reads the database nor starts compiler work. A resumed root's startup
+notice carries only the selected tip generation, its kind and the loss count.

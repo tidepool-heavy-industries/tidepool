@@ -2142,48 +2142,101 @@ impl PersistentSession {
         })
     }
 
+    fn world_declaration_in(
+        &self,
+        scope: ScopeId,
+    ) -> Result<Option<tidepool_toolchain::compiler_world::WorldDeclarationSelection>, SessionError>
+    {
+        use tidepool_toolchain::compiler_world::WorldDeclarationSelection;
+        let lib = self.require_lib()?;
+        if let Some(projection) = lib.current_declaration_projection_in(scope) {
+            Ok(Some(WorldDeclarationSelection::Joined(
+                projection.receipt().clone(),
+            )))
+        } else if let Some(joined) = lib.current_joined_declaration_in(scope) {
+            Ok(Some(WorldDeclarationSelection::Joined(joined)))
+        } else if let Some(recovered) = lib.current_recovered_declaration_in(scope) {
+            Ok(Some(WorldDeclarationSelection::Recovered(recovered)))
+        } else if lib.current_module_in(scope).is_some() {
+            Err(SessionError::UncertifiedCompilerWorldDeclaration(scope))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// A temporary host input can overlay a lost winner without publishing
+    /// it. Only a compiler-visible input takes precedence for its lifetime.
+    fn visible_unavailable_bindings_in(
+        &self,
+        scope: ScopeId,
+    ) -> super::lexical_projection::UnavailableBindings {
+        let retained = self.lib().unavailable_bindings_in(scope);
+        let mut visible = retained.clone();
+        visible.replace(retained.names().map(String::as_str).filter(|name| {
+            self.bindings
+                .resolve_in(scope, name)
+                .is_some_and(|entry| !self.is_hidden_host_binding(entry.id))
+        }));
+        visible
+    }
+
     fn capture_compiler_world_lexical_in(
         &self,
         scope: ScopeId,
     ) -> Result<tidepool_toolchain::compiler_world::CompilerWorldLexicalSurface, SessionError> {
-        use tidepool_toolchain::compiler_world::{
-            CompilerWorldLexicalSurface, WorldDeclarationSelection,
-        };
-        let declaration =
-            if let Some(projection) = self.lib().current_declaration_projection_in(scope) {
-                Some(WorldDeclarationSelection::Joined(
-                    projection.receipt().clone(),
-                ))
-            } else if let Some(joined) = self.lib().current_joined_declaration_in(scope) {
-                Some(WorldDeclarationSelection::Joined(joined))
-            } else if let Some(recovered) = self.lib().current_recovered_declaration_in(scope) {
-                Some(WorldDeclarationSelection::Recovered(recovered))
-            } else {
-                if self.lib().current_module_in(scope).is_some() {
-                    return Err(SessionError::UncertifiedCompilerWorldDeclaration(scope));
-                }
-                None
-            };
+        use tidepool_toolchain::compiler_world::CompilerWorldLexicalSurface;
         let lexical = CompilerWorldLexicalSurface::from_scope_imports(
             self.lib().workbench_imports_in(scope).source_lines(),
-            declaration,
+            self.world_declaration_in(scope)?,
             self.lib()
                 .initial_facades_in(scope)
                 .map(|selected| selected.shared_references())
                 .unwrap_or_default(),
         )?;
-        let unavailable = self.lib().unavailable_bindings_in(scope);
+        let unavailable = self.visible_unavailable_bindings_in(scope);
         if unavailable.is_empty() {
             return Ok(lexical);
         }
-        // A temporary host input can overlay a lost winner without publishing
-        // it. Only a compiler-visible input takes precedence in this World.
-        let names = unavailable.names().filter(|name| {
-            self.bindings
-                .resolve_in(scope, name)
-                .is_none_or(|entry| self.is_hidden_host_binding(entry.id))
-        });
-        Ok(lexical.with_unavailable_values(names.cloned())?)
+        Ok(lexical.with_unavailable_values(unavailable.names().cloned())?)
+    }
+
+    pub(super) fn declaration_recovery_report_in(
+        &self,
+        scope: ScopeId,
+    ) -> Result<Option<super::DeclarationRecoveryReport>, SessionError> {
+        use super::DeclarationRecoveryTip;
+        use tidepool_toolchain::compiler_world::WorldDeclarationSelection;
+        if !self.bindings.is_live(scope) {
+            return Err(SessionError::DeadScope(scope));
+        }
+        let lib = self.require_lib()?;
+        let Some(state) = &lib.durable_graph else {
+            return Ok(None);
+        };
+        let generation = lib
+            .tips
+            .get(&scope)
+            .ok_or(SessionError::UncertifiedCompilerWorldDeclaration(scope))?
+            .tip;
+        let tip = match self.world_declaration_in(scope)? {
+            None => DeclarationRecoveryTip::Empty,
+            Some(WorldDeclarationSelection::Joined(_)) => {
+                DeclarationRecoveryTip::Current(generation)
+            }
+            Some(WorldDeclarationSelection::Recovered(evidence)) => {
+                DeclarationRecoveryTip::Restored {
+                    generation,
+                    root: evidence.root().clone(),
+                }
+            }
+        };
+        Ok(Some(super::DeclarationRecoveryReport {
+            source_session: tidepool_repr::SessionId(state.graph.source_session()),
+            successor_session: lib.session_id(),
+            tip,
+            unavailable: self.visible_unavailable_bindings_in(scope),
+            store: state.store.status_observer(),
+        }))
     }
 
     pub(super) fn inspection_world_base_is_current(

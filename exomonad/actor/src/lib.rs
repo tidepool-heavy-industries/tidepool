@@ -175,7 +175,7 @@ pub use request::{
 pub use resident_actor::WorkbenchDiagnosticRefusal;
 pub use resident_actor::{
     ActorDisplayAdmission, ActorGraphNode, ActorProviderAdmission, ActorPublicOwnerRefusal,
-    DisplayConversationIdentity, DisplayPublication, DisplayPublicationHostContext,
+    CommittedRoot, DisplayConversationIdentity, DisplayPublication, DisplayPublicationHostContext,
     DisplayPublicationOutcome, LocalResidentDeployment, LocalResidentInstallation, ReleaseAwait,
     ResidentActorRoot, ResidentForest, ResidentKernelBehavior, ResidentRootAdmission,
     ResidentRootPreparationFailure, ResourceRelease, RootStartupRelease,
@@ -195,10 +195,11 @@ pub use resident_workbench::request::{
 pub use resident_workbench::{
     ActivationCompileStage, ActorInstallationRecoveryError, ActorMachineRegistry,
     ActorWorkbenchSource, BoundActorWorkbenchSource, ChildSessionFactory, InstalledToolLease,
-    PersistedActorInstallation, PreparedSourceToolset, RequestWorkbenchScope, ResidentActorRunner,
-    ResidentActorWorkbench, ResidentActorWorkbenchError, ResidentMachineMeasurement,
-    SourceToolsetRecipe, SpecReplacementDefinition, SpecReplacementError, ToolDispatchError,
-    ToolDispatchReply, DEFAULT_CELL_CPU_LIMIT,
+    NotebookRecoverySummary, NotebookRecoveryTip, PersistedActorInstallation,
+    PreparedSourceToolset, RequestWorkbenchScope, ResidentActorRunner, ResidentActorWorkbench,
+    ResidentActorWorkbenchError, ResidentMachineMeasurement, SourceToolsetRecipe,
+    SpecReplacementDefinition, SpecReplacementError, ToolDispatchError, ToolDispatchReply,
+    DEFAULT_CELL_CPU_LIMIT,
 };
 pub use role::{render_child_budget, ActorCapabilities, ActorEffectKey, DescendantBudget};
 pub use runtime_observation::{

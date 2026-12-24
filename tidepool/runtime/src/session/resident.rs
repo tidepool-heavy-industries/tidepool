@@ -8047,10 +8047,13 @@ where
         bindings.into_values().collect()
     }
 
-    /// Exact restored declaration tips and unavailable prior-machine bindings.
-    #[must_use]
-    pub fn declaration_recovery_report(&self) -> Option<super::DeclarationRecoveryReport> {
-        self.state.lib().declaration_recovery_report()
+    /// Capture the selected lexical tip and unavailable prior-machine
+    /// bindings. Only a live scope without durable recovery returns `None`.
+    pub fn declaration_recovery_report_in(
+        &self,
+        scope: ScopeId,
+    ) -> Result<Option<super::DeclarationRecoveryReport>, SessionError> {
+        self.state.declaration_recovery_report_in(scope)
     }
 
     /// How many names `scope`'s OWN frame binds (accounting class 3, per

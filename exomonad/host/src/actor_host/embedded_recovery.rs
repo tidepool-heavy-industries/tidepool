@@ -231,7 +231,7 @@ pub(super) struct EmbeddedApplicationRecovery {
     pub(super) root: ActorRef,
     pub(super) root_binding_path: PathBuf,
     pub(super) accepted_source: Option<String>,
-    pub(super) recovered_root: bool,
+    pub(super) root_attachment: super::embedded_harness::RootAttachment,
 }
 impl EmbeddedApplicationRecovery {
     pub(super) async fn prepare(

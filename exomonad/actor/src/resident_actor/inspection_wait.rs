@@ -1,7 +1,6 @@
 //! Inspection uses the original workbench and exact actor session context.
 
 use super::*;
-use crate::status_tool::StatusDiscovery;
 use crate::ResidentActorWorkbench;
 
 #[derive(Debug)]
@@ -28,11 +27,11 @@ where
 {
     match request {
         InspectionRequest::Recovery => workbench
-            .status_discovery(context, StatusDiscovery::Recovery)
+            .recovery_status(context)
             .await
             .map(InspectionResult::Rendered),
         InspectionRequest::Bindings => workbench
-            .status_discovery(context, StatusDiscovery::Bindings)
+            .binding_status(context)
             .await
             .map(InspectionResult::Rendered),
         InspectionRequest::Live => workbench

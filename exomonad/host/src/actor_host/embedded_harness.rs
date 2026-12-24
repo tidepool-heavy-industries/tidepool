@@ -19,13 +19,15 @@ use harness::{
         AdmissionGuard, Conversation, EmbeddedError, EmbeddedRoundId, HostActor, HostControl,
         HostControlError, HostIdentity, ToolSurface,
     },
+    engine::{ModelOutput, ModelOutputObserver, ModelOutputUpdate},
+    hooks::{BeforeRequestDecision, BeforeRequestResult, RequestPlanView},
     mailbox::DurableMailboxWake,
-    model::{AgentPath, ConversationIdentity, OperationId},
+    model::{AgentPath, ConversationIdentity, OperationId, RequestId},
     provider::{
         CallContext, CancellationAcknowledgment, CancellationOwner, InvocationCompletionSource,
         JobHandle, Provider, ProviderCompletion, ProviderError, ToolFailure,
     },
-    store::Store,
+    store::{ProviderResponseState, Store},
     turn::{JobOutput, JobScheduler},
 };
 use serde_json::{json, Value};
@@ -62,6 +64,114 @@ struct StoreAdmission {
     _lease: ActorAdmissionLease,
 }
 impl AdmissionGuard for StoreAdmission {}
+
+pub(super) enum RootAttachment {
+    Initial,
+    InterruptedStartup,
+    Resumed(Arc<RecoveryNotice>),
+}
+
+impl RootAttachment {
+    pub(super) fn resumed(summary: exomonad_actor::NotebookRecoverySummary) -> Self {
+        Self::Resumed(Arc::new(RecoveryNotice {
+            pending: ParkingMutex::new(Some(PendingNotice {
+                summary,
+                started: None,
+            })),
+        }))
+    }
+}
+
+pub(super) struct RecoveryNotice {
+    pending: ParkingMutex<Option<PendingNotice>>,
+}
+
+struct PendingNotice {
+    summary: exomonad_actor::NotebookRecoverySummary,
+    started: Option<RequestId>,
+}
+
+impl RecoveryNotice {
+    // One Engine driver serializes requests for this conversation. A new tool
+    // surface can appear on every attempt, including a transport retry.
+    async fn pending_summary(
+        &self,
+        store: &Arc<Store>,
+    ) -> Option<exomonad_actor::NotebookRecoverySummary> {
+        let (summary, started) = {
+            let pending = self.pending.lock();
+            let pending = pending.as_ref()?;
+            (pending.summary, pending.started.clone())
+        };
+        if let Some(request) = started {
+            let store = Arc::clone(store);
+            match tidepool_runtime::spawn_blocking_in_span(move || {
+                store.provider_response_state(&request)
+            })
+            .await
+            {
+                Ok(Ok(Some(ProviderResponseState::Completed))) => {
+                    *self.pending.lock() = None;
+                    return None;
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "could not confirm recovery notice delivery")
+                }
+                Err(error) => tracing::warn!(%error, "recovery notice observation failed"),
+            }
+        }
+        Some(summary)
+    }
+}
+
+struct RecoveryOutputObserver {
+    notice: Arc<RecoveryNotice>,
+    downstream: Option<Arc<dyn ModelOutputObserver>>,
+}
+
+impl ModelOutputObserver for RecoveryOutputObserver {
+    fn observe(&self, output: ModelOutput) {
+        // Started identifies the issued inference request. Individual output
+        // items can commit before a stream fails, so only Store confirms it.
+        if matches!(&output.update, ModelOutputUpdate::Started) {
+            if let Some(pending) = self.notice.pending.lock().as_mut() {
+                pending.started = Some(output.request_id.clone());
+            }
+        }
+        if let Some(observer) = &self.downstream {
+            observer.observe(output);
+        }
+    }
+}
+
+fn recovery_message(
+    summary: exomonad_actor::NotebookRecoverySummary,
+    plan: &RequestPlanView<'_>,
+) -> String {
+    use exomonad_actor::NotebookRecoveryTip;
+    let declarations = match summary.tip {
+        NotebookRecoveryTip::Empty => "No saved declarations.".to_owned(),
+        NotebookRecoveryTip::Restored(id) => format!("Restored declaration generation {id}."),
+        NotebookRecoveryTip::Current(id) => format!("Current declaration generation is {id}."),
+    };
+    let unavailable = match summary.unavailable_bindings {
+        0 => "No unavailable bindings.".to_owned(),
+        1 => "One prior binding is unavailable.".to_owned(),
+        count => format!("{count} prior bindings are unavailable."),
+    };
+    let mut message = format!(
+        "[Notebook recovery] The host restarted. {declarations} {unavailable} Check external effects before repeating them."
+    );
+    if plan
+        .tools_allowed
+        .iter()
+        .any(|tool| tool["name"] == "status")
+    {
+        message.push_str(" See status views recovery and bindings.");
+    }
+    message
+}
 
 pub(super) fn embedded_admission_error(error: KernelCallFailure) -> EmbeddedError {
     match error {
@@ -215,10 +325,21 @@ impl EmbeddedHarnessRuntime {
             .set(control)
             .map_err(|_| "embedded output observer was already configured".into())
     }
-    pub(super) fn output_observer(&self) -> Option<Arc<dyn harness::engine::ModelOutputObserver>> {
-        self.output_observer.get().map(|control| {
-            Arc::new(control.clone()) as Arc<dyn harness::engine::ModelOutputObserver>
-        })
+    pub(super) fn output_observer(
+        &self,
+        rounds: &EmbeddedRoundControl,
+    ) -> Option<Arc<dyn ModelOutputObserver>> {
+        let downstream = self
+            .output_observer
+            .get()
+            .map(|control| Arc::new(control.clone()) as Arc<dyn ModelOutputObserver>);
+        match &rounds.recovery_notice {
+            Some(notice) => Some(Arc::new(RecoveryOutputObserver {
+                notice: Arc::clone(notice),
+                downstream,
+            })),
+            None => downstream,
+        }
     }
 
     pub(super) fn configure_application_recovery(
@@ -268,11 +389,18 @@ impl EmbeddedHarnessRuntime {
         }
     }
 
-    pub(super) fn admit_initial_input(&self, actor: ActorRef) -> bool {
-        !self
-            .recovery
+    fn root_attachment(&self, actor: ActorRef) -> Option<&RootAttachment> {
+        self.recovery
             .get()
-            .is_some_and(|recovery| recovery.root == actor && recovery.recovered_root)
+            .filter(|recovery| recovery.root == actor)
+            .map(|recovery| &recovery.root_attachment)
+    }
+
+    pub(super) fn admit_initial_input(&self, actor: ActorRef) -> bool {
+        matches!(
+            self.root_attachment(actor),
+            None | Some(RootAttachment::Initial)
+        )
     }
 
     pub(super) async fn attach(
@@ -304,7 +432,13 @@ impl EmbeddedHarnessRuntime {
         let observation = installation.observation();
         self.prepare_application(actor_identity, &identity).await?;
         let (wakes, incoming) = mpsc::unbounded_channel();
-        let round_control = Arc::new(EmbeddedRoundControl::default());
+        let round_control = Arc::new(EmbeddedRoundControl {
+            recovery_notice: match self.root_attachment(actor_identity) {
+                Some(RootAttachment::Resumed(notice)) => Some(Arc::clone(notice)),
+                _ => None,
+            },
+            ..Default::default()
+        });
         let host = EmbeddedHostActor::new(
             attachment.clone(),
             identity,
@@ -561,6 +695,7 @@ pub(super) struct EmbeddedConversation {
 pub(super) struct EmbeddedRoundControl {
     active: ParkingMutex<Option<RoundCancellationHandle>>,
     recovery_changed: tokio::sync::Notify,
+    recovery_notice: Option<Arc<RecoveryNotice>>,
 }
 
 #[derive(Clone)]
@@ -1044,6 +1179,7 @@ impl HostActor for EmbeddedHostActor {
             issuer: self.actor.identity(),
             initial_reasoning: self.installation.inference_reasoning(),
             conversation_permission: self.installation.conversation_permission().cloned(),
+            recovery_notice: self.round_control.recovery_notice.clone(),
             snapshot,
             store: self.store.clone(),
         });
@@ -1104,6 +1240,7 @@ struct EmbeddedDispatcher {
     initial_reasoning: Option<exomonad_actor::Reasoning>,
     identity: HostIdentity,
     issuer: ActorRef,
+    recovery_notice: Option<Arc<RecoveryNotice>>,
     conversation_permission: Option<exomonad_actor::ConversationPermission>,
     snapshot: Arc<EmbeddedPolicySnapshot>,
     store: Arc<Store>,
@@ -1884,6 +2021,22 @@ fn workbench_publication_context(
 
 #[async_trait::async_trait]
 impl Provider for EmbeddedDispatcher {
+    async fn before_request(&self, plan: &RequestPlanView<'_>) -> BeforeRequestResult {
+        let Some(notice) = &self.recovery_notice else {
+            return BeforeRequestResult::default();
+        };
+        let Some(summary) = notice.pending_summary(&self.store).await else {
+            return BeforeRequestResult::default();
+        };
+        BeforeRequestResult {
+            decision: BeforeRequestDecision::Inject {
+                item: harness::item::Item::user_text(recovery_message(summary, plan)),
+                tools_allowed: None,
+            },
+            evidence: None,
+        }
+    }
+
     fn retained_model_outputs(&self) -> Option<harness::provider::RetainedModelOutputs<'_>> {
         Some(self.store.retained_model_outputs())
     }

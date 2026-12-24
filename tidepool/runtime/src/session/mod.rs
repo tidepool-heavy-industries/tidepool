@@ -179,9 +179,9 @@ pub use tidepool_codegen::prepared_program::ImageRegistry;
 
 pub use recovery::{
     observe_declaration_domain, DeclarationDomainObservation, DeclarationObservation,
-    DeclarationRecoveryReport, RecoveryArtifactClosure, RecoveryExport, RecoveryExportKind,
-    RecoveryFormatRefusal, RecoveryInstanceEvidence, RecoveryInstanceInventory, RecoveryNodeKind,
-    RecoveryPublicOwner, RecoverySymbolIdentity, RestoredDeclaration, UnavailableBinding,
+    DeclarationRecoveryReport, DeclarationRecoveryTip, RecoveryArtifactClosure, RecoveryExport,
+    RecoveryExportKind, RecoveryFormatRefusal, RecoveryInstanceEvidence, RecoveryInstanceInventory,
+    RecoveryNodeKind, RecoveryPublicOwner, RecoverySymbolIdentity, UnavailableBinding,
 };
 
 pub use registry::{
@@ -1652,56 +1652,6 @@ impl SessionLib {
     /// declarations. A Join consumes its reserved slot only after publication.
     pub fn reserve_join_generation_durable(&mut self) -> Result<Generation, SessionError> {
         self.reserve_declaration_generation_durable()
-    }
-
-    /// Report exact restored public tips and native binding winners unavailable
-    /// in this session incarnation. Authored source is never replayed.
-    #[must_use]
-    pub fn declaration_recovery_report(&self) -> Option<DeclarationRecoveryReport> {
-        let state = self.durable_graph.as_ref()?;
-        let restored = state
-            .graph
-            .node_ids()
-            .filter(|id| self.log.recovered_at(*id).is_some())
-            .filter_map(|id| state.graph.node(id).ok().flatten())
-            .flat_map(|node| {
-                node.lexical_roots
-                    .clone()
-                    .into_iter()
-                    .map(move |root| RestoredDeclaration {
-                        generation: node.id.0,
-                        module: root.module.clone(),
-                    })
-            })
-            .collect();
-        let mut unavailable_bindings = state
-            .graph
-            .public_surfaces()
-            .flat_map(|surface| {
-                surface
-                    .bindings
-                    .iter()
-                    .map(|(name, owner)| (name.clone(), *owner))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|(_, owner)| owner.session != self.id.0)
-            .map(|(name, owner)| UnavailableBinding {
-                name,
-                session: owner.session,
-                variable: owner.variable,
-            })
-            .collect::<Vec<_>>();
-        unavailable_bindings.sort_by(|a, b| {
-            (&a.name, a.session, a.variable).cmp(&(&b.name, b.session, b.variable))
-        });
-        unavailable_bindings.dedup();
-        Some(DeclarationRecoveryReport {
-            source_session: state.graph.source_session(),
-            successor_session: self.id.0,
-            restored,
-            unavailable_bindings,
-            durability_unconfirmed: state.store.is_recovery_required(),
-        })
     }
 
     /// Supply the search path for compiler-issued projections and recovered interfaces.

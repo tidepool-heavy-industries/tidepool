@@ -37,6 +37,26 @@ published names. No one of these facts establishes either of the others.
    closed terms or their own qualified imports. A later published definition
    can take over the name.
 
+## What a resumed actor can rely on
+
+The [committed root](../exomonad/actor/src/resident_actor.rs) pairs its
+readiness with the declaration tip and the number of unavailable bindings
+in that scope. The [host](../exomonad/host/src/actor_host/embedded_harness.rs)
+includes this summary on the next model request for a resumed conversation.
+It does not wake the actor or append a turn. A failed response leaves the
+notice pending until the provider store records a completed response.
+
+Use the `recovery` view of `status` for the current declaration tip, lost
+binding names and their original identities. Use `bindings` for values
+available now. The views follow the same name selection as compilation.
+Two captured scopes can have the same restored declarations and different
+unavailable names. Store readiness is a separate observation.
+
+An interrupted effect can have changed the outside world even if none of
+the cell's names was published. Check the operation and its external result
+before deciding what to do next. A new input can be admitted while unresolved
+effects still prevent the conversation from continuing.
+
 ## Where to change behavior
 
 **Add a notebook form** at the Haskell classification and World boundary.
@@ -77,3 +97,7 @@ A metadata retry must carry the same declaration and binding decision.
 * Run the actor notebook contract tests through the real compiler. Check
   that cancellation leaves the prior public names usable and the interrupted
   cell's private names unavailable.
+* Stop a host after a file append and before the notebook form that follows
+  it can finish. Reopen the same run and verify the prior public scope, the
+  interrupted operation, a single append and refusal to continue while the
+  effect outcome is uncertain.

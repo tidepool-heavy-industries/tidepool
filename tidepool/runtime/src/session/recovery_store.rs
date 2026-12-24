@@ -213,6 +213,7 @@ struct PhysicalFileIdentity {
 }
 
 mod owner;
+pub(super) use owner::StoreStatusObserver;
 pub(crate) use owner::{NativeInstallationReceipt, OwnedTransition};
 pub use owner::{NativeStoreStatus, ProviderTransition, RunRecoveryStore};
 
