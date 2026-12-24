@@ -1809,57 +1809,109 @@ fn startup_head_follows_predecessors_across_fresh_ids_and_lower_incarnations() {
     assert!(latest_durable_root_application(&records).is_err());
 }
 
-pub(super) fn uncertain_store_reader() -> Option<rusqlite::Connection> {
-    if std::env::var("TIDEPOOL_RECOVERY_TEST_PHASE")
-        .ok()
-        .as_deref()
-        != Some("uncertain-store")
-    {
-        return None;
-    }
-    let root = PathBuf::from(std::env::var_os("TIDEPOOL_RECOVERY_TEST_ROOT").unwrap());
-    let connection = rusqlite::Connection::open(root.join("run/harness/store.sqlite")).unwrap();
-    connection
-        .execute_batch("BEGIN; SELECT COUNT(*) FROM embedded_bindings;")
-        .unwrap();
-    Some(connection)
-}
-
 #[tokio::test]
-async fn production_uncertain_store_write_never_activates_visible_binding() {
+async fn production_failed_binding_commit_requires_reopen_and_preserves_the_previous_store_owner() {
     tidepool_testing::eval_harness::require_extract();
     let retained_root = fixture().await;
     let root = retained_root.as_path();
-    crash_at(root, "before-uncertainty", StartupCheckpoint::Store).await;
-    let mut uncertain = launch(root, "uncertain-store", RecoveryExpectation::RefuseStartup);
-    refused(
+    let run = root.join("run");
+    let database = run.join("harness/store.sqlite");
+    crash_at(root, "before-failure", StartupCheckpoint::Store).await;
+    let original = observed_root(root).unwrap().admission.actor;
+    let original_identity = embedded_recovery::host_identity(&run, "/root", original);
+    assert!(harness::store::Store::open(&database)
+        .unwrap()
+        .embedded_binding_matches(&original_identity)
+        .unwrap());
+
+    // Exercise a real COMMIT failure. Only this disposable Store gets a
+    // deferred constraint. All bindings are issued by production startup.
+    let open = || {
+        rusqlite::Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap()
+    };
+    open()
+        .execute_batch(
+            "CREATE TABLE required_commit(id INTEGER PRIMARY KEY);
+             CREATE TABLE pending_commit(
+                 id INTEGER REFERENCES required_commit(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_binding_commit AFTER UPDATE OF incarnation ON embedded_bindings
+             BEGIN INSERT INTO pending_commit VALUES(1); END;",
+        )
+        .unwrap();
+    let mut failed = launch(root, "failed-commit", RecoveryExpectation::RefuseStartup);
+    let exit = refused(
         root,
-        "uncertain-store",
-        &mut uncertain,
-        "binding committed but WAL durability confirmation is unavailable",
+        "failed-commit",
+        &mut failed,
+        "embedded admission requires recovery",
     )
     .await;
-    let records = exomonad_actor::ActorRecoveryJournal::read_observed(
-        &root.join("run/actor-lifecycle.v2.jsonl"),
-    )
-    .unwrap();
-    let head = latest_durable_root_application(&records).unwrap().unwrap();
-    assert!(head.application.as_ref().unwrap().conversation.is_none());
-    let visible =
-        embedded_recovery::host_identity(&root.join("run"), "/root", head.admission.actor);
-    let store = harness::store::Store::open(root.join("run/harness/store.sqlite")).unwrap();
-    assert!(
-        store.embedded_binding_matches(&visible).unwrap(),
-        "error after commit must leave visible successor evidence"
-    );
+    assert_eq!(exit.code(), Some(1), "a fresh host can reopen the Store");
+    let attempted = observed_root(root).unwrap();
+    assert_ne!(attempted.admission.actor, original);
+    assert!(attempted.terminal.is_none());
+    assert!(attempted.application.unwrap().conversation.is_none());
+    let store = harness::store::Store::open(&database).unwrap();
+    assert!(store.embedded_binding_matches(&original_identity).unwrap());
+    assert!(!store
+        .embedded_binding_matches(&embedded_recovery::host_identity(
+            &run,
+            "/root",
+            attempted.admission.actor,
+        ))
+        .unwrap());
     drop(store);
-    let mut successor = start(root, "after-uncertainty");
-    let observed = ready(root, "after-uncertainty", &mut successor).await;
-    let actor: ActorRef = serde_json::from_value(observed["actor"].clone()).unwrap();
-    let identity = embedded_recovery::host_identity(&root.join("run"), "/root", actor);
+
+    // A reader may retain its old snapshot throughout a successful FULL
+    // commit. Checkpoint progress is independent of binding durability.
+    let mut reader = open();
+    reader
+        .execute_batch(
+            "DROP TRIGGER fail_binding_commit;
+             DROP TABLE pending_commit;
+             DROP TABLE required_commit;",
+        )
+        .unwrap();
+    let snapshot = reader.transaction().unwrap();
+    let observed_owner = || {
+        snapshot
+            .query_row(
+                "SELECT incarnation FROM embedded_bindings WHERE agent_path = '/root'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(observed_owner(), original_identity.incarnation);
+    let mut successor = start(root, "reopened");
+    let ready = ready(root, "reopened", &mut successor).await;
+    let actor: ActorRef = serde_json::from_value(ready["actor"].clone()).unwrap();
+    assert_eq!(ready["transfer"], json!([original, actor]));
+    let bound = observed_root(root).unwrap();
+    assert_eq!(bound.admission.actor, actor);
+    let intent = bound.startup.unwrap();
+    assert_eq!(intent.predecessor, Some(attempted.admission.actor));
+    assert_eq!(intent.manifest_predecessor, Some(attempted.admission.actor));
+    assert_eq!(
+        intent.store_predecessor,
+        Some(embedded_recovery::conversation(&original_identity))
+    );
+    let identity = embedded_recovery::host_identity(&run, "/root", actor);
+    assert!(harness::store::Store::open(&database)
+        .unwrap()
+        .embedded_binding_matches(&identity)
+        .unwrap());
     successor
-        .send_first_and_settle(observed["address"].as_str().unwrap(), &identity, 1)
+        .send_first_and_settle(ready["address"].as_str().unwrap(), &identity, 1)
         .await;
+    assert_eq!(observed_owner(), original_identity.incarnation);
+    drop(snapshot);
+    drop(reader);
     successor.child.kill().unwrap();
     successor.child.wait().unwrap();
     finish_fixture(retained_root);

@@ -413,8 +413,6 @@ impl exomonad_actor::RootBindingAdapter for EmbeddedRootBinding {
             let store = Arc::clone(&self.store);
             let predecessor = self.intent.store_predecessor.clone();
             tokio::task::spawn_blocking(move || -> Result<(), String> {
-                #[cfg(test)]
-                let _uncertain_reader = super::embedded_recovery_tests::uncertain_store_reader();
                 if let Some(predecessor) = predecessor {
                     let predecessor = identity_from_conversation(&predecessor)?;
                     let admission =
