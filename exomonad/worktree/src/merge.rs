@@ -55,15 +55,10 @@ pub enum MergeOutcome {
 /// `.exomonad/workspace`, a missing source gitlink commit is fetched from that
 /// source workspace repository before Git performs the superproject merge.
 ///
-/// On conflict, `git diff --name-only --diff-filter=U` is read and THEN
-/// `git merge --abort` runs — abort-before-return is the whole of "never a
-/// half-merged tree": every caller of this function, success or conflict,
-/// finds `target_cwd` in a clean, non-merging state.
-///
-/// A `git merge` failure that leaves no `MERGE_HEAD` behind (an unknown
-/// branch name, for instance) is not a conflict at all — it never started a
-/// merge to abort — and surfaces as `Err(WorktreeError::GitFailure(_))`
-/// carrying the full invocation receipt.
+/// A failed merge with a live `MERGE_HEAD` must be aborted even when its
+/// conflict paths cannot be read. Only unmerged index entries establish
+/// a conflict. A failing pre-merge-commit hook can also leave `MERGE_HEAD`
+/// behind and should return the original Git failure after restoration.
 ///
 /// `advance` names a branch to move to the merge result once the merge lands —
 /// the integration branch a fold publishes to, which is not the branch checked
@@ -197,35 +192,26 @@ pub fn try_merge(
         Err(receipt) => receipt,
     };
 
-    // Only a genuine mid-merge state (a real `MERGE_HEAD`) is a conflict.
-    // Anything else — a bad branch name, a locked index — never entered a
-    // merge in the first place, so there is nothing to abort and the
-    // failure is reported as the ordinary git failure it is.
     if inspect::in_progress(git, target_cwd)? != Some(InProgressKind::Merge) {
         return Err(WorktreeError::GitFailure(receipt));
     }
 
-    let paths: Vec<String> = git
-        .try_run(
-            target_cwd,
-            &["diff", "--name-only", "--diff-filter=U", "-z"],
-        )
-        .map(|out| out.nul_fields().into_iter().map(String::from).collect())
-        .unwrap_or_default();
-    let gitlink_report = gitlink_conflict_report(git, target_cwd, &paths);
-
-    // Abort unconditionally, even though the conflict-path read above could
-    // have failed — a caller must never be handed a mid-merge worktree, and
-    // an empty `paths` on an abort failure is still an honest "we could not
-    // enumerate them", not a claim that nothing conflicted.
+    // The index supplies both the paths and competing gitlink commits.
+    // Abort destroys that evidence. Defer even a failed read until restoration.
+    let unmerged = git.nul_records(target_cwd, &["ls-files", "-u", "-z"]);
     git.try_run(target_cwd, &["merge", "--abort"])?;
-
-    let restored = head(git, target_cwd)?;
-    if restored != target || inspect::in_progress(git, target_cwd)?.is_some() {
+    if head(git, target_cwd)? != target || inspect::in_progress(git, target_cwd)?.is_some() {
         return Err(WorktreeError::GitFailure(receipt));
     }
 
-    let reason = match gitlink_report {
+    let records = unmerged?;
+    if records.is_empty() {
+        return Err(WorktreeError::GitFailure(receipt));
+    }
+    let entries = unmerged_entries(&records).ok_or_else(|| {
+        crate::storage::storage_failure(target_cwd, "malformed unmerged index record")
+    })?;
+    let reason = match gitlink_conflict_report(&entries) {
         Some(report) => format!(
             "merge conflict contains only gitlinks; merge the workspace commits inside the workspace and bump the gitlink once ({report}); target was restored to its starting state"
         ),
@@ -236,7 +222,7 @@ pub fn try_merge(
         source: source.clone(),
         target,
         reason,
-        paths,
+        paths: entries.into_keys().map(str::to_owned).collect(),
     })
 }
 
@@ -339,49 +325,66 @@ fn tree_gitlink_oid(
     Ok(oid.map(str::to_string))
 }
 
-/// Return an actionable report only when every conflicted path is a gitlink
-/// and both sides name a commit. This is deliberately report-only: resolving
-/// the nested repository conflict remains authored integration policy.
-fn gitlink_conflict_report(git: &GitCli, cwd: &Path, paths: &[String]) -> Option<String> {
-    if paths.is_empty() {
-        return None;
-    }
+enum IndexEntry<'a> {
+    Gitlink(&'a str),
+    File,
+}
 
-    // `ls-files -u -z` records are `mode oid stage<TAB>path<NUL>`. The index
-    // is the authoritative source for both competing gitlink commits; the
-    // conflicted worktree path itself may not contain a checked-out submodule.
-    let output = git.try_run(cwd, &["ls-files", "-u", "-z"]).ok()?;
-    let mut entries: BTreeMap<String, Vec<(String, String, u8)>> = BTreeMap::new();
-    for record in output.nul_fields() {
+#[derive(Default)]
+struct Conflict<'a> {
+    base: Option<IndexEntry<'a>>,
+    target: Option<IndexEntry<'a>>,
+    source: Option<IndexEntry<'a>>,
+}
+
+// Each ls-files -u -z record is mode SP oid SP stage TAB path NUL.
+// Only the first tab separates fields. The rest belong to the path.
+fn unmerged_entries(records: &[String]) -> Option<BTreeMap<&str, Conflict<'_>>> {
+    let mut entries = BTreeMap::new();
+    for record in records {
         let (metadata, path) = record.split_once('\t')?;
         let mut fields = metadata.split_ascii_whitespace();
-        let mode = fields.next()?.to_string();
-        let oid = fields.next()?.to_string();
-        let stage = fields.next()?.parse().ok()?;
-        if fields.next().is_some() {
+        let mode = fields.next()?;
+        let oid = fields.next()?;
+        let stage = fields.next()?;
+        if path.is_empty() || fields.next().is_some() {
             return None;
         }
-        entries
-            .entry(path.to_string())
-            .or_default()
-            .push((mode, oid, stage));
-    }
-
-    if entries.len() != paths.len() || paths.iter().any(|path| !entries.contains_key(path)) {
-        return None;
-    }
-
-    let mut reports = Vec::with_capacity(paths.len());
-    for path in paths {
-        let records = entries.get(path)?;
-        if records.iter().any(|(mode, _, _)| mode != "160000") {
+        let conflict = entries.entry(path).or_insert_with(Conflict::default);
+        let slot = match stage {
+            "1" => &mut conflict.base,
+            "2" => &mut conflict.target,
+            "3" => &mut conflict.source,
+            _ => return None,
+        };
+        if slot.is_some() {
             return None;
         }
-        let ours = records.iter().find(|(_, _, stage)| *stage == 2)?.1.as_str();
-        let theirs = records.iter().find(|(_, _, stage)| *stage == 3)?.1.as_str();
+        *slot = Some(match mode {
+            "160000" => IndexEntry::Gitlink(oid),
+            "100644" | "100755" | "120000" => IndexEntry::File,
+            _ => return None,
+        });
+    }
+    Some(entries)
+}
+
+/// Only an all-gitlink conflict with both competing commits merits nested
+/// repository guidance. Resolution remains the caller's decision.
+fn gitlink_conflict_report(entries: &BTreeMap<&str, Conflict<'_>>) -> Option<String> {
+    use IndexEntry::Gitlink;
+    let mut reports = Vec::with_capacity(entries.len());
+    for (path, conflict) in entries {
+        let Conflict {
+            base: None | Some(Gitlink(_)),
+            target: Some(Gitlink(ours)),
+            source: Some(Gitlink(theirs)),
+        } = conflict
+        else {
+            return None;
+        };
         reports.push(format!("{path} (target {ours}, source {theirs})"));
     }
-
     Some(reports.join(", "))
 }
 
@@ -456,5 +459,28 @@ fn is_ancestor(
         Ok(_) => Ok(true),
         Err(receipt) if receipt.exit_code == Some(1) => Ok(false),
         Err(receipt) => Err(WorktreeError::GitFailure(receipt)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gitlink_conflict_report, unmerged_entries};
+
+    #[test]
+    fn incomplete_or_mixed_stages_do_not_advise_a_gitlink_merge() {
+        let mut records = vec![format!("160000 {} 2\ta", "1".repeat(40))];
+        let report = |records: &[String]| {
+            gitlink_conflict_report(&unmerged_entries(records).expect("valid stages"))
+        };
+        assert_eq!(report(&records), None);
+        records.push(format!("160000 {} 3\ta", "2".repeat(40)));
+        assert!(report(&records).is_some());
+        records.push(format!("100644 {} 1\ta", "3".repeat(40)));
+        assert_eq!(report(&records), None);
+        records.push(records[0].clone());
+        assert!(
+            unmerged_entries(&records).is_none(),
+            "duplicate target stage"
+        );
     }
 }

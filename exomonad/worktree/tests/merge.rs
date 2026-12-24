@@ -1,4 +1,4 @@
-//! Fast-tier acceptance for `merge::merge_branch_into` — the typed
+//! Fast-tier acceptance for `merge::try_merge` — the typed
 //! worktree-coordination merge primitive. Real temporary repositories, real
 //! `git worktree add`, no mock of git.
 
@@ -6,6 +6,23 @@ use exomonad_worktree::git::inspect;
 use exomonad_worktree::merge::{try_merge, MergeOutcome};
 use exomonad_worktree::testing::TestRepo;
 use exomonad_worktree::{BranchName, GitOid, WorktreeError};
+
+fn assert_merge_state_restored(repo: &TestRepo, cwd: &std::path::Path, expected_head: &GitOid) {
+    assert_eq!(
+        &repo.writer_at(cwd).head().expect("HEAD after merge"),
+        expected_head
+    );
+    assert_eq!(
+        inspect::in_progress(repo.git(), cwd).expect("in_progress read"),
+        None,
+        "the merge must leave no active merge behind"
+    );
+    let dirty = inspect::dirty_summary(repo.git(), cwd).expect("dirty_summary");
+    assert!(
+        dirty.is_clean(),
+        "the merge must leave a clean working tree: {dirty:?}"
+    );
+}
 
 /// Add a real linked worktree at `label`, on a fresh branch off `base`.
 fn add_worktree(repo: &TestRepo, branch: &str, base: &str) -> std::path::PathBuf {
@@ -1077,5 +1094,96 @@ fn dirty_target_is_refused_before_merge_mutates_it() {
     assert_eq!(
         std::fs::read_to_string(node_path.join("mine.txt")).expect("user state retained"),
         "user state\n"
+    );
+}
+
+fn add_add_conflict(path: &std::path::Path) -> Result<MergeOutcome, WorktreeError> {
+    let repo = TestRepo::init().expect("init repo");
+    repo.writer().commit_empty("base").unwrap();
+    let child = add_worktree(&repo, "child", "main");
+    let source = repo
+        .writer_at(&child)
+        .commit_file(path, "child\n", "child adds path")
+        .unwrap();
+    let node = add_worktree(&repo, "node", "main");
+    let before = repo
+        .writer_at(&node)
+        .commit_file(path, "node\n", "node adds path")
+        .unwrap();
+    let outcome = try_merge(repo.git(), &node, &child, &source, None, None, "fold child");
+    assert_merge_state_restored(&repo, &node, &before);
+    assert_eq!(std::fs::read_to_string(node.join(path)).unwrap(), "node\n");
+    if let Ok(MergeOutcome::ManualGitRequired { target, .. }) = &outcome {
+        assert_eq!(target, &before);
+    }
+    outcome
+}
+
+#[test]
+fn non_utf8_conflict_path_is_a_typed_error_after_abort() {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::OsStr::from_bytes(b"bad-\xff.txt");
+    let error = add_add_conflict(path.as_ref()).expect_err("cannot represent conflict path");
+    assert!(
+        matches!(error, WorktreeError::StorageFailure { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn unusual_conflict_path_survives_exactly() {
+    let path = "雪 dir/line\nbreak\ttab \"quote\" \\slash.txt";
+    match add_add_conflict(path.as_ref()).expect("manual conflict handoff") {
+        MergeOutcome::ManualGitRequired { paths, .. } => assert_eq!(paths, [path]),
+        other => panic!("expected a conflict handoff, got {other:?}"),
+    }
+}
+
+#[test]
+fn pre_merge_commit_hook_failure_is_a_git_failure_after_abort() {
+    let repo = TestRepo::init().expect("init repo");
+    repo.writer().commit_empty("base").unwrap();
+    let child_path = add_worktree(&repo, "child", "main");
+    let source = repo
+        .writer_at(&child_path)
+        .commit_file("child.txt", "child\n", "child work")
+        .unwrap();
+    let node_path = add_worktree(&repo, "node", "main");
+    let node_before = repo
+        .writer_at(&node_path)
+        .commit_file("node.txt", "node\n", "node work")
+        .unwrap();
+    let hook = repo.path().join(".git/hooks/pre-merge-commit");
+    std::fs::create_dir_all(hook.parent().expect("hooks dir")).expect("hooks dir");
+    std::fs::write(&hook, "#!/bin/sh\necho pre-merge-refused >&2\nexit 1\n").expect("write hook");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+            .expect("hook permissions");
+    }
+
+    let error = try_merge(
+        repo.git(),
+        &node_path,
+        &child_path,
+        &source,
+        None,
+        None,
+        "fold hook-refused merge",
+    )
+    .expect_err("a hook refusal with no unmerged entries is a GitFailure");
+    match error {
+        WorktreeError::GitFailure(receipt) => {
+            assert!(receipt.stderr.contains("pre-merge-refused"), "{receipt:?}");
+            assert!(receipt.args.iter().any(|arg| arg == "--no-ff"));
+        }
+        other => panic!("expected GitFailure, got {other:?}"),
+    }
+    assert_merge_state_restored(&repo, &node_path, &node_before);
+    assert!(!node_path.join("child.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(node_path.join("node.txt")).expect("target content survives"),
+        "node\n"
     );
 }
