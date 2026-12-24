@@ -501,18 +501,18 @@ fn build_commit_receipt(
         .map(GitOid::from_raw)
         .collect();
 
-    let files_out = git.try_read(
+    let files = git.nul_records(
         cwd,
         &[
             "diff-tree",
             "--no-commit-id",
             "--name-only",
+            "-z",
             "-r",
             "--root",
             oid.as_str(),
         ],
     )?;
-    let files = files_out.lines().into_iter().map(String::from).collect();
 
     Ok(CommitReceipt {
         worktree,

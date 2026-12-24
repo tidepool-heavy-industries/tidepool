@@ -862,3 +862,58 @@ fn inspection_failure_is_not_worktree_loss_and_preserves_baseline() {
     std::fs::rename(&retained, &git_dir).unwrap();
     assert!(monitor.reconcile(&id).unwrap().is_empty());
 }
+
+#[test]
+fn commit_receipt_returns_exact_utf8_paths_for_unusual_names() {
+    let repo = TestRepo::init().expect("init");
+    let w = repo.writer();
+    w.commit_file("base.txt", "base", "base").expect("base");
+    let (mut monitor, _journal_path, _tmp) = open_monitor();
+    let id = wt("w-odd-path");
+    monitor
+        .register(id.clone(), repo.path().to_path_buf())
+        .expect("register");
+    monitor.reconcile(&id).expect("priming reconcile");
+
+    let odd = "odd dir/雪\n\t\"quote\"\\back";
+    w.commit_file(odd, "bytes", "odd path")
+        .expect("commit odd path");
+    let events = monitor.reconcile(&id).expect("reconcile");
+    let cs = commits(&events);
+    assert_eq!(cs.len(), 1);
+    assert_eq!(cs[0].files, vec![odd.to_owned()]);
+}
+
+#[test]
+fn commit_receipt_refuses_non_utf8_paths_instead_of_aliasing() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = TestRepo::init().expect("init");
+    let w = repo.writer();
+    w.commit_file("base.txt", "base", "base").expect("base");
+    let (mut monitor, _journal_path, _tmp) = open_monitor();
+    let id = wt("w-bad-path");
+    monitor
+        .register(id.clone(), repo.path().to_path_buf())
+        .expect("register");
+    monitor.reconcile(&id).expect("priming reconcile");
+
+    let bad_name = std::ffi::OsStr::from_bytes(b"bad-\xff.txt");
+    w.commit_file("bad-\u{fffd}.txt", "valid", "distinct UTF-8 path")
+        .unwrap();
+    w.commit_file(bad_name, "bytes", "invalid UTF-8 path")
+        .unwrap();
+
+    let error = monitor
+        .reconcile(&id)
+        .expect_err("must refuse non-UTF-8 path");
+    assert!(
+        matches!(error, WorktreeError::StorageFailure { .. }),
+        "got {error:?}"
+    );
+    // A partial batch must not advance the baseline past the failed observation.
+    assert!(matches!(
+        monitor.reconcile(&id),
+        Err(WorktreeError::StorageFailure { .. })
+    ));
+}

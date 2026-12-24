@@ -121,7 +121,7 @@ impl ScriptedWriter<'_> {
     }
 
     /// Write a file (creating parents) without staging or committing it.
-    pub fn write_file(&self, rel: &str, contents: &str) -> Result<(), WorktreeError> {
+    pub fn write_file(&self, rel: impl AsRef<Path>, contents: &str) -> Result<(), WorktreeError> {
         let path = self.cwd.join(rel);
         if let Some(parent) = path.parent() {
             #[allow(clippy::expect_used, reason = "create parent dir")]
@@ -132,19 +132,26 @@ impl ScriptedWriter<'_> {
         Ok(())
     }
 
-    pub fn stage(&self, rel: &str) -> Result<(), WorktreeError> {
-        self.git.try_run(&self.cwd, &["add", "--", rel])?;
+    pub fn stage(&self, rel: impl AsRef<Path>) -> Result<(), WorktreeError> {
+        self.git.try_run(
+            &self.cwd,
+            &[
+                std::ffi::OsStr::new("add"),
+                "--".as_ref(),
+                rel.as_ref().as_os_str(),
+            ],
+        )?;
         Ok(())
     }
 
     /// Write, stage, and commit one file. Returns the new commit.
     pub fn commit_file(
         &self,
-        rel: &str,
+        rel: impl AsRef<Path>,
         contents: &str,
         message: &str,
     ) -> Result<GitOid, WorktreeError> {
-        self.write_file(rel, contents)?;
+        self.write_file(rel.as_ref(), contents)?;
         self.stage(rel)?;
         self.git
             .try_run(&self.cwd, &["commit", "-q", "-m", message])?;

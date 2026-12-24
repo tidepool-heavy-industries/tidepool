@@ -149,6 +149,39 @@ pub fn parse_porcelain_v1_z(bytes: &[u8]) -> Result<Vec<StatusEntry<'_>>, GitSta
     Ok(entries)
 }
 
+/// Refusal from decoding a NUL-terminated Git path protocol.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+enum GitPathError {
+    #[error("malformed NUL-delimited Git path records: {0}")]
+    Malformed(&'static str),
+    #[error("Git path is not valid UTF-8: {0:02x?}")]
+    NonUtf8Path(Vec<u8>),
+}
+
+/// Decode NUL-terminated path records exactly. Git `-z` path protocols emit
+/// raw path bytes; a missing terminator, empty record, or invalid UTF-8 is
+/// refused rather than merged through replacement characters into another
+/// path identity.
+fn parse_nul_records(bytes: &[u8]) -> Result<Vec<String>, GitPathError> {
+    use GitPathError::Malformed;
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = bytes
+        .strip_suffix(&[0])
+        .ok_or(Malformed("missing final NUL"))?;
+    let mut paths = Vec::new();
+    for path in body.split(|byte| *byte == 0) {
+        if path.is_empty() {
+            return Err(Malformed("empty path record"));
+        }
+        let path =
+            std::str::from_utf8(path).map_err(|_| GitPathError::NonUtf8Path(path.to_vec()))?;
+        paths.push(path.to_owned());
+    }
+    Ok(paths)
+}
+
 std::thread_local! {
     static ACTIVE_BACKINGS: std::cell::RefCell<Vec<ScopeBacking>> = const { std::cell::RefCell::new(Vec::new()) };
     static SCOPED_IDENTITIES: std::cell::RefCell<Vec<ScopedIdentity>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -947,6 +980,18 @@ impl GitCli {
         self.run_output(cwd, args, GitAccess::Read)
             .map(|output| output.stdout)
             .map_err(WorktreeError::GitFailure)
+    }
+
+    /// Read exact UTF-8 records from a read-only Git `-z` command.
+    /// The bytes come through [`Self::stdout_bytes`]; malformed records and
+    /// non-UTF-8 paths become a typed refusal rather than a lossy path alias.
+    pub(crate) fn nul_records<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+    ) -> Result<Vec<String>, WorktreeError> {
+        let bytes = self.stdout_bytes(cwd, args)?;
+        parse_nul_records(&bytes).map_err(|error| crate::storage::storage_failure(cwd, error))
     }
 
     /// Working files eligible for a source snapshot: indexed paths, including
@@ -1900,6 +1945,23 @@ mod admission_tests {
 #[cfg(test)]
 mod status_tests {
     use super::{parse_porcelain_v1_z, GitStatusError};
+
+    #[test]
+    fn nul_records_require_complete_nonempty_utf8_fields() {
+        use super::{parse_nul_records, GitPathError};
+        assert!(parse_nul_records(b"").unwrap().is_empty());
+        assert_eq!(parse_nul_records(b"a\0 b\n\0").unwrap(), ["a", " b\n"]);
+        for bytes in [b"a".as_slice(), b"\0", b"a\0\0", b"a\0b"] {
+            assert!(matches!(
+                parse_nul_records(bytes),
+                Err(GitPathError::Malformed(_))
+            ));
+        }
+        assert!(matches!(
+            parse_nul_records(b"a\0\xff\0"),
+            Err(GitPathError::NonUtf8Path(_))
+        ));
+    }
 
     #[test]
     fn porcelain_preserves_paths_and_rename_copy_sources() {

@@ -99,20 +99,15 @@ struct RepositorySample {
 
 fn sample(git: &GitCli, cwd: &Path, base: &GitOid) -> Result<RepositorySample, WorktreeError> {
     let submitted_head = HeadState::read(git, cwd)?;
-    let committed_paths = git
-        .try_read(
-            cwd,
-            &[
-                "diff",
-                "--name-only",
-                "-z",
-                &format!("{}..{}", base.as_str(), submitted_head.oid().as_str()),
-            ],
-        )?
-        .nul_fields()
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let committed_paths = git.nul_records(
+        cwd,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            &format!("{}..{}", base.as_str(), submitted_head.oid().as_str()),
+        ],
+    )?;
     Ok(RepositorySample {
         submitted_head,
         committed_paths,

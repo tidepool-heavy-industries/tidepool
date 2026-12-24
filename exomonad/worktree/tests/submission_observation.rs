@@ -141,3 +141,56 @@ fn a_removed_checkout_is_lost_not_an_empty_observation() {
         Err(WorktreeError::WorktreeLost(handle.id().clone()))
     );
 }
+
+#[test]
+fn submission_sample_returns_exact_utf8_committed_paths_for_unusual_names() {
+    let repo = TestRepo::init().expect("init");
+    repo.writer()
+        .commit_file("base.txt", "base", "base")
+        .expect("base commit");
+    let storage = tempfile::TempDir::new().expect("storage");
+    let manager = manager_over(&repo, storage.path());
+    let handle = manager
+        .create(&WorktreeSpec::from_current_repository("worker"))
+        .expect("create worktree");
+    let odd = "odd dir/雪\n\t\"quote\"\\back";
+    repo.writer_at(handle.cwd())
+        .commit_file(odd, "bytes", "odd path")
+        .expect("commit odd path");
+
+    let observed = manager
+        .observe_submission(&handle)
+        .expect("observe submission");
+
+    assert_eq!(observed.committed_paths, vec![odd.to_owned()]);
+}
+
+#[test]
+fn submission_sample_refuses_non_utf8_committed_paths_instead_of_aliasing() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = TestRepo::init().expect("init");
+    repo.writer()
+        .commit_file("base.txt", "base", "base")
+        .expect("base commit");
+    let storage = tempfile::TempDir::new().expect("storage");
+    let manager = manager_over(&repo, storage.path());
+    let handle = manager
+        .create(&WorktreeSpec::from_current_repository("worker"))
+        .expect("create worktree");
+    let bad_name = std::ffi::OsStr::from_bytes(b"bad-\xff.txt");
+    repo.writer_at(handle.cwd())
+        .commit_file("bad-\u{fffd}.txt", "valid", "distinct UTF-8 path")
+        .unwrap();
+    repo.writer_at(handle.cwd())
+        .commit_file(bad_name, "bytes", "invalid UTF-8 path")
+        .unwrap();
+
+    let error = manager
+        .observe_submission(&handle)
+        .expect_err("must refuse non-UTF-8 path");
+    assert!(
+        matches!(error, WorktreeError::StorageFailure { .. }),
+        "got {error:?}"
+    );
+}
