@@ -89,27 +89,103 @@ def observe(db, target, operation):
         ).fetchone()
         if final and final[0] in ("cancelled", "rejected"):
             raise RuntimeError(f"round {final[0]}")
-        return snapshot, final == ("completed",)
+        if final != ("completed",):
+            return snapshot, False
+
+        # This disposable run owns the entire forest. A worker can be reused,
+        # and a single provider round may incorporate several inputs. Compare
+        # exact binding heads and envelope counts, never turns per worker.
+        bindings = snapshot["bindings"] = []
+        quiet = True
+        for path, inc, state, tip, phase, pending, inputs, delivered in db.execute(
+            """SELECT b.agent_path, b.incarnation, i.state, a.head_request, h.round_phase,
+                      EXISTS (SELECT 1 FROM requests r
+                              WHERE r.branch=b.agent_path AND r.parent_id IS a.head_request),
+                      count(t.envelope_id), count(e.delivered_request)
+               FROM embedded_bindings b JOIN agents a ON a.path=b.agent_path
+               LEFT JOIN embedded_inference i USING (run_id, agent_path)
+               LEFT JOIN requests h ON h.id=a.head_request AND h.branch=b.agent_path
+                    AND h.embedded_run=b.run_id AND h.embedded_incarnation=b.incarnation
+               LEFT JOIN embedded_inputs t USING (run_id, agent_path, incarnation)
+               LEFT JOIN envelopes e ON e.id=t.envelope_id AND e.recipient=b.agent_path
+               WHERE b.run_id=? GROUP BY b.agent_path, b.incarnation ORDER BY b.agent_path""",
+            (run,),
+        ):
+            gate = json.loads(state)["state"] if state else None
+            bindings.append(dict(actor=path, incarnation=inc, head=tip, phase=phase,
+                                 inference=gate, pending=bool(pending), inputs=inputs,
+                                 delivered=delivered))
+            if gate == "blocked":
+                raise RuntimeError(f"inference blocked for {path}@{inc}")
+            if gate != "idle" or pending or inputs != delivered:
+                quiet = False
+            elif phase in ("cancelled", "rejected"):
+                raise RuntimeError(f"round {phase} for {path}@{inc}")
+            elif inputs and phase != "completed":
+                # An unused worker can have just its initial context seed.
+                quiet = False
+        return snapshot, quiet
+
+
+def outstanding(started, deadline, summary):
+    """Sample typed request ownership without executing a notebook cell."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("interactive deadline exceeded before actor observation")
+    command = [Path(started["run_root"]) / "bin/exomonad",
+               "proxy", started["session"], "--actors", "--json"]
+    reply = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=remaining, check=True)
+    graph = json.loads(reply.stdout)
+    root = started["status"]["phase"]["root_actor"]
+    if graph["protocol_version"] != 1 or not any(
+        node["actor"] == root and node["lifecycle"] == "Live" for node in graph["actors"]
+    ):
+        raise RuntimeError("actor graph unavailable or root replaced")
+    # Both sets come from RequestRegistry. They retain queued activations,
+    # replies in settlement and cancellations awaiting target acknowledgement.
+    # Actor retirement itself says nothing about the outcome of a request.
+    pending = summary["outstanding"] = []
+    for node in graph["actors"]:
+        if node["lifecycle"] is None:
+            raise RuntimeError(f"unknown lifecycle for {node['actor']}")
+        if node["active_requests"] or node["queued_requests"]:
+            pending.append(dict(actor=node["actor"], active=node["active_requests"],
+                                queued=node["queued_requests"]))
+    return bool(pending)
 
 
 def monitor(started, target, operation, deadline, limit, summary):
     store = Path(started["run_root"]) / "harness/store.sqlite"
     db = sqlite3.connect(store.as_uri() + "?mode=ro", uri=True, timeout=1)
+
+    def check():
+        status = json.loads(Path(started["status_path"]).read_bytes())
+        if (status["run_id"] != target["run"] or
+                status["phase"]["state"] in ("failed", "exited") or
+                (status.get("root") or {}).get("terminal") is not None):
+            raise RuntimeError("host or root unavailable")
+        state, complete = observe(db, target, operation)
+        summary.update(state)
+        # Polling can overshoot. Count issued requests across all actors,
+        # including an in-progress attempt, and allow the last one to finish.
+        if state["rounds"] > limit:
+            raise RuntimeError(f"observed {state['rounds']} rounds, limit {limit}")
+        return state if complete else None
+
     try:
+        next_graph = 0
         while time.monotonic() < deadline:
-            status = json.loads(Path(started["status_path"]).read_bytes())
-            if (status["run_id"] != target["run"] or
-                    status["phase"]["state"] in ("failed", "exited") or
-                    (status.get("root") or {}).get("terminal") is not None):
-                raise RuntimeError("host or root unavailable")
-            state, complete = observe(db, target, operation)
-            summary.update(state)
-            # Polling can overshoot. Count issued requests across all actors,
-            # including an in-progress attempt, and allow the last one to finish.
-            if state["rounds"] > limit:
-                raise RuntimeError(f"observed {state['rounds']} rounds, limit {limit}")
-            if complete:
-                return
+            candidate = check()
+            if candidate and time.monotonic() >= next_graph:
+                # The graph and Harness are separate observations. Bracket the
+                # graph with matching snapshots. This assumes a single external
+                # input and cannot fence future timers or background commands.
+                if not outstanding(started, deadline, summary) and check() == candidate:
+                    if time.monotonic() < deadline:
+                        return
+                    break
+                next_graph = time.monotonic() + 1
             time.sleep(0.25)
         raise TimeoutError("interactive deadline exceeded")
     finally:
@@ -144,10 +220,10 @@ def capture(summary, output, trace):
     with (output / "timeline.jsonl").open("x") as dest:
         for row in timeline.rows(Path(summary["run_root"]), trace, report=report):
             print(json.dumps(row, separators=(",", ":")), file=dest)
-            if row["actor"] != "/root" or row["state"] != "completed":
+            if row["state"] != "completed":
                 continue
             report["completed"] += 1
-            if row["request"] == summary.get("head"):
+            if row["actor"] == "/root" and row["request"] == summary.get("head"):
                 final_observed = True
             if (row["coverage"] != "ok" or row["hook"] != "succeeded"
                     or row["review"]["coverage"] not in ("ok", "skipped", "legacy")):

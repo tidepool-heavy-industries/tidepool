@@ -33,6 +33,7 @@ class Trial(unittest.TestCase):
             CREATE TABLE agents(path,head_request);
             CREATE TABLE embedded_bindings(run_id,agent_path,incarnation);
             CREATE TABLE embedded_inference(run_id,agent_path,state);
+            CREATE TABLE embedded_inputs(run_id,agent_path,incarnation,envelope_id);
             CREATE TABLE embedded_commands(run_id,operation_id,state,envelope_id);
             CREATE TABLE envelopes(id,recipient,delivered_request);
             CREATE TABLE requests(id,parent_id,branch,embedded_run,embedded_incarnation,round_phase);
@@ -50,6 +51,8 @@ class Trial(unittest.TestCase):
                 ("answer", "first", self.id, "completed"),
             ])
         self.commands = []
+        self.actors = [dict(actor=dict(id=4, incarnation=7), lifecycle="Live",
+                            active_requests=[], queued_requests=[])]
         self.events = [
             dict(self.target, request=req, state="completed", hook="succeeded", coverage="ok",
                  review={"coverage": "skipped"})
@@ -65,6 +68,43 @@ class Trial(unittest.TestCase):
         mock = patch("timeline.rows", read_timeline)
         mock.start()
         self.addCleanup(mock.stop)
+
+    def test_root_idle_does_not_prove_child_finished(self):
+        with self.db:
+            self.db.execute("INSERT INTO embedded_commands VALUES (?,'op','input_admitted',1)",
+                            (self.id,))
+            self.db.execute("INSERT INTO agents VALUES ('/worker',NULL)")
+            self.db.execute("INSERT INTO embedded_bindings VALUES (?,'/worker','1')", (self.id,))
+            self.db.execute("INSERT INTO embedded_inference VALUES (?,'/worker',?)",
+                            (self.id, '{"state":"running"}'))
+
+        def quiet():
+            self.db.commit()
+            return run.observe(self.db, self.target, "op")[1]
+
+        self.assertFalse(quiet())
+        self.db.execute("""UPDATE embedded_inference SET state='{"state":"idle"}'""")
+        self.assertTrue(quiet())  # newly spawned, no work
+        self.db.execute("INSERT INTO embedded_inputs VALUES (?,'/worker','1',2)", (self.id,))
+        self.db.execute("INSERT INTO envelopes VALUES (2,'/worker',NULL)")
+        self.assertFalse(quiet())
+        self.db.execute("UPDATE envelopes SET delivered_request='job' WHERE id=2")
+        self.db.execute("INSERT INTO requests VALUES ('job',NULL,'/worker',?,'1','pending')",
+                        (self.id,))
+        self.assertFalse(quiet())
+        self.db.execute("UPDATE requests SET round_phase='completed' WHERE id='job'")
+        self.db.execute("UPDATE agents SET head_request='job' WHERE path='/worker'")
+        self.assertTrue(quiet())
+        self.db.execute("UPDATE requests SET embedded_incarnation='2' WHERE id='job'")
+        self.assertFalse(quiet())
+        self.db.execute("UPDATE requests SET embedded_incarnation='1' WHERE id='job'")
+        self.db.execute("INSERT INTO requests VALUES ('next','job','/worker',?,'1','pending')",
+                        (self.id,))
+        self.assertFalse(quiet())
+        self.db.execute("UPDATE requests SET round_phase='cancelled' WHERE id='next'")
+        self.db.execute("UPDATE agents SET head_request='next' WHERE path='/worker'")
+        with self.assertRaisesRegex(RuntimeError, 'cancelled for /worker@1'):
+            quiet()
 
     def test_only_idle_settled_descendant_proves_completion(self):
         def done():
@@ -98,6 +138,11 @@ class Trial(unittest.TestCase):
         _, action, *args = map(str, command)
         if action == "operator":
             action = args[2]
+        if action == "proxy" and "--actors" in args:
+            self.commands.append("actors")
+            self.assertEqual(args, [self.session, "--actors", "--json"])
+            reply = dict(protocol_version=1, session="operator", actors=self.actors)
+            return subprocess.CompletedProcess(command, 0, json.dumps(reply).encode())
 
         def option(name):
             return args[args.index(name) + 1]
@@ -111,7 +156,7 @@ class Trial(unittest.TestCase):
 
         self.commands.append(action)
         if action == "init":
-            session = option("--session")
+            self.session = session = option("--session")
             self.assertIn("--no-attach", args)
             run_id = self.args.workspace / ".exomonad/sessions" / session / "run-id"
             run_id.parent.mkdir(parents=True)
@@ -158,12 +203,12 @@ class Trial(unittest.TestCase):
 
         def record(command, **kwargs):
             executables.append(command[0])
-            self.fake(command, **kwargs)
+            return self.fake(command, **kwargs)
 
         with patch("run.subprocess.run", record):
             result = run.run(self.args)
         self.assertEqual(result["errors"], [])
-        self.assertEqual(executables, [self.args.exomonad] + [self.root / "bin/exomonad"] * 5)
+        self.assertEqual(executables, [self.args.exomonad] + [self.root / "bin/exomonad"] * 6)
 
     def test_uncertain_input_queries_once_then_settles_and_stops(self):
         with patch("run.subprocess.run", self.fake):
@@ -172,9 +217,62 @@ class Trial(unittest.TestCase):
         self.assertTrue(result["completed"] and result["stopped"])
         self.assertEqual(result["rounds"], 2)
         self.assertEqual(self.commands, [
-            "init", "proxy", "input", "input-status", "stop", "run-map", "timeline",
+            "init", "proxy", "input", "input-status", "actors", "stop", "run-map", "timeline",
         ])
         self.assertEqual(self.args.output.stat().st_mode & 0o777, 0o700)
+
+    def test_reused_worker_and_changing_harness_require_a_stable_observation(self):
+        worker = dict(actor=dict(id=5, incarnation=1), lifecycle="Live",
+                      active_requests=[6], queued_requests=[7])
+        self.actors.append(worker)
+        clock = [0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        def observe(command, **kwargs):
+            result = self.fake(command, **kwargs)
+            if "--actors" in command:
+                if worker["active_requests"]:
+                    worker["active_requests"].clear()
+                elif worker["queued_requests"]:
+                    worker["queued_requests"].clear()
+                elif self.commands.count("actors") == 3:
+                    # An input arrived and settled between the two store reads.
+                    with self.db:
+                        self.db.execute("INSERT INTO embedded_inputs VALUES (?,'/root','7',2)",
+                                        (self.id,))
+                        self.db.execute("INSERT INTO envelopes VALUES (2,'/root','answer')")
+            return result
+
+        with patch("run.subprocess.run", observe), patch("run.time.sleep", advance), patch(
+            "run.time.monotonic", lambda: clock[0]
+        ):
+            result = run.run(self.args)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(self.commands.count("actors"), 4)
+        self.assertEqual(result["outstanding"], [])
+        self.assertGreaterEqual(clock[0], 3)
+
+    def test_terminal_root_is_not_a_completion_observation(self):
+        self.actors[0]["lifecycle"] = {"Exited": {"kind": "completed"}}
+        with patch("run.subprocess.run", self.fake):
+            result = run.run(self.args)
+        self.assertTrue(result["stopped"])
+        self.assertFalse(result["completed"])
+        self.assertIn("actor graph", result["errors"][0]["detail"])
+
+    def test_child_annotation_gap_and_root_head_are_independent(self):
+        self.events.append(dict(self.events[0], actor="/worker", request="job", coverage="missing"))
+        with patch("run.subprocess.run", self.fake):
+            result = run.run(self.args)
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["annotations"], {"completed": 3, "gaps": ["job"]})
+        self.assertEqual([e["stage"] for e in result["errors"]], ["timeline"])
+
+        self.events = [dict(self.events[1], actor="/worker")]
+        with self.assertRaisesRegex(ValueError, "incomplete turn evidence"):
+            run.capture(result, self.args.workspace, Path(result["trace"]))
 
     def test_successful_task_without_hook_is_an_incomplete_experiment(self):
         self.events[0].update(hook=None, coverage="missing")

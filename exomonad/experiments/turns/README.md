@@ -202,11 +202,20 @@ no sandbox.
 
 ## Follow the work
 
-The runner submits once, checks the same operation if acknowledgement is
-lost and waits for an idle root with a settled head descended from that
-input. The interactive deadline starts after startup and the optional
-operator probe. Polling issued Harness requests across all actors can
-overshoot the round limit. Jev calls are separate.
+The runner submits once and checks the same operation if acknowledgement is
+lost. Once the root's settled head descends from that input, the runner
+checks all workspace agents for pending inference, undelivered inputs and
+unfinished rounds. It reads active and queued typed requests through the
+operator graph, then checks that the same heads and input counts are still
+settled. A worker may stay live for another assignment.
+
+This observation covers a fresh, single-assignment run. Finish background
+jobs and timers inside the assignment. No observation can exclude work
+scheduled for later. The lead should inspect typed outcomes before finishing.
+A settled reply can report a blocker or a candidate that still needs review.
+The interactive deadline starts after startup and the optional operator probe.
+Polling issued Harness requests across all actors can overshoot the round
+limit. Jev calls are separate.
 
 `summary.json` separates task completion, verified shutdown and annotation
 gaps. Read `timeline.jsonl` for original provider requests, ordered calls,
@@ -220,7 +229,8 @@ scores and failure. A legacy primary lacks a review selection. An empty
 selection means `skipped`. For a selected review, the reader checks the
 request, actor, incarnation, disposition and ordered labels against the
 validated primary. A missing, failed, duplicate or invalid review leaves
-primary scores intact and counts as a gap on a completed root turn.
+primary scores intact and counts as a gap on any completed turn. Use the
+instrumented spec for every model agent whose work enters this experiment.
 The reader never infers which questions should have fired from the scores.
 
 The v2 event replaces the fixed v1 question set and redundant score map.
