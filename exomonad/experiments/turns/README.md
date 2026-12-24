@@ -22,8 +22,7 @@ read and the context edit run in an ordinary synchronous Haskell tool.
 The edit takes effect at successful settlement. Both page tools run in
 response order, so a recall and a new read in the same response see a
 consistent sequence. Other tools can still be in flight. Only editable,
-identifiable earlier results in recent
-history are candidates. Failed reads leave the earlier page in place.
+identifiable earlier results in recent history are candidates. Failed reads leave the earlier page in place.
 The original result is historical evidence even if the file later changes.
 The actor can read the current file again with `browse` or retrieve the
 earlier contents by passing the reference object in the marker directly to
@@ -91,6 +90,17 @@ small change for the next workspace. A missing regression belongs in the
 project tests. A judgment that needs context can become a Jev question.
 For example, a path test can succeed after opening the wrong database. Put
 a valid second database at the ambiguous path and check the selected identity.
+
+For a claim about missing coverage, separate “does a test use these bytes?”
+from “what would make that test fail?” A table of malformed paths might
+already contain the proposed input and accept any parse error. Search the
+exact input and inspect the assertion before adding a duplicate case.
+
+This distinction also suggests a way to compose questions. First ask whether
+the agent is about to claim a case is absent. On a positive answer, use the
+specific input to find candidate tests, then ask about the assertions with
+those excerpts in view. A clipped turn history alone cannot establish absence.
+That follow-up belongs in the project policy if repeated reviews justify it.
 
 For an intervention, edit `Cartridges/Advice.hs`. The base tool hook gets
 first choice, including any selection made with `focus`. Only an unchanged
