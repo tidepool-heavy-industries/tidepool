@@ -30302,39 +30302,52 @@ pub(crate) mod request_tests {
         );
     }
 
+    async fn captured_installer_fixture(
+        client: crate::CompilerPreparationClient,
+        binding: &str,
+    ) -> (
+        ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
+        crate::ActorSessionContext,
+        ActivationPrivateGuard,
+        tempfile::TempDir,
+    ) {
+        let (machines, mut public, source, root) = actor_registry_fixture();
+        let (captured, owner) = world_query_test_source_files_with_support(
+            &[vec![(
+                "CapturedSpecInstaller.hs",
+                include_str!("fixtures/captured-spec-installer.hs"),
+            )]],
+            &source.base_include,
+        );
+        public.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
+        let (workbench, private, cleanup) = ResidentActorWorkbench::new(
+            machines,
+            source
+                .with_imports("qualified CapturedSpecInstaller")
+                .bind_preparation(client),
+            None,
+        )
+        .admit_private_cell_with_source_for_test(public.clone(), captured, owner)
+        .await;
+        workbench
+            .execute_cell_for_test(private.clone(), binding)
+            .await
+            .unwrap();
+        workbench
+            .publish_completed_cell_for_test(private)
+            .await
+            .unwrap();
+        (workbench, public, cleanup, root)
+    }
+
     #[tokio::test]
     async fn explicit_installer_keeps_capture_and_replacement_leases_without_recompiling() {
-        with_test_compiler_owner(|preparation_client| async move {
-            let (session, context, mut source, _root) = host_mount_fixture();
-            let authored = tempfile::tempdir().unwrap();
-            std::fs::write(
-                authored.path().join("CapturedSpecInstaller.hs"),
-                include_str!("fixtures/captured-spec-installer.hs"),
-            )
-            .unwrap();
-            let mut include_roots = source.base_include.to_vec();
-            include_roots.push(authored.path().to_path_buf());
-            source.base_include = include_roots.into();
-            source.preamble =
-                insert_preamble_imports(&source.preamble, "qualified CapturedSpecInstaller").into();
-            let machines = Arc::new(ActorMachineRegistry::new());
-            machines.insert_idle(context.placement.session, Box::new(session));
-            let (workbench, private_context, _workbench_cleanup) = ResidentActorWorkbench::new(machines, (source).bind_preparation(preparation_client.clone()), None)
-                .admit_private_cell_for_test(context.clone())
-                .await
-                .unwrap();
-            workbench
-                .execute_cell_for_test(
-                    private_context.clone(),
-                    include_str!("fixtures/captured-replacement-installers-bind.hs"),
-                )
-                .await
-                .unwrap();
-            workbench
-                .publish_completed_cell_for_test(private_context)
-                .await
-                .unwrap();
-            let (installer, replacement) = workbench
+        with_test_compiler_owner(|client| async move {
+            let (workbench, context, _cleanup, _root) = captured_installer_fixture(
+                client,
+                include_str!("fixtures/captured-replacement-installers-bind.hs"),
+            ).await;
+            let (installer, replacement, changed_installer) = workbench
                 .access
                 .with_machine(context.clone(), |session, context, _| {
                     let retain = |session: &mut ResidentSession<_, _>, name: &str| {
@@ -30353,12 +30366,16 @@ pub(crate) mod request_tests {
                                 .unwrap(),
                         )
                     };
-                    Ok((retain(session, "installer"), retain(session, "replacement")))
+                    Ok((
+                        retain(session, "installer"),
+                        retain(session, "replacement"),
+                        retain(session, "changedInstaller"),
+                    ))
                 })
                 .await
                 .unwrap();
             let before = tidepool_extract_cmd::extract_spawn_count();
-        let first_prepared = workbench.prepare_explicit_tools(context.clone(), 1, vec![], installer.clone()).await.unwrap();
+            let first_prepared = workbench.prepare_explicit_tools(context.clone(), 1, vec![], installer.clone()).await.unwrap();
             assert!(first_prepared.source_originals.is_empty());
             let first = Arc::new(first_prepared.tools);
             assert!(installer.published_source_original_selections().is_empty(),
@@ -30455,11 +30472,11 @@ pub(crate) mod request_tests {
                 Err(SpecReplacementError::Unavailable)
             );
             let active = state.current().unwrap();
-            let mut changed = workbench
-                .prepare_explicit_candidate_tools(context.clone(), 3, vec![], installer)
+            let changed = workbench
+                .prepare_explicit_candidate_tools(context.clone(), 3, vec![], changed_installer)
                 .await
                 .unwrap();
-            changed.endpoints.clear();
+            assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before);
             assert_eq!(
                 state.replace_explicit(&active, Arc::new(changed)),
                 Err(SpecReplacementError::SurfaceChanged)
@@ -30518,61 +30535,19 @@ pub(crate) mod request_tests {
                     .unwrap();
                 assert_captured_tool_result(&workbench, context.clone(), step, expected_output).await;
             }
-            drop(state.drain_retired());
-            assert!(matches!(
-                state.snapshot_for_call(),
-                Err(crate::ResidentToolError::Unavailable(_))
-            ));
+            assert!(state.is_retired());
         })
         .await
     }
 
     #[tokio::test]
     async fn explicit_spawn_installer_requires_exactly_one_request_receiver() {
-        with_test_compiler_owner(
-            explicit_spawn_installer_requires_exactly_one_request_receiver_with_preparation_client,
-        )
-        .await
-    }
-
-    async fn explicit_spawn_installer_requires_exactly_one_request_receiver_with_preparation_client(
-        preparation_client: crate::CompilerPreparationClient,
-    ) {
-        with_test_compiler_owner(|_| async {
-            let (session, public_context, mut source, _root) = host_mount_fixture();
-            let authored = tempfile::tempdir().unwrap();
-            std::fs::write(
-                authored.path().join("CapturedSpecInstaller.hs"),
-                include_str!("fixtures/captured-spec-installer.hs"),
+        with_test_compiler_owner(|client| async move {
+            let (workbench, context, _cleanup, _root) = captured_installer_fixture(
+                client,
+                include_str!("fixtures/captured-spec-installer-bind.hs"),
             )
-            .unwrap();
-            let mut include_roots = source.base_include.to_vec();
-            include_roots.push(authored.path().to_path_buf());
-            source.base_include = include_roots.into();
-            source.preamble =
-                insert_preamble_imports(&source.preamble, "qualified CapturedSpecInstaller").into();
-            let machines = Arc::new(ActorMachineRegistry::new());
-            machines.insert_idle(public_context.placement.session, Box::new(session));
-            let (workbench, private_context, _workbench_cleanup) = ResidentActorWorkbench::new(
-                machines,
-                (source).bind_preparation(preparation_client.clone()),
-                None,
-            )
-            .admit_private_cell_for_test(public_context.clone())
-            .await
-            .unwrap();
-            workbench
-                .execute_cell_for_test(
-                    private_context.clone(),
-                    include_str!("fixtures/captured-spec-installer-bind.hs"),
-                )
-                .await
-                .unwrap();
-            workbench
-                .publish_completed_cell_for_test(private_context)
-                .await
-                .unwrap();
-            let context = public_context;
+            .await;
             let (
                 installer,
                 application_installer,

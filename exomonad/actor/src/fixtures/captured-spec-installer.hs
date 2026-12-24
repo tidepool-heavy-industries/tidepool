@@ -5,6 +5,7 @@
 {-# LANGUAGE TypeOperators #-}
 module CapturedSpecInstaller
   ( installer
+  , changedInstaller
   , applicationInstaller
   , duplicateReceiverInstaller
   ) where
@@ -32,6 +33,18 @@ installer captured _ = installSpec @'[] defaultSpec
   , afterTurn = Just $ \turn -> case turnDisposition turn of
       Continuing | completedTurnId turn == captured -> pure ()
       _ -> error "turn did not match captured installer"
+  }
+
+data ChangedTools mode = ChangedTools
+  { differentProbe :: mode :- RawCall Text
+  }
+  deriving Generic
+
+changedInstaller :: Text -> Int -> Eff (AgentTools ': ContextOrderedEffects '[]) ()
+changedInstaller captured _ = installSpec @'[] defaultSpec
+  { specTools = ChangedTools
+      { differentProbe = presentWith id $ rawTool "changed tool" $ \_ -> pure captured
+      }
   }
 
 applicationInstaller :: Text -> Int -> Eff (AgentTools ': ContextOrderedEffects '[]) ()
