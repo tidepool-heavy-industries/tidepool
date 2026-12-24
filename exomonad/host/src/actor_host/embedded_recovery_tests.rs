@@ -33,6 +33,8 @@ impl exomonad_actor::JevBackend for RecoveryPersonaJev {
 const PROCESS_TEST: &str =
     "actor_host::embedded_recovery_tests::process_helpers::production_recovery_process";
 const SECRET: &str = "offline-production-recovery-secret-is-long-enough";
+const INTERRUPTED_CALL: &str = "interrupted-notebook";
+const INTERRUPTED_SOURCE: &str = include_str!("fixtures/embedded_interrupted_effect.hs");
 
 #[derive(Clone, Copy)]
 enum RecoveryObservation {
@@ -268,14 +270,44 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                 usage: Usage::default(),
             });
         }
-        if matches!(self.phase.as_str(), "publish-original" | "execute-original") {
+        if self.phase == "interrupt-original" && count >= 3 {
+            if count > 3 {
+                let outcome = request
+                    .input
+                    .iter()
+                    .find(|item| {
+                        item.0["type"] == "function_call_output"
+                            && item.0["call_id"] == INTERRUPTED_CALL
+                    })
+                    .map(|item| &item.0["output"]);
+                panic!("notebook returned before the host was stopped at the form: {outcome:?}");
+            }
+            std::fs::write(
+                self.root.join("interrupt-issuer.json"),
+                serde_json::to_vec(&prepared.request_id()).unwrap(),
+            )
+            .unwrap();
+            return Ok(ResponsesTurn {
+                response_id: format!("{}-{count}", self.phase),
+                items: vec![super::test_campaign::haskell_call(
+                    INTERRUPTED_CALL,
+                    INTERRUPTED_SOURCE,
+                )],
+                usage: Usage::default(),
+            });
+        }
+        let publish = matches!(
+            self.phase.as_str(),
+            "publish-original" | "interrupt-original"
+        );
+        if publish || self.phase == "execute-original" {
             assert!(
                 count <= 2,
                 "the first successor must already contain the final resident result"
             );
             let call = format!("{}-cell", self.phase);
             let items = if count == 1 {
-                let source = if self.phase == "publish-original" {
+                let source = if publish {
                     tidepool_testing::fixture_source(
                         "exomonad/host/src/actor_host/fixtures/embedded_cold_declaration.hs",
                     )
@@ -306,7 +338,7 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                         receipts.iter().all(|item| item["status"] == "committed"),
                         "resident item failed: {output}"
                     );
-                    if self.phase == "publish-original" {
+                    if publish {
                         assert!(
                             receipts.iter().any(|item| item["installedBindings"]
                                 .as_array()
@@ -538,7 +570,27 @@ fn production_recovery_helper_refuses_missing_required_settings() {
     }
 }
 
-struct Process(Child, Option<ActorRef>);
+struct Process {
+    child: Child,
+    predecessor: Option<ActorRef>,
+    log: PathBuf,
+}
+
+impl Process {
+    fn diagnostic(&self) -> String {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_else(|error| format!("cannot read {}: {error}", self.log.display()))
+    }
+
+    fn assert_running(&mut self, description: &str) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            panic!(
+                "production host exited with {status} while waiting for {description}: {}",
+                self.diagnostic()
+            );
+        }
+    }
+}
 
 async fn assert_retained_initial_context(
     run: &Path,
@@ -589,10 +641,10 @@ fn observed_root(root: &Path) -> Option<exomonad_actor::DurableActorRecord> {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
         }
-        let _ = self.0.wait();
+        let _ = self.child.wait();
     }
 }
 
@@ -624,30 +676,27 @@ fn launch(root: &Path, phase: &str, expectation: RecoveryExpectation<'_>) -> Pro
             None
         }
     };
-    let output = std::fs::File::create(root.join(format!("{phase}.log"))).unwrap();
-    Process(
-        command
+    let log = root.join(format!("{phase}.log"));
+    let output = std::fs::File::create(&log).unwrap();
+    Process {
+        child: command
             .env("TIDEPOOL_RECOVERY_TEST_ROOT", root)
             .env("TIDEPOOL_RECOVERY_TEST_PHASE", phase)
             .stdout(Stdio::from(output.try_clone().unwrap()))
             .stderr(Stdio::from(output))
             .spawn()
             .unwrap(),
-        previous,
-    )
+        predecessor: previous,
+        log,
+    }
 }
 
 async fn ready(root: &Path, phase: &str, process: &mut Process) -> serde_json::Value {
     tokio::time::timeout(Duration::from_secs(360), async {
         loop {
-            if let Some(status) = process.0.try_wait().unwrap() {
-                panic!(
-                    "production {phase} exited {status}: {}",
-                    std::fs::read_to_string(root.join(format!("{phase}.log"))).unwrap()
-                );
-            }
+            process.assert_running(phase);
             if let Some(current) = observed_root(root) {
-                if Some(current.admission.actor) != process.1 {
+                if Some(current.admission.actor) != process.predecessor {
                     assert!(
                         current.terminal.is_none(),
                         "production {phase} actor {} retired before readiness: {:?}",
@@ -658,12 +707,12 @@ async fn ready(root: &Path, phase: &str, process: &mut Process) -> serde_json::V
             }
             if let Ok(bytes) = std::fs::read(root.join(format!("{phase}.ready"))) {
                 if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    assert_eq!(value["pid"].as_u64(), Some(u64::from(process.0.id())));
+                    assert_eq!(value["pid"].as_u64(), Some(u64::from(process.child.id())));
                     let ready_actor: ActorRef =
                         serde_json::from_value(value["actor"].clone()).unwrap();
                     assert_ne!(
                         Some(ready_actor),
-                        process.1,
+                        process.predecessor,
                         "readiness cannot revive the predecessor"
                     );
                     let current =
@@ -684,7 +733,7 @@ async fn ready(root: &Path, phase: &str, process: &mut Process) -> serde_json::V
     .unwrap_or_else(|_| {
         panic!(
             "production {phase} startup timed out: {}",
-            std::fs::read_to_string(root.join(format!("{phase}.log"))).unwrap()
+            process.diagnostic()
         )
     })
 }
@@ -693,6 +742,23 @@ async fn input(
     target: &harness::embedding::HostIdentity,
     cookie: Option<&str>,
 ) -> String {
+    browser_command(
+        address,
+        cookie,
+        harness::server::HostCommand::Input {
+            target: target.clone(),
+            text: "continue retained conversation".into(),
+        },
+    )
+    .await
+    .0
+}
+
+async fn browser_command(
+    address: &str,
+    cookie: Option<&str>,
+    command: harness::server::HostCommand,
+) -> (String, harness::embedding::ClientOperationId) {
     let client = reqwest::Client::new();
     let api = format!("http://{address}/api");
     let origin = format!("http://{address}");
@@ -716,12 +782,10 @@ async fn input(
                 .to_owned()
         }
     };
-    let command = harness::server::ClientCommand::Host {
-        operation_id: harness::embedding::ClientOperationId(uuid::Uuid::new_v4()),
-        command: harness::server::HostCommand::Input {
-            target: target.clone(),
-            text: "continue retained conversation".into(),
-        },
+    let operation_id = harness::embedding::ClientOperationId(uuid::Uuid::new_v4());
+    let command = harness::server::browser_contract::ClientCommand::Host {
+        operation_id,
+        command: (&command).into(),
     };
     let response = client
         .post(format!("{api}/commands"))
@@ -732,7 +796,7 @@ async fn input(
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
-    cookie
+    (cookie, operation_id)
 }
 async fn wait_calls(root: &Path, phase: &str) {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -787,7 +851,7 @@ async fn actor_refused(root: &Path, phase: &str, process: &mut Process, expected
             assert!(!root.join(format!("{phase}.ready")).exists());
             assert!(!root.join(format!("{phase}.calls")).exists());
             if let Some(current) = observed_root(root) {
-                if Some(current.admission.actor) != process.1 {
+                if Some(current.admission.actor) != process.predecessor {
                     if let Some(terminal) = current.terminal {
                         assert_eq!(terminal.kind, exomonad_actor::ActorExitKind::Failed);
                         assert!(
@@ -798,10 +862,10 @@ async fn actor_refused(root: &Path, phase: &str, process: &mut Process, expected
                     }
                 }
             }
-            if let Some(status) = process.0.try_wait().unwrap() {
+            if let Some(status) = process.child.try_wait().unwrap() {
                 panic!(
                     "production {phase} exited {status} without the expected actor refusal: {}",
-                    std::fs::read_to_string(root.join(format!("{phase}.log"))).unwrap()
+                    process.diagnostic()
                 );
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -810,17 +874,17 @@ async fn actor_refused(root: &Path, phase: &str, process: &mut Process, expected
     .await
     .expect("recovered actor did not publish its installer refusal");
     // Actor retirement does not require the host's administrative service to exit.
-    if process.0.try_wait().unwrap().is_none() {
-        process.0.kill().unwrap();
+    if process.child.try_wait().unwrap().is_none() {
+        process.child.kill().unwrap();
     }
-    process.0.wait().unwrap();
+    process.child.wait().unwrap();
 }
 
 async fn refused(root: &Path, phase: &str, process: &mut Process, expected: &str) {
     tokio::time::timeout(Duration::from_secs(360), async {
         loop {
-            if let Some(status) = process.0.try_wait().unwrap() {
-                let log = std::fs::read_to_string(root.join(format!("{phase}.log"))).unwrap();
+            if let Some(status) = process.child.try_wait().unwrap() {
+                let log = process.diagnostic();
                 assert!(
                     !status.success(),
                     "invalid recovery unexpectedly exited successfully: {log}"
@@ -895,14 +959,14 @@ async fn production_startup_and_cold_successor_preserve_bound_conversation_witho
     let retained_root = fixture().await;
     let root = retained_root.as_path();
     let mut first = start(root, "first");
-    let first_pid = first.0.id();
+    let first_pid = first.child.id();
     let first_ready = ready(root, "first", &mut first).await;
     let old_actor: ActorRef = serde_json::from_value(first_ready["actor"].clone()).unwrap();
     let old = embedded_recovery::host_identity(&root.join("run"), "/root", old_actor);
     input(first_ready["address"].as_str().unwrap(), &old, None).await;
     wait_calls(root, "first").await;
-    first.0.kill().unwrap();
-    first.0.wait().unwrap();
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
     let old_calls = std::fs::read_to_string(root.join("first.calls")).unwrap();
     assert_eq!(
         old_calls, "1",
@@ -932,7 +996,7 @@ async fn production_startup_and_cold_successor_preserve_bound_conversation_witho
     let mut second = start(root, "second");
     assert_ne!(
         first_pid,
-        second.0.id(),
+        second.child.id(),
         "cold recovery requires a new process"
     );
     let second_ready = ready(root, "second", &mut second).await;
@@ -968,8 +1032,8 @@ async fn production_startup_and_cold_successor_preserve_bound_conversation_witho
         "1",
         "successor input must run exactly one provider turn",
     );
-    second.0.kill().unwrap();
-    second.0.wait().unwrap();
+    second.child.kill().unwrap();
+    second.child.wait().unwrap();
     let records = exomonad_actor::ActorRecoveryJournal::read_observed(
         &root.join("run/actor-lifecycle.v2.jsonl"),
     )
@@ -1027,7 +1091,7 @@ async fn production_persona_crash_preserves_edited_context_without_reinitializat
     let root = retained_root.as_path();
     let run = root.join("run");
     let mut original = start(root, "persona-original");
-    let original_pid = original.0.id();
+    let original_pid = original.child.id();
     let initial = ready(root, "persona-original", &mut original).await;
     assert_eq!(initial["pid"].as_u64(), Some(u64::from(original_pid)));
     let original_actor: ActorRef = serde_json::from_value(initial["actor"].clone()).unwrap();
@@ -1102,8 +1166,8 @@ async fn production_persona_crash_preserves_edited_context_without_reinitializat
         harness::context::ContextBlock::Text { reference: Some(current), role: harness::context::ContextRole::User, text, .. }
             if current.as_str() == reference && text == edited)));
     drop(store);
-    original.0.kill().unwrap();
-    assert_eq!(original.0.wait().unwrap().signal(), Some(9));
+    original.child.kill().unwrap();
+    assert_eq!(original.child.wait().unwrap().signal(), Some(9));
     drop(
         host_incarnation::HostRunLock::existing(&run)
             .expect("crashed process releases its actual run lock"),
@@ -1127,9 +1191,12 @@ async fn production_persona_crash_preserves_edited_context_without_reinitializat
     );
 
     let mut recovered = start(root, "persona-recovered");
-    assert_ne!(recovered.0.id(), original_pid);
+    assert_ne!(recovered.child.id(), original_pid);
     let resumed = ready(root, "persona-recovered", &mut recovered).await;
-    assert_eq!(resumed["pid"].as_u64(), Some(u64::from(recovered.0.id())));
+    assert_eq!(
+        resumed["pid"].as_u64(),
+        Some(u64::from(recovered.child.id()))
+    );
     let current_actor: ActorRef = serde_json::from_value(resumed["actor"].clone()).unwrap();
     assert_eq!(current_actor.id, original_actor.id);
     assert_eq!(
@@ -1211,8 +1278,8 @@ async fn production_persona_crash_preserves_edited_context_without_reinitializat
         harness::context::ContextBlock::Text { reference: Some(current), text, .. } if current.as_str() == reference && text == edited)));
     assert!(!root.join("persona-recovered.jev-calls").exists());
     drop(store);
-    recovered.0.kill().unwrap();
-    assert_eq!(recovered.0.wait().unwrap().signal(), Some(9));
+    recovered.child.kill().unwrap();
+    assert_eq!(recovered.child.wait().unwrap().signal(), Some(9));
     assert_retained_initial_context(&run, current_actor, startup).await;
     finish_fixture(retained_root);
 }
@@ -1285,8 +1352,8 @@ async fn coherent_recovery_history(fault: InstallerFault) {
         "x"
     );
     assert!(!root.join("coherent-original.jev-calls").exists());
-    original.0.kill().unwrap();
-    assert_eq!(original.0.wait().unwrap().signal(), Some(9));
+    original.child.kill().unwrap();
+    assert_eq!(original.child.wait().unwrap().signal(), Some(9));
     for (path, body) in [
         (
             ".exomonad/Project/Work.hs",
@@ -1435,8 +1502,8 @@ async fn coherent_recovery_history(fault: InstallerFault) {
         std::fs::read_to_string(root.join("project/initializer-count.txt")).unwrap(),
         "x"
     );
-    recovered.0.kill().unwrap();
-    assert_eq!(recovered.0.wait().unwrap().signal(), Some(9));
+    recovered.child.kill().unwrap();
+    assert_eq!(recovered.child.wait().unwrap().signal(), Some(9));
     assert_retained_initial_context(&run, actor_b, startup).await;
     // The recovery owner selects the installer; the draft and derived manifests
     // never locate an artifact for this refusal control.
@@ -1552,6 +1619,25 @@ async fn coherent_recovery_history(fault: InstallerFault) {
 }
 
 pub(super) fn startup_checkpoint(checkpoint: &str) {
+    if checkpoint == "manifest"
+        && std::env::var("TIDEPOOL_RECOVERY_TEST_PHASE").as_deref() == Ok("interrupt-recovered")
+    {
+        // A transfer preserves the exact surface until bootstrap publishes
+        // the new machine's source leases. Capture it before startup release.
+        let root = PathBuf::from(std::env::var_os("TIDEPOOL_RECOVERY_TEST_ROOT").unwrap());
+        let record = observed_root(&root).unwrap();
+        let owner = persisted_root_owner(std::slice::from_ref(&record), record.admission.actor);
+        let transferred = exomonad_actor::RootStartupManifestPin::capture_for_actor(
+            &root.join("run/recovery.sqlite"),
+            &owner,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("interrupt-transfer.json"),
+            serde_json::to_vec(&transferred).unwrap(),
+        )
+        .unwrap();
+    }
     if std::env::var("TIDEPOOL_STARTUP_CRASH_AT").ok().as_deref() == Some(checkpoint) {
         let root = PathBuf::from(std::env::var_os("TIDEPOOL_RECOVERY_TEST_ROOT").unwrap());
         let phase = std::env::var("TIDEPOOL_RECOVERY_TEST_PHASE").unwrap();
@@ -1608,12 +1694,12 @@ async fn production_authored_root_failure_is_not_evaluated_before_durable_bindin
 async fn crashed(root: &Path, phase: &str, process: &mut Process) {
     tokio::time::timeout(Duration::from_secs(360), async {
         loop {
-            if let Some(status) = process.0.try_wait().unwrap() {
+            if let Some(status) = process.child.try_wait().unwrap() {
                 assert_eq!(
                     status.code(),
                     Some(77),
                     "wrong startup crash: {}",
-                    std::fs::read_to_string(root.join(format!("{phase}.log"))).unwrap()
+                    process.diagnostic()
                 );
                 assert!(root.join(format!("{phase}.checkpoint")).exists());
                 assert!(!root.join(format!("{phase}.ready")).exists());
@@ -1756,8 +1842,8 @@ async fn production_uncertain_store_write_never_activates_visible_binding() {
         std::fs::read_to_string(root.join("after-uncertainty.calls")).unwrap(),
         "1"
     );
-    successor.0.kill().unwrap();
-    successor.0.wait().unwrap();
+    successor.child.kill().unwrap();
+    successor.child.wait().unwrap();
     finish_fixture(retained_root);
 }
 
@@ -1896,28 +1982,300 @@ async fn production_repeated_startup_crashes_roll_split_owners_forward_without_r
         std::fs::read_to_string(root.join("finally-ready.calls")).unwrap(),
         "1"
     );
-    final_process.0.kill().unwrap();
-    final_process.0.wait().unwrap();
+    final_process.child.kill().unwrap();
+    final_process.child.wait().unwrap();
     finish_fixture(retained_root);
 }
 
-async fn cell_settled(root: &Path, phase: &str, process: &mut Process) {
+async fn wait_for<T>(
+    process: &mut Process,
+    description: &str,
+    mut observe: impl FnMut() -> Option<T>,
+) -> T {
     tokio::time::timeout(Duration::from_secs(360), async {
         loop {
-            if root.join(format!("{phase}.settled")).exists() {
-                return;
-            }
-            if let Some(status) = process.0.try_wait().unwrap() {
-                panic!(
-                    "production cell process {status}: {}",
-                    std::fs::read_to_string(root.join(format!("{phase}.log"))).unwrap()
-                );
+            process.assert_running(description);
+            if let Some(value) = observe() {
+                return value;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("resident declaration/expression did not settle");
+    .unwrap_or_else(|_| panic!("timed out waiting for {description}"))
+}
+
+async fn cell_settled(root: &Path, phase: &str, process: &mut Process) {
+    let path = root.join(format!("{phase}.settled"));
+    wait_for(
+        process,
+        &format!("{phase} resident cell settlement"),
+        || path.try_exists().unwrap().then_some(()),
+    )
+    .await
+}
+
+async fn command_outcome(
+    process: &mut Process,
+    store: &harness::store::Store,
+    run: &str,
+    operation: harness::embedding::ClientOperationId,
+) -> harness::server::CommandReceiptOutcome {
+    wait_for(process, "durable browser receipt", || {
+        let command = store.embedded_command(run, operation).unwrap()?;
+        command.receipt.map(|receipt| receipt.outcome)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn production_interrupted_notebook_effect_blocks_continuation_without_replay() {
+    use super::test_campaign::pending_notebook_call;
+    use harness::embedding::{
+        ContinuationRefusal::UncertainEffects, HostInferenceState, InferenceBlockReason,
+        InputContinuation, InputObservation, RecoveryMode,
+    };
+    use harness::server::{CommandReceiptOutcome, HostCommand};
+    use harness::store::{
+        actor_output::ActorOutputExecution, forms::ActorFormState, presentation::FormNode, Store,
+    };
+    use std::os::unix::process::ExitStatusExt;
+
+    tidepool_testing::eval_harness::require_extract();
+    let retained_root = fixture().await;
+    let root = retained_root.as_path();
+    let run = root.join("run");
+    let journal = run.join("actor-lifecycle.v2.jsonl");
+    let database = run.join("harness/store.sqlite");
+    let marker = root.join("project/.exomonad/state/interrupted-effect");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, b"").unwrap();
+
+    let mut original = start(root, "interrupt-original");
+    let first = ready(root, "interrupt-original", &mut original).await;
+    let actor: ActorRef = serde_json::from_value(first["actor"].clone()).unwrap();
+    let identity = embedded_recovery::host_identity(&run, "/root", actor);
+    let address = first["address"].as_str().unwrap();
+    let cookie = input(address, &identity, None).await;
+    cell_settled(root, "interrupt-original", &mut original).await;
+    settled_frontier(root, &identity).await;
+    let records = exomonad_actor::ActorRecoveryJournal::read_observed(&journal).unwrap();
+    let owner = persisted_root_owner(&records, actor);
+    let pin = || {
+        exomonad_actor::RootStartupManifestPin::capture_for_actor(
+            &run.join("recovery.sqlite"),
+            &owner,
+        )
+        .unwrap()
+    };
+    let published = pin();
+
+    let store = Store::open(&database).unwrap();
+    let origin = super::test_campaign::actor_output_origin(&identity.run, actor);
+    let call = harness::model::CallId(INTERRUPTED_CALL.into());
+    input(address, &identity, Some(&cookie)).await;
+    let form = wait_for(&mut original, "open form after the notebook append", || {
+        let forms = store.pending_actor_forms(&origin, 0, 2).unwrap().forms;
+        let mount = &forms.first()?.mount_id;
+        assert_eq!(forms.len(), 1);
+        Some(store.actor_form(&origin, mount).unwrap())
+    })
+    .await;
+    assert_eq!(form.state, ActorFormState::Open);
+    assert_eq!(form.opening.origin, origin);
+    assert!(matches!(form.opening.form.root, FormNode::Text { .. }));
+    assert!(matches!(
+        form.opening.execution,
+        ActorOutputExecution::Notebook { .. }
+    ));
+    let issuer: harness::model::RequestId =
+        serde_json::from_slice(&std::fs::read(root.join("interrupt-issuer.json")).unwrap())
+            .unwrap();
+    let issued = store
+        .recorded_operation_for_request(&issuer, &call)
+        .unwrap()
+        .unwrap();
+    // A completed provider response advances history while the Haskell
+    // call is still waiting on the form. Crash on that exact boundary.
+    let head = wait_for(
+        &mut original,
+        "next request while the form remains open",
+        || {
+            store
+                .embedded_round_frontier(&identity)
+                .unwrap()
+                .pending_head
+                .filter(|id| id != &issuer)
+        },
+    )
+    .await;
+    assert_eq!(
+        store.request(&head).unwrap().unwrap().parent.as_ref(),
+        Some(&issuer)
+    );
+    assert!(store.items(&head).unwrap().is_empty());
+    let pending = pending_notebook_call(&store, &identity, &call);
+    assert_eq!(pending.history_head, head);
+    let claim = &pending.claim;
+    assert_eq!(claim.operation, issued);
+    assert_eq!(claim.request, issuer);
+    assert_eq!(
+        claim.operation.origin,
+        harness::model::ConversationIdentity::Embedded {
+            run: identity.run.clone(),
+            actor: identity.actor.clone(),
+            incarnation: identity.incarnation.clone(),
+        }
+    );
+    let invocation = store
+        .invocation_item(&claim.request, &call)
+        .unwrap()
+        .unwrap();
+    assert_eq!(invocation.name, exomonad_actor::HASKELL_TOOL);
+    assert_eq!(
+        invocation.input,
+        harness::item::ToolInput::Function(json!({"source": INTERRUPTED_SOURCE}))
+    );
+    assert_eq!(
+        store.embedded_inference_state(&identity).unwrap(),
+        HostInferenceState::Running
+    );
+    assert_eq!(std::fs::read(&marker).unwrap(), b"x");
+    drop(store);
+    original.child.kill().unwrap();
+    assert_eq!(original.child.wait().unwrap().signal(), Some(9));
+
+    // The domain can retain an authored node for the private imports. The
+    // exact public selection of declarations and bindings must stay put.
+    let interrupted = pin();
+    assert_eq!(interrupted.database_id, published.database_id);
+    assert_eq!(interrupted.domain.lineage, published.domain.lineage);
+    assert_eq!(interrupted.domain_id, published.domain_id);
+    assert_eq!(interrupted.public_owner.owner, published.public_owner.owner);
+    assert_eq!(
+        interrupted.public_owner.surface_root,
+        published.public_owner.surface_root
+    );
+    let mut recovered = start(root, "interrupt-recovered");
+    let second = ready(root, "interrupt-recovered", &mut recovered).await;
+    let successor: ActorRef = serde_json::from_value(second["actor"].clone()).unwrap();
+    assert_ne!(actor, successor);
+    let records = exomonad_actor::ActorRecoveryJournal::read_observed(&journal).unwrap();
+    let startup = records
+        .iter()
+        .find(|r| r.admission.actor == successor)
+        .and_then(|r| r.startup.as_ref())
+        .unwrap();
+    assert_eq!(startup.manifest_predecessor, Some(actor));
+    assert_eq!(startup.manifest.as_ref(), Some(&interrupted));
+    let transferred: exomonad_actor::RootStartupManifestPin =
+        serde_json::from_slice(&std::fs::read(root.join("interrupt-transfer.json")).unwrap())
+            .unwrap();
+    let target = persisted_root_owner(&records, successor);
+    let previous = &interrupted.public_owner;
+    assert_eq!(transferred.database_id, interrupted.database_id);
+    assert_eq!(transferred.domain_id, interrupted.domain_id);
+    assert_eq!(transferred.domain.lineage, interrupted.domain.lineage);
+    assert_eq!(
+        transferred.public_owner.owner,
+        target.for_notebook_generation(previous.owner.notebook_generation())
+    );
+    assert_eq!(transferred.public_owner.epoch, previous.epoch + 1);
+    assert_eq!(transferred.public_owner.surface_root, previous.surface_root);
+    let path = run.join("recovery.sqlite");
+    let resumed =
+        exomonad_actor::RootStartupManifestPin::capture_for_actor(&path, &target).unwrap();
+    assert_eq!(resumed.database_id, transferred.database_id);
+    assert_eq!(resumed.domain_id, transferred.domain_id);
+    assert_eq!(resumed.domain.lineage, transferred.domain.lineage);
+    assert_eq!(resumed.public_owner.owner, transferred.public_owner.owner);
+    assert!(resumed.public_owner.epoch >= transferred.public_owner.epoch);
+    let retired = tidepool_runtime::session::RunRecoveryStore::read_snapshot_at(
+        &path,
+        interrupted.domain_id,
+        Some(&previous.owner),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(retired.public_owner.is_none());
+
+    let store = Store::open(&database).unwrap();
+    let closed = store.actor_form(&origin, &form.opening.mount_id).unwrap();
+    assert_eq!(closed.opening, form.opening);
+    assert_eq!(closed.state, ActorFormState::Interrupted);
+    let identity = embedded_recovery::host_identity(&run, "/root", successor);
+    let blocked = || {
+        let HostInferenceState::Blocked { block } =
+            store.embedded_inference_state(&identity).unwrap()
+        else {
+            panic!("unfinished Haskell effect must block inference")
+        };
+        assert_eq!(block.request, pending.history_head);
+        assert_eq!(block.reason, InferenceBlockReason::HostInterrupted);
+        block
+    };
+    let initial_block = blocked();
+    assert!(initial_block.continuation_refusal.is_none());
+    let address = second["address"].as_str().unwrap();
+    let (cookie, send) = browser_command(
+        address,
+        None,
+        HostCommand::Input {
+            target: identity.clone(),
+            text: "Continue after an interrupted notebook".into(),
+        },
+    )
+    .await;
+    let CommandReceiptOutcome::Admitted {
+        target: Some(target),
+        envelope_id: _,
+        wake_error: None,
+        continuation:
+            Some(InputContinuation::Refused {
+                block,
+                reason: UncertainEffects,
+            }),
+    } = command_outcome(&mut recovered, &store, &identity.run, send).await
+    else {
+        panic!("input must be admitted while continuation remains uncertain")
+    };
+    assert_eq!(target, identity);
+    assert_eq!(block, blocked());
+    assert!(block.generation > initial_block.generation);
+    assert_eq!(block.continuation_refusal, Some(UncertainEffects));
+    for mode in [RecoveryMode::Exact, RecoveryMode::VisibleHistory] {
+        let (_, grant) = browser_command(
+            address,
+            Some(&cookie),
+            HostCommand::Recover {
+                target: identity.clone(),
+                expected_block: block.clone(),
+                mode,
+            },
+        )
+        .await;
+        assert_eq!(
+            command_outcome(&mut recovered, &store, &identity.run, grant).await,
+            CommandReceiptOutcome::ContinuationRefused {
+                target: identity.clone(),
+                block: block.clone(),
+                reason: UncertainEffects,
+            }
+        );
+        assert_eq!(blocked(), block);
+    }
+    let input = store
+        .embedded_command(&identity.run, send)
+        .unwrap()
+        .unwrap();
+    assert_eq!(input.input_observation, Some(InputObservation::Admitted));
+    assert_eq!(pending_notebook_call(&store, &identity, &call), pending);
+    drop(store);
+    recovered.child.kill().unwrap();
+    recovered.child.wait().unwrap();
+    assert!(!root.join("interrupt-recovered.calls").try_exists().unwrap());
+    assert_eq!(std::fs::read(&marker).unwrap(), b"x");
+    finish_fixture(retained_root);
 }
 
 #[tokio::test]
@@ -1926,7 +2284,7 @@ async fn production_cold_successor_executes_retained_original_declaration_in_fre
     let retained_root = fixture().await;
     let root = retained_root.as_path();
     let mut original = start(root, "publish-original");
-    let original_pid = original.0.id();
+    let original_pid = original.child.id();
     let initial = ready(root, "publish-original", &mut original).await;
     let initial_actor: ActorRef = serde_json::from_value(initial["actor"].clone()).unwrap();
     let initial_identity =
@@ -1951,8 +2309,8 @@ async fn production_cold_successor_executes_retained_original_declaration_in_fre
     .await;
     cell_settled(root, "publish-original", &mut original).await;
     wait_calls(root, "publish-original").await;
-    original.0.kill().unwrap();
-    original.0.wait().unwrap();
+    original.child.kill().unwrap();
+    original.child.wait().unwrap();
     let original_calls = std::fs::read_to_string(root.join("publish-original.calls")).unwrap();
     let published = observe_declaration_domain(&recovery_path, RecoveryDomainId::Root)
         .unwrap()
@@ -2032,7 +2390,7 @@ async fn production_cold_successor_executes_retained_original_declaration_in_fre
     )
     .expect("original interface/product bytes do not match their certified identity");
     let mut recovered = start(root, "execute-original");
-    assert_ne!(recovered.0.id(), original_pid);
+    assert_ne!(recovered.child.id(), original_pid);
     let current = ready(root, "execute-original", &mut recovered).await;
     let current_actor: ActorRef = serde_json::from_value(current["actor"].clone()).unwrap();
     assert_eq!(current_actor.id, initial_actor.id);
@@ -2052,8 +2410,8 @@ async fn production_cold_successor_executes_retained_original_declaration_in_fre
     .await;
     cell_settled(root, "execute-original", &mut recovered).await;
     wait_calls(root, "execute-original").await;
-    recovered.0.kill().unwrap();
-    recovered.0.wait().unwrap();
+    recovered.child.kill().unwrap();
+    recovered.child.wait().unwrap();
     let recovered_domain = observe_declaration_domain(&recovery_path, RecoveryDomainId::Root)
         .unwrap()
         .unwrap();

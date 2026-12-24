@@ -1563,16 +1563,19 @@ async fn outer_host_pending_effect_after_crash_remains_blocked_without_replay() 
     })
     .await
     .expect("the real external effect must be independently observable");
-    let claims = fixture
-        .store()
-        .claims(&harness::model::CallId("uncertain-0".into()))
-        .unwrap();
-    assert_eq!(claims.len(), 1);
-    assert_eq!(claims[0].state, harness::store::ClaimState::Pending);
-    let original = claims[0].operation.clone();
+    let original_host = serde_json::from_value(ready["identity"].clone()).unwrap();
+    let call = harness::model::CallId("uncertain-0".into());
+    let pending = crate::actor_host::test_campaign::pending_notebook_call(
+        &fixture.store(),
+        &original_host,
+        &call,
+    );
+    let original = &pending.claim.operation;
+    // This transport holds the issuing response open until the crash.
+    assert_eq!(pending.history_head, original.request);
     write_json(
         &fixture.root().join("issued-uncertain-operation.json"),
-        &original,
+        original,
     );
     first.crash().await;
     let mut restored = Process::start(fixture.root(), "uncertain-restored", None);
@@ -1584,7 +1587,7 @@ async fn outer_host_pending_effect_after_crash_remains_blocked_without_replay() 
     else {
         panic!("the unresolved effect must remain blocked after host replacement");
     };
-    assert_eq!(block.request, original.request);
+    assert_eq!(block.request, pending.history_head);
     assert!(matches!(
         block.reason,
         harness::embedding::InferenceBlockReason::HostInterrupted
@@ -1633,12 +1636,13 @@ async fn outer_host_pending_effect_after_crash_remains_blocked_without_replay() 
         }
         expected_block = current;
     }
-    let retained = fixture.store().claims_for_operation(&original).unwrap();
-    assert_eq!(retained.len(), 1);
-    assert_eq!(retained[0].state, harness::store::ClaimState::Pending);
+    assert_eq!(
+        crate::actor_host::test_campaign::pending_notebook_call(&fixture.store(), &identity, &call),
+        pending,
+    );
     assert!(fixture
         .store()
-        .replay_tool_output_operation(&original)
+        .replay_tool_output_operation(original)
         .unwrap()
         .is_none());
     assert!(!evidence(fixture.root(), "uncertain-restored", "request-0.json").exists());

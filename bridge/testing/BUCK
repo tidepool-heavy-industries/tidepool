@@ -349,6 +349,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/deferred_reply_sibling.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f64656665727265645f7265706c795f7369626c696e672e6873",
         "exomonad/host/src/actor_host/fixtures/deferred_reply_spawn.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f64656665727265645f7265706c795f737061776e2e6873",
         "exomonad/host/src/actor_host/fixtures/embedded_cold_declaration.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f656d6265646465645f636f6c645f6465636c61726174696f6e2e6873",
+        "exomonad/host/src/actor_host/fixtures/embedded_interrupted_effect.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f656d6265646465645f696e7465727275707465645f6566666563742e6873",
         "exomonad/host/src/actor_host/fixtures/final_result_command_gate.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f66696e616c5f726573756c745f636f6d6d616e645f676174652e6873",
         "exomonad/host/src/actor_host/fixtures/generated_model_choices.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f67656e6572617465645f6d6f64656c5f63686f696365732e6873",
         "exomonad/host/src/actor_host/fixtures/harness_usecase_async.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6861726e6573735f757365636173655f6173796e632e6873",

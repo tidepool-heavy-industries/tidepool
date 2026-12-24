@@ -6,6 +6,49 @@ use exomonad_tool::{
 };
 use serde_json::Value;
 
+/// The provider issued the call at its original request. An admitted child
+/// request can already be the conversation head while the tool is running.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PendingNotebookCall {
+    pub(crate) claim: harness::store::Claim,
+    pub(crate) history_head: harness::model::RequestId,
+}
+
+pub(crate) fn pending_notebook_call(
+    store: &harness::store::Store,
+    host: &harness::embedding::HostIdentity,
+    call: &harness::model::CallId,
+) -> PendingNotebookCall {
+    use harness::operation_observation::{OperationDelivery, OperationSettlement};
+    let history_head = store
+        .embedded_round_frontier(host)
+        .unwrap()
+        .pending_head
+        .expect("the blocked cell is on an unfinished round");
+    let pending = store.pending_at(&history_head).unwrap();
+    let [issued] = pending.as_slice() else {
+        panic!("expected exactly one pending Haskell call: {pending:?}")
+    };
+    assert_eq!(&issued.call_id, call);
+    let mut claims = store.claims_for_operation(&issued.operation).unwrap();
+    assert_eq!(claims.len(), 1);
+    let claim = claims.pop().unwrap();
+    assert_eq!(claim.request, issued.request);
+    assert_eq!(claim.operation, issued.operation);
+    assert_eq!(claim.state, harness::store::ClaimState::Pending);
+    assert!(claim.output.is_none());
+    let observed = store
+        .observe_embedded_operation(host, &claim.operation)
+        .unwrap();
+    assert_eq!(observed.history_head, history_head);
+    assert_eq!(observed.settlement, OperationSettlement::Pending);
+    assert_eq!(observed.delivery, OperationDelivery::NotInCurrentHistory);
+    PendingNotebookCall {
+        claim,
+        history_head,
+    }
+}
+
 pub(crate) fn persisted_root_owner(
     records: &[exomonad_actor::DurableActorRecord],
     actor: ActorRef,

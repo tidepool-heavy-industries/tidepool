@@ -874,6 +874,7 @@ rust_filegroup(
         "src/actor_host/fixtures/deferred_reply_late.hs": "exomonad/host/src/actor_host/fixtures/deferred_reply_late.hs",
         "src/actor_host/fixtures/deferred_reply_sibling.hs": "exomonad/host/src/actor_host/fixtures/deferred_reply_sibling.hs",
         "src/actor_host/fixtures/deferred_reply_spawn.hs": "exomonad/host/src/actor_host/fixtures/deferred_reply_spawn.hs",
+        "src/actor_host/fixtures/embedded_interrupted_effect.hs": "exomonad/host/src/actor_host/fixtures/embedded_interrupted_effect.hs",
         "src/actor_host/fixtures/final_result_command_gate.hs": "exomonad/host/src/actor_host/fixtures/final_result_command_gate.hs",
         "src/actor_host/fixtures/harness_usecase_async.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_async.hs",
         "src/actor_host/fixtures/harness_usecase_persona_accumulate_four.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_persona_accumulate_four.hs",
@@ -4564,6 +4565,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/deferred_reply_late.hs": "src/actor_host/fixtures/deferred_reply_late.hs",
         "exomonad/host/src/actor_host/fixtures/deferred_reply_sibling.hs": "src/actor_host/fixtures/deferred_reply_sibling.hs",
         "exomonad/host/src/actor_host/fixtures/deferred_reply_spawn.hs": "src/actor_host/fixtures/deferred_reply_spawn.hs",
+        "exomonad/host/src/actor_host/fixtures/embedded_interrupted_effect.hs": "src/actor_host/fixtures/embedded_interrupted_effect.hs",
         "exomonad/host/src/actor_host/fixtures/final_result_command_gate.hs": "src/actor_host/fixtures/final_result_command_gate.hs",
         "exomonad/host/src/actor_host/fixtures/harness_usecase_async.hs": "src/actor_host/fixtures/harness_usecase_async.hs",
         "exomonad/host/src/actor_host/fixtures/harness_usecase_persona_accumulate_four.hs": "src/actor_host/fixtures/harness_usecase_persona_accumulate_four.hs",
@@ -5658,6 +5660,13 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f656d6265646465645f636f6c645f6465636c61726174696f6e2e6873",
     src = "src/actor_host/fixtures/embedded_cold_declaration.hs",
     out = "embedded_cold_declaration.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f656d6265646465645f696e7465727275707465645f6566666563742e6873",
+    src = "src/actor_host/fixtures/embedded_interrupted_effect.hs",
+    out = "embedded_interrupted_effect.hs",
     visibility = ["PUBLIC"],
 )
 
