@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from enum import Enum
 from pathlib import Path
 
 
@@ -43,7 +44,23 @@ class Observation:
     actor: int
     incarnation: int
     disposition: str
+    labels: tuple[str, ...]
     result: dict[str, float] | JevFailure
+
+
+class NoReview(Enum):
+    LEGACY = "legacy"
+    INVALID = "invalid"
+    SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class TraceEntry:
+    line: int
+    ts: int | None
+    stage: str
+    event: Observation | None
+    selection: tuple[str, ...] | NoReview
 
 
 def wire_number(token):
@@ -63,6 +80,29 @@ def unique_object(pairs):
     return obj
 
 
+def valid_labels(labels, *, allow_empty=False):
+    return (
+        isinstance(labels, list)
+        and (allow_empty or bool(labels))
+        and all(isinstance(s, str) and re.fullmatch("[a-z0-9_]+", s) for s in labels)
+        and len(set(labels)) == len(labels)
+    )
+
+
+def selection(payload):
+    """Only a validated primary can identify the expected follow-up."""
+    if "review_labels" not in payload:
+        return NoReview.LEGACY
+    labels = payload["review_labels"]
+    if not valid_labels(labels, allow_empty=True):
+        return NoReview.INVALID
+    if not labels:
+        return NoReview.SKIPPED
+    if payload["failure"] is not None:
+        return NoReview.INVALID
+    return tuple(labels)
+
+
 def observation(request, payload):
     """Project one Journal entry before retaining it. Jev owns exact replay."""
     match payload:
@@ -77,15 +117,15 @@ def observation(request, payload):
         or type(actor) is not int or type(incarnation) is not int
         or disposition not in ("continuing", "finishing")
         or type(schema) is not int or schema != 1 or len(archive) != 2
-        or not labels or not all(isinstance(s, str) and re.fullmatch("[a-z0-9_]+", s) for s in labels)
-        or len(set(labels)) != len(labels)
+        or not valid_labels(labels)
         or failure is not None and not isinstance(failure, str)
     ):
         return None
 
     # Preparation can fail before Jev records a request.
     if not records and failure is not None:
-        return Observation(actor, incarnation, disposition, JevFailure(failure, recorded=False))
+        return Observation(actor, incarnation, disposition, tuple(labels),
+                           JevFailure(failure, recorded=False))
     match records:
         case [{"request": {"state": dict() as state, "questions": dict() as questions},
                "occurrences": list() as occurrences, "outcome": dict() as outcome} as record]:
@@ -119,7 +159,8 @@ def observation(request, payload):
     # A failed call or a response that Jev could not decode has no scores.
     if failure is not None:
         if "Left" in outcome or "Right" in outcome:
-            return Observation(actor, incarnation, disposition, JevFailure(failure, recorded=True))
+            return Observation(actor, incarnation, disposition, tuple(labels),
+                               JevFailure(failure, recorded=True))
         return None
     match outcome:
         case {"Right": {"answers": dict() as answers}} if answers.keys() == questions.keys():
@@ -135,7 +176,7 @@ def observation(request, payload):
                 scores[label] = float(value)
             case _:
                 return None
-    return Observation(actor, incarnation, disposition, scores)
+    return Observation(actor, incarnation, disposition, tuple(labels), scores)
 
 
 def annotations(trace, report):
@@ -151,7 +192,8 @@ def annotations(trace, report):
                 entry = json.loads(line, parse_float=wire_number, object_pairs_hook=unique_object)
                 if entry == {"version": 1} and type(entry["version"]) is int:
                     continue
-                if entry["stage"] != "turn-events":
+                stage = entry["stage"]
+                if stage not in ("turn-events", "turn-review"):
                     continue
                 request = entry["key"]
                 if not isinstance(request, str) or not request:
@@ -159,22 +201,56 @@ def annotations(trace, report):
             except (ValueError, KeyError, TypeError, InvalidOperation):
                 report.setdefault("malformed_lines", []).append(number)
                 continue
-            event = observation(request, entry.get("payload"))
-            events[request].append((number, entry.get("ts"), event))
+            payload = entry.get("payload")
+            timestamp = entry.get("ts")
+            if type(timestamp) is not int:
+                timestamp = None
+            event = observation(request, payload) if timestamp is not None else None
+            expected = selection(payload) if event and stage == "turn-events" else NoReview.INVALID
+            events[request].append(TraceEntry(number, timestamp, stage, event, expected))
     return events
 
 
-def annotation(row, matches):
-    row.update(trace_lines=[m[0] for m in matches], disposition=None, scores=None, failure=None)
+def review_annotation(source, matches, review):
     if len(matches) > 1:
         return "duplicate"
+    expected = source.selection
+    if isinstance(expected, NoReview):
+        return "invalid" if matches else expected.value
     if not matches:
-        return "missing" if row["state"] == "completed" else "incomplete"
-    _, ts, event = matches[0]
-    if (event is None or type(ts) is not int or row["state"] != "completed"
-            or event.actor != row["actor_id"] or str(event.incarnation) != row["incarnation"]):
+        return "missing"
+    event = matches[0].event
+    primary = source.event
+    if (event is None or event.actor != primary.actor or event.incarnation != primary.incarnation
+            or event.disposition != primary.disposition or event.labels != expected):
         return "invalid"
-    row.update(trace_ms=ts, disposition=event.disposition)
+    if isinstance(event.result, JevFailure):
+        review.update(failure=event.result.message)
+        return "failed"
+    review.update(scores=event.result)
+    return "ok"
+
+
+def annotation(row, matches):
+    primary = [item for item in matches if item.stage == "turn-events"]
+    reviews = [item for item in matches if item.stage == "turn-review"]
+    review = dict(coverage="invalid", trace_lines=[item.line for item in reviews],
+                  scores=None, failure=None)
+    row.update(trace_lines=[item.line for item in primary],
+               disposition=None, scores=None, failure=None, review=review)
+    if len(primary) > 1:
+        return "duplicate"
+    if not primary:
+        if not reviews:
+            review["coverage"] = "missing"
+        return "missing" if row["state"] == "completed" else "incomplete"
+    source = primary[0]
+    event = source.event
+    if (event is None or row["state"] != "completed" or event.actor != row["actor_id"]
+            or str(event.incarnation) != row["incarnation"]):
+        return "invalid"
+    review["coverage"] = review_annotation(source, reviews, review)
+    row.update(trace_ms=source.ts, disposition=event.disposition)
     if isinstance(event.result, JevFailure):
         row.update(failure=event.result.message, recorded=event.result.recorded)
         return "failed"
@@ -274,7 +350,7 @@ def rows(root, trace, preview=0, report=None):
                 row.update(hook=decision, hook_ms=latency, decision_ms=at)
             row["coverage"] = annotation(row, events.pop(row["request"], []))
             yield row
-    report["unmatched_lines"] = sorted(n for group in events.values() for n, _, _ in group)
+    report["unmatched_lines"] = sorted(item.line for group in events.values() for item in group)
 
 
 def main():
@@ -286,15 +362,16 @@ def main():
     )
     args = parser.parse_args()
     report = {}
-    coverage, hooks = Counter(), Counter()
+    coverage, hooks, reviews = Counter(), Counter(), Counter()
     try:
         for row in rows(args.run_root, args.trace, args.preview, report):
             coverage[row["coverage"]] += 1
+            reviews[row["review"]["coverage"]] += 1
             hooks[row["hook"] or "absent"] += 1
             print(json.dumps(row, separators=(",", ":")))
     except (OSError, ValueError, sqlite3.Error) as error:
         parser.error(str(error))
-    report.update(turns=sum(coverage.values()), coverage=coverage, hooks=hooks)
+    report.update(turns=sum(coverage.values()), coverage=coverage, hooks=hooks, reviews=reviews)
     print(json.dumps(report), file=sys.stderr)
 
 

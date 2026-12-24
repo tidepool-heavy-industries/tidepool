@@ -51,7 +51,8 @@ class Trial(unittest.TestCase):
             ])
         self.commands = []
         self.events = [
-            dict(self.target, request=req, state="completed", hook="succeeded", coverage="ok")
+            dict(self.target, request=req, state="completed", hook="succeeded", coverage="ok",
+                 review={"coverage": "skipped"})
             for req in ["first", "answer"]
         ]
 
@@ -177,6 +178,15 @@ class Trial(unittest.TestCase):
 
     def test_successful_task_without_hook_is_an_incomplete_experiment(self):
         self.events[0].update(hook=None, coverage="missing")
+        with patch("run.subprocess.run", self.fake):
+            result = run.run(self.args)
+        self.assertTrue(result["completed"] and result["stopped"])
+        self.assertEqual(result["annotations"]["gaps"], ["first"])
+        self.assertEqual([e["stage"] for e in result["errors"]], ["timeline"])
+
+    def test_missing_selected_review_marks_a_gap_without_losing_the_task(self):
+        self.events[0]["review"]["coverage"] = "missing"
+        self.events[1]["review"]["coverage"] = "ok"
         with patch("run.subprocess.run", self.fake):
             result = run.run(self.args)
         self.assertTrue(result["completed"] and result["stopped"])

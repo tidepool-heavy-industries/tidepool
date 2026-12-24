@@ -69,8 +69,16 @@ class TimelineTest(unittest.TestCase):
             "".join(json.dumps(row) + "\n" for row in bound)
         )
 
+    REVIEW = ["coverage_table", "repeat_guess"]
+
     def event(self, key="a", **updates):
         entry = event(["discovery", "revision", "verification"], key=key, actor=7, timestamp=18)
+        entry["payload"].update(updates)
+        return entry
+
+    def review(self, labels=None, key="a", actor=7, timestamp=22, **updates):
+        entry = event(self.REVIEW if labels is None else labels,
+                      key=key, actor=actor, timestamp=timestamp, stage="turn-review")
         entry["payload"].update(updates)
         return entry
 
@@ -132,6 +140,113 @@ class TimelineTest(unittest.TestCase):
         a, _, _ = self.read(report=report)
         self.assertEqual(a["coverage"], "missing")
         self.assertEqual(report, {"malformed_lines": [2], "unmatched_lines": [1]})
+
+    def test_review_skip_legacy_missing_and_join(self):
+        skipped = self.read(self.event(review_labels=[]))[0]
+        self.assertEqual(
+            (skipped["coverage"], skipped["review"]),
+            ("ok", dict(coverage="skipped", trace_lines=[], scores=None, failure=None)),
+        )
+
+        legacy = self.read(self.event())[0]
+        self.assertEqual(
+            legacy["review"],
+            dict(coverage="legacy", trace_lines=[], scores=None, failure=None),
+        )
+
+        missing = self.read(self.event(review_labels=self.REVIEW))[0]
+        self.assertEqual(
+            missing["review"],
+            dict(coverage="missing", trace_lines=[], scores=None, failure=None),
+        )
+
+        ok = self.read(self.event(review_labels=self.REVIEW), self.review())[0]
+        self.assertEqual(
+            ok["review"],
+            dict(coverage="ok", trace_lines=[3],
+                 scores={"coverage_table": 0, "repeat_guess": 0.5}, failure=None),
+        )
+        self.assertEqual(ok["trace_lines"], [2])
+        self.assertEqual(ok["coverage"], "ok")
+        self.assertEqual(ok["scores"], {"discovery": 0, "revision": 0.5, "verification": 1})
+
+    def test_review_failure_invalid_and_duplicate(self):
+        failed = self.read(
+            self.event(review_labels=self.REVIEW), self.review(failure="unavailable")
+        )[0]
+        self.assertEqual(
+            failed["review"],
+            dict(coverage="failed", trace_lines=[3], scores=None, failure="unavailable"),
+        )
+        self.assertEqual((failed["coverage"], failed["failure"]), ("ok", None))
+
+        wrong_disposition = self.review()
+        wrong_disposition["payload"]["disposition"] = "finishing"
+        state = wrong_disposition["payload"]["archive"]["records"][0]["request"]["state"]
+        state["disposition"] = "finishing"
+        wrong_incarnation = self.review(incarnation=3)
+        state = wrong_incarnation["payload"]["archive"]["records"][0]["request"]["state"]
+        state["incarnation"] = 3
+        cases = [
+            ("order", self.event(review_labels=self.REVIEW),
+             [self.review(labels=["repeat_guess", "coverage_table"])], [3]),
+            ("owner", self.event(review_labels=self.REVIEW), [self.review(actor=9)], [3]),
+            ("disposition", self.event(review_labels=self.REVIEW), [wrong_disposition], [3]),
+            ("incarnation", self.event(review_labels=self.REVIEW), [wrong_incarnation], [3]),
+            ("timestamp", self.event(review_labels=self.REVIEW), [self.review(timestamp=True)], [3]),
+            ("legacy", self.event(), [self.review()], [3]),
+            ("skipped", self.event(review_labels=[]), [self.review()], [3]),
+            ("bad_labels", self.event(review_labels="bad"), [], []),
+            ("null", self.event(review_labels=None), [], []),
+            ("repeated", self.event(review_labels=self.REVIEW * 2), [], []),
+            ("bad_keys", self.event(review_labels=["bad-label"]), [], []),
+            ("no_origin", None, [self.review()], [2]),
+        ]
+        for name, primary, reviews, lines in cases:
+            with self.subTest(case=name):
+                entries = [entry for entry in [primary, *reviews] if entry is not None]
+                row = self.read(*entries)[0]
+                self.assertEqual(
+                    row["review"],
+                    dict(coverage="invalid", trace_lines=lines, scores=None, failure=None),
+                )
+                self.assertEqual(row["coverage"],
+                                 "missing" if primary is None else "ok")
+
+        duplicate = self.read(
+            self.event(review_labels=self.REVIEW), self.review(), self.review(timestamp=23)
+        )[0]
+        self.assertEqual(
+            duplicate["review"],
+            dict(coverage="duplicate", trace_lines=[3, 4], scores=None, failure=None),
+        )
+        self.assertEqual(duplicate["trace_lines"], [2])
+        self.assertEqual(duplicate["coverage"], "ok")
+
+    def test_review_requires_verified_primary_selection(self):
+        swapped = self.event("b", review_labels=self.REVIEW)
+        swapped["key"] = "a"
+        for primary in (swapped, self.event(archive=None, review_labels=self.REVIEW)):
+            with self.subTest(primary=primary):
+                row = self.read(primary, self.review())[0]
+                self.assertEqual((row["coverage"], row["scores"]), ("invalid", None))
+                self.assertEqual(row["review"], dict(coverage="invalid", trace_lines=[3],
+                                                     scores=None, failure=None))
+
+    def test_failed_query_cannot_select_a_follow_up(self):
+        primary = self.event(failure="unavailable", review_labels=self.REVIEW)
+        row = self.read(primary, self.review())[0]
+        self.assertEqual(row["coverage"], "failed")
+        self.assertEqual(row["review"]["coverage"], "invalid")
+        self.assertIsNone(row["review"]["scores"])
+
+    def test_unmatched_review_retains_its_own_line(self):
+        report = {}
+        self.trace.write_text(
+            json.dumps(self.event("c")) + "\n" + json.dumps(self.review(key="c")) + "\n"
+        )
+        self.read(report=report)
+        self.assertEqual(report, {"unmatched_lines": [1, 2]})
 
     def test_actor_identity_is_not_a_boolean(self):
         lifecycle = self.run_root / "actor-lifecycle.v2.jsonl"

@@ -8,7 +8,7 @@ import unittest
 import timeline
 
 
-def event(labels, key="turn", actor=1, timestamp=10):
+def event(labels, key="turn", actor=1, timestamp=10, stage="turn-events"):
     owner = dict(actor=actor, incarnation=2, disposition="continuing")
     state = dict(owner, request=key, current={"assistant": "RAW-ARCHIVE-MARKER", "calls": []},
                  previous=[], instructions=[], changes=None)
@@ -22,7 +22,7 @@ def event(labels, key="turn", actor=1, timestamp=10):
                   occurrences=occurrences, outcome={"Right": dict(answers=answers, model="jev-1.14.0")})
     payload = dict(owner, version=2, labels=labels, failure=None,
                    archive=dict(version=1, records=[record]))
-    return dict(seq=1, ts=timestamp, stage="turn-events", key=key, payload=payload)
+    return dict(seq=1, ts=timestamp, stage=stage, key=key, payload=payload)
 
 
 class ExchangeTest(unittest.TestCase):

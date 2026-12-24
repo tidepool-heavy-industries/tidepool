@@ -149,7 +149,8 @@ def capture(summary, output, trace):
             report["completed"] += 1
             if row["request"] == summary.get("head"):
                 final_observed = True
-            if row["coverage"] != "ok" or row["hook"] != "succeeded":
+            if (row["coverage"] != "ok" or row["hook"] != "succeeded"
+                    or row["review"]["coverage"] not in ("ok", "skipped", "legacy")):
                 report["gaps"].append(row["request"])
     if summary["completed"] and (
         not final_observed or report["gaps"] or report.get("unmatched_lines")

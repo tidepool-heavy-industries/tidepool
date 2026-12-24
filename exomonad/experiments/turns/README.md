@@ -186,8 +186,10 @@ and no push remote. Keep its history, flake and shared workspace intact.
 Generate the default scaffold separately with the matched `exomonad new`.
 Copy only its `.exomonad/{AgentSpec.hs,config.toml,prompts,guides}` into the
 clone and commit locally before `prepare.py`. Record both the source commit
-and the prepared HEAD. Keep this private overlay out of the patch you
-integrate. Compare against the prepared HEAD and inspect untracked files.
+and the prepared HEAD. Give the agent both IDs and name the source files
+that define the task. The private installed hook can differ from the checked-in
+example while you iterate. Keep that overlay out of the patch you integrate.
+Compare against the prepared HEAD and inspect untracked files.
 Run the actual project checks in an admitted checkout after reviewing
 the candidate. Give the actor the same division of responsibilities so a
 missing build environment does not send it looking for another test runner.
@@ -212,6 +214,14 @@ tool settlement, hook decisions and named probabilities. Inspect interesting
 turns against the actual task and diff. A judgment is a lead, never a test
 receipt. Use `timeline.py RUN_ROOT TRACE --preview 240` with the paths from
 the summary for private, bounded previews.
+
+Each timeline row has a separate `review` with its own trace lines, coverage,
+scores and failure. A legacy primary lacks a review selection. An empty
+selection means `skipped`. For a selected review, the reader checks the
+request, actor, incarnation, disposition and ordered labels against the
+validated primary. A missing, failed, duplicate or invalid review leaves
+primary scores intact and counts as a gap on a completed root turn.
+The reader never infers which questions should have fired from the scores.
 
 The v2 event replaces the fixed v1 question set and redundant score map.
 Use the matching earlier reader for historical v1 traces. Trace line numbers
