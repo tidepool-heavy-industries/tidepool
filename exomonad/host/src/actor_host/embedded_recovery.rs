@@ -444,7 +444,7 @@ impl exomonad_actor::RootBindingAdapter for EmbeddedRootBinding {
                     return Err("successor Store binding differs after durable commit".into());
                 }
                 #[cfg(test)]
-                super::embedded_recovery_tests::startup_checkpoint("store");
+                super::embedded_recovery_tests::StartupCheckpoint::Store.reached();
                 Ok(())
             })
             .await

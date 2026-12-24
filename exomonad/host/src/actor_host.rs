@@ -2289,7 +2289,7 @@ async fn run_owned(
         .await
         .map_err(crate::exomonad::HostCommandError::other)?;
     #[cfg(test)]
-    embedded_recovery_tests::startup_checkpoint("admitted");
+    embedded_recovery_tests::StartupCheckpoint::Admitted.reached();
     let declaration_recovery = async {
         let release = &startup_release;
         let intent = release.intent();
@@ -2360,7 +2360,7 @@ async fn run_owned(
             }
         }
         #[cfg(test)]
-        embedded_recovery_tests::startup_checkpoint("manifest");
+        embedded_recovery_tests::StartupCheckpoint::Manifest.reached();
         let committed = forest
             .committed_root(&claim)
             .await
@@ -2404,7 +2404,7 @@ async fn run_owned(
             });
         }
         #[cfg(test)]
-        embedded_recovery_tests::startup_checkpoint("bound");
+        embedded_recovery_tests::StartupCheckpoint::Bound.reached();
         // Install source authority for this exact root before startup can run.
         if let Some(layers) = &source_layers {
             layers.bind_run(root_actor.identity().into());
@@ -2414,7 +2414,7 @@ async fn run_owned(
             .await
             .map_err(|error| runtime_error(error.to_string()))?;
         #[cfg(test)]
-        embedded_recovery_tests::startup_checkpoint("released");
+        embedded_recovery_tests::StartupCheckpoint::Released.reached();
         #[cfg(test)]
         if let Some(observer) = test_hooks
             .as_mut()

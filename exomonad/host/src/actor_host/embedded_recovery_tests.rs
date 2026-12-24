@@ -45,7 +45,7 @@ enum RecoveryObservation {
 struct RecoveryTransport {
     root: PathBuf,
     phase: String,
-    calls: AtomicUsize,
+    requests: std::sync::Mutex<Vec<harness::model::RequestId>>,
 }
 impl RecoveryTransport {
     fn assert_authored_value(&self, output: &serde_json::Value, expected: &str) {
@@ -92,12 +92,16 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
         prepared: harness::transport::PreparedProviderRequest,
     ) -> Result<ResponsesTurn, TransportError> {
         let request = prepared.request().clone();
-        let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        std::fs::write(
-            self.root.join(format!("{}.calls", self.phase)),
-            count.to_string(),
-        )
-        .unwrap();
+        let count = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(prepared.request_id().clone());
+            std::fs::write(
+                self.root.join(format!("{}.calls", self.phase)),
+                serde_json::to_vec(&*requests).unwrap(),
+            )
+            .unwrap();
+            requests.len()
+        };
         if matches!(
             self.phase.as_str(),
             "persona-original" | "persona-recovered"
@@ -187,8 +191,6 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                     harness::item::ToolInput::Function(args),
                 )]
             } else {
-                std::fs::write(self.root.join(format!("{}.settled", self.phase)), "settled")
-                    .unwrap();
                 vec![harness::item::Item(
                     json!({"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"retained coherent history"}]}),
                 )]
@@ -244,11 +246,6 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                             include_str!("fixtures/startup_persona_refuse_native.hs"),
                         ))
                     } else {
-                        std::fs::write(
-                            self.root.join(format!("{}.settled", self.phase)),
-                            serde_json::to_vec(&output).unwrap(),
-                        )
-                        .unwrap();
                         None
                     }
                 }
@@ -282,11 +279,6 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                     .map(|item| &item.0["output"]);
                 panic!("notebook returned before the host was stopped at the form: {outcome:?}");
             }
-            std::fs::write(
-                self.root.join("interrupt-issuer.json"),
-                serde_json::to_vec(&prepared.request_id()).unwrap(),
-            )
-            .unwrap();
             return Ok(ResponsesTurn {
                 response_id: format!("{}-{count}", self.phase),
                 items: vec![super::test_campaign::haskell_call(
@@ -319,45 +311,36 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                     "name":"haskell", "arguments":{"source":source},
                 }))]
             } else {
-                {
-                    let item = request
-                        .input
-                        .iter()
-                        .find(|item| {
-                            item.0["type"] == "function_call_output" && item.0["call_id"] == call
-                        })
-                        .expect("the first successor must contain the settled original result");
-                    let output: serde_json::Value =
-                        serde_json::from_str(item.0["output"].as_str().unwrap()).unwrap();
+                let item = request
+                    .input
+                    .iter()
+                    .find(|item| {
+                        item.0["type"] == "function_call_output" && item.0["call_id"] == call
+                    })
+                    .expect("the first successor must contain the settled original result");
+                let output: serde_json::Value =
+                    serde_json::from_str(item.0["output"].as_str().unwrap()).unwrap();
+                assert!(
+                    matches!(output["status"].as_str(), Some("committed" | "completed")),
+                    "real resident cell did not commit: {output}"
+                );
+                let receipts = output["items"].as_array().unwrap();
+                assert!(
+                    receipts.iter().all(|item| item["status"] == "committed"),
+                    "resident item failed: {output}"
+                );
+                if publish {
                     assert!(
-                        matches!(output["status"].as_str(), Some("committed" | "completed")),
-                        "real resident cell did not commit: {output}"
+                        receipts.iter().any(|item| item["installedBindings"]
+                            .as_array()
+                            .is_some_and(|names| names.iter().any(|name| name == "coldAnswer"))),
+                        "original declaration did not install its certified value: {output}"
                     );
-                    let receipts = output["items"].as_array().unwrap();
-                    assert!(
-                        receipts.iter().all(|item| item["status"] == "committed"),
-                        "resident item failed: {output}"
-                    );
-                    if publish {
-                        assert!(
-                            receipts.iter().any(|item| item["installedBindings"]
-                                .as_array()
-                                .is_some_and(|names| names
-                                    .iter()
-                                    .any(|name| name == "coldAnswer"))),
-                            "original declaration did not install its certified value: {output}"
-                        );
-                    } else {
-                        assert_eq!(output["total"], 1, "{output}");
-                        assert_eq!(output["nextIndex"], 1, "{output}");
-                        assert_eq!(receipts.len(), 1, "{output}");
-                        self.assert_authored_value(&output, "42");
-                    }
-                    std::fs::write(
-                        self.root.join(format!("{}.settled", self.phase)),
-                        serde_json::to_vec(&output).unwrap(),
-                    )
-                    .unwrap();
+                } else {
+                    assert_eq!(output["total"], 1, "{output}");
+                    assert_eq!(output["nextIndex"], 1, "{output}");
+                    assert_eq!(receipts.len(), 1, "{output}");
+                    self.assert_authored_value(&output, "42");
                 }
                 vec![harness::item::Item(
                     json!({"type":"message","role":"assistant",
@@ -510,7 +493,7 @@ mod process_helpers {
             let lease = HostIncarnationLease::claim(&config.run_directory).unwrap();
             let (ready, mut incoming) = mpsc::unbounded_channel();
             let transport: Arc<dyn harness::engine::ResponsesTransport> = Arc::new(RecoveryTransport {
-                root:root.clone(), phase:phase.clone(), calls:AtomicUsize::new(0),
+                root:root.clone(), phase:phase.clone(), requests: Default::default(),
             });
             let observed = async {
                 let mut transfer = None;
@@ -593,13 +576,19 @@ fn production_recovery_helper_refuses_missing_required_settings() {
 struct Process {
     child: Child,
     predecessor: Option<ActorRef>,
-    log: PathBuf,
+    root: PathBuf,
+    phase: String,
 }
 
 impl Process {
+    fn observation(&self, field: &str) -> PathBuf {
+        self.root.join(format!("{}.{field}", self.phase))
+    }
+
     fn diagnostic(&self) -> String {
-        std::fs::read_to_string(&self.log)
-            .unwrap_or_else(|error| format!("cannot read {}: {error}", self.log.display()))
+        let log = self.observation("log");
+        std::fs::read_to_string(&log)
+            .unwrap_or_else(|error| format!("cannot read {}: {error}", log.display()))
     }
 
     fn assert_running(&mut self, description: &str) {
@@ -668,21 +657,17 @@ impl Drop for Process {
     }
 }
 
-enum RecoveryExpectation<'a> {
+enum RecoveryExpectation {
     ObserveActor,
     RefuseStartup,
-    CrashAt(&'a str),
+    CrashAt(StartupCheckpoint),
 }
 
 fn start(root: &Path, phase: &str) -> Process {
     launch(root, phase, RecoveryExpectation::ObserveActor)
 }
 
-fn start_crashing(root: &Path, phase: &str, checkpoint: &str) -> Process {
-    launch(root, phase, RecoveryExpectation::CrashAt(checkpoint))
-}
-
-fn launch(root: &Path, phase: &str, expectation: RecoveryExpectation<'_>) -> Process {
+fn launch(root: &Path, phase: &str, expectation: RecoveryExpectation) -> Process {
     let mut command = recovery_command();
     // Only actor observations need a predecessor. For malformed journals
     // the production process must be the first reader to attempt recovery.
@@ -692,7 +677,7 @@ fn launch(root: &Path, phase: &str, expectation: RecoveryExpectation<'_>) -> Pro
         }
         RecoveryExpectation::RefuseStartup => None,
         RecoveryExpectation::CrashAt(checkpoint) => {
-            command.env("TIDEPOOL_STARTUP_CRASH_AT", checkpoint);
+            command.env("TIDEPOOL_STARTUP_CRASH_AT", checkpoint.name());
             None
         }
     };
@@ -707,7 +692,8 @@ fn launch(root: &Path, phase: &str, expectation: RecoveryExpectation<'_>) -> Pro
             .spawn()
             .unwrap(),
         predecessor: previous,
-        log,
+        root: root.to_owned(),
+        phase: phase.to_owned(),
     }
 }
 
@@ -757,11 +743,12 @@ async fn ready(root: &Path, phase: &str, process: &mut Process) -> serde_json::V
         )
     })
 }
+
 async fn input(
     address: &str,
     target: &harness::embedding::HostIdentity,
     cookie: Option<&str>,
-) -> String {
+) -> (String, harness::embedding::ClientOperationId) {
     browser_command(
         address,
         cookie,
@@ -771,7 +758,6 @@ async fn input(
         },
     )
     .await
-    .0
 }
 
 async fn browser_command(
@@ -818,58 +804,98 @@ async fn browser_command(
     assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
     (cookie, operation_id)
 }
-async fn wait_calls(root: &Path, phase: &str) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if std::fs::read_to_string(root.join(format!("{phase}.calls"))).is_ok() {
-                let store =
-                    harness::store::Store::open(root.join("run/harness/store.sqlite")).unwrap();
-                if let Some(head) = store
-                    .agent(&harness::model::AgentPath("/root".into()))
-                    .unwrap()
-                    .and_then(|agent| agent.head_request)
-                {
-                    if store.items(&head).unwrap().iter().any(|item| {
-                        item.0["role"] == "assistant" && item.0["phase"] == "final_answer"
-                    }) {
-                        return;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-}
 
-async fn settled_frontier(root: &Path, identity: &harness::embedding::HostIdentity) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let store = harness::store::Store::open(root.join("run/harness/store.sqlite")).unwrap();
+impl Process {
+    fn requests(&self) -> Vec<harness::model::RequestId> {
+        serde_json::from_slice(&std::fs::read(self.observation("calls")).unwrap()).unwrap()
+    }
+
+    // The first request must contain this Send. Follow every provider attempt
+    // through to the settled answer, including interrupted attempts and retries.
+    async fn send_first_and_settle(
+        &mut self,
+        address: &str,
+        identity: &harness::embedding::HostIdentity,
+        expected_attempts: usize,
+    ) -> String {
+        use harness::embedding::{HostInferenceState, InputContinuation, InputObservation};
+        use harness::server::CommandReceiptOutcome;
+
+        assert!(
+            !self.observation("calls").try_exists().unwrap(),
+            "provider ran before Send"
+        );
+        let store =
+            harness::store::Store::open(self.root.join("run/harness/store.sqlite")).unwrap();
+        let before = store.embedded_round_frontier(identity).unwrap();
+        assert!(before.pending_head.is_none());
+        let (cookie, operation) = input(address, identity, None).await;
+        let outcome = command_outcome(self, &store, &identity.run, operation).await;
+        let CommandReceiptOutcome::Admitted {
+            target: Some(ref target),
+            wake_error: None,
+            continuation: Some(InputContinuation::Queued),
+            ..
+        } = outcome
+        else {
+            panic!("expected an admitted Send with a queued continuation, got {outcome:?}");
+        };
+        assert_eq!(target, identity);
+        let (first, answer) = wait_for(self, "this Send's settled answer", || {
+            let command = store
+                .embedded_command(&identity.run, operation)
+                .unwrap()
+                .unwrap();
+            let InputObservation::Included(first) = command.input_observation? else {
+                return None;
+            };
             let frontier = store.embedded_round_frontier(identity).unwrap();
-            if frontier.pending_head.is_none()
-                && frontier.settled_head.is_some()
-                && matches!(
+            if frontier.pending_head.is_some()
+                || frontier.settled_head == before.settled_head
+                || !matches!(
                     store.embedded_inference_state(identity).unwrap(),
-                    harness::embedding::HostInferenceState::Idle
+                    HostInferenceState::Idle
                 )
             {
-                assert!(frontier.pending_interruption.is_none());
-                return;
+                return None;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(frontier.pending_interruption.is_none());
+            Some((first, frontier.settled_head.unwrap()))
+        })
+        .await;
+        let requests = self.requests();
+        assert_eq!(requests.len(), expected_attempts, "{}", self.phase);
+        assert_eq!(requests.first(), Some(&first));
+        assert_eq!(requests.last(), Some(&answer));
+        // A context edit can publish an intermediate history head without
+        // consulting the provider. Compare only the issued attempts, in order.
+        let mut head = Some(answer.clone());
+        let mut seen = std::collections::HashSet::new();
+        let mut issued = Vec::new();
+        while head != before.settled_head {
+            let id = head.expect("answer must extend the pre-Send history");
+            assert!(seen.insert(id.clone()), "cycle in request ancestry");
+            head = store.request(&id).unwrap().unwrap().parent;
+            if store.provider_response_state(&id).unwrap().is_some() {
+                issued.push(id);
+            }
         }
-    })
-    .await
-    .expect("provider continuation settles before the crash");
+        issued.reverse();
+        assert_eq!(requests, issued);
+        assert!(store
+            .items(&answer)
+            .unwrap()
+            .iter()
+            .any(|item| { item.0["role"] == "assistant" && item.0["phase"] == "final_answer" }));
+        cookie
+    }
 }
 
 async fn actor_refused(root: &Path, phase: &str, process: &mut Process, expected: &str) {
     tokio::time::timeout(Duration::from_secs(360), async {
         loop {
-            assert!(!root.join(format!("{phase}.ready")).exists());
-            assert!(!root.join(format!("{phase}.calls")).exists());
+            assert!(!root.join(format!("{phase}.ready")).try_exists().unwrap());
+            assert!(!root.join(format!("{phase}.calls")).try_exists().unwrap());
             if let Some(current) = observed_root(root) {
                 if Some(current.admission.actor) != process.predecessor {
                     if let Some(terminal) = current.terminal {
@@ -994,15 +1020,12 @@ async fn production_startup_and_cold_successor_preserve_bound_conversation_witho
     assert_eq!(first_ready["transfer"], serde_json::Value::Null);
     let old_actor: ActorRef = serde_json::from_value(first_ready["actor"].clone()).unwrap();
     let old = embedded_recovery::host_identity(&root.join("run"), "/root", old_actor);
-    input(first_ready["address"].as_str().unwrap(), &old, None).await;
-    wait_calls(root, "first").await;
+    first
+        .send_first_and_settle(first_ready["address"].as_str().unwrap(), &old, 1)
+        .await;
     first.child.kill().unwrap();
     first.child.wait().unwrap();
     let old_calls = std::fs::read_to_string(root.join("first.calls")).unwrap();
-    assert_eq!(
-        old_calls, "1",
-        "first input must run exactly one provider turn"
-    );
     let retained_head = harness::store::Store::open(root.join("run/harness/store.sqlite"))
         .unwrap()
         .agent(&harness::model::AgentPath("/root".into()))
@@ -1048,22 +1071,13 @@ async fn production_startup_and_cold_successor_preserve_bound_conversation_witho
         Some(retained_head),
         "cold binding transfer must preserve the exact conversation head"
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !root.join("second.calls").exists(),
-        "cold startup replayed prior input"
-    );
     assert_eq!(
         std::fs::read_to_string(root.join("first.calls")).unwrap(),
         old_calls
     );
-    input(second_ready["address"].as_str().unwrap(), &new, None).await;
-    wait_calls(root, "second").await;
-    assert_eq!(
-        std::fs::read_to_string(root.join("second.calls")).unwrap(),
-        "1",
-        "successor input must run exactly one provider turn",
-    );
+    second
+        .send_first_and_settle(second_ready["address"].as_str().unwrap(), &new, 1)
+        .await;
     second.child.kill().unwrap();
     second.child.wait().unwrap();
     let records = exomonad_actor::ActorRecoveryJournal::read_observed(
@@ -1128,21 +1142,10 @@ async fn production_persona_crash_preserves_edited_context_without_reinitializat
     assert_eq!(initial["pid"].as_u64(), Some(u64::from(original_pid)));
     let original_actor: ActorRef = serde_json::from_value(initial["actor"].clone()).unwrap();
     let original_identity = embedded_recovery::host_identity(&run, "/root", original_actor);
-    assert!(!root.join("persona-original.calls").exists());
     assert!(!root.join("persona-original.jev-calls").exists());
-    input(
-        initial["address"].as_str().unwrap(),
-        &original_identity,
-        None,
-    )
-    .await;
-    cell_settled(root, "persona-original", &mut original).await;
-    wait_calls(root, "persona-original").await;
-    settled_frontier(root, &original_identity).await;
-    assert_eq!(
-        std::fs::read_to_string(root.join("persona-original.calls")).unwrap(),
-        "3"
-    );
+    original
+        .send_first_and_settle(initial["address"].as_str().unwrap(), &original_identity, 3)
+        .await;
     assert!(!root.join("persona-original.jev-calls").exists());
     let before =
         exomonad_actor::ActorRecoveryJournal::read_observed(&run.join("actor-lifecycle.v2.jsonl"))
@@ -1273,19 +1276,9 @@ async fn production_persona_crash_preserves_edited_context_without_reinitializat
         "changed-after-crash"
     );
     assert!(!root.join("persona-recovered.jev-calls").exists());
-    assert!(!root.join("persona-recovered.calls").exists());
-    input(
-        resumed["address"].as_str().unwrap(),
-        &current_identity,
-        None,
-    )
-    .await;
-    wait_calls(root, "persona-recovered").await;
-    settled_frontier(root, &current_identity).await;
-    assert_eq!(
-        std::fs::read_to_string(root.join("persona-recovered.calls")).unwrap(),
-        "1"
-    );
+    recovered
+        .send_first_and_settle(resumed["address"].as_str().unwrap(), &current_identity, 1)
+        .await;
     let request: harness::transport::ResponsesRequest = serde_json::from_slice(
         &std::fs::read(root.join("persona-recovered.request.json")).unwrap(),
     )
@@ -1341,9 +1334,9 @@ async fn coherent_recovery_history(fault: InstallerFault) {
     let first = ready(root, "coherent-original", &mut original).await;
     let actor_a: ActorRef = serde_json::from_value(first["actor"].clone()).unwrap();
     let identity_a = embedded_recovery::host_identity(&run, "/root", actor_a);
-    input(first["address"].as_str().unwrap(), &identity_a, None).await;
-    cell_settled(root, "coherent-original", &mut original).await;
-    settled_frontier(root, &identity_a).await;
+    original
+        .send_first_and_settle(first["address"].as_str().unwrap(), &identity_a, 5)
+        .await;
     let recorded_request = |phase: &str,
                             attempt: u32|
      -> (
@@ -1420,14 +1413,13 @@ async fn coherent_recovery_history(fault: InstallerFault) {
     assert_eq!(admitted.manifest_predecessor, Some(actor_a));
     assert_eq!(admitted.manifest.as_ref(), Some(&selected_b),
         "startup transfers the predecessor's exact B state before publishing this heap's live scope");
-    assert!(!root.join("coherent-recovered.calls").exists());
     assert_eq!(
         std::fs::read_to_string(root.join("project/initializer-count.txt")).unwrap(),
         "x"
     );
-    input(resumed["address"].as_str().unwrap(), &identity_b, None).await;
-    cell_settled(root, "coherent-recovered", &mut recovered).await;
-    settled_frontier(root, &identity_b).await;
+    recovered
+        .send_first_and_settle(resumed["address"].as_str().unwrap(), &identity_b, 6)
+        .await;
     let status = |phase_and_call: &str| {
         let receipt: serde_json::Value = serde_json::from_slice(
             &std::fs::read(root.join(format!("{phase_and_call}.json"))).unwrap(),
@@ -1650,31 +1642,52 @@ async fn coherent_recovery_history(fault: InstallerFault) {
     finish_fixture(retained_root);
 }
 
-pub(super) fn startup_checkpoint(checkpoint: &str) {
-    if checkpoint == "manifest"
-        && std::env::var("TIDEPOOL_RECOVERY_TEST_PHASE").as_deref() == Ok("interrupt-recovered")
-    {
-        // A transfer preserves the exact surface until bootstrap publishes
-        // the new machine's source leases. Capture it before startup release.
-        let root = PathBuf::from(std::env::var_os("TIDEPOOL_RECOVERY_TEST_ROOT").unwrap());
-        let record = observed_root(&root).unwrap();
-        let owner = persisted_root_owner(std::slice::from_ref(&record), record.admission.actor);
-        let transferred = exomonad_actor::RootStartupManifestPin::capture_for_actor(
-            &root.join("run/recovery.sqlite"),
-            &owner,
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("interrupt-transfer.json"),
-            serde_json::to_vec(&transferred).unwrap(),
-        )
-        .unwrap();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StartupCheckpoint {
+    Admitted,
+    Manifest,
+    Store,
+    Bound,
+    Released,
+}
+
+impl StartupCheckpoint {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Manifest => "manifest",
+            Self::Store => "store",
+            Self::Bound => "bound",
+            Self::Released => "released",
+        }
     }
-    if std::env::var("TIDEPOOL_STARTUP_CRASH_AT").ok().as_deref() == Some(checkpoint) {
-        let root = PathBuf::from(std::env::var_os("TIDEPOOL_RECOVERY_TEST_ROOT").unwrap());
-        let phase = std::env::var("TIDEPOOL_RECOVERY_TEST_PHASE").unwrap();
-        std::fs::write(root.join(format!("{phase}.checkpoint")), checkpoint).unwrap();
-        std::process::exit(77);
+
+    pub(super) fn reached(self) {
+        if self == Self::Manifest
+            && std::env::var("TIDEPOOL_RECOVERY_TEST_PHASE").as_deref() == Ok("interrupt-recovered")
+        {
+            // A transfer preserves the exact surface until bootstrap publishes
+            // the new machine's source leases. Capture it before startup release.
+            let root = PathBuf::from(std::env::var_os("TIDEPOOL_RECOVERY_TEST_ROOT").unwrap());
+            let record = observed_root(&root).unwrap();
+            let owner = persisted_root_owner(std::slice::from_ref(&record), record.admission.actor);
+            let transferred = exomonad_actor::RootStartupManifestPin::capture_for_actor(
+                &root.join("run/recovery.sqlite"),
+                &owner,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("interrupt-transfer.json"),
+                serde_json::to_vec(&transferred).unwrap(),
+            )
+            .unwrap();
+        }
+        if std::env::var("TIDEPOOL_STARTUP_CRASH_AT").ok().as_deref() == Some(self.name()) {
+            let root = PathBuf::from(std::env::var_os("TIDEPOOL_RECOVERY_TEST_ROOT").unwrap());
+            let phase = std::env::var("TIDEPOOL_RECOVERY_TEST_PHASE").unwrap();
+            std::fs::write(root.join(format!("{phase}.checkpoint")), self.name()).unwrap();
+            std::process::exit(77);
+        }
     }
 }
 
@@ -1707,8 +1720,12 @@ async fn production_authored_root_failure_is_not_evaluated_before_durable_bindin
         ),
     )
     .unwrap();
-    let mut process = start_crashing(root, "authored-failure-before-bound", "bound");
-    crashed(root, "authored-failure-before-bound", &mut process).await;
+    crash_at(
+        root,
+        "authored-failure-before-bound",
+        StartupCheckpoint::Bound,
+    )
+    .await;
     let records = exomonad_actor::ActorRecoveryJournal::read_observed(
         &root.join("run/actor-lifecycle.v2.jsonl"),
     )
@@ -1723,7 +1740,8 @@ async fn production_authored_root_failure_is_not_evaluated_before_durable_bindin
     finish_fixture(retained_root);
 }
 
-async fn crashed(root: &Path, phase: &str, process: &mut Process) {
+async fn crash_at(root: &Path, phase: &str, checkpoint: StartupCheckpoint) {
+    let mut process = launch(root, phase, RecoveryExpectation::CrashAt(checkpoint));
     tokio::time::timeout(Duration::from_secs(360), async {
         loop {
             if let Some(status) = process.child.try_wait().unwrap() {
@@ -1733,9 +1751,12 @@ async fn crashed(root: &Path, phase: &str, process: &mut Process) {
                     "wrong startup crash: {}",
                     process.diagnostic()
                 );
-                assert!(root.join(format!("{phase}.checkpoint")).exists());
-                assert!(!root.join(format!("{phase}.ready")).exists());
-                assert!(!root.join(format!("{phase}.calls")).exists());
+                assert_eq!(
+                    std::fs::read_to_string(root.join(format!("{phase}.checkpoint"))).unwrap(),
+                    checkpoint.name()
+                );
+                assert!(!root.join(format!("{phase}.ready")).try_exists().unwrap());
+                assert!(!root.join(format!("{phase}.calls")).try_exists().unwrap());
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1809,8 +1830,7 @@ async fn production_uncertain_store_write_never_activates_visible_binding() {
     tidepool_testing::eval_harness::require_extract();
     let retained_root = fixture().await;
     let root = retained_root.as_path();
-    let mut first = start_crashing(root, "before-uncertainty", "store");
-    crashed(root, "before-uncertainty", &mut first).await;
+    crash_at(root, "before-uncertainty", StartupCheckpoint::Store).await;
     let mut uncertain = launch(root, "uncertain-store", RecoveryExpectation::RefuseStartup);
     refused(
         root,
@@ -1835,16 +1855,11 @@ async fn production_uncertain_store_write_never_activates_visible_binding() {
     drop(store);
     let mut successor = start(root, "after-uncertainty");
     let observed = ready(root, "after-uncertainty", &mut successor).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!root.join("after-uncertainty.calls").exists());
     let actor: ActorRef = serde_json::from_value(observed["actor"].clone()).unwrap();
     let identity = embedded_recovery::host_identity(&root.join("run"), "/root", actor);
-    input(observed["address"].as_str().unwrap(), &identity, None).await;
-    wait_calls(root, "after-uncertainty").await;
-    assert_eq!(
-        std::fs::read_to_string(root.join("after-uncertainty.calls")).unwrap(),
-        "1"
-    );
+    successor
+        .send_first_and_settle(observed["address"].as_str().unwrap(), &identity, 1)
+        .await;
     successor.child.kill().unwrap();
     successor.child.wait().unwrap();
     finish_fixture(retained_root);
@@ -1882,8 +1897,7 @@ async fn production_missing_recovery_store_refuses_bound_root_without_rewriting_
     tidepool_testing::eval_harness::require_extract();
     let retained_root = fixture().await;
     let root = retained_root.as_path();
-    let mut first = start_crashing(root, "retained-bound-root", "bound");
-    crashed(root, "retained-bound-root", &mut first).await;
+    crash_at(root, "retained-bound-root", StartupCheckpoint::Bound).await;
     let journal = root.join("run/actor-lifecycle.v2.jsonl");
     let journal_bytes = std::fs::read(&journal).unwrap();
     let database = root.join("run/recovery.sqlite");
@@ -1959,23 +1973,59 @@ async fn production_repeated_startup_crashes_roll_split_owners_forward_without_r
     tidepool_testing::eval_harness::require_extract();
     let retained_root = fixture().await;
     let root = retained_root.as_path();
-    let mut released = None;
+    use StartupCheckpoint::{Admitted, Bound, Manifest, Released, Store};
+
+    // Observe each owner only when the history actually crosses its commit.
+    // Startup can advance the journal, notebook and conversation separately.
+    #[derive(Default)]
+    struct Owners {
+        journal: Option<ActorRef>,
+        notebook: Option<ActorRef>,
+        conversation: Option<ActorRef>,
+    }
+    impl Owners {
+        fn check(&self, root: &Path, intent: &exomonad_actor::RootStartupIntent) {
+            assert_eq!(intent.predecessor, self.journal);
+            assert_eq!(intent.manifest_predecessor, self.notebook);
+            assert_eq!(intent.manifest.is_some(), self.notebook.is_some());
+            assert_eq!(
+                intent.store_predecessor,
+                self.conversation
+                    .map(|actor| embedded_recovery::conversation(
+                        &embedded_recovery::host_identity(&root.join("run"), "/root", actor)
+                    ))
+            );
+        }
+
+        fn advance(&mut self, at: StartupCheckpoint, actor: ActorRef) {
+            self.journal = Some(actor);
+            match at {
+                Admitted => {}
+                Manifest => self.notebook = Some(actor),
+                Store | Bound | Released => {
+                    self.notebook = Some(actor);
+                    self.conversation = Some(actor);
+                }
+            }
+        }
+    }
+
+    let mut owners = Owners::default();
     for (index, checkpoint) in [
-        "admitted", "manifest", "manifest", "store", "manifest", "manifest", "store", "bound",
-        "released", "manifest", "admitted",
+        Admitted, Manifest, Manifest, Store, Manifest, Manifest, Store, Bound, Released, Manifest,
+        Admitted,
     ]
     .into_iter()
     .enumerate()
     {
-        let phase = format!("crash-{index}-{checkpoint}");
-        let mut process = start_crashing(root, &phase, checkpoint);
-        crashed(root, &phase, &mut process).await;
+        let phase = format!("crash-{index}-{}", checkpoint.name());
+        crash_at(root, &phase, checkpoint).await;
         let records = exomonad_actor::ActorRecoveryJournal::read_observed(
             &root.join("run/actor-lifecycle.v2.jsonl"),
         )
         .unwrap();
         let head = latest_durable_root_application(&records).unwrap().unwrap();
-        assert!(head.startup.is_some());
+        owners.check(root, head.startup.as_ref().unwrap());
         assert_eq!(
             records
                 .iter()
@@ -1985,49 +2035,26 @@ async fn production_repeated_startup_crashes_roll_split_owners_forward_without_r
         );
         assert_eq!(
             head.application.as_ref().unwrap().conversation.is_some(),
-            matches!(checkpoint, "bound" | "released")
+            matches!(checkpoint, Bound | Released)
         );
-        if checkpoint == "released" {
-            released = Some(head.admission.actor);
-        }
-        if index == 5 {
-            let intent = head.startup.as_ref().unwrap();
-            assert_ne!(
-                intent.store_predecessor,
-                Some(embedded_recovery::conversation(
-                    &embedded_recovery::host_identity(
-                        &root.join("run"),
-                        "/root",
-                        intent.manifest_predecessor.unwrap()
-                    )
-                )),
-                "split owners must be independently observed"
-            );
-        }
+        owners.advance(checkpoint, head.admission.actor);
     }
     let mut final_process = start(root, "finally-ready");
     let final_ready = ready(root, "finally-ready", &mut final_process).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!root.join("finally-ready.calls").exists());
     let actor: ActorRef = serde_json::from_value(final_ready["actor"].clone()).unwrap();
-    let conversation = released.unwrap();
+    let conversation = owners.conversation.unwrap();
     let records = exomonad_actor::ActorRecoveryJournal::read_observed(
         &root.join("run/actor-lifecycle.v2.jsonl"),
     )
     .unwrap();
     let head = latest_durable_root_application(&records).unwrap().unwrap();
-    let intent = head.startup.as_ref().unwrap();
-    assert_ne!(intent.predecessor, intent.manifest_predecessor);
-    assert_ne!(intent.predecessor, Some(conversation));
-    assert_ne!(intent.manifest_predecessor, Some(conversation));
+    assert_eq!(head.admission.actor, actor);
+    owners.check(root, head.startup.as_ref().unwrap());
     assert_eq!(final_ready["transfer"], json!([conversation, actor]));
     let identity = embedded_recovery::host_identity(&root.join("run"), "/root", actor);
-    input(final_ready["address"].as_str().unwrap(), &identity, None).await;
-    wait_calls(root, "finally-ready").await;
-    assert_eq!(
-        std::fs::read_to_string(root.join("finally-ready.calls")).unwrap(),
-        "1"
-    );
+    final_process
+        .send_first_and_settle(final_ready["address"].as_str().unwrap(), &identity, 1)
+        .await;
     final_process.child.kill().unwrap();
     final_process.child.wait().unwrap();
     finish_fixture(retained_root);
@@ -2049,16 +2076,6 @@ async fn wait_for<T>(
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {description}"))
-}
-
-async fn cell_settled(root: &Path, phase: &str, process: &mut Process) {
-    let path = root.join(format!("{phase}.settled"));
-    wait_for(
-        process,
-        &format!("{phase} resident cell settlement"),
-        || path.try_exists().unwrap().then_some(()),
-    )
-    .await
 }
 
 async fn command_outcome(
@@ -2102,9 +2119,7 @@ async fn production_interrupted_notebook_effect_blocks_continuation_without_repl
     let actor: ActorRef = serde_json::from_value(first["actor"].clone()).unwrap();
     let identity = embedded_recovery::host_identity(&run, "/root", actor);
     let address = first["address"].as_str().unwrap();
-    let cookie = input(address, &identity, None).await;
-    cell_settled(root, "interrupt-original", &mut original).await;
-    settled_frontier(root, &identity).await;
+    let cookie = original.send_first_and_settle(address, &identity, 2).await;
     let records = exomonad_actor::ActorRecoveryJournal::read_observed(&journal).unwrap();
     let owner = persisted_root_owner(&records, actor);
     let pin = || {
@@ -2119,7 +2134,7 @@ async fn production_interrupted_notebook_effect_blocks_continuation_without_repl
     let store = Store::open(&database).unwrap();
     let origin = super::test_campaign::actor_output_origin(&identity.run, actor);
     let call = harness::model::CallId(INTERRUPTED_CALL.into());
-    input(address, &identity, Some(&cookie)).await;
+    let (_, operation) = input(address, &identity, Some(&cookie)).await;
     let form = wait_for(&mut original, "open form after the notebook append", || {
         let forms = store.pending_actor_forms(&origin, 0, 2).unwrap().forms;
         let mount = &forms.first()?.mount_id;
@@ -2134,9 +2149,16 @@ async fn production_interrupted_notebook_effect_blocks_continuation_without_repl
         form.opening.execution,
         ActorOutputExecution::Notebook { .. }
     ));
-    let issuer: harness::model::RequestId =
-        serde_json::from_slice(&std::fs::read(root.join("interrupt-issuer.json")).unwrap())
-            .unwrap();
+    let command = store
+        .embedded_command(&identity.run, operation)
+        .unwrap()
+        .unwrap();
+    let Some(InputObservation::Included(issuer)) = command.input_observation else {
+        panic!("open form must come from the second Send");
+    };
+    let attempts = original.requests();
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts.last(), Some(&issuer));
     let issued = store
         .recorded_operation_for_request(&issuer, &call)
         .unwrap()
@@ -2348,14 +2370,9 @@ async fn production_cold_successor_executes_retained_original_declaration_in_fre
         .unwrap()
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
-    input(
-        initial["address"].as_str().unwrap(),
-        &initial_identity,
-        None,
-    )
-    .await;
-    cell_settled(root, "publish-original", &mut original).await;
-    wait_calls(root, "publish-original").await;
+    original
+        .send_first_and_settle(initial["address"].as_str().unwrap(), &initial_identity, 2)
+        .await;
     original.child.kill().unwrap();
     original.child.wait().unwrap();
     let original_calls = std::fs::read_to_string(root.join("publish-original.calls")).unwrap();
@@ -2442,21 +2459,11 @@ async fn production_cold_successor_executes_retained_original_declaration_in_fre
     let current_actor: ActorRef = serde_json::from_value(current["actor"].clone()).unwrap();
     assert_eq!(current_actor.id, initial_actor.id);
     assert_eq!(current_actor.incarnation.0, initial_actor.incarnation.0 + 1);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !root.join("execute-original.calls").exists(),
-        "recovery replayed old source/effects"
-    );
     let current_identity =
         embedded_recovery::host_identity(&root.join("run"), "/root", current_actor);
-    input(
-        current["address"].as_str().unwrap(),
-        &current_identity,
-        None,
-    )
-    .await;
-    cell_settled(root, "execute-original", &mut recovered).await;
-    wait_calls(root, "execute-original").await;
+    recovered
+        .send_first_and_settle(current["address"].as_str().unwrap(), &current_identity, 2)
+        .await;
     recovered.child.kill().unwrap();
     recovered.child.wait().unwrap();
     let recovered_domain = observe_declaration_domain(&recovery_path, RecoveryDomainId::Root)
