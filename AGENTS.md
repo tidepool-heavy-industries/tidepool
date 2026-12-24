@@ -32,9 +32,8 @@ providers, scheduling, resources, persistence, and argument parsing.
    selects the declared local runtime. See `build/package/README.md` for its
    retained compiler, source, assets and Nix closure contract.
    To see the system from the model's side, read `exomonad/prompts/base.md`
-   and the skills under `exomonad/examples/workspace/.exomonad/skills/`, and
-   drive a session from a
-   terminal with `exomonad proxy` (`exomonad/docs/operator-http.md`).
+   and the installed skills under `.exomonad/workspace/skills/`. Drive a
+   session with `exomonad proxy` (`exomonad/docs/operator-http.md`).
 
 `just exomonad-build` builds the local runtime without starting a run. Fresh
 admission retains its inputs before compiling workspace source. Restart reopens
@@ -214,6 +213,10 @@ without weakening identity checks or reflexively raising every limit.
 - Keep model-facing Haskell familiar, typed, and small. Optimize it as an LLM
   interaction surface, not as a comprehensive mirror of low-level runtime
   failures.
+- Express workflow policy in workspace Haskell by composing existing effects.
+  For example, an `afterTurn` hook can send a reminder through the actor inbox.
+  Before adding a primitive, identify the missing event, fact or guarantee
+  and give it to the subsystem that can establish it.
 - Notebook cells of raw Haskell are the primary resident-agent interaction surface.
   Do not add JSON/tool-call ceremony where ordinary Haskell syntax suffices.
 - Prefer `Member Effect effects` constraints to naming or depending on a
@@ -330,8 +333,9 @@ reports evidence; it does not merge, prune, move branches or block pushes.
 |---|---|
 | Exomonad CLI, actor launch composition, prompt assembly | `exomonad/host/src/exomonad.rs`, `exomonad/host/src/actor_host.rs`, `exomonad/host/src/actor_host/prompt_catalog.rs` |
 | Shipped resident instructions and shared API guide | `exomonad/prompts/` |
-| Workspace skills, and the links a client loads them through | `exomonad/examples/workspace/.exomonad/skills/`, `.agents/skills/` |
-| Agent spec discovery, reload, and the after-tool hook | `exomonad/actor/src/{agent_spec,after_tool}.rs`, reload publication in `exomonad/actor/src/resident_actor/owned_workbench/reload.rs`; Haskell side in `bridge/haskell/lib/Tidepool/Reload.hs` and `bridge/haskell/lib/Tidepool/Agent/Contract.hs` |
+| Installed workspace skills | `.exomonad/workspace/skills/` in the shared Gitlink. See `exomonad/examples/workspace/README.md` for publication. |
+| Repository skill links and sources | `.agents/skills/` links to `exomonad/examples/workspace/.exomonad/skills/` |
+| Agent spec discovery, reload, and lifecycle hooks | `exomonad/actor/src/{agent_spec,tool_contract,resident_actor}.rs`, provider integration in `exomonad/host/src/actor_host/embedded_harness.rs`, reload publication in `exomonad/actor/src/resident_actor/owned_workbench/reload.rs`; Haskell side in `bridge/haskell/lib/Tidepool/Reload.hs` and `bridge/haskell/lib/Tidepool/Agent/Contract.hs` |
 | Comparing two declared tool surfaces | `exomonad/tool/src/surface.rs` |
 | Source layers: capture, typecheck, atomic publication, drift | `exomonad/host/src/exomonad/source.rs` |
 | Jev operators | the pinned `jev-dsl` flake input, fronted per workspace by `.exomonad/Jev/Operators.hs` |

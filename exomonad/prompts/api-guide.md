@@ -125,10 +125,20 @@ model-facing text while preserving the handler's semantic result. Use
 `greeting = presentWith id $ tool description handler`. A bare handler fails
 Haskell typechecking because the hosted field requires `Presented`. Native
 `HaskellCell`/`HaskellTool` fields and programmatic actor handlers do not use
-this wrapper. The after-tool hook receives `toolResultValue` as semantic JSON
-and `toolResultOutput` as the selected text; it does not render or replace the
-tool's text. Compile, input-schema and other preexecution refusals do not
-invoke this hook.
+this wrapper.
+
+Choose an optional `AgentSpec` hook for the event you need.
+
+- `initialContext` seeds a fresh conversation before first inference.
+- `afterTool` observes one executed call, with `toolResultValue` as semantic
+  JSON and `toolResultOutput` as selected text. Preexecution refusals skip it.
+- `afterTurn` takes a `CompletedTurn -> Eff effects ()` handler. It runs
+  once per completed live model round, including final answers, after
+  synchronous results settle. Background work may still be running.
+  Use `turnAgent` for the executing agent and `completedItems` for that
+  round's activity. Recovery skips historical rounds.
+  A self-message can wake an idle agent. See `exomonad-agent-spec` for a
+  conditional reminder.
 
 ## Agent work
 

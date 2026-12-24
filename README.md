@@ -193,11 +193,11 @@ and [hosted tools reference](exomonad/examples/workspace/.exomonad/skills/exomon
 ### Programmable supervision
 
 A parent can install Jev-backed policies that notice repeated failed
-approaches, ignored failures, or work outside the assignment. A **nudge**
-attaches advice to the child's next tool result; an **escalation** brings the
-concern to the parent for a decision. Neither requires the parent model to
-reread every tool result. These are observations after execution, not
-preventative security gates.
+approaches, ignored failures, or work outside the assignment. Use `afterTool`
+to annotate the result of one executed call. Use `afterTurn` for a judgment
+about a whole model round, including a final answer. Both can use ordinary
+messages to raise a concern with the parent. An agent can even message
+itself to resume work, so give that policy a stopping condition.
 
 Policies are ordinary Haskell values. Combine lists with `<>`, add a
 task-specific scope check, or give reviewers and implementers different

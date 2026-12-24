@@ -155,6 +155,12 @@ Every installed function tool must select its model-facing text with
 `presentWith`: use `presentWith id` for `Text` and `presentWith presentJson` for
 structured output. The typed result remains separate from that text.
 
+Use record updates on `defaultSpec` to opt into hooks. The generated coding
+spec uses `afterTool` for selected command output. To act once per completed
+model round, see the `afterTurn` example in
+`.exomonad/workspace/skills/exomonad-agent-spec/SKILL.md`. It sends an
+ordinary message to the executing agent. No supervisor runs by default.
+
 Programmatic `Tidepool.Introspection.info` and `typeOf` return structured
 declarations and canonical types when the notebook admits `Introspection`.
 Standalone `exomonad check` is optional for diagnosis; `reload` performs

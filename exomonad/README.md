@@ -18,9 +18,11 @@ for `Text`, `presentJson` for JSON, or `presentDisplay` for an existing
 programmatic callers. The example workspace's
 [shell tools](../.exomonad/workspace/Project/Shell.hs) assemble the command record.
 
-An after-tool hook observes a completed call; it does not rewrite that tool's
-result. Keep presentation in the typed tool seam and recurring coordination in
-ordinary Haskell compositions or persistent event actors.
+Use `afterTool` to observe one executed call or `afterTurn` to act on a
+completed model round. A workspace can combine a hook with Jev and ordinary
+messages to remind an agent or ask its parent for help. The
+[agent spec skill](../.exomonad/workspace/skills/exomonad-agent-spec/SKILL.md)
+shows a conditional self-message.
 
 Commands and immediate child waits preserve the current Haskell continuation.
 Unfinished work is invocation-owned by default: await it before returning or

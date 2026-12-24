@@ -1,6 +1,6 @@
 ---
 name: exomonad-agent-spec
-description: Define an Exomonad actor's typed tools, effect profiles and result presentation, or publish source and tool changes through an authored synchronous reload field. Use when reusable Haskell behavior should become a hosted tool.
+description: Define an Exomonad actor's typed tools, effect profiles and result presentation, or publish source and tool changes through an authored synchronous reload field. Use to install hosted tools or Haskell hooks that react to tool calls or model rounds.
 ---
 
 An agent spec selects one Haskell record of tools. Its fields and their types
@@ -77,6 +77,46 @@ Start with a small observable change and retain the original tool result and
 judgment. Use representative actual outcomes to refine the policy; a judgment
 does not establish acceptance or completion. Use a tool's typed seam for result
 presentation.
+
+## React to a model round
+
+Use `afterTool` to inspect one executed call. Use `afterTurn` when the decision
+depends on the whole response. It runs after synchronous results settle, even
+for a final answer without tools. Background work may still be running.
+
+For a two-step writing task, suppose the agent signals that a draft needs
+review by answering exactly “Draft ready.” Put this module in an authored
+source root, import `AfterTurn (remind)` in your spec and set
+`afterTurn = Just remind`. The spec needs `Member Notifications effects`.
+
+```haskell source=after-turn
+{-# LANGUAGE FlexibleContexts, OverloadedStrings #-}
+module AfterTurn (remind) where
+
+import Tidepool.Agent.Contract (CompletedTurn (..), TurnDisposition (..))
+import Tidepool.Actors.Exomonad
+  ( Eff, Member, Notifications, sendMessage, TurnItem (..), ConversationRole (..) )
+
+remind :: Member Notifications effects => CompletedTurn -> Eff effects ()
+remind turn = case turnDisposition turn of
+  Finishing | replies == ["Draft ready."] -> do
+    _ <- sendMessage (turnAgent turn) "Check the draft against the acceptance criteria."
+    pure ()
+  _ -> pure ()
+  where
+    replies = [body | TurnMessage RoleAssistant body <- completedItems turn]
+```
+
+`turnAgent` addresses the executing agent. A self-message can wake an idle
+agent, so choose a trigger the follow-up answer will clear. This reminder is
+optional. When delivery matters, check the result of `sendMessage` and use
+`pollNotification` to observe presentation. Admission alone does not guarantee
+inclusion in the next request.
+
+The same hook can ask Jev about an ambiguous pattern or message a supervisor
+obtained from `parentAgent`. Use `completedTurnId` to correlate evidence.
+Recovery skips historical hooks. If a hook is interrupted, assume effects
+may already have happened.
 
 ## Reload
 

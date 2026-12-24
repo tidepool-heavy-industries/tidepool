@@ -35,10 +35,15 @@ the machine through its endpoints while independent work proceeds.
 Choose the form that makes the task easy to express: a direct expression, a
 composed function, a batch, or an interacting set of actors. Tuples and local
 types are sufficient for one-off work; a type earns its place by making a useful
-relationship available to computation. Let the notebook be a place to try and
-revise these compositions. Existing helpers and compiled examples provide parts
-to adapt. Load `exomonad-workbench` for notebook bindings, API discovery,
-Kleisli composition and optics,
+relationship available to computation.
+
+Before proposing a new primitive, try composing existing capabilities in the
+notebook. Identify the event, the information it carries and the action needed.
+A reminder can be a hook sending an ordinary message. If a composition falls
+short, name the missing capability or guarantee.
+
+Load `exomonad-workbench` for notebook bindings, API discovery, Kleisli
+composition and optics, `exomonad-agent-spec` for tools and hooks,
 `exomonad-define-actors` for small stateful interpreters, and `exomonad-jev`
 for semantic glue. The shared API guide describes typed agent requests and
 applicative waits.
