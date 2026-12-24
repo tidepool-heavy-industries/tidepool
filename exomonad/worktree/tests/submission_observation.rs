@@ -1,20 +1,11 @@
 //! Real-git acceptance tests for the owning submission observation.
 
-use std::path::Path;
 use std::path::PathBuf;
-use tidepool_atomic_write::DirectoryAnchor;
 
 use exomonad_worktree::testing::TestRepo;
-use exomonad_worktree::{
-    GitCli, HeadState, InProgressKind, WorktreeError, WorktreeManager, WorktreeRegistry,
-    WorktreeSpec,
-};
+use exomonad_worktree::{GitCli, HeadState, InProgressKind, WorktreeError, WorktreeSpec};
 
-fn manager_over(repo: &TestRepo, base: &Path) -> WorktreeManager {
-    let base_anchor = DirectoryAnchor::open_existing(base).unwrap();
-    let registry = WorktreeRegistry::open(&base_anchor, "registry").expect("open registry");
-    WorktreeManager::new(GitCli::new(), registry, base.join("worktrees"), repo.path())
-}
+use crate::manager_over;
 
 #[test]
 fn in_progress_operation_is_part_of_the_same_observation() {

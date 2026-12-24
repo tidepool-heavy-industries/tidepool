@@ -3,6 +3,19 @@
     clippy::expect_used,
     reason = "integration tests assert on known-good values; .clippy.toml allows this in test code"
 )]
+
+use std::path::Path;
+use tidepool_atomic_write::DirectoryAnchor;
+
+use exomonad_worktree::testing::TestRepo;
+use exomonad_worktree::{GitCli, WorktreeManager, WorktreeRegistry};
+
+fn manager_over(repo: &TestRepo, base: &Path) -> WorktreeManager {
+    let base_anchor = DirectoryAnchor::open_existing(base).unwrap();
+    let registry = WorktreeRegistry::open(&base_anchor, "registry").expect("open registry");
+    WorktreeManager::new(GitCli::new(), registry, base.join("worktrees"), repo.path())
+}
+
 #[path = "../binding_uncertainty.rs"]
 mod binding_uncertainty;
 #[path = "../dirty_snapshot.rs"]

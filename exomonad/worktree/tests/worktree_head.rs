@@ -11,19 +11,12 @@
 //! last reconciled. Every test here is built to fail an implementation that
 //! quietly returns one of those instead.
 
-use std::path::Path;
 use tidepool_atomic_write::DirectoryAnchor;
 
 use exomonad_worktree::testing::TestRepo;
-use exomonad_worktree::{
-    EventJournal, GitCli, WorktreeError, WorktreeManager, WorktreeRegistry, WorktreeSpec,
-};
+use exomonad_worktree::{EventJournal, GitCli, WorktreeError, WorktreeSpec};
 
-fn manager_over(repo: &TestRepo, base: &Path) -> WorktreeManager {
-    let base_anchor = DirectoryAnchor::open_existing(base).unwrap();
-    let registry = WorktreeRegistry::open(&base_anchor, "registry").expect("open registry");
-    WorktreeManager::new(GitCli::new(), registry, base.join("worktrees"), repo.path())
-}
+use crate::manager_over;
 
 /// The load-bearing test: `worktreeHead` must be a fresh read, not
 /// `source_head` under another name. An implementation that just returned

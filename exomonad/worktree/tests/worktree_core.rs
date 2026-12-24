@@ -17,11 +17,7 @@ use exomonad_worktree::{
     WorktreeRecordStatus, WorktreeRegistry, WorktreeSource, WorktreeSpec, EXOMONAD_BRANCH_PREFIX,
 };
 
-fn manager_over(repo: &TestRepo, base: &Path) -> WorktreeManager {
-    let base_anchor = DirectoryAnchor::open_existing(base).unwrap();
-    let registry = WorktreeRegistry::open(&base_anchor, "registry").expect("open registry");
-    WorktreeManager::new(GitCli::new(), registry, base.join("worktrees"), repo.path())
-}
+use crate::manager_over;
 
 /// Everything a "did we dirty this repository" comparison needs: working-tree
 /// bytes, the checked-out branch, `HEAD`, and the reconciled dirty summary.

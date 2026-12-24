@@ -56,7 +56,8 @@ fn divergent_merge_lands_a_merge_commit() {
         .expect("base commit");
 
     let child_path = add_worktree(&repo, "child", "main");
-    repo.writer_at(&child_path)
+    let source = repo
+        .writer_at(&child_path)
         .commit_file("child.txt", "child content\n", "child work")
         .expect("child commit");
 
@@ -64,12 +65,6 @@ fn divergent_merge_lands_a_merge_commit() {
     repo.writer_at(&node_path)
         .commit_file("node.txt", "node content\n", "node work")
         .expect("node commit");
-    let source = GitOid::from_raw(
-        repo.git()
-            .try_run(&child_path, &["rev-parse", "HEAD"])
-            .expect("child head")
-            .trimmed(),
-    );
 
     let outcome = try_merge(
         repo.git(),
@@ -113,15 +108,10 @@ fn direct_descendant_fast_forwards_then_reports_already_contained() {
         .commit_file("README.md", "base\n", "base commit")
         .expect("base commit");
     let child_path = add_worktree(&repo, "child", "main");
-    repo.writer_at(&child_path)
+    let source = repo
+        .writer_at(&child_path)
         .commit_file("child.txt", "child\n", "child work")
         .expect("child commit");
-    let source = GitOid::from_raw(
-        repo.git()
-            .try_run(&child_path, &["rev-parse", "HEAD"])
-            .expect("child head")
-            .trimmed(),
-    );
     let node_path = add_worktree(&repo, "node", "main");
 
     let first = try_merge(
@@ -159,7 +149,8 @@ fn conflicting_merge_reports_paths_and_restores_clean_state() {
         .expect("base commit");
 
     let child_path = add_worktree(&repo, "child", "main");
-    repo.writer_at(&child_path)
+    let source = repo
+        .writer_at(&child_path)
         .commit_file("shared.txt", "child version\n", "child edits shared")
         .expect("child commit");
 
@@ -167,13 +158,6 @@ fn conflicting_merge_reports_paths_and_restores_clean_state() {
     repo.writer_at(&node_path)
         .commit_file("shared.txt", "node version\n", "node edits shared")
         .expect("node commit");
-
-    let source = GitOid::from_raw(
-        repo.git()
-            .try_run(&child_path, &["rev-parse", "HEAD"])
-            .expect("child head")
-            .trimmed(),
-    );
     let outcome = try_merge(
         repo.git(),
         &node_path,
@@ -813,15 +797,10 @@ fn unknown_source_commit_is_a_typed_git_failure() {
 #[test]
 fn moved_readable_branch_returns_manual_handoff_without_mutation() {
     let repo = TestRepo::init().expect("init repo");
-    repo.writer()
+    let expected = repo
+        .writer()
         .commit_file("README.md", "base\n", "base commit")
         .expect("base commit");
-    let expected = GitOid::from_raw(
-        repo.git()
-            .try_run(repo.path(), &["rev-parse", "HEAD"])
-            .expect("base head")
-            .trimmed(),
-    );
     let child_path = add_worktree(&repo, "child", "main");
     repo.writer_at(&child_path)
         .commit_file("child.txt", "child\n", "child work")
@@ -866,19 +845,14 @@ fn an_advance_branch_moves_to_the_merge_result() {
         .expect("integration branch");
 
     let child_path = add_worktree(&repo, "child", "main");
-    repo.writer_at(&child_path)
+    let source = repo
+        .writer_at(&child_path)
         .commit_file("child.txt", "child content\n", "child work")
         .expect("child commit");
     let node_path = add_worktree(&repo, "node", "main");
     repo.writer_at(&node_path)
         .commit_file("node.txt", "node content\n", "node work")
         .expect("node commit");
-    let source = GitOid::from_raw(
-        repo.git()
-            .try_run(&child_path, &["rev-parse", "HEAD"])
-            .expect("child head")
-            .trimmed(),
-    );
 
     let outcome = try_merge(
         repo.git(),
@@ -924,19 +898,14 @@ fn a_refused_advance_is_a_manual_handoff_over_a_landed_merge() {
         .to_string();
 
     let child_path = add_worktree(&repo, "child", "main");
-    repo.writer_at(&child_path)
+    let source = repo
+        .writer_at(&child_path)
         .commit_file("child.txt", "child content\n", "child work")
         .expect("child commit");
     let node_path = add_worktree(&repo, "node", "main");
     repo.writer_at(&node_path)
         .commit_file("node.txt", "node content\n", "node work")
         .expect("node commit");
-    let source = GitOid::from_raw(
-        repo.git()
-            .try_run(&child_path, &["rev-parse", "HEAD"])
-            .expect("child head")
-            .trimmed(),
-    );
 
     // Reject exactly this one ref's transaction, which is what a branch that
     // moved between the pre-merge read and the update looks like to us.
@@ -1004,7 +973,8 @@ fn an_unknown_advance_branch_fails_before_the_merge() {
         .commit_file("README.md", "base\n", "base commit")
         .expect("base commit");
     let child_path = add_worktree(&repo, "child", "main");
-    repo.writer_at(&child_path)
+    let source = repo
+        .writer_at(&child_path)
         .commit_file("child.txt", "child\n", "child work")
         .expect("child commit");
     let node_path = add_worktree(&repo, "node", "main");
@@ -1014,12 +984,6 @@ fn an_unknown_advance_branch_fails_before_the_merge() {
         .expect("node head")
         .trimmed()
         .to_string();
-    let source = GitOid::from_raw(
-        repo.git()
-            .try_run(&child_path, &["rev-parse", "HEAD"])
-            .expect("child head")
-            .trimmed(),
-    );
 
     let err = try_merge(
         repo.git(),
@@ -1054,7 +1018,8 @@ fn dirty_target_is_refused_before_merge_mutates_it() {
         .commit_file("README.md", "base\n", "base commit")
         .expect("base commit");
     let child_path = add_worktree(&repo, "child", "main");
-    repo.writer_at(&child_path)
+    let source = repo
+        .writer_at(&child_path)
         .commit_file("child.txt", "child\n", "child work")
         .expect("child commit");
     let node_path = add_worktree(&repo, "node", "main");
@@ -1065,12 +1030,6 @@ fn dirty_target_is_refused_before_merge_mutates_it() {
         .expect("target head")
         .trimmed()
         .to_string();
-    let source = GitOid::from_raw(
-        repo.git()
-            .try_run(&child_path, &["rev-parse", "HEAD"])
-            .expect("child head")
-            .trimmed(),
-    );
 
     assert!(matches!(
         try_merge(
