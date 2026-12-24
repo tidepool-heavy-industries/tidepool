@@ -108,8 +108,32 @@ fn recent_turns(history: EmbeddedConversationHistory, limit: usize) -> Vec<Conve
         history,
         mut responses,
     } = history;
-    let mut turns = Vec::new();
-    let mut add_turn = |request: RequestId| ConversationTurn {
+    // Context edits can interleave notes with several segments of one
+    // original request. Bound the number of distinct turns before rendering.
+    let mut seen = std::collections::HashSet::new();
+    let mut order: Vec<_> = history
+        .iter()
+        .map(|(request, _, _)| request)
+        .filter(|request| seen.insert(*request))
+        .collect();
+    // Include a real empty inference, but never invent one for a snapshot
+    // whose items all belong to earlier requests.
+    if let Some(head) = head.as_ref().filter(|head| {
+        !seen.contains(*head)
+            && !matches!(
+                responses.get(*head),
+                Some(EmbeddedModelResponseState::Unknown)
+            )
+    }) {
+        order.push(head);
+    }
+    let selected = &order[order.len().saturating_sub(limit)..];
+    let positions: std::collections::HashMap<_, _> = selected
+        .iter()
+        .enumerate()
+        .map(|(index, request)| (*request, index))
+        .collect();
+    let add_turn = |request: RequestId| ConversationTurn {
         state: match responses
             .remove(&request)
             .expect("snapshot observed every history request")
@@ -129,34 +153,15 @@ fn recent_turns(history: EmbeddedConversationHistory, limit: usize) -> Vec<Conve
         completed_at: None,
         items: Vec::new(),
     };
-    // An admitted model request may not have emitted any items yet.
-    if let Some(head) =
-        head.filter(|head| history.last().is_none_or(|(request, _, _)| request != head))
-    {
-        turns.push(add_turn(head));
-    }
-    for (request, _, item) in history.into_iter().rev() {
-        if turns
-            .last()
-            .is_none_or(|turn: &ConversationTurn| turn.turn != request.0)
-        {
-            if turns.len() == limit {
-                break;
-            }
-            turns.push(add_turn(request));
-        }
-        if let Some(item) = project_item(&item) {
-            turns
-                .last_mut()
-                .expect("the request turn was just added")
-                .items
-                .push(item);
+    let mut turns: Vec<_> = selected.iter().copied().cloned().map(add_turn).collect();
+    for (request, _, item) in &history {
+        let Some(&position) = positions.get(request) else {
+            continue;
+        };
+        if let Some(item) = project_item(item) {
+            turns[position].items.push(item);
         }
     }
-    for turn in &mut turns {
-        turn.items.reverse();
-    }
-    turns.reverse();
     turns
 }
 
@@ -280,6 +285,28 @@ mod tests {
             ItemHash("hash".into()),
             harness::item::Item(value),
         )
+    }
+
+    #[test]
+    fn rewritten_history_counts_original_turns_once_and_skips_the_empty_snapshot() {
+        let mut note = item(json!({"type":"message","role":"assistant","content":"kept"}));
+        note.0 = RequestId("snapshot".into());
+        let mut edited = snapshot(vec![
+            item(json!({"type":"function_call","call_id":"a","name":"browse","arguments":"{}"})),
+            note,
+            item(json!({"type":"function_call_output","call_id":"a","output":"trimmed"})),
+        ]);
+        let head = RequestId("new-snapshot".into());
+        edited.head = Some(head.clone());
+        edited
+            .responses
+            .insert(head, EmbeddedModelResponseState::Unknown);
+        let turns = recent_turns(edited.clone(), 2);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].turn, "request");
+        assert_eq!(turns[0].items.len(), 2);
+        assert_eq!(turns[1].turn, "snapshot");
+        assert_eq!(recent_turns(edited, 1)[0].turn, "snapshot");
     }
 
     #[test]

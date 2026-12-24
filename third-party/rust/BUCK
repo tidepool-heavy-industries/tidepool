@@ -8,7 +8,7 @@ load("//build/rust:dependency_profiles.bzl", "tidepool_cargo_rust_library", "tid
 git_fetch(
     name = "exomonad-harness-5fdd156badd86236.git",
     repo = "https://github.com/tidepool-heavy-industries/exomonad-harness.git",
-    rev = "b18f1b3fe1c5eb754db11c67102f9002e5afe0d3",
+    rev = "a8263fa3aaa71e4877f7cafdfa859f4fd9b5139e",
     visibility = [],
 )
 
@@ -17237,8 +17237,8 @@ checked_harness_source(
     name = "exomonad-harness-5fdd156badd86236",
     cp = read_root_config("nix", "coreutils") + "/cp",
     python = read_root_config("nix", "python"),
-    revision = "b18f1b3fe1c5eb754db11c67102f9002e5afe0d3",
-    nar_hash = "sha256-UqO6spXKAXxLlL4igT1/O383HxOHSpHmv7Z7DjNpKSs=",
+    revision = "a8263fa3aaa71e4877f7cafdfa859f4fd9b5139e",
+    nar_hash = "sha256-BrwRXwYd95oebmBvK9HfMEUz/J+Pofa/jTEK0zOrp80=",
     cargo_lock = "root//:workspace_cargo_lock",
     flake_lock = "root//:workspace_flake_lock",
     provenance_script = "root//:embedded_web_provenance_script",
