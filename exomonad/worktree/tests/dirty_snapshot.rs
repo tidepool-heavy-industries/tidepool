@@ -288,15 +288,15 @@ fn snapshot_commit_content_matches_captured_working_tree() {
         .iter()
         .filter(|p| p.as_str() != "sub")
     {
-        let source_entry = source_fp.get(path);
-        assert!(
-            source_entry.is_some(),
-            "captured path {path} should be a real file in the source"
-        );
+        let (source_bytes, source_mode) = &source_fp[path];
+        let (saved_bytes, saved_mode) = &scratch_fp[path];
+        assert_eq!(source_bytes, saved_bytes, "snapshot bytes for {path}");
+        // Git records the owner execute bit for regular files. The checkout
+        // applies the local umask to group and other permissions.
         assert_eq!(
-            source_entry,
-            scratch_fp.get(path),
-            "captured path {path} differs in bytes or mode between the source and the snapshot checkout"
+            source_mode & 0o100,
+            saved_mode & 0o100,
+            "snapshot executable bit for {path}"
         );
     }
 
