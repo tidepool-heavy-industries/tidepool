@@ -1,0 +1,46 @@
+[
+  {
+    "version": 2,
+    "test": "tool_contract::tests::installation_issues_only_supported_plans_and_an_optional_typed_slot",
+    "passed": true,
+    "execution": {
+      "schema": 1,
+      "binary_contract": "//exomonad/actor:exomonad_actor_unit_tests",
+      "execution_family": "pure",
+      "status": "finished",
+      "exit_code": 0,
+      "executed_test_count": 1,
+      "passed_test_count": 1,
+      "failed_test_count": 0,
+      "ignored_test_count": 0,
+      "libtest_passed": true,
+      "process_cleanup_status": "confirmed",
+      "hosted_cleanup_status": "not_observed",
+      "compiler_cleanup_status": "not_observed",
+      "compiler_cleanup_observation_complete": true,
+      "diagnostic_evidence_complete": true
+    }
+  },
+  {
+    "version": 2,
+    "test": "resident_tools::tests::after_turn_requires_confirmed_cleanup_even_for_cancellation",
+    "passed": true,
+    "execution": {
+      "schema": 1,
+      "binary_contract": "//exomonad/actor:exomonad_actor_unit_tests",
+      "execution_family": "owned",
+      "status": "finished",
+      "exit_code": 0,
+      "executed_test_count": 1,
+      "passed_test_count": 1,
+      "failed_test_count": 0,
+      "ignored_test_count": 0,
+      "libtest_passed": true,
+      "process_cleanup_status": "confirmed",
+      "hosted_cleanup_status": "not_observed",
+      "compiler_cleanup_status": "confirmed",
+      "compiler_cleanup_observation_complete": true,
+      "diagnostic_evidence_complete": false
+    }
+  }
+]
