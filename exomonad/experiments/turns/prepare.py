@@ -5,13 +5,14 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
 
 
-def prepare(workspace, credential, systemd_slice):
+def prepare(workspace, credential, systemd_slice, example=False):
     def git(*args):
         return subprocess.check_output(["git", "-C", workspace, *args], text=True).strip()
 
@@ -34,8 +35,11 @@ def prepare(workspace, credential, systemd_slice):
         out.write(secrets.token_urlsafe(32))
     with (project / "BaseSpec.hs").open("x") as out:
         out.write(base.replace("module AgentSpec", "module BaseSpec"))
-    with (project / "TurnEvents.hs").open("x") as out:
-        out.write((HERE / "TurnEvents.hs").read_text())
+    modules = ["TurnEvents.hs", "TurnContext.hs", "Cartridges.hs"]
+    for module in modules:
+        with (project / module).open("x") as out:
+            out.write((HERE / module).read_text())
+    shutil.copytree(HERE / "Cartridges", project / "Cartridges")
     spec.write_text((HERE / "AgentSpec.hs").read_text())
     with config.open("a") as out:
         if systemd_slice:
@@ -43,9 +47,11 @@ def prepare(workspace, credential, systemd_slice):
         out.write('\n[launch.embedded]\nprovider = "deepseek"\nlisten = "127.0.0.1:0"\n')
         out.write(f"credential_file = {json.dumps(str(credential))}\n")
         out.write(f"session_secret_file = {json.dumps(str(secret))}\n")
-    subprocess.run([sys.executable, "-B", HERE / "case/exercise.py", "setup", workspace], check=True)
+    if example:
+        subprocess.run([sys.executable, "-B", HERE / "case/exercise.py", "setup", workspace], check=True)
+        git("add", "--", "challenge")
     git("add", "--", ".exomonad/AgentSpec.hs", ".exomonad/BaseSpec.hs",
-        ".exomonad/TurnEvents.hs", ".exomonad/config.toml", "challenge")
+        ".exomonad/Cartridges", ".exomonad/config.toml", *(project / name for name in modules))
     git("-c", "user.name=Turn experiment", "-c", "user.email=experiment@example.invalid",
         "commit", "-m", "Seed coding trial and enable event annotations")
     print(git("rev-parse", "HEAD"))
@@ -57,5 +63,6 @@ if __name__ == "__main__":
     parser.add_argument("workspace", type=Path)
     parser.add_argument("--credential", type=Path, required=True)
     parser.add_argument("--systemd-slice", help="existing user slice with finite memory limits")
+    parser.add_argument("--example", action="store_true", help="also seed the receipt exercise")
     args = parser.parse_args()
-    prepare(args.workspace.resolve(), args.credential.resolve(), args.systemd_slice)
+    prepare(args.workspace.resolve(), args.credential.resolve(), args.systemd_slice, args.example)

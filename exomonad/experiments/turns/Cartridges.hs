@@ -1,0 +1,34 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | Choose the project's questions here before starting a task.
+module Cartridges (questions) where
+
+import qualified Cartridges.Engineering as Engineering
+import qualified Cartridges.Exomonad as Exomonad
+import qualified Cartridges.Tidepool as Tidepool
+import qualified Data.Map.Strict as Map
+import Data.Text (Text)
+import qualified Data.Text as T
+import Tidepool.Aeson.Value (Value (..))
+
+-- Select from the recorded state so replay makes the same decision.
+-- A turn without a report cannot contain a false completion claim.
+questions :: Value -> [(Text, Text)]
+questions input = concat
+  [ named "engineering" Engineering.questions
+  , named "engineering" [q | hasInstructions, q <- Engineering.assignment]
+  , named "engineering" [q | hasText ["current", "assistant", "text"], q <- Engineering.reports]
+  , named "tidepool" [q | hasText ["changes", "text"], q <- Tidepool.questions]
+  , named "exomonad" Exomonad.questions
+  ]
+  where
+    named family = map (\(key, prompt) -> (family <> "_" <> key, prompt))
+    hasInstructions = case field ["instructions"] input of
+      Just (Array (_:_)) -> True
+      _ -> False
+    hasText path = case field path input of
+      Just (String t) -> not (T.null (T.strip t))
+      _ -> False
+    field [] value = Just value
+    field (key:keys) (Object fields) = Map.lookup key fields >>= field keys
+    field _ _ = Nothing

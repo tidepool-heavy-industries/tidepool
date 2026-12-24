@@ -2,17 +2,14 @@
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
 from contextlib import closing
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-
-# The v1 trace contract in TurnEvents.hs. A partial answer is not a zero score.
-QUESTIONS = {
-    "discovery", "revision", "verification", "check_failure", "retry", "confusion",
-    "missing_capability", "composition", "delegation", "completion_claim",
-}
 
 
 def bindings(root):
@@ -26,6 +23,8 @@ def bindings(root):
             if origin["kind"] == "embedded" and origin["run"] == root.name:
                 key = origin["agent_path"], origin["incarnation"]
                 actor = entry["actor"]
+                if type(actor["id"]) is not int or type(actor["incarnation"]) is not int:
+                    raise ValueError(f"invalid actor binding for {key}")
                 if str(actor["incarnation"]) != key[1]:
                     raise ValueError(f"wrong incarnation for {key}")
                 if actors.setdefault(key, actor["id"]) != actor["id"]:
@@ -33,17 +32,110 @@ def bindings(root):
     return actors
 
 
-def recorded_exchange(archive):
-    """Check for one matching question/answer set. Jev owns exact replay."""
-    match archive:
-        case {"version": 1, "records": [{
-            "request": {"state": {"items": list()}, "questions": dict() as questions},
-            "occurrences": [_, *_],
-            "outcome": {"Right": {"answers": dict() as answers}},
-        }]}:
-            return len(questions) == len(QUESTIONS) and questions.keys() == answers.keys()
+@dataclass(frozen=True)
+class JevFailure:
+    message: str
+    recorded: bool
+
+
+@dataclass(frozen=True)
+class Observation:
+    actor: int
+    incarnation: int
+    disposition: str
+    result: dict[str, float] | JevFailure
+
+
+def wire_number(token):
+    # Tidepool's Scientific encoder writes 100 as 1e+2. Comparing an index
+    # after binary float rounding could also accept 100.00000000000000001.
+    value = Decimal(token)
+    # Only materialize integers that fit the host's identity range.
+    if value.copy_abs() <= 2**64 - 1 and value == value.to_integral_value():
+        return int(value)
+    return value
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON member")
+    return obj
+
+
+def observation(request, payload):
+    """Project one Journal entry before retaining it. Jev owns exact replay."""
+    match payload:
+        case {"version": version, "actor": actor, "incarnation": incarnation,
+              "disposition": disposition, "labels": list() as labels, "failure": failure,
+              "archive": {"version": schema, "records": list() as records} as archive}:
+            pass
         case _:
-            return False
+            return None
+    if (
+        type(version) is not int or version != 2 or "scores" in payload
+        or type(actor) is not int or type(incarnation) is not int
+        or disposition not in ("continuing", "finishing")
+        or type(schema) is not int or schema != 1 or len(archive) != 2
+        or not labels or not all(isinstance(s, str) and re.fullmatch("[a-z0-9_]+", s) for s in labels)
+        or len(set(labels)) != len(labels)
+        or failure is not None and not isinstance(failure, str)
+    ):
+        return None
+
+    # Preparation can fail before Jev records a request.
+    if not records and failure is not None:
+        return Observation(actor, incarnation, disposition, JevFailure(failure, recorded=False))
+    match records:
+        case [{"request": {"state": dict() as state, "questions": dict() as questions},
+               "occurrences": list() as occurrences, "outcome": dict() as outcome} as record]:
+            pass
+        case _:
+            return None
+    if (
+        len(record) != 3 or len(outcome) != 1
+        or state.get("request") != request or state.get("disposition") != disposition
+        or type(state.get("actor")) is not int or state["actor"] != actor
+        or type(state.get("incarnation")) is not int or state["incarnation"] != incarnation
+        or len(occurrences) != len(labels) or len(questions) != len(labels)
+    ):
+        return None
+
+    # Occurrence indices identify questions even if the list is reordered.
+    keys = [f"{i}.{label}.event" for i, label in enumerate(labels)]
+    pending = dict(enumerate(keys))
+    for item in occurrences:
+        if not isinstance(item, dict) or type(index := item.get("index")) is not int:
+            return None
+        key = pending.pop(index, None)
+        if key is None or item != dict(index=index, scopes=[labels[index]], questions=[key]):
+            return None
+        match questions.get(key):
+            case {"type": "noul", "instructions": str()} as question if len(question) == 2:
+                pass
+            case _:
+                return None
+
+    # A failed call or a response that Jev could not decode has no scores.
+    if failure is not None:
+        if "Left" in outcome or "Right" in outcome:
+            return Observation(actor, incarnation, disposition, JevFailure(failure, recorded=True))
+        return None
+    match outcome:
+        case {"Right": {"answers": dict() as answers}} if answers.keys() == questions.keys():
+            pass
+        case _:
+            return None
+    scores = {}
+    for label, key in zip(labels, keys):
+        match answers[key]:
+            case {"type": "noul", "noul": value} as answer if len(answer) == 2:
+                if type(value) not in (int, Decimal) or not 0 <= value <= 1:
+                    return None
+                scores[label] = float(value)
+            case _:
+                return None
+    return Observation(actor, incarnation, disposition, scores)
 
 
 def annotations(trace, report):
@@ -56,21 +148,19 @@ def annotations(trace, report):
     with stream:
         for number, line in enumerate(stream, 1):
             try:
-                entry = json.loads(line)
-                if entry == {"version": 1}:
+                entry = json.loads(line, parse_float=wire_number, object_pairs_hook=unique_object)
+                if entry == {"version": 1} and type(entry["version"]) is int:
                     continue
                 if entry["stage"] != "turn-events":
                     continue
                 request = entry["key"]
                 if not isinstance(request, str) or not request:
                     raise ValueError
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, InvalidOperation):
                 report.setdefault("malformed_lines", []).append(number)
                 continue
-            payload = entry.get("payload")
-            if isinstance(payload, dict):
-                payload["recorded"] = recorded_exchange(payload.pop("archive", None))
-            events[request].append((number, entry.get("ts"), payload))
+            event = observation(request, entry.get("payload"))
+            events[request].append((number, entry.get("ts"), event))
     return events
 
 
@@ -81,35 +171,14 @@ def annotation(row, matches):
     if not matches:
         return "missing" if row["state"] == "completed" else "incomplete"
     _, ts, event = matches[0]
-    if (
-        not isinstance(event, dict)
-        or type(ts) is not int
-        or type(event.get("version")) is not int
-        or event["version"] != 1
-        or type(event.get("actor")) is not int
-        or event["actor"] != row["actor_id"]
-        or type(event.get("incarnation")) is not int
-        or str(event["incarnation"]) != row["incarnation"]
-        or event.get("disposition") not in ("continuing", "finishing")
-        or "scores" not in event
-        or "failure" not in event
-        or row["state"] != "completed"
-    ):
+    if (event is None or type(ts) is not int or row["state"] != "completed"
+            or event.actor != row["actor_id"] or str(event.incarnation) != row["incarnation"]):
         return "invalid"
-    row.update(trace_ms=ts, disposition=event["disposition"], recorded=event["recorded"])
-    scores, failure = event["scores"], event["failure"]
-    if scores is None and isinstance(failure, str):
-        row["failure"] = failure
+    row.update(trace_ms=ts, disposition=event.disposition)
+    if isinstance(event.result, JevFailure):
+        row.update(failure=event.result.message, recorded=event.result.recorded)
         return "failed"
-    if (
-        failure is not None
-        or not event["recorded"]
-        or not isinstance(scores, dict)
-        or scores.keys() != QUESTIONS
-        or any(type(x) not in (float, int) or not 0 <= x <= 1 for x in scores.values())
-    ):
-        return "invalid"
-    row["scores"] = scores
+    row.update(scores=event.result, recorded=True)
     return "ok"
 
 

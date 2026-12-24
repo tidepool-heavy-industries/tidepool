@@ -1,12 +1,28 @@
+import qualified TurnContext as Context
+import qualified Tidepool.Effects.Core as Core
 import qualified TurnEvents as Events
 import qualified Jev.Operators as J
 import qualified Jev.Recording as Recording
 import qualified Tidepool.Aeson.Value as Json
 import Data.Text (Text)
 
-let message = Json.object ["assistant" Json..= Json.String "I ran the parser tests. All three passed."]
-let sample = Json.object ["items" Json..= [message], "more_items" Json..= False]
-Right ready <- pure (J.prepareQuery J.jevLatest (Events.query sample))
+let turn key items = Core.ConversationTurn key (Core.TurnCompleted Nothing) [] Nothing Nothing items
+let items = [Core.TurnToolCall "a" "bash" "check", Core.TurnToolCall "b" "bash" "other", Core.TurnToolResult "b" "OK", Core.TurnToolResult "a" "failed"]
+let past = turn "prior" items
+let issued = turn "now" [Core.TurnMessage Core.RoleUser "Fix the parser"]
+let later = turn "later" [Core.TurnMessage Core.RoleUser "Unrelated"]
+let reflected = Context.history "now" (Right [past, issued, later])
+let clip text = Json.object ["text" Json..= Json.String text, "truncated" Json..= False]
+let expected = Json.object ["call" Json..= Json.String "a", "tool" Json..= Json.String "bash", "arguments" Json..= clip "check", "result" Json..= clip "failed"]
+let paired = Context.activity 1 100 items == Json.object ["assistant" Json..= clip "", "calls" Json..= [expected], "more_calls" Json..= True]
+let earlier = Json.object ["request" Json..= Json.String "prior", "activity" Json..= Context.activity 2 320 items]
+let late = turn "late" []
+let (_, window, retained) = Context.history "late" (Right (issued : replicate 8 past ++ [late]))
+let sample = Json.object ["current" Json..= Context.activity 4 1200 (Core.TurnMessage Core.RoleAssistant "Done" : items), "previous" Json..= [earlier], "instructions" Json..= retained, "changes" Json..= clip "+ test"]
+let (names, queryPlan) = Events.plan sample
+let (bare, _) = Events.plan (Json.object ["current" Json..= Context.activity 4 1200 items])
+let gated = ["engineering_completion_claim", "engineering_scope_drift", "tidepool_exact_origin"] :: [Text]
+Right ready <- pure (J.prepareQuery J.jevLatest queryPlan)
 [onlyGroup] <- pure (J.queryGroups ready)
 observed <- J.executeQuery ready
 let records = J.recordings observed
@@ -19,13 +35,21 @@ let refused plan = case J.prepareQuery J.jevLatest plan of
         Left (J.ReplayFailed (J.ChangedRequest 0)) -> True
         _ -> False
       Left _ -> False
-let changedQuestions = Events.query sample <* J.question (J.rawState sample) #extra (J.noul "Was a file renamed?")
+let changedQuestions = queryPlan <* J.question (J.rawState sample) #extra (J.noul "Was a file renamed?")
 let checks =
-      [ ("ten_questions", length (concatMap J.occurrenceQuestions (J.groupOccurrences onlyGroup)) == 10)
+      [ ("call_pairing", paired)
+      , ("history_anchor", reflected == ("recent", [earlier], [clip "Fix the parser"]))
+      , ("older_task", window == replicate 6 earlier && retained == [clip "Fix the parser"])
+      , ("gating", all (`elem` names) gated && all (`notElem` bare) gated && Events.validLabels bare)
+      , ("missing_anchor", Context.history "other" (Right [past]) == ("anchor_missing", [], []))
+      , ("unavailable", Context.history "now" (Left Core.ReflectUnbound) == ("unbound", [], []))
+      , ("cartridge_labels", Events.validLabels names)
+      , ("bad_labels", not (any Events.validLabels [[], [""], ["one", "one"], ["bad.key"]]))
+      , ("all_questions", map J.occurrenceScopes (J.groupOccurrences onlyGroup) == map (:[]) names)
       , ("one_record", length records == 1)
       , ("exact_replay", matches)
-      , ("changed_input", refused (Events.query (Json.String "Changed evidence")))
+      , ("changed_input", refused (snd (Events.plan (Json.String "Changed evidence"))))
       , ("changed_questions", refused changedQuestions)
       ] :: [(Text, Bool)]
-display checks
+display (length names, checks)
 True <- pure (all snd checks)

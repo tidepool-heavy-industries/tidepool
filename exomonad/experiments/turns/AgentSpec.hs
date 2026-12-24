@@ -34,7 +34,8 @@ class Events (enabled :: Bool) effects where
 instance Events 'False effects where
   hook _ = Nothing
 
-instance (Member Jev effects, Member Journal effects) => Events 'True effects where
+instance (Member Jev effects, Member Journal effects, Member Reflect effects,
+          Member Commands effects, Member Watches effects) => Events 'True effects where
   hook _ = Just TurnEvents.annotate
 
 agentSpec :: forall effects.
