@@ -3,8 +3,7 @@
 {-# LANGUAGE OverloadedLabels #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Optional coding experiment. The only outputs are Jev observations and a
--- trace entry. The actor receives no messages, guidance or new tools.
+-- | Optional coding experiment with conditional review and mailbox advice.
 module TurnEvents (annotate, plan, reviewPlan, replay, validLabels) where
 
 import Cartridges (questions)
@@ -17,9 +16,11 @@ import qualified Data.Text as Text
 import qualified Jev.Operators as J
 import qualified Jev.Recording as Recording
 import Tidepool.Aeson.Value (Value, object, (.=))
+import Tidepool.Actors.Exomonad (parentAgent, sendMessage)
 import Tidepool.Agent.Contract (CompletedTurn (..))
+import Tidepool.Agent.Ref (agentIdentity)
 import Tidepool.Agent.Watch (Watches)
-import Tidepool.Effects.Core (Commands, Jev, Journal, Reflect)
+import Tidepool.Effects.Core (ActorContext, Commands, Jev, Journal, Notifications, Reflect)
 import Tidepool.Journal (trace)
 import TurnContext (context, owner)
 
@@ -46,7 +47,8 @@ batch input selected = (map fst selected, traverse event selected)
     event (name, prompt) = J.scope name $
       (\answer -> (name, J.yes answer)) <$> J.question world #event (J.noul prompt)
 
-annotate :: (Member Jev effects, Member Journal effects, Member Reflect effects,
+annotate :: (Member Notifications effects, Member ActorContext effects,
+             Member Jev effects, Member Journal effects, Member Reflect effects,
              Member Commands effects, Member Watches effects) => CompletedTurn -> Eff effects ()
 annotate turn = do
   (input, detail) <- context turn
@@ -60,8 +62,31 @@ annotate turn = do
   case selected of
     [] -> pure ()
     _ -> do
-      (_, review) <- observe followUp
+      (answers, review) <- observe followUp
       record "turn-review" review
+      case Review.advise (turnDisposition turn) answers of
+        Nothing -> pure ()
+        Just advice -> do
+          let notify target recipient message = do
+                sent <- sendMessage recipient message
+                record "turn-guidance"
+                  [ "advice" .= Text.pack (show advice)
+                  , "target" .= (target :: Text)
+                  , "admitted" .= either (const False) (const True) sent
+                  ]
+              remind = notify "self" (turnAgent turn)
+          case advice of
+            Review.CheckDefinition -> remind
+              "Before guessing another variant, check the definition or diagnostic. What would distinguish the next attempt from the last two?"
+            Review.SeekDecision -> do
+              parent <- parentAgent
+              case parent of
+                Nothing -> remind
+                  "If a decision is blocking you, name the missing choice and what you have ruled out in your report."
+                Just supervisor -> notify "parent" supervisor
+                  ("Child " <> Text.pack (show (agentIdentity (turnAgent turn)))
+                    <> " may be stuck on a decision. Ask which choice it needs and what it has ruled out."
+                    <> " Turn " <> completedTurnId turn <> ".")
 
 observe :: Member Jev effects => Plan -> Eff effects (Scores, [(Text, Value)])
 observe (labels, query) =

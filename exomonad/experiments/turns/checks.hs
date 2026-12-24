@@ -61,20 +61,27 @@ let refused plan = case J.prepareQuery J.jevLatest plan of
         _ -> False
       Left _ -> False
 let changedQuestions = queryPlan <* J.question (J.rawState sample) #extra (J.noul "Was a file renamed?")
-let both = Review.select [("review_coverage", 0.6), ("review_repetition", 0.85)]
+let both = Review.select [("review_coverage", 0.8), ("review_repetition", 0.85)]
 let (deepNames, deepQuery) = Events.reviewPlan both sample
 Right deepReady <- pure (J.prepareQuery J.jevLatest deepQuery)
 let projected key = Json.encodeValue (Json.object ["resultRef" Json..= Json.object ["resultCall" Json..= Json.String key], "items" Json..= [Json.object ["output" Json..= Json.String "real lines"]]])
 let readResult body = Context.activity 1 500 [Core.TurnToolCall "p" "browse" "{}", Core.TurnToolResult "p" body]
+let stuck = [("repeat_same_obstacle", 0.95), ("repeat_first_recurrence", 0.9), ("repeat_new_fact", 0.1), ("repeat_target_changed", 0.15), ("repeat_guess", 0.93)] :: [(Text, Double)]
+let guidance = Review.advise Agent.Continuing
 let checks =
       [ ("completed_page", Browse.previous "tests" readPage == Just (selection, Core.ResultReference "r" "/root" "1" "req" "call"))
       , ("other_slot", Browse.previous "code" readPage == Nothing)
       , ("unmatched_pages", all (\body -> Browse.previous "tests" body == Nothing) rejected)
       , ("page_questions", pageGroups)
       , ("history_output", readResult (projected "p") == readResult "real lines" && readResult (projected "wrong") /= readResult "real lines")
-      , ("review_skip", null (Review.select []) && null (Review.select [("review_coverage", 0.59)]))
+      , ("review_skip", null (Review.select []) && null (Review.select [("review_coverage", 0.79)]))
       , ("review_scope", Review.select [("review_repetition", 0.8)] == [Review.Repetition])
       , ("review_batch", both == [Review.Coverage, Review.Repetition] && Events.validLabels deepNames && length (J.queryGroups deepReady) == 1)
+      , ("advise_guess", guidance stuck == Just Review.CheckDefinition)
+      , ("advise_choice", guidance (("repeat_needs_decision", 0.9) : stuck) == Just Review.SeekDecision)
+      , ("no_guess_on_gaps", all (\k -> guidance (filter ((/= k) . fst) stuck) == Nothing) (map fst stuck))
+      , ("leave_progress_alone", all (\k -> guidance ((k, 0.9) : stuck) == Nothing) ["repeat_target_changed", "repeat_new_fact"])
+      , ("no_wake", Review.advise Agent.Finishing stuck == Nothing)
       , ("call_pairing", paired)
       , ("history_anchor", reflected == ("recent", [earlier], [clip "Fix the parser"]))
       , ("older_task", window == replicate 6 earlier && retained == [clip "Fix the parser"])

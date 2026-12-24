@@ -3,8 +3,9 @@
 Each cartridge is a Haskell module of specific questions an experienced
 reviewer might ask. The harness observes each completed response through
 `afterTurn`. It contributes a synthetic `turn-events` entry to the existing
-Journal trace. That hook only records observations. A separate
-`afterTool` hook can attach short advice to a successful shell result.
+Journal trace. A follow-up can send a short mailbox message on a
+repeated obstacle. A separate `afterTool` hook can attach short advice to a
+successful shell result.
 An agent can still read workspace logs through its existing tools.
 Both hooks are synchronous and count towards turn latency.
 
@@ -86,7 +87,7 @@ before deciding what to change in the harness.
 
 `Cartridges.Review` contributes two questions to that first pass. Is the
 agent examining test coverage? Is it making several attempts to answer the
-same question? A score of at least 0.6 buys a closer look. This deliberately
+same question? A score of at least 0.8 buys a closer look. This deliberately
 allows productive work through. The second pass asks about both risk and
 progress, such as a repeated diagnostic versus a newly isolated cause.
 
@@ -97,6 +98,21 @@ passes use the same reflection and diff. The review gets up to 1,400
 characters per earlier excerpt and 3,600 per current excerpt, up from 320
 and 1,200 in the first pass. Check the truncation flags. The extra room is
 for reading an assertion beside its inputs or comparing two diagnostics.
+
+The coverage topic only records evidence. On a continuing turn, the
+repetition topic can advise a different approach. It requires strong
+evidence (at least 0.8) of the same obstacle and its first recurrence in
+view. Evidence of a new fact or a survey of different targets must be weak
+(at most 0.2 for each). Missing answers cannot clear those checks.
+
+With strong evidence of a guess, the agent gets a reminder to check the
+definition. A decision beyond the assignment takes priority. The hook alerts
+the parent if one exists, or asks the root to name the missing choice.
+This uses ordinary mailbox delivery. A `turn-guidance` entry records the
+request, target and admission outcome. Check subsequent issued requests for
+presentation. The agent continues working and the hook never sends on a
+finishing turn. The first recurrence is a judgment over a rolling window,
+so a longer task may see another reminder.
 
 ## Carry a review into the next task
 
