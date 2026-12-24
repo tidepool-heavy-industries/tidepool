@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-module Cartridges.Exomonad (notebook, commands, calls, results) where
+module Cartridges.Exomonad (notebook, commands, calls, pages, results) where
 
 import Data.Text (Text)
 
@@ -49,6 +49,12 @@ calls :: [(Text, Text)]
 calls =
   [ ("manual_loop", "Is the current turn another iteration of the same tool sequence with only the target changing?")
   , ("duplicate_read", "Does the current turn reread an unchanged file region already visible in full in previous turns?")
+  ]
+
+pages :: [(Text, Text)]
+pages =
+  [ ("page_churn", "Does the agent now reopen a page it just displaced from the same slot because it needs both pages for comparison?")
+  , ("stale_page", "Does the agent treat historical page contents as current after a visible edit of the same lines?")
   ]
 
 results :: [(Text, Text)]

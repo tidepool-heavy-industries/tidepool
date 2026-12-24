@@ -67,7 +67,7 @@ class PrepareTests(unittest.TestCase):
         config = (self.project / "config.toml").read_text()
         self.assertTrue(config.startswith(CONFIG))
         self.assertIn(f"credential_file = {json.dumps(str(self.credential))}", config)
-        modules = ["AgentSpec.hs", "TurnContext.hs", "TurnEvents.hs", "Cartridges.hs"]
+        modules = ["Browse.hs", "Project/Tools.hs", "AgentSpec.hs", "TurnContext.hs", "TurnEvents.hs", "Cartridges.hs"]
         sources = [HERE / m for m in modules] + list((HERE / "Cartridges").rglob("*.hs"))
         for source in sources:
             relative = source.relative_to(HERE)

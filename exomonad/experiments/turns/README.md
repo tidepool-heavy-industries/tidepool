@@ -8,6 +8,31 @@ Journal trace. That hook only records observations. A separate
 An agent can still read workspace logs through its existing tools.
 Both hooks are synchronous and count towards turn latency.
 
+## Read source in slots
+
+The trial overlays `Project.Tools` in the first source root. It adds `browse` and `recall_page`
+to the shell, notebook, review and reload tools. The shared submodule stays
+at its original revision. A slot is a name chosen by the actor for a page
+it wants to keep in view. For example, use `implementation` and `test` while
+checking an assertion against its implementation.
+
+A successful read of a new range in the same slot can replace earlier
+page results with their locations and retained operation references. The
+read and the context edit run in an ordinary synchronous Haskell tool.
+The edit takes effect at successful settlement. Concurrent reads may still
+be outstanding. Only editable, identifiable earlier results in recent
+history are candidates. Failed reads leave the earlier page in place.
+The original result is historical evidence even if the file later changes.
+The actor can read the current file again with `browse` or retrieve the
+earlier contents by passing the reference object in the marker directly to
+`recall_page`. This calls `inspectResult` and checks the original receipt.
+Recall leaves the current slot alone.
+
+Check the next issued provider request to see what the actor actually
+received. A staging message alone proves little. Compare input and cached
+tokens across that edit. Replacing an early result can cost more uncached
+input even when the new request is smaller.
+
 ## Teach the harness a heuristic
 
 Edit the list in the relevant module under `Cartridges/`. Pick a unique
@@ -26,7 +51,7 @@ applicable on every turn. Update the named examples in the optional
 `checks.hs` probe if you remove one of the groups it exercises.
 The installer copies the source tree to the disposable workspace. The compiled spec wraps
 its original `AgentSpec`, installing both hooks on rows with Journal. A reviewer
-without that effect retains its ordinary tools and smaller effect row.
+without that effect skips both hooks. All profiles share the project tool record.
 
 `TurnContext` assembles the state once for the whole Jev query.
 
@@ -91,7 +116,9 @@ user slice. The host needs Jev configured and an existing DeepSeek credential
 file. `EXO` is the absolute path to the matched Exomonad executable or a
 wrapper preserving stdout and forwarding arguments. Source builds use the
 repository's admitted `just --set native_profile production exomonad-run`
-entry point.
+entry point. After a successful init, the runner uses the run’s retained
+executable for the probe, operator input, cleanup and evidence. An interrupted
+init still uses the launcher to stop the session by its recorded run ID.
 
 ```sh
 umask 077

@@ -35,8 +35,9 @@ def prepare(workspace, credential, systemd_slice, example=False):
         out.write(secrets.token_urlsafe(32))
     with (project / "BaseSpec.hs").open("x") as out:
         out.write(base.replace("module AgentSpec", "module BaseSpec"))
-    modules = ["TurnEvents.hs", "TurnContext.hs", "Cartridges.hs"]
+    modules = ["Browse.hs", "Project/Tools.hs", "TurnEvents.hs", "TurnContext.hs", "Cartridges.hs"]
     for module in modules:
+        (project / module).parent.mkdir(exist_ok=True)
         with (project / module).open("x") as out:
             out.write((HERE / module).read_text())
     shutil.copytree(HERE / "Cartridges", project / "Cartridges")

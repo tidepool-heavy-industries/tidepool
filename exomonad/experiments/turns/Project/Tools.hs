@@ -1,0 +1,51 @@
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TypeOperators #-}
+
+-- The first source root supplies the same record for the root, reviewer
+-- and recursive workspaces. Only this trial adds a source reader.
+module Project.Tools (WorkspaceTools (..), tools) where
+
+import qualified Browse
+import Control.Monad.Freer (Eff, Member)
+import Data.Text (Text)
+import GHC.Generics (Generic)
+import Tidepool.Agent.Watch (Watches)
+import Tidepool.Agent.Contract
+  ( AsServerT, HaskellTools, haskellTools, KnownToolEffects, ConcurrentEffects
+  , type (:-), Sync, Call, ReloadInput, ReloadError, ReloadOutcome, standardReload, presentWith, syncTool, tool )
+import Tidepool.Effects.Core (BoundWorktree, Commands, Console, Jev, Reflect, ResultReference)
+import Tidepool.Agent.Reply (Replies)
+import qualified Tidepool.Command.Tools as Command
+import qualified Project.Shell as Shell
+import qualified Project.ReviewTools as ReviewTools
+
+data WorkspaceTools effects mode = WorkspaceTools
+  { notebook :: HaskellTools effects mode
+  , shell :: Command.ShellTools mode
+  , review :: ReviewTools.ReviewTools mode
+  , browse :: mode :- Sync (Call Browse.Input (Either Text Browse.Page))
+  , recall_page :: mode :- Call ResultReference (Either Text Text)
+  , reload :: mode :- Sync (Call ReloadInput (Either ReloadError ReloadOutcome))
+  }
+  deriving (Generic)
+
+tools ::
+  ( KnownToolEffects effects, ConcurrentEffects effects
+  , Member Commands effects, Member Watches effects, Member Console effects, Member Jev effects, Member Reflect effects
+  , Member Replies effects, Member BoundWorktree effects
+  ) =>
+  WorkspaceTools effects (AsServerT (Eff effects))
+tools = WorkspaceTools
+  { notebook = haskellTools
+  , shell = Shell.tools
+  , review = ReviewTools.tools
+  , reload = standardReload
+  , browse = presentWith (either id Browse.browseText) $ syncTool
+      "Read numbered source lines (1-based, inclusive). Prefer this for reading files. Reuse a slot to put away its previous page. Use different slots to compare pages. Use recall_page with the reference in the old page marker for historical contents."
+      Browse.readPage
+  , recall_page = presentWith (either id id) $ tool
+      "Read a historical browse result. Pass the exact reference object from a superseded page marker. For current file contents use browse."
+      Browse.recallPage
+  }

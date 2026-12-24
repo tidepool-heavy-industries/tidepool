@@ -152,6 +152,18 @@ class Trial(unittest.TestCase):
         else:
             self.fail(action)
 
+    def test_after_init_the_run_owns_all_commands_including_cleanup(self):
+        executables = []
+
+        def record(command, **kwargs):
+            executables.append(command[0])
+            self.fake(command, **kwargs)
+
+        with patch("run.subprocess.run", record):
+            result = run.run(self.args)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(executables, [self.args.exomonad] + [self.root / "bin/exomonad"] * 5)
+
     def test_uncertain_input_queries_once_then_settles_and_stops(self):
         with patch("run.subprocess.run", self.fake):
             result = run.run(self.args)

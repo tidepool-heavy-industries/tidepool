@@ -1,3 +1,4 @@
+import qualified Browse
 import qualified Cartridges.Advice as Advice
 import qualified Tidepool.Agent.Contract as Agent
 import qualified Tidepool.Command.Tools as Command
@@ -10,6 +11,14 @@ import qualified Tidepool.Aeson.Value as Json
 import Data.Text (Text)
 
 let turn key items = Core.ConversationTurn key (Core.TurnCompleted Nothing) [] Nothing Nothing items
+let selection = Browse.Input "tests" "checks.hs" 1 10
+let pageOrigin = Json.object ["kind" Json..= Json.String "embedded", "run" Json..= Json.String "r", "actor" Json..= Json.String "/root", "incarnation" Json..= Json.String "1"]
+let pageOp = Json.object ["origin" Json..= pageOrigin, "request_id" Json..= Json.String "req", "call_id" Json..= Json.String "call"]
+let pageItem result = Json.object ["status" Json..= Json.String "committed", "value" Json..= (result :: Either Text Browse.Page)]
+let pageReceipt entries = Json.encodeValue (Json.object ["nativeResult" Json..= Json.object ["version" Json..= (1 :: Int), "kind" Json..= Json.String "workbench", "operation" Json..= pageOp, "body" Json..= Json.object ["status" Json..= Json.String "committed", "items" Json..= (entries :: [Json.Value])]]])
+let successItem = pageItem (Right (Browse.Page selection "page"))
+let readPage = pageReceipt [successItem]
+let rejected = [pageReceipt [successItem, successItem], pageReceipt [pageItem (Left "read failed")], "malformed", "a tool printed " <> readPage]
 let items = [Core.TurnToolCall "a" "bash" "check", Core.TurnToolCall "b" "bash" "other", Core.TurnToolResult "b" "OK", Core.TurnToolResult "a" "failed"]
 let past = turn "prior" items
 let issued = turn "now" [Core.TurnMessage Core.RoleUser "Fix the parser"]
@@ -26,6 +35,9 @@ let (names, queryPlan) = Events.plan sample
 let (bare, _) = Events.plan (Json.object ["current" Json..= Context.activity 4 1200 items])
 let (pending, _) = Events.plan (Json.object ["current" Json..= Context.activity 1 1200 [Core.TurnToolCall "a" "haskell" "pure ()"]])
 let (report, _) = Events.plan (Json.object ["current" Json..= Context.activity 1 1200 [Core.TurnMessage Core.RoleAssistant "Done"]])
+let browsing = Context.activity 1 1200 [Core.TurnToolCall "a" "browse" "{}"]
+let pageQuestions value = "exomonad_page_churn" `elem` fst (Events.plan value)
+let pageGroups = pageQuestions (Json.object ["current" Json..= browsing]) && pageQuestions (Json.object ["previous" Json..= [Json.object ["activity" Json..= browsing]]]) && "exomonad_page_churn" `notElem` names
 let shell command = Agent.ToolCall "bash" (Json.object ["cmd" Json..= Json.String command])
 let call = shell "set -e\ncat > test.py"
 let result facts = Agent.ToolResult "bash" Nothing 1 facts "passed"
@@ -49,7 +61,11 @@ let refused plan = case J.prepareQuery J.jevLatest plan of
       Left _ -> False
 let changedQuestions = queryPlan <* J.question (J.rawState sample) #extra (J.noul "Was a file renamed?")
 let checks =
-      [ ("call_pairing", paired)
+      [ ("completed_page", Browse.previous "tests" readPage == Just (selection, Core.ResultReference "r" "/root" "1" "req" "call"))
+      , ("other_slot", Browse.previous "code" readPage == Nothing)
+      , ("unmatched_pages", all (\body -> Browse.previous "tests" body == Nothing) rejected)
+      , ("page_questions", pageGroups)
+      , ("call_pairing", paired)
       , ("history_anchor", reflected == ("recent", [earlier], [clip "Fix the parser"]))
       , ("older_task", window == replicate 6 earlier && retained == [clip "Fix the parser"])
       , ("gating", all (`elem` names) gated && all (`notElem` bare) gated && Events.validLabels bare)

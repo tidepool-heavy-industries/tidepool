@@ -175,12 +175,14 @@ def run(args):
     summary = dict(session=session, operation=operation, completed=False, stopped=False,
                    max_rounds=args.max_rounds, timeout=args.timeout, errors=[])
 
+    executable = args.exomonad
+
     def call(filename, *argv, timeout):
         if timeout <= 0:
             raise TimeoutError(f"deadline exceeded before {filename}")
         dest = output / filename
         with dest.open("xb") as stdout, dest.with_suffix(".stderr").open("xb") as stderr:
-            subprocess.run([args.exomonad, *argv], stdin=subprocess.DEVNULL, stdout=stdout,
+            subprocess.run([executable, *argv], stdin=subprocess.DEVNULL, stdout=stdout,
                            stderr=stderr, timeout=timeout, check=True)
         return dest
 
@@ -196,6 +198,9 @@ def run(args):
         if (started["session"] != session or Path(started["workspace"]) != workspace or
                 started["status"]["run_id"] != run_id):
             raise ValueError("wrong session or workspace")
+        # A source wrapper may rebuild a different checkout on every invocation.
+        # Once init succeeds the run retains its own matching CLI, even for stop.
+        executable = Path(started["run_root"]) / "bin/exomonad"
         summary.update(run_id=run_id, run_root=started["run_root"])
         save(output / "summary.json", summary)
         if args.probe:

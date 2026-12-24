@@ -22,6 +22,7 @@ questions input = concat
   , named "engineering" [q | not (null calls), q <- Engineering.checks]
   , named "engineering" [q | hasResults, q <- Engineering.results]
   , named "exomonad" [q | not (null calls), q <- Exomonad.calls]
+  , named "exomonad" [q | any pageRead (calls ++ recentCalls), q <- Exomonad.pages]
   , named "exomonad" [q | hasResults, q <- Exomonad.results]
   , named "exomonad" [q | invoked "haskell", q <- Exomonad.notebook]
   , named "exomonad" [q | any invoked ["bash", "write_stdin", "read_output", "cancel_command"], q <- Exomonad.commands]
@@ -31,6 +32,10 @@ questions input = concat
     calls = case field ["current", "calls"] input of
       Just (Array xs) -> xs
       _ -> []
+    recentCalls = case field ["previous"] input of
+      Just (Array turns) -> [call | t <- turns, Just (Array xs) <- [field ["activity", "calls"] t], call <- xs]
+      _ -> []
+    pageRead call = field ["tool"] call `elem` [Just (String "browse"), Just (String "recall_page")]
     invoked tool = any ((== Just (String tool)) . field ["tool"]) calls
     hasResults = any (maybe False (/= Null) . field ["result"]) calls
     hasInstructions = case field ["instructions"] input of
