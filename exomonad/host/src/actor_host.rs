@@ -759,8 +759,6 @@ fn durable_root_identity(
             record.application.as_ref().is_some_and(|application| {
                 application.accepted_source.as_deref() == accepted_source
                     && needs_host_recovery(record)
-                    && ((record.startup.is_some() && application.conversation.is_none())
-                        || application.conversation.is_some())
             })
         })
         .map(|record| {

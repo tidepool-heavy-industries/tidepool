@@ -1,3 +1,4 @@
+use super::test_campaign::unbound_root;
 pub(super) use super::test_campaign::{
     dispatch_haskell_script, dispatch_haskell_script_result, dispatch_status,
     dispatch_structured_tool,
@@ -1295,41 +1296,14 @@ async fn progress_retains_closures_and_watch_snapshots_across_calls() {
         .await;
 }
 
-fn durable_root(actor: ActorRef) -> exomonad_actor::DurableActorRecord {
-    exomonad_actor::DurableActorRecord {
-        initial_context: None,
-        admission: exomonad_actor::DurableActorAdmission {
-            actor,
-            label: Some("exomonad-root".into()),
-            creator: None,
-            supervisor_parent: None,
-            context_parent: None,
-            actor_path: None,
-            effect_keys: exomonad_actor::ActorCapabilities::default()
-                .effect_keys()
-                .to_vec(),
-            model_permissions: Default::default(),
-            conversation_permission: None,
-            descendant_depth: 8,
-            descendant_active_children: None,
-            model: None,
-            reasoning: None,
-            instructions: None,
-            launch_worktrees: Vec::new(),
-            source_layer: Vec::new(),
-        },
-        startup: None,
-        application: Some(exomonad_actor::DurableActorApplication {
-            binding_path: std::path::PathBuf::from(format!(
-                "binding-{}-{}.json",
-                actor.id.0, actor.incarnation.0
-            )),
-            conversation: Some(format!("conversation-{}", actor.id.0).into()),
-            intended_conversation: None,
-            accepted_source: Some("source-revision".into()),
-        }),
-        terminal: None,
-    }
+fn bound_root(
+    actor: ActorRef,
+    predecessor: Option<ActorRef>,
+) -> exomonad_actor::DurableActorRecord {
+    let mut record = unbound_root(actor, predecessor);
+    let application = record.application.as_mut().unwrap();
+    application.conversation = application.intended_conversation.clone();
+    record
 }
 
 #[test]
@@ -1381,20 +1355,25 @@ fn actor_recovery_records_the_published_source_revision() {
     assert_eq!(active_source_identity(run.path(), false).unwrap(), None);
 }
 
-#[test]
-fn recovery_preserves_root_logical_id_and_advances_actor_incarnation() {
+fn successive_roots() -> [exomonad_actor::DurableActorRecord; 2] {
     let first = ActorRef::first(exomonad_actor::ActorId(7));
     let second = ActorRef {
         id: first.id,
         incarnation: exomonad_actor::Incarnation(2),
     };
-    let records = vec![durable_root(first), durable_root(second)];
+    [bound_root(first, None), bound_root(second, Some(first))]
+}
+
+#[test]
+fn recovery_preserves_root_logical_id_and_advances_actor_incarnation() {
+    let records = successive_roots();
+    let second = records[1].admission.actor;
     assert_eq!(
         durable_root_identity(&records, Some("source-revision")).unwrap(),
         Some((
             second,
             ActorRef {
-                id: first.id,
+                id: second.id,
                 incarnation: exomonad_actor::Incarnation(3),
             }
         ))
@@ -1404,12 +1383,14 @@ fn recovery_preserves_root_logical_id_and_advances_actor_incarnation() {
 #[test]
 fn root_recovery_ignores_operator_with_root_privileges() {
     let root = ActorRef::first(exomonad_actor::ActorId(1));
-    let mut operator = durable_root(ActorRef::first(exomonad_actor::ActorId(2)));
+    let mut operator = unbound_root(ActorRef::first(exomonad_actor::ActorId(2)), None);
+    operator.startup = None;
+    operator.admission.actor_path = None;
     operator.admission.label = Some("operator".into());
     operator.application = None;
     for records in [
-        vec![durable_root(root), operator.clone()],
-        vec![operator, durable_root(root)],
+        vec![bound_root(root, None), operator.clone()],
+        vec![operator, bound_root(root, None)],
     ] {
         assert_eq!(
             durable_root_identity(&records, Some("source-revision"))
@@ -1421,88 +1402,83 @@ fn root_recovery_ignores_operator_with_root_privileges() {
     }
 }
 
+fn assert_no_fallback(mutate: impl FnOnce(&mut exomonad_actor::DurableActorRecord)) {
+    let mut records = successive_roots();
+    let selected = |records: &[exomonad_actor::DurableActorRecord]| {
+        durable_root_identity(records, Some("source-revision")).unwrap()
+    };
+    let first = records[0].admission.actor;
+    let latest = records[1].admission.actor;
+    assert_eq!(selected(&records[..1]), Some((first, latest)));
+    assert_eq!(
+        selected(&records),
+        Some((latest, next_actor_incarnation(latest).unwrap()))
+    );
+    mutate(&mut records[1]);
+    assert_eq!(selected(&records), None);
+}
+
 #[test]
 fn root_recovery_does_not_skip_successor_without_application() {
-    let first = ActorRef::first(exomonad_actor::ActorId(1));
-    let mut successor = durable_root(next_actor_incarnation(first).unwrap());
-    successor.application = None;
-    assert_eq!(
-        durable_root_identity(&[durable_root(first), successor], Some("source-revision")).unwrap(),
-        None
-    );
+    assert_no_fallback(|latest| latest.application = None);
 }
 
 #[test]
 fn root_recovery_refuses_ambiguous_application_owners() {
     let records = [
-        durable_root(ActorRef::first(exomonad_actor::ActorId(1))),
-        durable_root(ActorRef::first(exomonad_actor::ActorId(2))),
+        bound_root(ActorRef::first(exomonad_actor::ActorId(1)), None),
+        bound_root(
+            ActorRef {
+                id: exomonad_actor::ActorId(2),
+                incarnation: exomonad_actor::Incarnation(2),
+            },
+            None,
+        ),
     ];
+    assert_ne!(
+        records[0].startup.as_ref().unwrap().conversation,
+        records[1].startup.as_ref().unwrap().conversation,
+    );
+    for record in &records {
+        assert!(
+            durable_root_identity(std::slice::from_ref(record), Some("source-revision"))
+                .unwrap()
+                .is_some()
+        );
+    }
     assert!(durable_root_identity(&records, Some("source-revision")).is_err());
 }
 
 #[test]
-fn root_recovery_does_not_fall_back_past_incomplete_latest_evidence() {
-    let first = ActorRef::first(exomonad_actor::ActorId(7));
-    let second = ActorRef {
-        id: first.id,
-        incarnation: exomonad_actor::Incarnation(2),
-    };
-    let mut latest = durable_root(second);
-    latest.application.as_mut().unwrap().accepted_source = Some("different-source".into());
+fn root_recovery_refuses_an_application_without_a_startup_intent() {
+    let mut record = bound_root(ActorRef::first(exomonad_actor::ActorId(1)), None);
+    record.startup = None;
+    let error = durable_root_identity(&[record], Some("source-revision")).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<StartupRecoveryRefusal>(),
+        Some(StartupRecoveryRefusal::MissingRootStartupIntent)
+    ));
+}
 
-    assert_eq!(
-        durable_root_identity(&[durable_root(first), latest], Some("source-revision")).unwrap(),
-        None
-    );
+#[test]
+fn root_recovery_does_not_fall_back_past_incomplete_latest_evidence() {
+    assert_no_fallback(|latest| {
+        latest.application.as_mut().unwrap().accepted_source = Some("different-source".into());
+    });
 }
 
 #[test]
 fn root_recovery_does_not_fall_back_past_a_retired_incarnation() {
-    let first = ActorRef::first(exomonad_actor::ActorId(7));
-    let second = ActorRef {
-        id: first.id,
-        incarnation: exomonad_actor::Incarnation(2),
-    };
-    let mut latest = durable_root(second);
-    latest.terminal = Some(exomonad_actor::DurableActorTerminal::new(
-        exomonad_actor::ActorExitKind::Completed,
-        "retired",
-    ));
-
-    assert_eq!(
-        durable_root_identity(&[durable_root(first), latest], Some("source-revision")).unwrap(),
-        None
-    );
+    assert_no_fallback(|latest| {
+        latest.terminal = Some(exomonad_actor::DurableActorTerminal::new(
+            exomonad_actor::ActorExitKind::Completed,
+            "retired",
+        ));
+    });
 }
 
 #[test]
 fn latest_root_resumability_preserves_terminal_distinctions() {
-    fn startup_record(
-        actor: ActorRef,
-        predecessor: Option<ActorRef>,
-        bound: bool,
-    ) -> exomonad_actor::DurableActorRecord {
-        let mut record = durable_root(actor);
-        record.admission.actor_path = Some("root".into());
-        let application = record.application.as_mut().unwrap();
-        let conversation = application.conversation.clone().unwrap();
-        application.intended_conversation = Some(conversation.clone());
-        if !bound {
-            application.conversation = None;
-        }
-        record.startup = Some(exomonad_actor::RootStartupIntent {
-            bootstrap_identity: "bootstrap".into(),
-            predecessor,
-            manifest_predecessor: None,
-            manifest: None,
-            store_predecessor: None,
-            binding_path: application.binding_path.clone(),
-            accepted_source: application.accepted_source.clone(),
-            conversation,
-        });
-        record
-    }
     let first = ActorRef::first(exomonad_actor::ActorId(7));
     let latest_actor = ActorRef {
         id: first.id,
@@ -1515,16 +1491,18 @@ fn latest_root_resumability_preserves_terminal_distinctions() {
             ActorExitKind::Failed,
             ActorExitKind::Interrupted,
         ] {
-            let mut latest = startup_record(latest_actor, Some(first), bound);
+            let mut latest = if bound {
+                bound_root(latest_actor, Some(first))
+            } else {
+                unbound_root(latest_actor, Some(first))
+            };
             latest.terminal = Some(exomonad_actor::DurableActorTerminal::new(
                 kind,
                 "same rendered reason",
             ));
-            let observed = durable_root_identity(
-                &[startup_record(first, None, true), latest],
-                Some("source-revision"),
-            )
-            .unwrap();
+            let observed =
+                durable_root_identity(&[bound_root(first, None), latest], Some("source-revision"))
+                    .unwrap();
             assert_eq!(
                 observed,
                 (kind == ActorExitKind::Interrupted).then_some((

@@ -49,6 +49,54 @@ pub(crate) fn pending_notebook_call(
     }
 }
 
+pub(super) fn unbound_root(
+    actor: ActorRef,
+    predecessor: Option<ActorRef>,
+) -> exomonad_actor::DurableActorRecord {
+    let identity = embedded_recovery::host_identity(Path::new("run"), "/root", actor);
+    let intent = exomonad_actor::RootStartupIntent {
+        bootstrap_identity: "bootstrap".into(),
+        predecessor,
+        manifest_predecessor: None,
+        manifest: None,
+        store_predecessor: None,
+        binding_path: "binding.json".into(),
+        accepted_source: Some("source-revision".into()),
+        conversation: embedded_recovery::conversation(&identity),
+    };
+    exomonad_actor::DurableActorRecord {
+        initial_context: None,
+        admission: exomonad_actor::DurableActorAdmission {
+            actor,
+            label: Some("exomonad-root".into()),
+            creator: None,
+            supervisor_parent: None,
+            context_parent: None,
+            actor_path: Some("root".into()),
+            effect_keys: exomonad_actor::ActorCapabilities::default()
+                .effect_keys()
+                .to_vec(),
+            model_permissions: Default::default(),
+            conversation_permission: None,
+            descendant_depth: 8,
+            descendant_active_children: None,
+            model: None,
+            reasoning: None,
+            instructions: None,
+            launch_worktrees: Vec::new(),
+            source_layer: Vec::new(),
+        },
+        application: Some(exomonad_actor::DurableActorApplication {
+            binding_path: intent.binding_path.clone(),
+            accepted_source: intent.accepted_source.clone(),
+            intended_conversation: Some(intent.conversation.clone()),
+            conversation: None,
+        }),
+        startup: Some(intent),
+        terminal: None,
+    }
+}
+
 pub(crate) fn persisted_root_owner(
     records: &[exomonad_actor::DurableActorRecord],
     actor: ActorRef,

@@ -1747,40 +1747,8 @@ async fn crashed(root: &Path, phase: &str, process: &mut Process) {
 
 #[test]
 fn startup_head_follows_predecessors_across_fresh_ids_and_lower_incarnations() {
-    fn record(
-        actor: ActorRef,
-        predecessor: Option<ActorRef>,
-    ) -> exomonad_actor::DurableActorRecord {
-        let conversation = embedded_recovery::host_identity(Path::new("run"), "/root", actor);
-        let intent = exomonad_actor::RootStartupIntent {
-            bootstrap_identity: "bootstrap".into(),
-            predecessor,
-            manifest_predecessor: None,
-            manifest: None,
-            store_predecessor: None,
-            binding_path: "binding.json".into(),
-            accepted_source: None,
-            conversation: embedded_recovery::conversation(&conversation),
-        };
-        exomonad_actor::DurableActorRecord {
-            initial_context: None,
-            admission: serde_json::from_value(json!({
-                "actor": actor, "label": "root", "creator": null,
-                "supervisor_parent": null, "context_parent": null,
-                "actor_path": "root", "role": "root", "model": null,
-                "effort": null, "instructions": null, "launch_worktrees": [], "source_layer": [],
-            }))
-            .unwrap(),
-            startup: Some(intent.clone()),
-            application: Some(exomonad_actor::DurableActorApplication {
-                binding_path: intent.binding_path.clone(),
-                accepted_source: None,
-                intended_conversation: Some(intent.conversation),
-                conversation: None,
-            }),
-            terminal: None,
-        }
-    }
+    use super::test_campaign::unbound_root;
+
     let old = ActorRef {
         id: exomonad_actor::ActorId(41),
         incarnation: exomonad_actor::Incarnation(17),
@@ -1789,7 +1757,7 @@ fn startup_head_follows_predecessors_across_fresh_ids_and_lower_incarnations() {
         id: exomonad_actor::ActorId(9),
         incarnation: exomonad_actor::Incarnation(3),
     };
-    let mut records = vec![record(old, None), record(head, Some(old))];
+    let mut records = vec![unbound_root(old, None), unbound_root(head, Some(old))];
     assert_eq!(
         latest_durable_root_application(&records)
             .unwrap()
@@ -1813,7 +1781,10 @@ fn startup_head_follows_predecessors_across_fresh_ids_and_lower_incarnations() {
         .intended_conversation
         .clone();
     assert_eq!(root_startup_chain(&records).unwrap().len(), 1);
-    records.push(record(ActorRef::first(exomonad_actor::ActorId(55)), None));
+    records.push(unbound_root(
+        ActorRef::first(exomonad_actor::ActorId(55)),
+        None,
+    ));
     assert!(latest_durable_root_application(&records).is_err());
 }
 
