@@ -70,7 +70,7 @@ without that effect skips both hooks. All profiles share the project tool record
   new file and its diff matters, commit an empty file at that path in the
   disposable starting point.
 
-One grouped Jev call covers all selected turn questions. The supplied cartridges ask
+One grouped Jev call covers the first pass. The supplied cartridges ask
 about assignment constraints only with visible instructions, report quality
 only with assistant prose and the code diff only with tracked changes.
 Notebook questions require a visible `haskell` call. A shell read of code
@@ -81,6 +81,22 @@ An omitted question has no score. For example, an argument rejected before
 a command starts can trigger `exomonad_dispatch_refused`. A later correction
 can trigger `exomonad_dispatch_repair`. Check both calls and their results
 before deciding what to change in the harness.
+
+## Ask a follow-up when the evidence warrants it
+
+`Cartridges.Review` contributes two questions to that first pass. Is the
+agent examining test coverage? Is it making several attempts to answer the
+same question? A score of at least 0.6 buys a closer look. This deliberately
+allows productive work through. The second pass asks about both risk and
+progress, such as a repeated diagnostic versus a newly isolated cause.
+
+The hook records the selected `review_labels` in `turn-events` before asking
+the follow-up. Empty means skip. Otherwise the selected topics share a
+single `turn-review` call and Journal entry with the same request key. Both
+passes use the same reflection and diff. The review gets up to 1,400
+characters per earlier excerpt and 3,600 per current excerpt, up from 320
+and 1,200 in the first pass. Check the truncation flags. The extra room is
+for reading an assertion beside its inputs or comparing two diagnostics.
 
 ## Carry a review into the next task
 
@@ -185,9 +201,12 @@ The v2 event replaces the fixed v1 question set and redundant score map.
 Use the matching earlier reader for historical v1 traces. Trace line numbers
 locate the full exchange. A failed observation can have `recorded=true`
 when Jev recorded a request before the failure. Only `coverage=ok` supplies
-scores. `TurnEvents.replay` checks the original state and
-archive against the selected questions without a provider call. Changing
-the questions requires a fresh judgment.
+scores. Rebuild the first plan with `TurnEvents.plan` on its archived state
+and pass that plan and archive to `TurnEvents.replay`. Select topics from
+those scores with `Review.select`. Rebuild the second plan with
+`TurnEvents.reviewPlan` on those topics and the second archive’s state.
+Replay checks the exact questions and evidence without a provider call.
+Changed questions require a fresh judgment.
 
 Run the local regression tests with
 `python3 -B -m unittest discover -s exomonad/experiments/turns -v`.

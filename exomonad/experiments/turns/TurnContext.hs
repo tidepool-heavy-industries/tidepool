@@ -27,15 +27,23 @@ excerpt limit body = object ["text" .= portion, "truncated" .= clipped]
 
 -- Native receipts can spend most of the excerpt on operation metadata.
 -- Prefer the already presented output, falling back to ordinary tool text.
-presented :: Text -> Text
-presented body = case eitherDecodeValue body of
+presented :: Text -> Text -> Text
+presented key body = case eitherDecodeValue body of
   Right (Object fields)
-    | Just (Object native) <- Map.lookup "nativeResult" fields
-    , Just (Object result) <- Map.lookup "body" native
+    | Just (Object result) <- receipt fields
     , Just (Array items) <- Map.lookup "items" result
     , outputs@(_:_) <- [text | Object item <- items, Just (String text) <- [Map.lookup "output" item], not (T.null text)]
       -> T.intercalate "\n" outputs
   _ -> body
+  where
+    -- afterTurn has canonical receipts. Reflected history has the
+    -- corresponding model presentation, or plain text after an edit.
+    receipt fields
+      | Just (Object native) <- Map.lookup "nativeResult" fields =
+          Map.lookup "body" native
+      | Just (Object ref) <- Map.lookup "resultRef" fields
+      , Map.lookup "resultCall" ref == Just (String key) = Just (Object fields)
+      | otherwise = Nothing
 
 -- Responses list all calls before their results. Pair before clipping, within
 -- this request only. A completed provider response can still lack a result.
@@ -51,20 +59,20 @@ activity count size items = object
       , "tool" .= T.take 120 name
       , "arguments" .= excerpt size args
       , "result" .= case [out | TurnToolResult k out <- items, k == key] of
-          [out] -> Just (excerpt size (presented out))
+          [out] -> Just (excerpt size (presented key out))
           _ -> Nothing
       ] | TurnToolCall key name args <- items]
 
 -- Only the prefix preceding the issued id is prior context. A shifted head
 -- without that anchor cannot establish which observations came first.
-history :: Text -> Either ReflectError [ConversationTurn] -> (Text, [Value], [Value])
-history _ (Left ReflectUnbound) = ("unbound", [], [])
-history _ (Left (ReflectUnreadable _)) = ("unreadable", [], [])
-history key (Right turns) = case break ((== key) . turnIdentity) turns of
+history :: Int -> Text -> Either ReflectError [ConversationTurn] -> (Text, [Value], [Value])
+history _ _ (Left ReflectUnbound) = ("unbound", [], [])
+history _ _ (Left (ReflectUnreadable _)) = ("unreadable", [], [])
+history size key (Right turns) = case break ((== key) . turnIdentity) turns of
   (_, []) -> ("anchor_missing", [], [])
   (prior, current:_) ->
     ( "recent"
-    , [object ["request" .= turnIdentity t, "activity" .= activity 2 320 (turnItems t)]
+    , [object ["request" .= turnIdentity t, "activity" .= activity 2 size (turnItems t)]
       | t <- latest 6 [p | p <- prior, TurnCompleted _ <- [turnState p]]]
     , latest 2
         [excerpt 2400 text | t <- prior ++ [current], TurnMessage RoleUser text <- turnItems t]
@@ -76,7 +84,7 @@ history key (Right turns) = case break ((== key) . turnIdentity) turns of
 -- This project observes tracked edits in the disposable task checkout.
 -- Exclude the harness itself. A failed or incompletely captured diff is unknown.
 context :: (Member Reflect effects, Member Commands effects, Member Watches effects)
-        => CompletedTurn -> Eff effects Value
+        => CompletedTurn -> Eff effects (Value, Value)
 context turn = do
   -- Cover a typical 25-round task plus interruptions. Only the latest six
   -- completed responses and two instructions go into the query.
@@ -84,13 +92,17 @@ context turn = do
   diff <- Cmd.quiet $ Cmd.run $ Cmd.argv
     ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U1", "HEAD",
      "--", ".", ":(exclude).exomonad"]
-  let (availability, previous, instructions) = history (completedTurnId turn) recent
-  pure $ object $ owner turn ++
-    [ "request" .= completedTurnId turn
-    , "instructions" .= instructions, "history" .= availability, "previous" .= previous
-    , "current" .= activity 4 1200 (completedItems turn)
-    , "changes" .= either (const Nothing) (Just . excerpt 4800) (Cmd.stdout diff)
-    ]
+  let view size currentSize =
+        let (availability, previous, instructions) = history size (completedTurnId turn) recent
+        in object $ owner turn ++
+          [ "request" .= completedTurnId turn
+          , "instructions" .= instructions, "history" .= availability, "previous" .= previous
+          , "current" .= activity 4 currentSize (completedItems turn)
+          , "changes" .= either (const Nothing) (Just . excerpt 4800) (Cmd.stdout diff)
+          ]
+  -- Both views share the exact same snapshot. The wider excerpts are
+  -- demanded only when the first observation opens a review.
+  pure (view 320 1200, view 1400 3600)
 
 -- Use the same identity for the Jev request and the Journal envelope.
 owner :: CompletedTurn -> [(Text, Value)]

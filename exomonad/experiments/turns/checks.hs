@@ -1,5 +1,6 @@
 import qualified Browse
 import qualified Cartridges.Advice as Advice
+import qualified Cartridges.Review as Review
 import qualified Tidepool.Agent.Contract as Agent
 import qualified Tidepool.Command.Tools as Command
 import qualified TurnContext as Context
@@ -23,13 +24,13 @@ let items = [Core.TurnToolCall "a" "bash" "check", Core.TurnToolCall "b" "bash" 
 let past = turn "prior" items
 let issued = turn "now" [Core.TurnMessage Core.RoleUser "Fix the parser"]
 let later = turn "later" [Core.TurnMessage Core.RoleUser "Unrelated"]
-let reflected = Context.history "now" (Right [past, issued, later])
+let reflected = Context.history 320 "now" (Right [past, issued, later])
 let clip text = Json.object ["text" Json..= Json.String text, "truncated" Json..= False]
 let expected = Json.object ["call" Json..= Json.String "a", "tool" Json..= Json.String "bash", "arguments" Json..= clip "check", "result" Json..= clip "failed"]
 let paired = Context.activity 1 100 items == Json.object ["assistant" Json..= clip "", "calls" Json..= [expected], "more_calls" Json..= True]
 let earlier = Json.object ["request" Json..= Json.String "prior", "activity" Json..= Context.activity 2 320 items]
 let late = turn "late" []
-let (_, window, retained) = Context.history "late" (Right (issued : replicate 8 past ++ [late]))
+let (_, window, retained) = Context.history 320 "late" (Right (issued : replicate 8 past ++ [late]))
 let sample = Json.object ["current" Json..= Context.activity 4 1200 (Core.TurnMessage Core.RoleAssistant "Done" : items), "previous" Json..= [earlier], "instructions" Json..= retained, "changes" Json..= clip "+ test"]
 let (names, queryPlan) = Events.plan sample
 let (bare, _) = Events.plan (Json.object ["current" Json..= Context.activity 4 1200 items])
@@ -52,7 +53,7 @@ observed <- J.executeQuery ready
 let records = J.recordings observed
 Right archive <- pure (Json.eitherDecodeValue (Recording.encodeArchive (Recording.recordingArchive records)))
 let matches = case J.result observed of
-      Right scores -> Events.replay sample archive == Right scores
+      Right scores -> Events.replay (names, queryPlan) archive == Right scores
       Left _ -> False
 let refused plan = case J.prepareQuery J.jevLatest plan of
       Right prepared -> case J.result (J.replayQuery prepared records) of
@@ -60,11 +61,20 @@ let refused plan = case J.prepareQuery J.jevLatest plan of
         _ -> False
       Left _ -> False
 let changedQuestions = queryPlan <* J.question (J.rawState sample) #extra (J.noul "Was a file renamed?")
+let both = Review.select [("review_coverage", 0.6), ("review_repetition", 0.85)]
+let (deepNames, deepQuery) = Events.reviewPlan both sample
+Right deepReady <- pure (J.prepareQuery J.jevLatest deepQuery)
+let projected key = Json.encodeValue (Json.object ["resultRef" Json..= Json.object ["resultCall" Json..= Json.String key], "items" Json..= [Json.object ["output" Json..= Json.String "real lines"]]])
+let readResult body = Context.activity 1 500 [Core.TurnToolCall "p" "browse" "{}", Core.TurnToolResult "p" body]
 let checks =
       [ ("completed_page", Browse.previous "tests" readPage == Just (selection, Core.ResultReference "r" "/root" "1" "req" "call"))
       , ("other_slot", Browse.previous "code" readPage == Nothing)
       , ("unmatched_pages", all (\body -> Browse.previous "tests" body == Nothing) rejected)
       , ("page_questions", pageGroups)
+      , ("history_output", readResult (projected "p") == readResult "real lines" && readResult (projected "wrong") /= readResult "real lines")
+      , ("review_skip", null (Review.select []) && null (Review.select [("review_coverage", 0.59)]))
+      , ("review_scope", Review.select [("review_repetition", 0.8)] == [Review.Repetition])
+      , ("review_batch", both == [Review.Coverage, Review.Repetition] && Events.validLabels deepNames && length (J.queryGroups deepReady) == 1)
       , ("call_pairing", paired)
       , ("history_anchor", reflected == ("recent", [earlier], [clip "Fix the parser"]))
       , ("older_task", window == replicate 6 earlier && retained == [clip "Fix the parser"])
@@ -74,8 +84,8 @@ let checks =
       , ("advice_gate", Advice.eligible call success && not (Advice.eligible call (receipt Command.CleanupUnknown)) && not (Advice.eligible call (result Json.Null)))
       , ("no_fabricated_edit", "engineering_diagnostic_response" `notElem` report && "engineering_recovery_confirmed" `notElem` pending)
       , ("skip_one_line", not (Advice.eligible (shell "cat test.py\n") success))
-      , ("missing_anchor", Context.history "other" (Right [past]) == ("anchor_missing", [], []))
-      , ("unavailable", Context.history "now" (Left Core.ReflectUnbound) == ("unbound", [], []))
+      , ("missing_anchor", Context.history 320 "other" (Right [past]) == ("anchor_missing", [], []))
+      , ("unavailable", Context.history 320 "now" (Left Core.ReflectUnbound) == ("unbound", [], []))
       , ("cartridge_labels", Events.validLabels names)
       , ("bad_labels", not (any Events.validLabels [[], [""], ["one", "one"], ["bad.key"]]))
       , ("all_questions", map J.occurrenceScopes (J.groupOccurrences onlyGroup) == map (:[]) names)
