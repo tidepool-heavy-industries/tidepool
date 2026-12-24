@@ -119,6 +119,31 @@ class DeepSeekUsageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'request identity'):
             report.normalize_events([{'kind': 'responses_usage', 'payload': usage}])
 
+    def test_sqlite_store_path_with_uri_punctuation_reads_exact_store_read_only(self):
+        import sqlite3
+        import tempfile
+        from contextlib import closing
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # URI truncation or percent-decoding can silently select another valid store.
+            for name in ('report', 'report#', 'report%23'):
+                with closing(sqlite3.connect(root / name)) as db, db:
+                    db.execute('CREATE TABLE events(id INTEGER PRIMARY KEY,request_id TEXT,kind TEXT,payload TEXT)')
+                    db.execute("INSERT INTO events(request_id,kind,payload) VALUES(?, 'responses_usage', '{}')", (name,))
+            for name in ('report#', 'report%23'):
+                with self.subTest(name=name):
+                    events = report.read_events(root / name, sqlite=True)
+                    self.assertEqual([event['request_id'] for event in events], [name])
+
+            punctuated = root / 'usage ?#%25 dir'
+            punctuated.mkdir()
+            missing = punctuated / 'missing.sqlite'
+            with self.assertRaises(sqlite3.OperationalError):
+                report.read_events(missing, sqlite=True)
+            self.assertFalse(missing.exists())
+            self.assertFalse((root / 'usage ').exists())
+
     def test_failed_or_incomplete_transport_usage_is_not_erased_by_missing_completion(self):
         for terminal in ('failed', 'incomplete'):
             observation = dict(self.observation,

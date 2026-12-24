@@ -198,7 +198,7 @@ def read_events(path, sqlite=False):
         with path.open() as stream:
             return [json.loads(line) for line in stream if line.strip()]
     import sqlite3
-    connection = sqlite3.connect('file:' + str(path.resolve()) + '?mode=ro', uri=True)
+    connection = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
     try:
         return [{'request_id': request, 'kind': kind, 'payload': payload}
                 for request, kind, payload in connection.execute(
