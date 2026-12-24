@@ -2517,13 +2517,16 @@ pub(super) struct HostedScriptRound {
 }
 
 impl HostedScriptRound {
+    pub fn issued_request(&self) -> &harness::model::RequestId {
+        self.request_id
+            .as_ref()
+            .expect("Engine supplies the exact durable provider request")
+    }
+
     pub fn operation(&self, call_id: &str) -> harness::model::OperationId {
         harness::model::OperationId {
             origin: self.origin(),
-            request: self
-                .request_id
-                .clone()
-                .expect("Engine supplies the exact durable provider request"),
+            request: self.issued_request().clone(),
             call: harness::model::CallId(call_id.into()),
         }
     }
@@ -2729,12 +2732,16 @@ impl HostedScriptRound {
     }
 
     pub fn finish(self) {
+        self.finish_with("fixture complete");
+    }
+
+    pub fn finish_with(self, text: &str) {
         self.reply
             .send(harness::transport::ResponsesTurn {
                 response_id: uuid::Uuid::new_v4().simple().to_string(),
                 items: vec![harness::item::Item(serde_json::json!({
                     "type":"message", "role":"assistant", "phase":"final_answer",
-                    "content":[{"type":"output_text","text":"fixture complete"}],
+                    "content":[{"type":"output_text","text":text}],
                 }))],
                 usage: Default::default(),
             })

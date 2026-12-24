@@ -283,6 +283,7 @@ filegroup(
         "exomonad/host/src/actor_host/embedded_shutdown_gate_setup.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f656d6265646465645f73687574646f776e5f676174655f73657475702e6873",
         "exomonad/host/src/actor_host/embedded_shutdown_parent_join.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f656d6265646465645f73687574646f776e5f706172656e745f6a6f696e2e6873",
         "exomonad/host/src/actor_host/embedded_shutdown_parked_child.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f656d6265646465645f73687574646f776e5f7061726b65645f6368696c642e6873",
+        "exomonad/host/src/actor_host/fixtures/after_turn_spec.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f61667465725f7475726e5f737065632e6873",
         "exomonad/host/src/actor_host/fixtures/agent_spec_coding_child.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6167656e745f737065635f636f64696e675f6368696c642e6873",
         "exomonad/host/src/actor_host/fixtures/api-guide/command.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6170692d67756964652f636f6d6d616e642e6873",
         "exomonad/host/src/actor_host/fixtures/api-guide/human-forms.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6170692d67756964652f68756d616e2d666f726d732e6873",

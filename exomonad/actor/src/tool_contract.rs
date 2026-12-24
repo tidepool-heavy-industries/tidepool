@@ -1,6 +1,10 @@
 //! Validation for the metadata compiled alongside one retained AgentSpec.
 //! Authored rows, installed interpreters and resource authority remain separate.
 
+use crate::{
+    after_tool::AFTER_TOOL_SLOT, initial_context::INITIAL_CONTEXT_SLOT,
+    resident_workbench::AFTER_TURN_SLOT,
+};
 use exomonad_tool::{
     ActorEffectKey, ToolDeclaration, ToolEffectKey, ToolImplementation, ToolKind, ToolScheduling,
 };
@@ -59,12 +63,6 @@ pub(crate) struct AdmittedEndpoint {
     execution_effects: tidepool_runtime::session::HaskellTypeSource,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct AfterToolEntry {
-    pub(crate) effect_keys: Vec<ToolEffectKey>,
-    execution_effects: tidepool_runtime::session::HaskellTypeSource,
-}
-
 impl AdmittedEndpoint {
     pub(crate) fn plan(&self) -> &exomonad_tool::EndpointPlan {
         &self.plan
@@ -74,22 +72,23 @@ impl AdmittedEndpoint {
     }
 }
 
-impl AfterToolEntry {
+#[derive(Debug, Clone)]
+pub(crate) struct LifecycleEntry {
+    pub(crate) effect_keys: Vec<ToolEffectKey>,
+    execution_effects: tidepool_runtime::session::HaskellTypeSource,
+}
+
+impl LifecycleEntry {
     pub(crate) fn execution_effects(&self) -> &tidepool_runtime::session::HaskellTypeSource {
         &self.execution_effects
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct InitialContextEntry {
-    pub(crate) effect_keys: Vec<ToolEffectKey>,
-    pub(crate) execution_effects: tidepool_runtime::session::HaskellTypeSource,
-}
-
 pub(crate) struct AdmittedInstallation {
     pub(crate) endpoints: Vec<AdmittedEndpoint>,
-    pub(crate) after_tool: Option<AfterToolEntry>,
-    pub(crate) initial_context: Option<InitialContextEntry>,
+    pub(crate) after_tool: Option<LifecycleEntry>,
+    pub(crate) initial_context: Option<LifecycleEntry>,
+    pub(crate) after_turn: Option<LifecycleEntry>,
 }
 
 /// Checked metadata without a dispatcher, actor, workspace or resource allocation.
@@ -406,22 +405,17 @@ fn admit_installation_for(
             }
         })
         .collect();
-    let after_tool = slot_effect_keys
-        .get("afterTool")
-        .map(|keys| AfterToolEntry {
+    let slot = |name: &str| {
+        slot_effect_keys.get(name).map(|keys| LifecycleEntry {
             effect_keys: keys.clone(),
             execution_effects: dispatcher_effects.clone(),
-        });
-    let initial_context = slot_effect_keys
-        .get("initialContext")
-        .map(|keys| InitialContextEntry {
-            effect_keys: keys.clone(),
-            execution_effects: dispatcher_effects.clone(),
-        });
+        })
+    };
     Ok(AdmittedInstallation {
         endpoints,
-        after_tool,
-        initial_context,
+        after_tool: slot(AFTER_TOOL_SLOT),
+        initial_context: slot(INITIAL_CONTEXT_SLOT),
+        after_turn: slot(AFTER_TURN_SLOT),
     })
 }
 
@@ -506,7 +500,10 @@ pub(crate) fn validate_installation(
         return Err(ToolContractError::SlotMetadata);
     }
     for slot in slots {
-        if slot != "afterTool" && slot != "initialContext" {
+        if !matches!(
+            slot.as_str(),
+            AFTER_TOOL_SLOT | INITIAL_CONTEXT_SLOT | AFTER_TURN_SLOT
+        ) {
             return Err(ToolContractError::UnknownSlot(slot.clone()));
         }
         let keys = slot_effect_keys
@@ -700,6 +697,10 @@ mod tests {
             vec!["afterTool"],
             vec!["initialContext"],
             vec!["afterTool", "initialContext"],
+            vec!["afterTurn"],
+            vec!["afterTool", "afterTurn"],
+            vec!["initialContext", "afterTurn"],
+            vec!["afterTool", "initialContext", "afterTurn"],
         ] {
             let installed = admit_installation(
                 make(
@@ -720,12 +721,17 @@ mod tests {
                 installed.initial_context.is_some(),
                 slots.contains(&"initialContext")
             );
-            if let Some(initial) = installed.initial_context {
-                assert_eq!(initial.execution_effects, dispatcher);
-                assert_eq!(initial.effect_keys, vec![jev.into()]);
-            }
-            if let Some(after) = installed.after_tool {
-                assert_eq!(after.effect_keys, vec![jev.into()]);
+            assert_eq!(installed.after_turn.is_some(), slots.contains(&"afterTurn"));
+            for entry in [
+                installed.initial_context,
+                installed.after_tool,
+                installed.after_turn,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert_eq!(entry.execution_effects, dispatcher);
+                assert_eq!(entry.effect_keys, vec![jev.into()]);
             }
         }
 
@@ -866,15 +872,17 @@ mod tests {
                 effect: context
             })
         );
-        assert_eq!(
-            validate_installation(&[], &["afterTool".into()], &BTreeMap::new(), &[], &[]),
-            Err(ToolContractError::SlotMetadata)
-        );
-        let slot = BTreeMap::from([("afterTool".into(), vec![context])]);
-        assert_eq!(
-            validate_installation(&[], &["afterTool".into()], &slot, &[], &[context]),
-            Err(ToolContractError::CanonicalRow("afterTool".into()))
-        );
+        for slot in ["afterTool", "initialContext", "afterTurn"] {
+            assert_eq!(
+                validate_installation(&[], &[slot.into()], &BTreeMap::new(), &[], &[]),
+                Err(ToolContractError::SlotMetadata)
+            );
+            let keys = BTreeMap::from([(slot.into(), vec![context])]);
+            assert_eq!(
+                validate_installation(&[], &[slot.into()], &keys, &[], &[context]),
+                Err(ToolContractError::CanonicalRow(slot.into()))
+            );
+        }
     }
     #[test]
     fn native_sync_notebook_issues_the_catalogue_prefix_over_its_granted_subset() {

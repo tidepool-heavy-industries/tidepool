@@ -448,7 +448,8 @@ pub(super) struct WorkbenchUnitStart {
 }
 
 pub(super) enum WorkbenchUnitStartRequest {
-    InitialContext {
+    Lifecycle {
+        slot: LifecycleSlot,
         dispatch: Arc<RootCustody>,
         input: serde_json::Value,
     },
@@ -472,9 +473,13 @@ where
 {
     async {
         match start.request {
-            WorkbenchUnitStartRequest::InitialContext { dispatch, input } => {
+            WorkbenchUnitStartRequest::Lifecycle {
+                slot,
+                dispatch,
+                input,
+            } => {
                 workbench
-                    .begin_initial_context(context, dispatch, input)
+                    .begin_lifecycle_slot(context, slot, dispatch, input)
                     .await
             }
             WorkbenchUnitStartRequest::Tool { call } => {
@@ -913,8 +918,6 @@ where
             };
         let WorkbenchAdmission {
             current_builtin,
-            issued_snapshot,
-            initial_context,
             context,
             request,
             compilation_authority,
@@ -1101,9 +1104,7 @@ where
                 effects: WorkbenchEffectState {
                     supersession: None,
                     callback_scope: None,
-                    issued_snapshot,
                     lifecycle: self.lifecycle.clone(),
-                    initial_context,
                     display_receipt_owner,
                     context: context.clone(),
                     control,
@@ -1264,7 +1265,7 @@ where
         let source_inspection = self.environment.source_inspection.clone();
         let installed_tools = self.installed_tools.clone();
         let source_observation = self.runtime_observation.clone();
-        let issued_source = owned.state.effects.issued_snapshot.clone();
+        let issued_source = owned.state.effects.operation.snapshot().cloned();
         let kernel = kernel.clone();
         let status = match view {
             View::Changed => Some((StatusView::Concise, true)),
@@ -1775,7 +1776,7 @@ where
                                     Some(receipt),
                                     crate::request::sources::CallbackExecution::capture(
                                         context.clone(),
-                                        owned.state.effects.issued_snapshot.clone(),
+                                        owned.state.effects.operation.snapshot().cloned(),
                                         owned.state.effects.callback_scope.clone(),
                                     ),
                                 )
@@ -2481,7 +2482,9 @@ where
                     let mut result =
                         settle_execution_finalization(owned, environment.clone(), finalization)
                             .await;
-                    if owned.state.effects.initial_context {
+                    if owned.state.effects.operation.lifecycle_slot()
+                        == Some(LifecycleSlot::InitialContext)
+                    {
                         if let Err(error) = Self::retain_initial_context_execution(
                             owned
                                 .state

@@ -1129,11 +1129,198 @@ pub trait HostedCheckpointCapture: Send + Sync {
     ) -> Result<HostedCheckpointAttachment, HostedCheckpointCaptureError>;
 }
 
+/// The host's decision before any messages sent by the hook are delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnDisposition {
+    Continuing,
+    Finishing,
+}
+
+/// One completed model response and its settled, ordered tool activity.
+#[derive(Debug)]
+pub struct CompletedTurn {
+    pub request: String,
+    pub disposition: TurnDisposition,
+    pub items: Vec<crate::TurnItem>,
+}
+
+impl CompletedTurn {
+    pub(crate) fn payload(&self, actor: crate::ActorRef) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.request,
+            "actor": [actor.id.0, actor.incarnation.0],
+            "disposition": self.disposition,
+            "items": self.items,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterTurnOutcome {
+    Succeeded,
+    /// The hook failed and the actor confirmed cleanup.
+    Failed,
+    /// The request's installer was replaced while handling this turn.
+    Superseded,
+    Cancelled,
+}
+
+/// Keep recent observations for status without retaining provider content.
+#[derive(Default)]
+pub(crate) struct AfterTurnLog(parking_lot::Mutex<std::collections::VecDeque<String>>);
+
+impl AfterTurnLog {
+    fn record(&self, request: &str, install: u64, detail: &str) {
+        // Same history window as after-tool.
+        const WINDOW: usize = 16;
+        let request = crate::after_tool::compact_reason(request);
+        let row = format!("after-turn {request} [install {install}] {detail}");
+        tracing::info!(%row, "resident afterTurn outcome");
+        let mut rows = self.0.lock();
+        if rows.len() == WINDOW {
+            rows.pop_front();
+        }
+        rows.push_back(row);
+    }
+
+    pub(crate) fn rows(&self) -> Vec<String> {
+        self.0.lock().iter().cloned().collect()
+    }
+}
+
+/// Retains the exact request installation. The host invokes it once after
+/// settling the response, outside provider and tool retry loops.
+pub struct AfterTurnHook {
+    client: ResidentToolClient,
+    issued: Arc<crate::resident_workbench::ResidentWorkbenchTools>,
+    installed: Arc<crate::resident_workbench::InstalledToolsState>,
+}
+
+impl AfterTurnHook {
+    pub(crate) fn for_request(
+        client: &ResidentToolClient,
+        issued: &crate::resident_workbench::ActorRequestSnapshot,
+        installed: &Arc<crate::resident_workbench::InstalledToolsState>,
+    ) -> Option<Self> {
+        let issued = issued.installation().tools_arc()?;
+        issued.after_turn.as_ref()?;
+        Some(Self {
+            client: client.clone(),
+            issued,
+            installed: Arc::clone(installed),
+        })
+    }
+
+    /// Ordinary hook failures are observable through status. Losing cleanup
+    /// evidence is an error and cannot authorize another model decision.
+    pub async fn run(
+        &self,
+        turn: CompletedTurn,
+        mut cancellation: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<AfterTurnOutcome, ResidentToolError> {
+        let install = self.issued.install;
+        let log = self.installed.after_turn_log();
+        if *cancellation.borrow() || cancellation.has_changed().is_err() {
+            log.record(&turn.request, install, "cancelled");
+            return Ok(AfterTurnOutcome::Cancelled);
+        }
+        // Cells advance the notebook generation even when the installer is
+        // unchanged. A reload replaces the installer itself.
+        let current = self.installed.snapshot_for_call().inspect_err(|error| {
+            let reason = crate::after_tool::compact_reason(&error.to_string());
+            log.record(&turn.request, install, &format!("unavailable: {reason}"));
+        })?;
+        if !current
+            .installation()
+            .tools()
+            .is_some_and(|active| std::ptr::eq(active, self.issued.as_ref()))
+        {
+            log.record(&turn.request, install, "superseded");
+            return Ok(AfterTurnOutcome::Superseded);
+        }
+        let request = turn.request.clone();
+        let invocation = crate::ActorWorkbenchInvocation::after_turn(current, turn);
+        let issued = self.client.issue_workbench_call(None);
+        let control = Arc::clone(&issued.control);
+        let mut waiter = AfterTurnWaitGuard(Some(&control));
+        let run = self.client.dispatch_prepared_workbench(invocation, issued);
+        tokio::pin!(run);
+        let reply = tokio::select! {
+            biased;
+            result = &mut run => result,
+            _ = async { let _ = cancellation.wait_for(|cancelled| *cancelled).await; } => {
+                control.request_cancellation_with_cause(WorkbenchCancellationCause::ExplicitCancellation);
+                run.await
+            }
+        };
+        waiter.0.take();
+        let exit = control.cell_terminal.lock().clone();
+        log.settle(&request, install, exit.as_ref(), reply)
+    }
+}
+
+struct AfterTurnWaitGuard<'a>(Option<&'a WorkbenchExecutionControl>);
+
+impl Drop for AfterTurnWaitGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(control) = self.0.take() {
+            control.request_cancellation();
+        }
+    }
+}
+
+impl AfterTurnLog {
+    fn settle(
+        &self,
+        request: &str,
+        install: u64,
+        exit: Option<&crate::CellExit>,
+        reply: Result<WorkbenchResponse, ResidentToolError>,
+    ) -> Result<AfterTurnOutcome, ResidentToolError> {
+        use crate::CellExitCause;
+        let Some(exit) = exit.filter(|exit| exit.cleanup_confirmed) else {
+            let error = reply.err().unwrap_or_else(|| {
+                ResidentToolError::Unavailable("afterTurn cleanup remains unconfirmed".into())
+            });
+            let reason = crate::after_tool::compact_reason(&error.to_string());
+            self.record(request, install, &format!("unconfirmed: {reason}"));
+            return Err(error);
+        };
+        match (exit.cause, reply) {
+            (CellExitCause::FullReturn, Ok(_)) => {
+                self.record(request, install, "succeeded");
+                Ok(AfterTurnOutcome::Succeeded)
+            }
+            (CellExitCause::Cancelled, _) => {
+                self.record(request, install, "cancelled");
+                Ok(AfterTurnOutcome::Cancelled)
+            }
+            (_, result) => {
+                let detail = match result {
+                    Ok(response) => response
+                        .summary
+                        .unwrap_or_else(|| format!("{:?}", response.status)),
+                    Err(error) => error.to_string(),
+                };
+                let reason = crate::after_tool::compact_reason(&detail);
+                self.record(request, install, &format!("failed: {reason}"));
+                Ok(AfterTurnOutcome::Failed)
+            }
+        }
+    }
+}
+
 /// Transport-neutral interface projected by an actor-local tool host.
 /// Implementations retain actor admission and execution ownership behind
 /// their dispatcher; a concrete host sees only declarations and typed
 /// invocations.
 pub trait ResidentToolEndpoint: Send + Sync {
+    /// Available only on a request snapshot whose AgentSpec declares afterTurn.
+    fn after_turn_hook(&self) -> Option<AfterTurnHook> {
+        None
+    }
+
     /// Pin the actor-issued handler/source installation for one model request.
     /// An unsupported endpoint must fail rather than silently dispatch live state.
     fn snapshot_for_request(&self) -> Result<Arc<dyn ResidentToolEndpoint>, ResidentToolError> {
@@ -2046,6 +2233,44 @@ mod tests {
             output_schema: None,
             kind,
         }
+    }
+
+    #[test]
+    fn after_turn_requires_confirmed_cleanup_even_for_cancellation() {
+        let actor = crate::ActorRef::first(crate::ActorId(7));
+        let log = AfterTurnLog::default();
+        let cancelled = || crate::KernelInvocationFailure::Cancelled { actor };
+        assert!(log
+            .settle("missing", 2, None, Err(cancelled().into()))
+            .is_err());
+        for confirmed in [false, true] {
+            let control = WorkbenchExecutionControl::untracked();
+            let exit =
+                control.finish_cell(control.execution_id(actor), &Err(cancelled()), confirmed);
+            let outcome = log.settle("cancel", 2, Some(&exit), Err(cancelled().into()));
+            if confirmed {
+                assert_eq!(outcome.unwrap(), AfterTurnOutcome::Cancelled);
+            } else {
+                assert!(outcome.is_err());
+            }
+        }
+        let rejected = terminal_reply().unwrap();
+        let control = WorkbenchExecutionControl::untracked();
+        let exit = control.finish_cell(
+            control.execution_id(actor),
+            &Ok(crate::KernelStep::Continue(rejected.clone())),
+            true,
+        );
+        let outcome = log
+            .settle("rejected", 3, Some(&exit), Ok(rejected))
+            .unwrap();
+        assert_eq!(outcome, AfterTurnOutcome::Failed);
+        let rows = log.rows();
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].contains("unconfirmed"));
+        assert!(rows[1].contains("unconfirmed"));
+        assert!(rows[2].ends_with("cancelled"));
+        assert!(rows[3].ends_with("failed: Rejected"));
     }
 
     #[test]

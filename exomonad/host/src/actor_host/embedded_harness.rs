@@ -2005,6 +2005,54 @@ fn workbench_publication_context(
 
 #[async_trait::async_trait]
 impl Provider for EmbeddedDispatcher {
+    fn has_after_turn(&self) -> bool {
+        self.snapshot.after_turn_hook().is_some()
+    }
+
+    async fn after_turn(
+        &self,
+        turn: harness::hooks::CompletedTurn<'_>,
+        cancellation: watch::Receiver<bool>,
+    ) -> Result<(), ProviderError> {
+        use exomonad_actor::AfterTurnOutcome;
+        let Some(hook) = self.snapshot.after_turn_hook() else {
+            return Ok(());
+        };
+        let started = std::time::Instant::now();
+        let outcome = match super::embedded_reflect::completed_turn(&self.store, turn).await {
+            Ok(input) => hook
+                .run(input, cancellation)
+                .await
+                .map_err(|err| ProviderError::Tool(err.to_string().into()))?,
+            Err(err) => {
+                tracing::warn!(%err, request = %turn.request.0, "could not observe completed turn");
+                AfterTurnOutcome::Failed
+            }
+        };
+        let status = match outcome {
+            AfterTurnOutcome::Succeeded => "succeeded",
+            AfterTurnOutcome::Failed => "failed",
+            AfterTurnOutcome::Superseded => "superseded",
+            AfterTurnOutcome::Cancelled => "cancelled",
+        };
+        let decision = harness::store::Decision {
+            hook: "after-turn".into(),
+            event_refs: vec![],
+            decision: json!(status),
+            evidence: json!({"actor":self.identity.actor, "incarnation": self.identity.incarnation}),
+            latency_ms: Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+        };
+        let request = turn.request.clone();
+        let store = Arc::clone(&self.store);
+        tidepool_runtime::spawn_blocking_in_span(move || {
+            store.record_decision(Some(&request), &decision)
+        })
+        .await
+        .map_err(|err| ProviderError::Tool(err.to_string().into()))?
+        .map_err(|err| ProviderError::Tool(err.to_string().into()))?;
+        Ok(())
+    }
+
     async fn before_request(&self, plan: &RequestPlanView<'_>) -> BeforeRequestResult {
         let Some(notice) = &self.recovery_notice else {
             return BeforeRequestResult::default();

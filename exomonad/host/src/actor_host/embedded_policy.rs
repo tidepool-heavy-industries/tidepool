@@ -153,6 +153,10 @@ struct EmbeddedToolProjection {
 }
 
 impl EmbeddedPolicySnapshot {
+    pub(super) fn after_turn_hook(&self) -> Option<exomonad_actor::AfterTurnHook> {
+        self.policy.after_turn_hook()
+    }
+
     pub(super) fn request_reply_activation(
         &self,
     ) -> Option<Arc<exomonad_actor::RequestReplyActivation>> {

@@ -208,12 +208,20 @@ preparedSpecContracts = do
         { specTools = tools
         , afterTool = Just (error "preparation executed after-tool")
         , initialContext = Just (error "preparation executed startup")
+        , afterTurn = Just (error "preparation executed after-turn")
         }
   prepared <- either (error . show) pure (prepareAgentSpec spec)
   let metadata = preparedAgentSpecMetadata prepared
       (_, installed) = run $ interpret noReload $ interpret (\(_ :: ContextReadWrite a) -> error "unexpected context request") $
         runState Null $ reinterpret installation $ installPreparedSpec prepared
   require "preparation and installation share exactly one declaration set" (metadata == installed)
+  let expectedSlots = ["afterTool", "initialContext", "afterTurn"] :: [Text]
+  require "all installed slots use the ordinary effect row" (case installed of
+    Object fields ->
+      KM.lookup "slots" fields == Just (toJSON expectedSlots)
+        && KM.lookup "slotEffectKeys" fields == Just (object
+          [name .= ([] :: [Text]) | name <- expectedSlots])
+    _ -> False)
   let model = Model.openAI "test-catalog" "primary" (Model.OpenAIOptions Model.OpenAILow)
       refused = run $ interpret noSpawn $ interpret refuse $
         Spawn.spawnSubagent (Spawn.FreshCtx "fixture") Spawn.SameDir (Spawn.defaultSpawnOptions model spec)

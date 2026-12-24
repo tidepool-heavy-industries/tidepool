@@ -160,6 +160,52 @@ fn recent_turns(history: EmbeddedConversationHistory, limit: usize) -> Vec<Conve
     turns
 }
 
+/// Select just this response and the settled outputs of its own calls.
+/// Context edits can move the history head and other jobs can finish while
+/// synchronous calls run. Neither changes the owner of these operations.
+pub(super) async fn completed_turn(
+    store: &Arc<Store>,
+    turn: harness::hooks::CompletedTurn<'_>,
+) -> Result<exomonad_actor::CompletedTurn, String> {
+    let disposition = match turn.disposition {
+        harness::hooks::TurnDisposition::Continue => exomonad_actor::TurnDisposition::Continuing,
+        harness::hooks::TurnDisposition::Finish => exomonad_actor::TurnDisposition::Finishing,
+    };
+    let mut items: Vec<_> = turn.items.iter().filter_map(project_item).collect();
+    let operations: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            TurnItem::ToolCall { call, .. } => Some(harness::model::OperationId {
+                origin: turn.origin.clone(),
+                request: turn.request.clone(),
+                call: harness::model::CallId(call.clone()),
+            }),
+            _ => None,
+        })
+        .collect();
+    if !operations.is_empty() {
+        let store = Arc::clone(store);
+        items = tidepool_runtime::spawn_blocking_in_span(move || {
+            for operation in operations {
+                if let Some(output) = store
+                    .replay_output_operation(&operation)
+                    .map_err(|err| err.to_string())?
+                {
+                    items.push(project_item(&output).ok_or("unrecognized retained tool output")?);
+                }
+            }
+            Ok::<_, String>(items)
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+    }
+    Ok(exomonad_actor::CompletedTurn {
+        request: turn.request.0.clone(),
+        disposition,
+        items,
+    })
+}
+
 fn project_item(item: &Item) -> Option<TurnItem> {
     let value = &item.0;
     match value.get("type")?.as_str()? {

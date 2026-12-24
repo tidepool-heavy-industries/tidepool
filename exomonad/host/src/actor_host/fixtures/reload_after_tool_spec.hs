@@ -27,6 +27,8 @@ agentSpec = defaultSpec
       , failProbe = presentWith id (tool "Return before a failing hook." (const (pure "kept")))
       }
   , initialContext = Just Orientation.startup
+  , afterTurn = Just (\_ -> do
+      Files.writeFile ".exomonad/state/last-turn.txt" "HOOK_GENERATION" >>= either (error . show) pure)
   , afterTool = Just (\call _ -> do
       before <- Files.readFile ".exomonad/state/reload-hook-entries.txt" >>= either (error . show) pure
       Files.writeFile ".exomonad/state/reload-hook-entries.txt"

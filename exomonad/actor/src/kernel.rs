@@ -417,15 +417,25 @@ pub(crate) enum WorkbenchToolOperation {
     Unbound(Option<crate::resident_workbench::ActorRequestSnapshot>),
     Inspection(Option<crate::resident_workbench::ActorRequestSnapshot>),
     Installed(std::sync::Arc<crate::resident_workbench::AdmittedToolCall>),
+    InitialContext(crate::resident_workbench::ActorRequestSnapshot),
+    AfterTurn(
+        crate::resident_workbench::ActorRequestSnapshot,
+        crate::CompletedTurn,
+    ),
 }
 
 impl WorkbenchToolOperation {
     pub(crate) fn installation(&self) -> Option<&crate::InstalledToolLease> {
+        self.snapshot().map(|snapshot| snapshot.installation())
+    }
+
+    pub(crate) fn lifecycle_slot(&self) -> Option<crate::resident_workbench::LifecycleSlot> {
         match self {
-            Self::Unbound(installation) | Self::Inspection(installation) => installation
-                .as_ref()
-                .map(|snapshot| snapshot.installation()),
-            Self::Installed(call) => Some(call.selected().lease()),
+            Self::InitialContext(_) => {
+                Some(crate::resident_workbench::LifecycleSlot::InitialContext)
+            }
+            Self::AfterTurn(_, _) => Some(crate::resident_workbench::LifecycleSlot::AfterTurn),
+            Self::Unbound(_) | Self::Inspection(_) | Self::Installed(_) => None,
         }
     }
 
@@ -433,6 +443,7 @@ impl WorkbenchToolOperation {
         match self {
             Self::Unbound(snapshot) | Self::Inspection(snapshot) => snapshot.as_ref(),
             Self::Installed(call) => Some(call.selected().snapshot()),
+            Self::InitialContext(snapshot) | Self::AfterTurn(snapshot, _) => Some(snapshot),
         }
     }
 
@@ -440,7 +451,10 @@ impl WorkbenchToolOperation {
         &self,
     ) -> Option<&std::sync::Arc<crate::resident_workbench::AdmittedToolCall>> {
         match self {
-            Self::Unbound(_) | Self::Inspection(_) => None,
+            Self::Unbound(_)
+            | Self::Inspection(_)
+            | Self::InitialContext(_)
+            | Self::AfterTurn(_, _) => None,
             Self::Installed(call) => Some(call),
         }
     }
@@ -489,7 +503,6 @@ pub struct DisplayExpansionRequest {
 /// Semantic input is constructed here and cannot be independently replaced.
 /// Transport identity and checkpoint metadata never contain a handler.
 pub struct ActorWorkbenchInvocation {
-    pub(crate) initial_context: bool,
     request: WorkbenchRequest,
     operation: WorkbenchToolOperation,
     pub(crate) hosted_checkpoint_capture:
@@ -535,11 +548,42 @@ impl ActorWorkbenchInvocation {
         context_binding: Option<std::sync::Arc<dyn crate::HostedContextBinding>>,
     ) -> Self {
         Self {
-            initial_context: false,
             request,
             operation: WorkbenchToolOperation::Unbound(installation),
             hosted_checkpoint_capture,
             context_binding,
+        }
+    }
+
+    fn initial_context(
+        snapshot: crate::resident_workbench::ActorRequestSnapshot,
+        input: serde_json::Value,
+    ) -> Self {
+        Self {
+            request: WorkbenchRequest::for_retained_operation(
+                crate::initial_context::INITIAL_CONTEXT_SLOT,
+                input,
+            ),
+            operation: WorkbenchToolOperation::InitialContext(snapshot),
+            hosted_checkpoint_capture: None,
+            context_binding: None,
+        }
+    }
+
+    pub(crate) fn after_turn(
+        snapshot: crate::resident_workbench::ActorRequestSnapshot,
+        turn: crate::CompletedTurn,
+    ) -> Self {
+        // This host-only action has a fresh execution identity and no provider
+        // retry. Keep the turn ID in the journal, its contents only in flight.
+        Self {
+            request: WorkbenchRequest::for_retained_operation(
+                crate::resident_workbench::AFTER_TURN_SLOT,
+                serde_json::Value::String(turn.request.clone()),
+            ),
+            operation: WorkbenchToolOperation::AfterTurn(snapshot, turn),
+            hosted_checkpoint_capture: None,
+            context_binding: None,
         }
     }
 
@@ -550,7 +594,6 @@ impl ActorWorkbenchInvocation {
         context_binding: Option<std::sync::Arc<dyn crate::HostedContextBinding>>,
     ) -> Self {
         Self {
-            initial_context: false,
             request: metadata.apply(call.request()),
             operation: WorkbenchToolOperation::Installed(std::sync::Arc::new(call)),
             hosted_checkpoint_capture,

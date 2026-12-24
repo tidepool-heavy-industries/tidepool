@@ -29,6 +29,9 @@ installer captured _ = installSpec @'[] defaultSpec
       , lastProbe = presentWith id $ rawTool "last captured notebook value" $ \_ -> pure captured
       }
   , initialContext = Just $ \_ -> pure (contextSection "captured initializer" Nothing captured)
+  , afterTurn = Just $ \turn -> case turnDisposition turn of
+      Continuing | completedTurnId turn == captured -> pure ()
+      _ -> error "turn did not match captured installer"
   }
 
 applicationInstaller :: Text -> Int -> Eff (AgentTools ': ContextOrderedEffects '[]) ()

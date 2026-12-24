@@ -166,6 +166,7 @@
     "exomonad/host/src/actor_host/embedded_shutdown_gate_setup.hs",
     "exomonad/host/src/actor_host/embedded_shutdown_parent_join.hs",
     "exomonad/host/src/actor_host/embedded_shutdown_parked_child.hs",
+    "exomonad/host/src/actor_host/fixtures/after_turn_spec.hs",
     "exomonad/host/src/actor_host/fixtures/agent_spec_coding_child.hs",
     "exomonad/host/src/actor_host/fixtures/api-guide/command.hs",
     "exomonad/host/src/actor_host/fixtures/api-guide/human-forms.hs",

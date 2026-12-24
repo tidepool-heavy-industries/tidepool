@@ -1,4 +1,4 @@
-//! Retained installed tools and their after-tool slot survive a live spec reload.
+//! Installed tools and hooks on the live embedded provider path.
 
 use super::hosted_test_context::{HostedActorContext, HostedTestRuntime, ObservedInstallation};
 use super::test_campaign::{
@@ -239,6 +239,201 @@ impl Drop for InstallerTrace {
             std::env::remove_var("TIDEPOOL_TEST_TRACE");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_turn_supervises_completed_rounds_through_the_existing_inbox() {
+    use exomonad_node::{DeliveryPhase, ReceiptLookup};
+
+    let files = tempfile::tempdir().unwrap();
+    let settings = hosted_test_settings(&files, 2);
+    let (provider, mut requests) = hosted_script_provider();
+    let (entered, mut judgments) = tokio::sync::mpsc::unbounded_channel();
+    let host = HostedTestRuntime::start_configured(&settings, &provider, move |config| {
+        let authored = config.workspace.join(".exomonad");
+        std::fs::create_dir_all(&authored).unwrap();
+        let skill =
+            include_str!("../../../../.exomonad/workspace/skills/exomonad-agent-spec/SKILL.md");
+        let example = skill
+            .split_once("```haskell source=after-turn\n")
+            .expect("named afterTurn example")
+            .1
+            .split_once("\n```")
+            .expect("complete example")
+            .0;
+        std::fs::write(authored.join("AfterTurn.hs"), example).unwrap();
+        std::fs::write(
+            authored.join("AgentSpec.hs"),
+            include_str!("fixtures/after_turn_spec.hs"),
+        )
+        .unwrap();
+        crate::exomonad::write_fixture_project_config(&authored, "test-model", |project| {
+            project.haskell.source_roots = vec![".".into()];
+            project.haskell.modules = vec!["AfterTurn".into(), "AgentSpec".into()];
+            project.haskell.spec = Some("AgentSpec.agentSpec".into());
+            project.launch.embedded = config.embedded.clone();
+        });
+        config.jev = Some(Arc::new(SuppliedCallGate(entered)));
+    })
+    .await
+    .unwrap();
+    host.run_scenario(|host| {
+        Box::pin(async move {
+            let actor = host.context.actor.identity();
+            let binding = host.context.binding(actor).unwrap();
+            let conversation = binding.conversation().unwrap();
+            let store = host.runtime.store();
+            let outcomes = |id: &harness::model::RequestId| {
+                store
+                    .decisions(Some(id))
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.decision.hook == "after-turn")
+                    .map(|row| row.decision.decision)
+                    .collect::<Vec<_>>()
+            };
+            let root = harness::model::AgentPath("/root".into());
+            let mut pending = std::collections::VecDeque::new();
+            let admitted = host.input("Prepare a draft.").await.unwrap();
+            assert_eq!(
+                admitted.continuation,
+                Some(harness::embedding::InputContinuation::Queued)
+            );
+            let batch = next_hosted_script_round(&mut requests, &mut pending, &root).await;
+            let left = batch.operation("left");
+            let right = batch.operation("right");
+            batch.sync_calls_named(&[
+                ("left", "haskell_sync", "let afterTurnLeft = 40 :: Int"),
+                ("right", "haskell_sync", "let afterTurnRight = 2 :: Int"),
+            ]);
+
+            // The authored hook enters Jev only after seeing both calls and results.
+            let observe = tokio::time::timeout(COLD_DEBUG_CELL_SETTLEMENT_BUDGET, async {
+                tokio::select! {
+                    judgment = judgments.recv() => judgment.unwrap(),
+                    _ = requests.recv() => panic!(
+                        "provider advanced before both results reached afterTurn: {:?}",
+                        outcomes(&left.request)
+                    ),
+                }
+            });
+            let gate = host
+                .while_operation_succeeds(&left, host.while_operation_succeeds(&right, observe))
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("afterTurn enters Jev");
+            assert_eq!(gate.request, left.request.0);
+            assert!(requests.is_empty());
+            gate.release.send(()).unwrap();
+
+            let broken = next_hosted_script_round(&mut requests, &mut pending, &root).await;
+            broken.assert_committed("left");
+            broken.assert_committed("right");
+            let operation = broken.operation("broken");
+            broken.call("broken", "let batchResult = afterTurnLeft + afterTurnRight");
+            let draft = host
+                .while_operation_succeeds(
+                    &operation,
+                    next_hosted_script_round(&mut requests, &mut pending, &root),
+                )
+                .await
+                .unwrap();
+            draft.assert_committed("broken");
+            assert_eq!(outcomes(&operation.request), [serde_json::json!("failed")]);
+
+            let draft_id = draft.issued_request().clone();
+            let sequence = binding.inbox.watermark() + 1;
+            draft.finish_with("Draft ready.");
+            // Admission completes before sendMessage returns. Diagnose a missing
+            // receipt at hook completion, before waiting for the wake.
+            host.while_host_running(tokio::time::timeout(
+                COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+                async {
+                    while outcomes(&draft_id).is_empty() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                },
+            ))
+            .await
+            .unwrap()
+            .expect("finishing afterTurn settles");
+            assert_eq!(outcomes(&draft_id), [serde_json::json!("succeeded")]);
+            assert_eq!(
+                binding.inbox.watermark(),
+                sequence,
+                "one self-message admitted"
+            );
+            let followup = host
+                .while_host_running(next_hosted_script_round(&mut requests, &mut pending, &root))
+                .await
+                .unwrap();
+            let reminders = followup
+                .request
+                .input
+                .iter()
+                .filter(|item| {
+                    item.0["type"] == "message"
+                        && item.0["role"] == "user"
+                        && item.0["content"] == "Check the draft against the acceptance criteria."
+                })
+                .count();
+            assert_eq!(
+                reminders, 1,
+                "actual provider input: {:?}",
+                followup.request.input
+            );
+            let final_id = followup.issued_request().clone();
+            followup.finish();
+
+            host.while_host_running(tokio::time::timeout(
+                COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+                async {
+                    loop {
+                        let frontier = store
+                            .embedded_round_frontier(conversation.identity())
+                            .unwrap();
+                        assert!(
+                            requests.is_empty(),
+                            "unexpected wake after the reminder cleared"
+                        );
+                        if frontier.pending_head.is_none()
+                            && frontier.settled_head.as_ref() == Some(&final_id)
+                            && conversation.active_round().is_none()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                },
+            ))
+            .await
+            .unwrap()
+            .expect("the reminder's follow-up settles without another wake");
+            for id in [&left.request, &final_id] {
+                assert_eq!(outcomes(id), [serde_json::json!("succeeded")], "{id:?}");
+            }
+
+            super::delivery::deliver_embedded_notifications(actor, binding.clone())
+                .await
+                .unwrap();
+            assert_eq!(binding.inbox.watermark(), sequence);
+            let ReceiptLookup::Retained(receipt) = binding.inbox.observe_receipt(sequence).unwrap()
+            else {
+                panic!("self-message receipt not retained")
+            };
+            assert_eq!(receipt.phase, DeliveryPhase::Presented);
+            assert_eq!(
+                receipt.context,
+                super::DeliveryProvenance::Notification {
+                    sender: actor,
+                    target: actor,
+                }
+            );
+            assert!(pending.is_empty() && requests.is_empty() && judgments.is_empty());
+        })
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

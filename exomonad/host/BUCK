@@ -825,6 +825,7 @@ rust_filegroup(
         "src/actor_host/embedded_restart_driver_tests.rs": "exomonad/host/src/actor_host/embedded_restart_driver_tests.rs",
         "src/actor_host/embedded_service.rs": "exomonad/host/src/actor_host/embedded_service.rs",
         "src/actor_host/embedded_shutdown_tests.rs": "exomonad/host/src/actor_host/embedded_shutdown_tests.rs",
+        "src/actor_host/fixtures/after_turn_spec.hs": "exomonad/host/src/actor_host/fixtures/after_turn_spec.hs",
         "src/actor_host/fixtures/agent_spec_coding_child.hs": "exomonad/host/src/actor_host/fixtures/agent_spec_coding_child.hs",
         "src/actor_host/fixtures/api-guide/command.hs": "exomonad/host/src/actor_host/fixtures/api-guide/command.hs",
         "src/actor_host/fixtures/api-guide/human-forms.hs": "exomonad/host/src/actor_host/fixtures/api-guide/human-forms.hs",
@@ -4516,6 +4517,7 @@ filegroup(
         "exomonad/host/src/actor_host/embedded_restart_driver_tests.rs": "src/actor_host/embedded_restart_driver_tests.rs",
         "exomonad/host/src/actor_host/embedded_service.rs": "src/actor_host/embedded_service.rs",
         "exomonad/host/src/actor_host/embedded_shutdown_tests.rs": "src/actor_host/embedded_shutdown_tests.rs",
+        "exomonad/host/src/actor_host/fixtures/after_turn_spec.hs": "src/actor_host/fixtures/after_turn_spec.hs",
         "exomonad/host/src/actor_host/fixtures/agent_spec_coding_child.hs": "src/actor_host/fixtures/agent_spec_coding_child.hs",
         "exomonad/host/src/actor_host/fixtures/api-guide/command.hs": "src/actor_host/fixtures/api-guide/command.hs",
         "exomonad/host/src/actor_host/fixtures/api-guide/human-forms.hs": "src/actor_host/fixtures/api-guide/human-forms.hs",
@@ -5198,6 +5200,13 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f656d6265646465645f73687574646f776e5f7061726b65645f6368696c642e6873",
     src = "src/actor_host/embedded_shutdown_parked_child.hs",
     out = "embedded_shutdown_parked_child.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f61667465725f7475726e5f737065632e6873",
+    src = "src/actor_host/fixtures/after_turn_spec.hs",
+    out = "after_turn_spec.hs",
     visibility = ["PUBLIC"],
 )
 

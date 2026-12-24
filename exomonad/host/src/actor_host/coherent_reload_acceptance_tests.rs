@@ -854,6 +854,17 @@ async fn named_reload_skips_only_its_superseded_hook_before_provider_delivery() 
             let installation = host.context.observer.installation(host.context.actor.identity()).await;
             round = authored_reload(host, &mut requests, &mut pending, &root, round,
                 id, name, serde_json::json!({})).await;
+            // Reload cannot assign an already issued decision to its replacement.
+            let decisions = host.runtime.store().decisions(Some(&operation.request)).unwrap();
+            let outcomes = decisions.iter()
+                .filter(|row| row.decision.hook == "after-turn")
+                .map(|row| &row.decision.decision)
+                .collect::<Vec<_>>();
+            let expected = if id == "publish-b" { "superseded" } else { "succeeded" };
+            assert_eq!(outcomes, [&serde_json::json!(expected)], "{id}");
+            let generation = std::fs::read_to_string(
+                host.context.config.workspace.join(".exomonad/state/last-turn.txt")).unwrap();
+            assert_eq!(generation, if matches!(id, "probe-a" | "publish-b") { "A" } else { "B" }, "{id}");
             let retained = installation.policy.retained_operation(context).unwrap();
             let reply = retained.reply().unwrap().unwrap();
             assert_eq!(reply.items.len(), 1);

@@ -95,6 +95,14 @@ fn haskell_tool_instructions() -> &'static str {
 }
 
 impl ResidentToolEndpoint for ResidentInteractivePolicy {
+    fn after_turn_hook(&self) -> Option<crate::AfterTurnHook> {
+        crate::AfterTurnHook::for_request(
+            &self.client,
+            self.issued_tools.as_ref()?,
+            &self.installed_tools,
+        )
+    }
+
     fn request_reply_activation(&self) -> Option<Arc<crate::RequestReplyActivation>> {
         self.reply_activation.clone()
     }

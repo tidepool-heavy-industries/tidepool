@@ -1135,32 +1135,33 @@ fn complete(
                 .and_then(|transition| transition.observation.identity.clone());
             if let Some(identity) = start {
                 let resident = state.resident.as_ref().unwrap();
-                let request = crate::WorkbenchRequest::for_retained_operation(
-                    crate::initial_context::INITIAL_CONTEXT_SLOT,
-                    serde_json::json!({"operation":identity.operation.as_str(),"callerSeed":resident.current.initial_context.as_ref().unwrap().caller_seed}))
-                    .with_execution_id(identity.operation.clone());
-                let mut invocation = crate::ActorWorkbenchInvocation::issued(
-                    request,
-                    resident
-                        .current
-                        .installed_policy
-                        .clone()
-                        .map(crate::resident_workbench::ActorRequestSnapshot::Bootstrap),
-                    None,
-                    None,
-                );
-                invocation.initial_context = true;
+                let input = serde_json::json!({
+                    "operation": identity.operation.as_str(),
+                    "callerSeed": resident.current.initial_context.as_ref().unwrap().caller_seed,
+                });
+                let policy = resident.current.installed_policy.clone();
                 let control = crate::WorkbenchExecutionControl::untracked();
                 let (answer, receiver) = tokio::sync::oneshot::channel();
-                let enqueue = state.enqueue(
-                    address,
-                    crate::KernelMessage::Workbench {
-                        invocation,
-                        control: Some(control.clone()),
-                        reply: answer.into(),
-                    },
-                    false,
-                );
+                let enqueue = policy
+                    .ok_or_else(|| "initial context lost installed policy".to_owned())
+                    .and_then(|policy| {
+                        let invocation = crate::ActorWorkbenchInvocation::initial_context(
+                            crate::resident_workbench::ActorRequestSnapshot::Bootstrap(policy),
+                            input,
+                        )
+                        .with_execution_id(identity.operation.clone());
+                        state
+                            .enqueue(
+                                address,
+                                crate::KernelMessage::Workbench {
+                                    invocation,
+                                    control: Some(control.clone()),
+                                    reply: answer.into(),
+                                },
+                                false,
+                            )
+                            .map_err(|error| error.to_string())
+                    });
                 match enqueue {
                     Ok(()) => {
                         result.as_mut().unwrap().execution = Some(InitialExecution {
@@ -1177,7 +1178,7 @@ fn complete(
                             .queued
                             .push_back(Request::Initial {
                                 event: InitialContextEvent::Fail {
-                                    detail: error.to_string(),
+                                    detail: error.clone(),
                                     cancelled: true,
                                     receipts: serde_json::json!([]),
                                 },
@@ -1185,7 +1186,7 @@ fn complete(
                                 expected: Some(identity.operation),
                                 reply: ignore.into(),
                             });
-                        result = Err(error.to_string());
+                        result = Err(error);
                     }
                 }
             }

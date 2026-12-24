@@ -127,9 +127,9 @@ use tracing::Instrument;
 use crate::mailbox::{InstalledReceiver, ResidentOutbound};
 use crate::request::{RequestRegistry, RequestReservationOwner};
 use crate::resident_workbench::{
-    AgentStopProjection, ContextCheckpointBoundary, PreparedCell, ResidentActorBoundary,
-    ResidentActorStartupStep, ResidentKernelBoundary, ResidentWorkbenchFragment,
-    ResidentWorkbenchStep,
+    AgentStopProjection, ContextCheckpointBoundary, LifecycleSlot, PreparedCell,
+    ResidentActorBoundary, ResidentActorStartupStep, ResidentKernelBoundary,
+    ResidentWorkbenchFragment, ResidentWorkbenchStep,
 };
 use crate::{
     ActorDescriptor, ActorExitKind, ActorMachineRegistry, ActorRef, ActorSessionContext,
@@ -3488,9 +3488,7 @@ fn workbench_invocation_failure(
 struct WorkbenchEffectState {
     supersession: Option<Arc<crate::local_actor::run_control::CommittedGenerationSupersession>>,
     callback_scope: Option<Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>>,
-    issued_snapshot: Option<crate::resident_workbench::ActorRequestSnapshot>,
     lifecycle: Option<crate::LifecycleHandle>,
-    initial_context: bool,
     display_receipt_owner: Option<Arc<DisplayExecutionSettlement>>,
     context: ActorSessionContext,
     control: Option<Arc<crate::resident_tools::WorkbenchExecutionControl>>,
@@ -3523,6 +3521,9 @@ impl WorkbenchEffectState {
         crate::resident_workbench::InstalledAfterTool,
         crate::WorkbenchToolCall,
     )> {
+        if self.operation.lifecycle_slot().is_some() {
+            return None;
+        }
         // Copy the committed input only for an installed hook. Builtin controls
         // never invoke it, so a failing hook cannot block its own repair.
         let handler = self.operation.installation()?.after_tool()?;
@@ -3906,7 +3907,7 @@ impl CurrentEffectOwner<'_> {
     fn issued_snapshot(&self) -> Option<&crate::resident_workbench::ActorRequestSnapshot> {
         match self {
             Self::Scoped { base, .. } => base.issued_snapshot(),
-            Self::Workbench(execution, _, _) => execution.issued_snapshot.as_ref(),
+            Self::Workbench(execution, _, _) => execution.operation.snapshot(),
             Self::Tool {
                 issued_snapshot, ..
             }
@@ -3922,23 +3923,17 @@ impl CurrentEffectOwner<'_> {
         match self {
             Self::Scoped { base, .. } => base.effect_keys(),
             Self::Workbench(execution, _, slot) => {
-                if execution.initial_context {
+                if let Some(lifecycle) = execution.operation.lifecycle_slot() {
                     Some(
-                        &execution
-                            .issued_snapshot
-                            .as_ref()?
-                            .installation()
-                            .tools()?
-                            .initial_context
-                            .as_ref()?
+                        &lifecycle
+                            .entry(execution.operation.installation()?.tools()?)?
                             .effect_keys,
                     )
                 } else if *slot == WorkbenchSlot::AfterTool {
                     Some(
                         &execution
-                            .issued_snapshot
-                            .as_ref()?
-                            .installation()
+                            .operation
+                            .installation()?
                             .tools()?
                             .after_tool
                             .as_ref()?
@@ -3964,12 +3959,10 @@ impl CurrentEffectOwner<'_> {
     fn reply_activation(&self) -> Option<Arc<crate::RequestReplyActivation>> {
         match self {
             Self::Scoped { base, .. } => base.reply_activation(),
-            Self::Workbench(execution, _, WorkbenchSlot::Unit) if !execution.initial_context => {
-                execution
-                    .operation
-                    .selected()
-                    .and_then(|call| call.selected().reply_activation.clone())
-            }
+            Self::Workbench(execution, _, WorkbenchSlot::Unit) => execution
+                .operation
+                .selected()
+                .and_then(|call| call.selected().reply_activation.clone()),
             _ => None,
         }
     }
@@ -3978,7 +3971,7 @@ impl CurrentEffectOwner<'_> {
         match self {
             Self::Scoped { base, .. } => base.admits_reload(actor),
             Self::Workbench(execution, _, WorkbenchSlot::Unit)
-                if !execution.initial_context && execution.context.actor == actor =>
+                if execution.context.actor == actor =>
             {
                 execution
                     .operation
@@ -4150,8 +4143,6 @@ fn prepare_execution_effect(
 }
 
 struct WorkbenchAdmission {
-    issued_snapshot: Option<crate::resident_workbench::ActorRequestSnapshot>,
-    initial_context: bool,
     context: ActorSessionContext,
     request: WorkbenchRequest,
     operation: crate::kernel::WorkbenchToolOperation,
@@ -4444,7 +4435,6 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         O: OutputSink + Sync + 'static,
     {
         let mut context = self.context(actor);
-        let initial_context_invocation = invocation.initial_context;
         let (request, operation, capture, context_binding) = invocation.into_parts();
         let (mut request, execution) = ensure_workbench_execution_id(request);
         if request.checkpoint_boundary().is_none() {
@@ -4461,41 +4451,35 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             }
             operation => operation,
         };
-        let issued = operation.snapshot().cloned();
-        let issued_generation = issued
-            .as_ref()
-            .and_then(|snapshot| snapshot.generation())
-            .cloned();
-        let installed_tools = match issued.as_ref().map(|snapshot| snapshot.installation()) {
-            Some(lease) if lease.actor() != context.actor => {
-                return Err(KernelInvocationFailure::Rejected {
-                    receipts: Vec::new(),
-                    actor: context.actor,
-                    detail: "issued actor generation belongs to another actor".into(),
-                    diagnostic: None,
-                });
-            }
-            Some(lease) => Some(lease.clone()),
-            None => None,
-        };
-        if let Some(generation) = &issued_generation {
+        if operation
+            .installation()
+            .is_some_and(|lease| lease.actor() != context.actor)
+        {
+            return Err(KernelInvocationFailure::Rejected {
+                receipts: Vec::new(),
+                actor: context.actor,
+                detail: "issued actor generation belongs to another actor".into(),
+                diagnostic: None,
+            });
+        }
+        if let Some(generation) = operation.snapshot().and_then(|s| s.generation()) {
             context = generation.context().clone();
         }
         if let Some(active) = &self.outstanding_interactive {
             context.source_imports.for_request(active.facades.clone());
         }
-        if initial_context_invocation {
-            let initial_context = installed_tools
-                .as_ref()
+        if let Some(slot) = operation.lifecycle_slot() {
+            let entry = operation
+                .installation()
                 .and_then(crate::InstalledToolLease::tools)
-                .and_then(|tools| tools.initial_context.as_ref())
+                .and_then(|tools| slot.entry(tools))
                 .ok_or_else(|| KernelInvocationFailure::Rejected {
                     receipts: Vec::new(),
                     actor,
-                    detail: "actor has no installed initial-context slot".into(),
+                    detail: format!("actor has no installed {} slot", slot.name()),
                     diagnostic: None,
                 })?;
-            context.haskell_effects_alias = initial_context.execution_effects.clone();
+            context.haskell_effects_alias = entry.execution_effects().clone();
         }
         let current_builtin = matches!(
             &operation,
@@ -4646,7 +4630,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
                 None,
             )
         } else {
-            let snapshot = issued.as_ref().ok_or_else(|| KernelInvocationFailure::Rejected {
+            let snapshot = operation.snapshot().ok_or_else(|| KernelInvocationFailure::Rejected {
                 receipts: Vec::new(),
                 actor: context.actor,
                 detail: "cannot admit exact source layer: the source installation is unavailable; repair it with reload".into(),
@@ -4660,31 +4644,32 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             context = selected;
             (authority.source().clone(), Some(authority))
         };
-        let public_owner = if let Some(generation) = &issued_generation {
-            generation.public_owner().clone()
-        } else {
-            let snapshot = self
-                .lifecycle
-                .as_ref()
-                .and_then(|lifecycle| lifecycle.resident_snapshot())
-                .ok_or_else(|| KernelInvocationFailure::Rejected {
-                    receipts: Vec::new(),
-                    actor,
-                    detail: "admitted execution lost its immutable resident owner".into(),
-                    diagnostic: None,
-                })?;
-            snapshot
-                .public_owner
-                .ready()
-                .cloned()
-                .filter(|owner| owner.matches_context(&context))
-                .ok_or_else(|| KernelInvocationFailure::Rejected {
-                    receipts: Vec::new(),
-                    actor,
-                    detail: "admitted execution has no exact committed public owner".into(),
-                    diagnostic: None,
-                })?
-        };
+        let public_owner =
+            if let Some(generation) = operation.snapshot().and_then(|s| s.generation()) {
+                generation.public_owner().clone()
+            } else {
+                let snapshot = self
+                    .lifecycle
+                    .as_ref()
+                    .and_then(|lifecycle| lifecycle.resident_snapshot())
+                    .ok_or_else(|| KernelInvocationFailure::Rejected {
+                        receipts: Vec::new(),
+                        actor,
+                        detail: "admitted execution lost its immutable resident owner".into(),
+                        diagnostic: None,
+                    })?;
+                snapshot
+                    .public_owner
+                    .ready()
+                    .cloned()
+                    .filter(|owner| owner.matches_context(&context))
+                    .ok_or_else(|| KernelInvocationFailure::Rejected {
+                        receipts: Vec::new(),
+                        actor,
+                        detail: "admitted execution has no exact committed public owner".into(),
+                        diagnostic: None,
+                    })?
+            };
         if let Some(binding) = &context_binding {
             let control = control
                 .as_ref()
@@ -4707,8 +4692,6 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             control.bind_context(binding.clone());
         }
         Ok(WorkbenchPreflight::Admitted(WorkbenchAdmission {
-            issued_snapshot: issued,
-            initial_context: initial_context_invocation,
             context,
             public_owner,
             request,
@@ -5316,11 +5299,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
                 format!(
                     "\n  spec: {} slots=[{}]",
                     tools.provenance(),
-                    if tools.after_tool.is_some() {
-                        crate::after_tool::AFTER_TOOL_SLOT
-                    } else {
-                        ""
-                    }
+                    tools.slots().join(",")
                 )
             }
             (
@@ -5331,11 +5310,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             ) => format!(
                 "\n  spec: {} slots=[{}]; source unavailable",
                 tools.provenance(),
-                if tools.after_tool.is_some() {
-                    crate::after_tool::AFTER_TOOL_SLOT
-                } else {
-                    ""
-                }
+                tools.slots().join(",")
             ),
             (_, crate::resident_workbench::InstalledToolsObservation::SourceUnavailable(None)) => {
                 "\n  spec: none installed; source unavailable".to_string()
@@ -5355,6 +5330,13 @@ impl<H, O> ResidentKernelBehavior<H, O> {
                 rows => format!("\n  after-tool:\n    {}", rows.join("\n    ")),
             },
         };
+        let after_turn = match view {
+            StatusView::Concise => String::new(),
+            _ => match self.installed_tools.after_turn_log().rows() {
+                rows if rows.is_empty() => String::new(),
+                rows => format!("\n  after-turn:\n    {}", rows.join("\n    ")),
+            },
+        };
         let revisions = match view {
             StatusView::Expanded => {
                 let revisions = descendants
@@ -5371,7 +5353,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             _ => String::new(),
         };
         let status = format!(
-            "{current}{spec}{after_tool}\n  {workspace}\n  deadlines: [{}]\nactors:\n{roster_text}{revisions}",
+            "{current}{spec}{after_tool}{after_turn}\n  {workspace}\n  deadlines: [{}]\nactors:\n{roster_text}{revisions}",
             requests
                 .deadlines
                 .iter()
@@ -9903,7 +9885,7 @@ where
                     return Ok(FragmentAdvance::Settled(step))
                 }
             };
-            if execution_state.initial_context
+            if execution_state.operation.lifecycle_slot() == Some(LifecycleSlot::InitialContext)
                 && matches!(
                     &boundary,
                     ResidentActorBoundary::Form { .. }
@@ -9933,7 +9915,7 @@ where
             {
                 if !unit.named_tool
                     || slot == WorkbenchSlot::AfterTool
-                    || execution_state.initial_context
+                    || execution_state.operation.lifecycle_slot().is_some()
                     || unit.semantic_value.is_some()
                     || !current.scopes.is_empty()
                     || current.execution.active_realm().is_some()
@@ -10199,7 +10181,7 @@ where
                     }),
                     crate::request::sources::CallbackExecution::capture(
                         context.clone(),
-                        execution_state.issued_snapshot.clone(),
+                        execution_state.operation.snapshot().cloned(),
                         execution_state.callback_scope.clone(),
                     ),
                 )
@@ -10685,16 +10667,22 @@ where
                                 total,
                             },
                         );
-                        let request_start = if effects.initial_context {
-                            owned_workbench::WorkbenchUnitStartRequest::InitialContext {
+                        let request_start = if let Some(slot) = effects.operation.lifecycle_slot() {
+                            owned_workbench::WorkbenchUnitStartRequest::Lifecycle {
+                                slot,
                                 dispatch: effects
                                     .operation
                                     .installation()
                                     .and_then(crate::InstalledToolLease::tools)
-                                    .expect("startup admission retains installed dispatcher")
+                                    .expect("lifecycle admission retains installed dispatcher")
                                     .dispatch
                                     .clone(),
-                                input: request.input.clone().expect("startup input"),
+                                input: match &effects.operation {
+                                    crate::kernel::WorkbenchToolOperation::AfterTurn(_, turn) => {
+                                        turn.payload(context.actor)
+                                    }
+                                    _ => request.input.clone().expect("initial context input"),
+                                },
                             }
                         } else if let Some(call) = effects.resident_tool() {
                             let tool = call.selected();
@@ -10821,9 +10809,7 @@ where
                         warnings,
                         installed_bindings,
                     } => {
-                        if effects.resident_tool().is_some()
-                            && !effects.initial_context
-                            && cursor.unit.semantic_value.is_none()
+                        if effects.resident_tool().is_some() && cursor.unit.semantic_value.is_none()
                         {
                             return Err(workbench_failure_after_unit(
                                 &cursor.receipts,

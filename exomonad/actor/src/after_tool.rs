@@ -17,9 +17,7 @@
 use std::time::Duration;
 
 /// The entry index the retained dispatcher serves the after-tool slot at.
-/// `Tidepool.Agent.Contract.afterToolEntry` is the other half of this pair;
-/// Named authored dispatch is entry zero, initialization is entry two, and
-/// admitted endpoint dispatch starts at entry three.
+/// This must match `Tidepool.Agent.Contract.afterToolEntry`.
 pub(crate) const AFTER_TOOL_ENTRY: i64 = 1;
 
 /// The slot name `installSpec` publishes when the spec fills the field.

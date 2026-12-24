@@ -9,7 +9,8 @@
 -- to 'invokeModel'. There is no conversation to manage. Every invocation in
 -- the same admitted cell shares a host budget, including invocations made by
 -- callbacks. Tool callbacks run sequentially; the supplied 'AgentSpec' owns
--- its after-tool hook. Ambient actor tools and hooks are not inherited.
+-- its after-tool hook. The hosted conversation slots 'initialContext' and
+-- 'afterTurn' do not run here. Ambient actor tools and hooks are not inherited.
 module Tidepool.Model
   ( ModelCall
   , ForkAgent

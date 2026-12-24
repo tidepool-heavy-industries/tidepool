@@ -90,8 +90,8 @@ pub(crate) fn assert_pinned_preflight(
         };
         assert!(Arc::ptr_eq(
             admission
-                .issued_snapshot
-                .as_ref()
+                .operation
+                .snapshot()
                 .unwrap()
                 .generation()
                 .unwrap(),

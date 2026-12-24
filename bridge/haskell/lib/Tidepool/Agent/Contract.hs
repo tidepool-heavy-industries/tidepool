@@ -128,6 +128,9 @@ module Tidepool.Agent.Contract
   , toolCallEntry
   , afterToolEntry
   , initialContextEntry
+  , afterTurnEntry
+  , CompletedTurn (..)
+  , TurnDisposition (..)
   , StartupInput (..)
   , ContextSection (..)
   , ContextSeed (..)
@@ -157,7 +160,8 @@ import Tidepool.Aeson.Value (Value (..), ToJSON (..), encodeValue, object, (.=))
 import Tidepool.Aeson.FromJSON (FromJSON (..), Result (..), fromJSON, withObject, (.:), (.:?), (.!=))
 import Tidepool.Aeson.Schema (JsonSchema (..))
 import Control.Monad.Freer (Eff, Member, raise, send)
-import Tidepool.Effects.Core (AgentTools (..))
+import Tidepool.Effects.Core (AgentTools (..), ConversationRole (..), TurnItem (..))
+import Tidepool.Agent.Ref.Internal (AgentRef, internalAgentRef)
 import Tidepool.Reload
 
 import Tidepool.Agent.ToolEffects
@@ -1002,19 +1006,6 @@ annotationToJson annotation = case annotation of
 -- default is a total value rather than a bottom waiting for a record update.
 data NoTools mode = NoTools deriving (Generic)
 
--- | One agent's tools and its System 1 slots, in one value.
---
--- Written as a record update over 'defaultSpec', never as a bare constructor
--- application:
---
--- > agentSpec = defaultSpec
--- >   { specTools = Tools.definitions
--- >   , afterTool = Just AfterTool.run
--- >   }
---
--- That is the point of the default. A slot added later is a new field with a
--- default, so every spec already written keeps compiling untouched; a spec
--- spelled as a constructor application would break on every addition.
 -- | Launch observations supplied by the actor owner. A fresh child is idle,
 -- so startup does not imply that a user message or typed request exists.
 data StartupInput = StartupInput
@@ -1063,6 +1054,65 @@ instance ToJSON ContextSeed where
   toJSON seed = object
     ["sections" .= contextSections seed, "rendered" .= renderContextSeed seed]
 
+-- | Whether this model response leads to another inference or ends the
+-- current interaction. A finishing actor can still receive new messages.
+data TurnDisposition = Continuing | Finishing
+  deriving (Eq, Show)
+
+-- | One live, completed model response. The ID belongs to the issuing
+-- request. 'turnAgent' addresses the executing incarnation even in a child
+-- whose installed closure captured its parent's notebook bindings.
+data CompletedTurn = CompletedTurn
+  { completedTurnId :: Text
+  , turnAgent :: AgentRef
+  , turnDisposition :: TurnDisposition
+  , completedItems :: [TurnItem]
+  }
+
+-- Only the retained dispatcher's input supplies the actor address. Keep this
+-- decoder private and share the item vocabulary with conversation reflection.
+decodeCompletedTurn :: Value -> Result CompletedTurn
+decodeCompletedTurn = withObject "CompletedTurn" $ \o -> do
+  identity <- o .: "id"
+  address <- o .: "actor"
+  disposition <- o .: "disposition" >>= parseDisposition
+  items <- o .: "items" >>= traverse parseItem
+  pure (CompletedTurn identity (uncurry internalAgentRef address) disposition items)
+  where
+    parseDisposition :: Text -> Result TurnDisposition
+    parseDisposition "continuing" = Success Continuing
+    parseDisposition "finishing" = Success Finishing
+    parseDisposition _ = Error "unknown turn disposition"
+
+    parseItem = withObject "TurnItem" $ \item -> case Map.toList item of
+      [("Message", body)] -> withObject "Message" (\fields ->
+        TurnMessage <$> (fields .: "role" >>= parseRole) <*> fields .: "text") body
+      [("ToolCall", body)] -> withObject "ToolCall" (\fields ->
+        TurnToolCall <$> fields .: "call" <*> fields .: "tool" <*> fields .: "arguments") body
+      [("ToolResult", body)] -> withObject "ToolResult" (\fields ->
+        TurnToolResult <$> fields .: "call" <*> fields .: "output") body
+      _ -> Error "unknown turn item"
+
+    parseRole :: Text -> Result ConversationRole
+    parseRole "system" = Success RoleSystem
+    parseRole "developer" = Success RoleDeveloper
+    parseRole "user" = Success RoleUser
+    parseRole "assistant" = Success RoleAssistant
+    parseRole _ = Error "unknown message role"
+
+-- | One agent's tools and its System 1 slots, in one value.
+--
+-- Written as a record update over 'defaultSpec', never as a bare constructor
+-- application:
+--
+-- > agentSpec = defaultSpec
+-- >   { specTools = Tools.definitions
+-- >   , afterTool = Just AfterTool.run
+-- >   }
+--
+-- That is the point of the default. A slot added later is a new field with a
+-- default, so every spec already written keeps compiling untouched; a spec
+-- spelled as a constructor application would break on every addition.
 data AgentSpec tools effects = AgentSpec
   { -- | The tools record this spec installs. Each field names a tool, and its
     -- types generate the schemas.
@@ -1081,11 +1131,20 @@ data AgentSpec tools effects = AgentSpec
     -- refuses forms, helper launch and actor request/receive continuations
     -- that require an already active conversation; it has no first input.
     initialContext :: Maybe (StartupInput -> Eff effects ContextSeed)
+  , -- | Runs once as a live hosted response finishes, after synchronous
+    -- tools settle. Background jobs can still be running. Recovery never
+    -- replays this callback. Bounded model invocations have no ambient turn.
+    afterTurn :: Maybe (CompletedTurn -> Eff effects ())
   }
 
 -- | The spec every field of which is its default: no tools, no slots.
 defaultSpec :: AgentSpec NoTools effects
-defaultSpec = AgentSpec {specTools = NoTools, afterTool = Nothing, initialContext = Nothing}
+defaultSpec = AgentSpec
+  { specTools = NoTools
+  , afterTool = Nothing
+  , initialContext = Nothing
+  , afterTurn = Nothing
+  }
 
 -- | Built-in hosted policy when no workspace spec is supplied. Empty bounded
 -- model specs still use 'defaultSpec'.
@@ -1111,6 +1170,13 @@ afterToolEntry = 1
 initialContextEntry :: Int
 initialContextEntry = 2
 
+afterTurnEntry :: Int
+afterTurnEntry = 3
+
+-- Shared with the host's installed endpoint ordinal.
+firstEndpointEntry :: Int
+firstEndpointEntry = afterTurnEntry + 1
+
 -- | One evaluated declaration set coupled to its exact retained dispatcher.
 -- Preparation evaluates schemas and metadata, never tool handlers or slots.
 data PreparedAgentSpec tools effects = PreparedAgentSpec
@@ -1131,8 +1197,7 @@ installPreparedSpec (PreparedAgentSpec metadata entry) = send (AgentToolsInstall
 -- Declarations and the retained dispatcher are two products of that one
 -- compile, so a schema can never advertise a handler built from another
 -- revision, and a slot can never be a revision ahead of the tools beside it.
--- Entries 0, 1 and 2 retain the named-call, after-tool and initial-context
--- protocols. Installed endpoints enter at their certified ordinal plus 3.
+-- Named dispatch and lifecycle slots precede the installed endpoints.
 installSpec
   :: forall effects tools. (HasInstalledAgentApi tools effects, KnownToolEffects effects, ConcurrentEffects effects)
   => AgentSpec tools effects -> Eff (AgentTools ': ContextOrderedEffects effects) ()
@@ -1164,15 +1229,17 @@ prepareAgentSpec spec = case compileInstalledTools (specTools spec) of
           ContextOrdered -> toolEffectNames (Proxy @(ContextOrderedEffects effects)) }
       slots = maybe [] (const ["afterTool"]) (afterTool spec)
         ++ maybe [] (const ["initialContext"]) (initialContext spec)
+        ++ maybe [] (const ["afterTurn"]) (afterTurn spec)
 
       entry :: Int -> Eff (AgentTools ': ContextOrderedEffects effects) Text
       entry index
         | index == afterToolEntry = runAfterTool (afterTool spec)
         | index == initialContextEntry = runInitialContext (initialContext spec)
+        | index == afterTurnEntry = runAfterTurn (afterTurn spec)
         | index == toolCallEntry = runToolCall compiled
         | otherwise = do
             (_, arguments) <- send AgentToolsInputWith
-            result <- raise (dispatchAt compiled (index - 3) arguments)
+            result <- raise (dispatchAt compiled (index - firstEndpointEntry) arguments)
             publishResult result
 
       runInitialContext
@@ -1185,8 +1252,23 @@ prepareAgentSpec spec = case compileInstalledTools (specTools spec) of
           Error message -> error ("initial-context slot input: " ++ message)
           Success startup -> do
             seed <- raise (raiseContextOrdered (slot startup))
-            pure (encodeValue (object
-              ["status" .= ("success" :: Text), "output" .= seed, "presentation" .= ("" :: Text)]))
+            pure (lifecycleReply (toJSON seed))
+
+      runAfterTurn
+        :: Maybe (CompletedTurn -> Eff effects ())
+        -> Eff (AgentTools ': ContextOrderedEffects effects) Text
+      runAfterTurn Nothing = error "uninstalled after-turn slot"
+      runAfterTurn (Just slot) = do
+        (_, payload) <- send AgentToolsInputWith
+        case decodeCompletedTurn payload of
+          Error message -> error ("after-turn slot input: " ++ message)
+          Success turn -> do
+            () <- raise (raiseContextOrdered (slot turn))
+            pure (lifecycleReply Null)
+
+      lifecycleReply :: Value -> Text
+      lifecycleReply output = encodeValue (object
+        ["status" .= ("success" :: Text), "output" .= output, "presentation" .= ("" :: Text)])
 
       -- Publish semantics before the pure presenter is demanded. The native
       -- invocation retains this result before resuming the same continuation.

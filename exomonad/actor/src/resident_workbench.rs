@@ -1158,6 +1158,44 @@ impl ActorWorkbenchSource {
     }
 }
 
+pub(crate) const AFTER_TURN_SLOT: &str = "afterTurn";
+const AFTER_TURN_ENTRY: i64 = 3;
+const FIRST_ENDPOINT_ENTRY: i64 = AFTER_TURN_ENTRY + 1;
+
+/// Standalone invocations of the retained dispatcher. The after-tool slot
+/// instead runs as part of the tool execution whose result it observes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecycleSlot {
+    InitialContext,
+    AfterTurn,
+}
+
+impl LifecycleSlot {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::InitialContext => crate::initial_context::INITIAL_CONTEXT_SLOT,
+            Self::AfterTurn => AFTER_TURN_SLOT,
+        }
+    }
+
+    fn index(self) -> i64 {
+        match self {
+            Self::InitialContext => crate::initial_context::INITIAL_CONTEXT_ENTRY,
+            Self::AfterTurn => AFTER_TURN_ENTRY,
+        }
+    }
+
+    pub(crate) fn entry(
+        self,
+        tools: &ResidentWorkbenchTools,
+    ) -> Option<&crate::tool_contract::LifecycleEntry> {
+        match self {
+            Self::InitialContext => tools.initial_context.as_ref(),
+            Self::AfterTurn => tools.after_turn.as_ref(),
+        }
+    }
+}
+
 /// One installed spec: the surface it declares, the retained value every call
 /// and every slot is an application of, and the identity of this install.
 pub(crate) struct ResidentWorkbenchTools {
@@ -1170,8 +1208,9 @@ pub(crate) struct ResidentWorkbenchTools {
     /// Exact source selection retained with a prepared candidate or installation.
     pub(crate) installed_source: Option<tidepool_runtime::session::InstalledSourcePublication>,
     code: InstalledToolCode,
-    pub(crate) after_tool: Option<crate::tool_contract::AfterToolEntry>,
-    pub(crate) initial_context: Option<crate::tool_contract::InitialContextEntry>,
+    pub(crate) after_tool: Option<crate::tool_contract::LifecycleEntry>,
+    pub(crate) initial_context: Option<crate::tool_contract::LifecycleEntry>,
+    pub(crate) after_turn: Option<crate::tool_contract::LifecycleEntry>,
     dispatcher_effects: tidepool_runtime::session::HaskellTypeSource,
     /// Which install this record is, counting from one within this actor
     /// incarnation. A completed call names it, so a receipt says which record
@@ -1487,7 +1526,7 @@ impl InstalledToolSelection {
         &self.snapshot
     }
     pub(crate) fn entry_index(&self) -> i64 {
-        (self.index + 3) as i64
+        FIRST_ENDPOINT_ENTRY + self.index as i64
     }
     pub(crate) fn endpoint(&self) -> &crate::tool_contract::AdmittedEndpoint {
         &self
@@ -1552,7 +1591,7 @@ pub(crate) struct InstalledAfterTool {
 }
 
 impl InstalledAfterTool {
-    pub(crate) fn entry(&self) -> &crate::tool_contract::AfterToolEntry {
+    pub(crate) fn entry(&self) -> &crate::tool_contract::LifecycleEntry {
         self.tools
             .after_tool
             .as_ref()
@@ -4140,7 +4179,10 @@ impl ActorRequestSnapshot {
 /// The actor's single current installation. Requests clone an immutable lease;
 /// spec reload replaces the paired source and handlers at source visibility.
 #[derive(Default)]
-pub(crate) struct InstalledToolsState(Mutex<InstalledToolsRecord>);
+pub(crate) struct InstalledToolsState(
+    Mutex<InstalledToolsRecord>,
+    crate::resident_tools::AfterTurnLog,
+);
 
 #[derive(Default)]
 struct InstalledToolsRecord {
@@ -4214,6 +4256,10 @@ pub(crate) enum BootstrapInstallationError {
 }
 
 impl InstalledToolsState {
+    pub(crate) fn after_turn_log(&self) -> &crate::resident_tools::AfterTurnLog {
+        &self.1
+    }
+
     /// Keep the publication check and observation publication under the same
     /// installation lock; a reload cannot slip between them.
     pub(crate) fn with_current_generation<T>(
@@ -4948,14 +4994,15 @@ use crate::tool_contract::decode_installation;
 use crate::tool_contract::SpecInstallation;
 
 impl ResidentWorkbenchTools {
-    fn slots(&self) -> Vec<String> {
+    pub(crate) fn slots(&self) -> Vec<String> {
         self.after_tool
             .iter()
-            .map(|_| "afterTool".to_owned())
+            .map(|_| crate::after_tool::AFTER_TOOL_SLOT.to_owned())
             .chain(
-                self.initial_context
-                    .iter()
-                    .map(|_| "initialContext".to_owned()),
+                [LifecycleSlot::InitialContext, LifecycleSlot::AfterTurn]
+                    .into_iter()
+                    .filter(|slot| slot.entry(self).is_some())
+                    .map(|slot| slot.name().to_owned()),
             )
             .collect()
     }
@@ -10639,6 +10686,7 @@ where
                             code,
                             after_tool: admitted.after_tool,
                             initial_context: admitted.initial_context,
+                            after_turn: admitted.after_turn,
                             dispatcher_effects: dispatcher_effects.clone(),
                             install,
                         },
@@ -10669,17 +10717,18 @@ where
             .await
     }
 
-    pub(crate) async fn begin_initial_context(
+    pub(crate) async fn begin_lifecycle_slot(
         &self,
         context: crate::ActorSessionContext,
+        slot: LifecycleSlot,
         dispatch: Arc<RootCustody>,
         input: serde_json::Value,
     ) -> Result<ResidentWorkbenchStep, ResidentActorWorkbenchError> {
         self.begin_installed_entry(
             context,
             dispatch,
-            crate::initial_context::INITIAL_CONTEXT_ENTRY,
-            crate::initial_context::INITIAL_CONTEXT_SLOT.to_owned(),
+            slot.index(),
+            slot.name().to_owned(),
             input,
         )
         .await
@@ -26361,18 +26410,67 @@ pub(crate) mod request_tests {
             .resume_unit(context.clone(), continuation)
             .await
             .unwrap();
+        assert_published_tool_result(&workbench, context, fragment, outcome, expected).await;
+    }
+
+    async fn assert_published_tool_result(
+        workbench: &ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
+        context: crate::ActorSessionContext,
+        fragment: Box<ResidentWorkbenchFragment>,
+        outcome: ResidentOutcome,
+        expected: &str,
+    ) {
+        let runner = workbench_runner_for_test(workbench);
+        let boundary = runner
+            .capture_boundary(context.clone(), outcome, context.placement.resource_scope)
+            .await
+            .unwrap();
+        let ResidentActorBoundary::ToolResultPublication {
+            continuation,
+            value,
+        } = boundary
+        else {
+            panic!(
+                "expected semantic result publication, observed {}",
+                boundary.operation()
+            );
+        };
+        assert_eq!(value, serde_json::json!(expected));
+        let outcome = runner
+            .resume_tool_presentation(context.clone(), continuation)
+            .await
+            .unwrap();
         let result = workbench
             .settle_item(context, *fragment, outcome)
             .await
             .unwrap();
         let ResidentWorkbenchStep::Committed { value, output, .. } = result else {
             panic!(
-                "native instance tool did not complete: {}",
+                "tool presentation did not complete: {}",
                 describe_step(&result)
             );
         };
-        assert_eq!(value, Some(serde_json::json!(expected)));
+        assert_eq!(
+            value, None,
+            "presentation must not duplicate the published value"
+        );
         assert_eq!(output, expected);
+    }
+
+    async fn assert_captured_tool_result(
+        workbench: &ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
+        context: crate::ActorSessionContext,
+        step: ResidentWorkbenchStep,
+        expected: &str,
+    ) {
+        let ResidentWorkbenchStep::Running { fragment, outcome } = step else {
+            panic!(
+                "tool omitted its semantic publication boundary: {}",
+                describe_step(&step)
+            );
+        };
+        assert_published_tool_result(workbench, context, fragment, (*outcome).into(), expected)
+            .await;
     }
 
     async fn run_native_quoted_probe(
@@ -26435,45 +26533,7 @@ pub(crate) mod request_tests {
             )
             .await
             .unwrap();
-        let ResidentWorkbenchStep::Running { fragment, outcome } = step else {
-            panic!("quoted tool omitted its semantic publication boundary");
-        };
-        let runner = workbench_runner_for_test(&workbench);
-        let boundary = runner
-            .capture_boundary(
-                context.clone(),
-                (*outcome).into(),
-                context.placement.resource_scope,
-            )
-            .await
-            .unwrap();
-        let ResidentActorBoundary::ToolResultPublication {
-            continuation,
-            value,
-        } = boundary
-        else {
-            panic!("quoted tool suspended on {}", boundary.operation());
-        };
-        assert_eq!(value, serde_json::json!(expected));
-        let outcome = runner
-            .resume_tool_presentation(context.clone(), continuation)
-            .await
-            .unwrap();
-        let result = workbench
-            .settle_item(context, *fragment, outcome)
-            .await
-            .unwrap();
-        let ResidentWorkbenchStep::Committed { value, output, .. } = result else {
-            panic!(
-                "selected installer did not execute its native tool: {}",
-                describe_step(&result)
-            );
-        };
-        assert_eq!(
-            value, None,
-            "presentation must not duplicate the published value"
-        );
-        assert_eq!(output, expected);
+        assert_captured_tool_result(&workbench, context, step, expected).await;
         assert_eq!(
             tidepool_extract_cmd::extract_spawn_count(),
             before,
@@ -30331,23 +30391,55 @@ pub(crate) mod request_tests {
             state.install_bootstrap(BootstrapExpectation::Empty, expected.clone()).unwrap();
             let pinned = expected.select("probe").unwrap();
             let pinned_last = expected.select("last_probe").unwrap();
-            assert_eq!(pinned.entry_index(), 3);
-            assert_eq!(pinned_last.entry_index(), 4);
-            let startup = workbench.begin_initial_context(
-                context.clone(), expected.tools().unwrap().dispatch.clone(),
-                serde_json::json!({"operation": "integration", "callerSeed": null}),
-            ).await.unwrap();
-            let startup = match startup {
-                ResidentWorkbenchStep::Running { fragment, outcome } => workbench
-                    .settle_item(context.clone(), *fragment, (*outcome).into())
-                    .await.unwrap(),
-                other => other,
+            assert_eq!(pinned.entry_index(), 4);
+            assert_eq!(pinned_last.entry_index(), 5);
+            let tools = expected.tools().unwrap();
+            assert_eq!(tools.slots(), ["initialContext", "afterTurn"]);
+            let invocation = crate::ActorWorkbenchInvocation::after_turn(
+                ActorRequestSnapshot::Bootstrap(expected.clone()),
+                crate::CompletedTurn {
+                    request: "retained notebook value".into(),
+                    disposition: crate::TurnDisposition::Continuing,
+                    items: vec![crate::TurnItem::ToolResult {
+                        call: "probe".into(),
+                        output: "ephemeral tool result".into(),
+                    }],
+                },
+            );
+            let (journal, operation, _, _) = invocation.into_parts();
+            assert_eq!(journal.input, Some(serde_json::json!("retained notebook value")));
+            assert!(journal.cell_source().is_none() && journal.tool_call().is_none());
+            let crate::kernel::WorkbenchToolOperation::AfterTurn(_, turn) = operation else {
+                panic!("afterTurn must retain its own invocation");
             };
-            let ResidentWorkbenchStep::Committed { value: Some(seed), .. } = startup else {
-                panic!("initializer did not return its semantic context seed")
-            };
-            assert_eq!(seed["sections"][0]["label"], "captured initializer");
-            assert_eq!(seed["sections"][0]["body"], "retained notebook value");
+            for (slot, input) in [
+                (LifecycleSlot::InitialContext, serde_json::json!({"operation": "integration", "callerSeed": null})),
+                (LifecycleSlot::AfterTurn, turn.payload(context.actor)),
+            ] {
+                let started = workbench.begin_lifecycle_slot(
+                    context.clone(), slot, tools.dispatch.clone(), input,
+                ).await.unwrap();
+                let settled = match started {
+                    ResidentWorkbenchStep::Running { fragment, outcome } => workbench
+                        .settle_item(context.clone(), *fragment, (*outcome).into())
+                        .await.unwrap(),
+                    other => other,
+                };
+                let ResidentWorkbenchStep::Committed { value, output, .. } = settled else {
+                    panic!("{} did not commit", slot.name());
+                };
+                match slot {
+                    LifecycleSlot::InitialContext => {
+                        let seed = value.expect("initializer semantic context seed");
+                        assert_eq!(seed["sections"][0]["label"], "captured initializer");
+                        assert_eq!(seed["sections"][0]["body"], "retained notebook value");
+                    }
+                    LifecycleSlot::AfterTurn => {
+                        assert!(value.is_none(), "afterTurn has no semantic result");
+                        assert!(output.is_empty(), "afterTurn supplied a presentation");
+                    }
+                }
+            }
             assert!(expected.select(crate::status_tool::STATUS_TOOL).is_none());
             assert!(pinned
                 .clone()
@@ -30383,11 +30475,11 @@ pub(crate) mod request_tests {
             assert_eq!(later.lease().tools().unwrap().install, 2);
             drop(state.drain_retired());
             assert!(matches!(state.snapshot_for_call(), Err(crate::ResidentToolError::Unavailable(_))));
-            for (selected, expected_output) in [
-                (pinned, "retained notebook value"),
-                (pinned_last, "retained notebook value"),
-                (later, "replacement notebook value"),
-                (later_last, "replacement notebook value"),
+            for (selected, expected_name, expected_output) in [
+                (pinned, "probe", "retained notebook value"),
+                (pinned_last, "last_probe", "retained notebook value"),
+                (later, "probe", "replacement notebook value"),
+                (later_last, "last_probe", "replacement notebook value"),
             ] {
                 let call = selected
                     .admit(exomonad_tool::ToolArguments::Raw("input".into()))
@@ -30411,7 +30503,7 @@ pub(crate) mod request_tests {
                 );
                 assert_eq!(invocation.request().input, unbound.input);
                 assert_eq!(invocation.request().verbose, Some(true));
-                assert_eq!(invocation.request().tool_call().unwrap().name, "probe");
+                assert_eq!(invocation.request().tool_call().unwrap().name, expected_name);
                 assert_eq!(invocation.request().execution_id(), Some(&execution));
                 assert_eq!(invocation.request().checkpoint_boundary(), Some(&boundary));
                 let (request, operation, _, _) = invocation.into_parts();
@@ -30424,20 +30516,7 @@ pub(crate) mod request_tests {
                     .begin_selected_tool(context.clone(), call)
                     .await
                     .unwrap();
-                let step = match step {
-                    ResidentWorkbenchStep::Running { fragment, outcome } => workbench
-                        .settle_item(context.clone(), *fragment, (*outcome).into())
-                        .await
-                        .unwrap(),
-                    other => other,
-                };
-                let ResidentWorkbenchStep::Committed { output, .. } = step else {
-                    panic!("captured tool did not complete")
-                };
-                assert!(
-                    output.contains(expected_output),
-                    "expected {expected_output:?}: {output}"
-                );
+                assert_captured_tool_result(&workbench, context.clone(), step, expected_output).await;
             }
             drop(state.drain_retired());
             assert!(matches!(
@@ -30671,17 +30750,7 @@ pub(crate) mod request_tests {
                 .begin_selected_tool(context.clone(), Arc::new(call))
                 .await
                 .unwrap();
-            let step = match step {
-                ResidentWorkbenchStep::Running { fragment, outcome } => workbench
-                    .settle_item(context.clone(), *fragment, (*outcome).into())
-                    .await
-                    .unwrap(),
-                other => other,
-            };
-            let ResidentWorkbenchStep::Committed { output, .. } = step else {
-                panic!("original captured tool remains callable after refusals")
-            };
-            assert!(output.contains("captured value"), "{output}");
+            assert_captured_tool_result(&workbench, context.clone(), step, "captured value").await;
             drop(lease);
             wait_for_explicit_installation_cleanup(
                 &workbench,

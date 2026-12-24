@@ -182,11 +182,12 @@ pub use resident_actor::{
 };
 pub use resident_interactive::{ResidentInteractivePolicy, HASKELL_TOOL};
 pub use resident_tools::{
-    CpuBudgetAdmissionError, HostedCheckpointAttachment, HostedCheckpointCapture,
-    HostedCheckpointCaptureError, HostedCheckpointContext, HostedOperationFinalization,
-    HostedOperationSettlement, HostedOperationTerminal, ProviderFinalizationKind,
-    ResidentToolDispatchFuture, ResidentToolEndpoint, ResidentToolError, ResidentToolFuture,
-    ResidentToolPolicy, ResidentToolResponse, WorkbenchBoundaryReconciliation,
+    AfterTurnHook, AfterTurnOutcome, CompletedTurn, CpuBudgetAdmissionError,
+    HostedCheckpointAttachment, HostedCheckpointCapture, HostedCheckpointCaptureError,
+    HostedCheckpointContext, HostedOperationFinalization, HostedOperationSettlement,
+    HostedOperationTerminal, ProviderFinalizationKind, ResidentToolDispatchFuture,
+    ResidentToolEndpoint, ResidentToolError, ResidentToolFuture, ResidentToolPolicy,
+    ResidentToolResponse, TurnDisposition, WorkbenchBoundaryReconciliation,
     WorkbenchCancellationCause, WorkbenchCancellationOutcome, WorkbenchExecutionControl,
 };
 pub use resident_workbench::request::{
