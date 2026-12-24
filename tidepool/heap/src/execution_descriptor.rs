@@ -37,6 +37,15 @@ pub enum ObjectKind {
     External(ExternalStorageKind),
 }
 
+impl ObjectKind {
+    pub(crate) fn is_evaluated(self) -> bool {
+        matches!(
+            self,
+            Self::Constructor | Self::Function | Self::Pap | Self::External(_)
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EntryMetadata {
     signature: Signature,

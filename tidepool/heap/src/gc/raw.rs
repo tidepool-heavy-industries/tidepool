@@ -1267,7 +1267,7 @@ unsafe fn evacuate_descriptor(
     }
     if let Some(owner) = admitted {
         if let Some(reference) = owner.admit(encoded)? {
-            return Ok(reference);
+            return Ok(reference.encoded());
         }
     }
     let available = source
@@ -1306,7 +1306,7 @@ unsafe fn evacuate_descriptor(
         }
         if let Some(owner) = admitted {
             if let Some(reference) = owner.admit(probe)? {
-                return Ok(reference);
+                return Ok(reference.encoded());
             }
         }
         let target = forwarded_target(pointer, to_base, *free)?;
@@ -1317,7 +1317,7 @@ unsafe fn evacuate_descriptor(
                 target_address as *const u8,
                 to_base + *free - target_address,
             )?;
-            if is_evaluated_kind(destination.kind()) && destination_state == DescriptorState::Live {
+            if destination.kind().is_evaluated() && destination_state == DescriptorState::Live {
                 let target_tag = tag_of(target);
                 if !tag_valid(
                     target_tag,
@@ -1395,13 +1395,6 @@ unsafe fn copy_descriptor(
     Ok((to_base + required - extent) | usize::from(tag))
 }
 
-fn is_evaluated_kind(kind: ObjectKind) -> bool {
-    matches!(
-        kind,
-        ObjectKind::Constructor | ObjectKind::Function | ObjectKind::Pap | ObjectKind::External(_)
-    )
-}
-
 unsafe fn forwarded_target(
     object: *const u8,
     to_base: usize,
@@ -1467,6 +1460,7 @@ unsafe fn resolve_updated(
                     if let Some(reference) =
                         owner.admit((stored_target & !7) | usize::from(current_tag))?
                     {
+                        let reference = reference.update_target()?;
                         forward_updated_path(source, descriptors, reference)?;
                         return Ok(reference);
                     }
@@ -1478,8 +1472,7 @@ unsafe fn resolve_updated(
                     target_address as *const u8,
                     to_base + *free - target_address,
                 )?;
-                if !is_evaluated_kind(destination.kind())
-                    || destination_state != DescriptorState::Live
+                if !destination.kind().is_evaluated() || destination_state != DescriptorState::Live
                 {
                     return Err(DescriptorTraceError::InvalidUpdatedTarget);
                 }
@@ -1517,6 +1510,7 @@ unsafe fn resolve_updated(
             }
             if let Some(owner) = admitted {
                 if let Some(reference) = owner.admit(stored_target)? {
+                    let reference = reference.update_target()?;
                     forward_updated_path(source, descriptors, reference)?;
                     return Ok(reference);
                 }
@@ -1528,8 +1522,7 @@ unsafe fn resolve_updated(
                 target_address as *const u8,
                 to_base + *free - target_address,
             )?;
-            if !is_evaluated_kind(destination.kind()) || destination_state != DescriptorState::Live
-            {
+            if !destination.kind().is_evaluated() || destination_state != DescriptorState::Live {
                 return Err(DescriptorTraceError::InvalidUpdatedTarget);
             }
             let target_tag = tag_of(target);
@@ -1548,7 +1541,7 @@ unsafe fn resolve_updated(
             return Ok(target);
         }
         if actual_state != DescriptorState::Updated {
-            if actual_state != DescriptorState::Live || !is_evaluated_kind(descriptor.kind()) {
+            if actual_state != DescriptorState::Live || !descriptor.kind().is_evaluated() {
                 return Err(DescriptorTraceError::InvalidUpdatedTarget);
             }
             if !tag_valid(
@@ -1606,9 +1599,7 @@ unsafe fn resolve_updated(
         }
         if let Some(owner) = admitted {
             if let Some(reference) = owner.admit(target)? {
-                // Preserve the evaluated target's evidence exactly as stored
-                // by the update commit; the old owner has validated it at its
-                // exact allocation start.
+                let reference = reference.update_target()?;
                 forward_updated_path(source, descriptors, reference)?;
                 return Ok(reference);
             }

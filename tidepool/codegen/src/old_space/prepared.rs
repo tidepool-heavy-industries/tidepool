@@ -11,8 +11,10 @@ use crate::{
 use std::collections::HashMap;
 use std::rc::Rc;
 use tidepool_heap::{
-    descriptor_region::{DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace},
-    execution_descriptor::{DescriptorState, DescriptorTraceError, ObjectDescriptor},
+    descriptor_region::{
+        DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace, StableReference,
+    },
+    execution_descriptor::{DescriptorTraceError, ObjectDescriptor},
     external_storage::ExternalPayloadOwner,
     gc::{
         promotion::{
@@ -20,7 +22,7 @@ use tidepool_heap::{
         },
         raw::CopyEdge,
     },
-    managed_reference::{tag_of, tag_valid, untag},
+    managed_reference::untag,
 };
 
 fn promotion_error(
@@ -124,7 +126,7 @@ impl PreparedArenas {
 // the invocation lifetime. Ordinary prepared collection and observation only
 // borrow this owner while no promotion mutates the arena vector.
 unsafe impl DescriptorOldSpace for super::OldSpace {
-    fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
+    fn admit(&self, encoded: usize) -> Result<Option<StableReference>, DescriptorTraceError> {
         self.prepared_arenas.arenas.as_slice().admit(encoded)
     }
 }
@@ -225,7 +227,7 @@ struct NurseryObjects {
 // against the machine's installed descriptor space, and no mutator runs
 // between that walk and the end of the copy that borrows this view.
 unsafe impl DescriptorOldSpace for NurseryObjects {
-    fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
+    fn admit(&self, encoded: usize) -> Result<Option<StableReference>, DescriptorTraceError> {
         let address = untag(encoded);
         if address < self.start || address >= self.end {
             return Ok(None);
@@ -239,14 +241,7 @@ unsafe impl DescriptorOldSpace for NurseryObjects {
         // SAFETY: an exact start proven by the pre-copy walk, readable to the
         // end of the live nursery prefix.
         let state = unsafe { descriptor.state(address as *const u8, self.end - address) }?;
-        if state == DescriptorState::Forwarded {
-            return Err(DescriptorTraceError::ForwardedObject);
-        }
-        let tag = tag_of(encoded);
-        if !tag_valid(tag, descriptor.kind(), state, descriptor.constructor_tag()) {
-            return Err(DescriptorTraceError::InvalidManagedTag { address, tag });
-        }
-        Ok(Some(encoded))
+        StableReference::checked(encoded, descriptor, state).map(Some)
     }
 }
 
@@ -678,8 +673,10 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::Arc;
+    use tidepool_heap::execution_descriptor::DescriptorState;
     use tidepool_heap::external_storage::ExternalStorageKind;
     use tidepool_heap::gc::raw::DescriptorSpace;
+    use tidepool_heap::managed_reference::tag_of;
     use tidepool_repr::execution_schema::{
         Architecture, Endianness, StorageLayout, TargetDescriptor,
     };

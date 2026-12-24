@@ -9,6 +9,55 @@ use crate::gc::raw::DescriptorSpace;
 use crate::managed_reference::{tag_of, tag_valid, untag};
 use std::{cell::UnsafeCell, collections::HashMap, ops::Range, sync::Arc};
 
+/// Admission of a managed edge to a region that stays put during this copy.
+/// The owner has already checked the exact start and read the current header.
+/// Preserve the distinction between an ordinary edge and a thunk result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StableReference {
+    Evaluated(usize),
+    Updated(usize),
+    Other(usize),
+}
+
+impl StableReference {
+    pub fn checked(
+        encoded: usize,
+        descriptor: &ObjectDescriptor,
+        state: DescriptorState,
+    ) -> Result<Self, DescriptorTraceError> {
+        if state == DescriptorState::Forwarded {
+            return Err(DescriptorTraceError::ForwardedObject);
+        }
+        let tag = tag_of(encoded);
+        if !tag_valid(tag, descriptor.kind(), state, descriptor.constructor_tag()) {
+            return Err(DescriptorTraceError::InvalidManagedTag {
+                address: untag(encoded),
+                tag,
+            });
+        }
+        Ok(match state {
+            DescriptorState::Updated => Self::Updated(encoded),
+            DescriptorState::Live if descriptor.kind().is_evaluated() => Self::Evaluated(encoded),
+            _ => Self::Other(encoded),
+        })
+    }
+
+    pub(crate) fn encoded(self) -> usize {
+        match self {
+            Self::Evaluated(word) | Self::Updated(word) | Self::Other(word) => word,
+        }
+    }
+
+    pub(crate) fn update_target(self) -> Result<usize, DescriptorTraceError> {
+        match self {
+            // A stable update owns its own remembered slot. Crossing it here
+            // could promote young objects assigned to sibling fixup.
+            Self::Evaluated(word) | Self::Updated(word) => Ok(word),
+            Self::Other(_) => Err(DescriptorTraceError::InvalidUpdatedTarget),
+        }
+    }
+}
+
 /// Collector-borrowed admission from the existing OldSpace owner.
 ///
 /// # Safety
@@ -17,7 +66,7 @@ use std::{cell::UnsafeCell, collections::HashMap, ops::Range, sync::Arc};
 /// collection/native unwind. No concurrent mutation or owner disposal occurs.
 /// None means outside all owned allocations, not an invalid interior pointer.
 pub unsafe trait DescriptorOldSpace {
-    fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError>;
+    fn admit(&self, encoded: usize) -> Result<Option<StableReference>, DescriptorTraceError>;
 }
 
 /// Collector-borrowed SOURCE membership: the allocations one copy is
@@ -406,10 +455,12 @@ impl DescriptorArena {
         }
         Ok(())
     }
+}
 
-    /// Old objects may change Live/Evaluating/Updated state, but never extent
-    /// or allocation start. Check the current header only after the bitmap.
-    pub fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
+// SAFETY: an arena's allocation and descriptor owners remain pinned throughout
+// the collector borrow. Read mutable state only after proving the exact start.
+unsafe impl DescriptorOldSpace for DescriptorArena {
+    fn admit(&self, encoded: usize) -> Result<Option<StableReference>, DescriptorTraceError> {
         let range = self.allocation_range();
         let address = untag(encoded);
         if !range.contains(&address) {
@@ -430,22 +481,7 @@ impl DescriptorArena {
                     address: header & !7,
                 })?;
         let state = unsafe { descriptor.state(address as *const u8, self.used - offset) }?;
-        if state == DescriptorState::Forwarded {
-            return Err(DescriptorTraceError::ForwardedObject);
-        }
-        let tag = tag_of(encoded);
-        if !tag_valid(tag, descriptor.kind(), state, descriptor.constructor_tag()) {
-            return Err(DescriptorTraceError::InvalidManagedTag { address, tag });
-        }
-        Ok(Some(encoded))
-    }
-}
-
-// SAFETY: an arena's allocation and descriptor owners are stable for the
-// duration of a collector borrow; admission never mutates the region.
-unsafe impl DescriptorOldSpace for DescriptorArena {
-    fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
-        DescriptorArena::admit(self, encoded)
+        StableReference::checked(encoded, descriptor, state).map(Some)
     }
 }
 
@@ -571,10 +607,13 @@ mod tests {
             "two values share one descriptor owner"
         );
         let base = arena.allocation_range().start;
-        assert_eq!(arena.admit(base | 1).unwrap(), Some(base | 1));
+        assert_eq!(
+            arena.admit(base | 1).unwrap(),
+            Some(StableReference::Evaluated(base | 1))
+        );
         assert_eq!(
             arena.admit((base + extent) | 1).unwrap(),
-            Some((base + extent) | 1)
+            Some(StableReference::Evaluated((base + extent) | 1))
         );
         drop(arena);
         assert_eq!(held.strong_count(), 0);
@@ -751,7 +790,7 @@ mod tests {
         arena.seal(32, &mut space).unwrap();
         assert_eq!(
             arena.admit(base as usize | 1).unwrap(),
-            Some(base as usize | 1)
+            Some(StableReference::Evaluated(base as usize | 1))
         );
         assert!(matches!(
             arena.admit(base as usize + 8),

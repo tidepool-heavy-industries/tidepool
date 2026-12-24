@@ -13,7 +13,9 @@
 //! spaces.
 
 use super::raw::{self, CopyFailureOrigin, DescriptorSpace};
-use crate::descriptor_region::{DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace};
+use crate::descriptor_region::{
+    DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace, StableReference,
+};
 use crate::execution_descriptor::DescriptorTraceError;
 use crate::external_storage::{ExternalPayloadOwner, ExternalStorageKind};
 
@@ -81,7 +83,7 @@ pub enum PromotionFailure {
 // SAFETY: the borrowed arenas own their descriptors and do not move or
 // mutate their storage during admission.
 unsafe impl DescriptorOldSpace for &[DescriptorArena] {
-    fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
+    fn admit(&self, encoded: usize) -> Result<Option<StableReference>, DescriptorTraceError> {
         for arena in *self {
             if let Some(reference) = arena.admit(encoded)? {
                 return Ok(Some(reference));
@@ -99,7 +101,7 @@ struct PromotedAndOld<'a> {
 // SAFETY: both owners remain borrowed throughout fixup; the freshly copied
 // region was sealed before this view is constructed. No mutator can run here.
 unsafe impl DescriptorOldSpace for PromotedAndOld<'_> {
-    fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
+    fn admit(&self, encoded: usize) -> Result<Option<StableReference>, DescriptorTraceError> {
         match self.promoted.admit(encoded)? {
             Some(reference) => Ok(Some(reference)),
             None => self.previous.admit(encoded),
@@ -516,6 +518,110 @@ mod tests {
         }
     }
 
+    unsafe fn write_update(object: *mut u8, thunk: &ObjectDescriptor, target: usize) {
+        object
+            .cast::<usize>()
+            .write(thunk.initial_header_word() | DescriptorState::Updated as usize);
+        object.add(8).cast::<usize>().write(target);
+    }
+
+    #[test]
+    fn sibling_updates_require_an_evaluated_target_after_promotion() {
+        let layout = descriptor().payload().clone();
+        for (kind, state) in [
+            (ObjectKind::Thunk, DescriptorState::Live),
+            (ObjectKind::Thunk, DescriptorState::Evaluating),
+            (ObjectKind::Continuation, DescriptorState::Live),
+        ] {
+            let thunk =
+                Arc::new(ObjectDescriptor::new(ObjectKind::Thunk, layout.clone(), None).unwrap());
+            let target = Arc::new(ObjectDescriptor::new(kind, layout.clone(), None).unwrap());
+            let mut descriptors = DescriptorSpace::new([thunk.clone(), target.clone()]).unwrap();
+            let extent = target.allocation_extent() as usize;
+            let bytes = extent + thunk.allocation_extent() as usize;
+            let mut from = vec![0_u64; bytes / 8];
+            let mut spare = vec![0_u64; bytes / 8];
+            let mut destination = None;
+            let mut selected = from.as_mut_ptr().cast::<u8>();
+            let failure = unsafe {
+                selected
+                    .cast::<usize>()
+                    .write(target.initial_header_word() | state as usize);
+                let mut sibling = selected.add(extent);
+                write_update(sibling, &thunk, selected as usize);
+                let roots = [&mut selected as *mut *mut u8, &mut sibling as *mut *mut u8];
+                promote_and_fixup(
+                    &roots[..1],
+                    &roots,
+                    from.as_ptr().cast(),
+                    bytes,
+                    std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), bytes),
+                    &mut descriptors,
+                    &NoPayloads,
+                    publish(&[], &mut destination),
+                )
+            }
+            .expect_err("moving a target cannot make it an evaluated result");
+            let PromotionFailure::Incomplete(diagnostic) = failure else {
+                panic!("the target itself is a valid object");
+            };
+            assert_eq!(diagnostic.phase, PromotionPhase::SiblingFixup);
+            assert_eq!(diagnostic.cause, DescriptorTraceError::InvalidUpdatedTarget);
+        }
+    }
+
+    #[test]
+    fn old_indirection_keeps_its_remembered_young_result() {
+        let result = descriptor();
+        let thunk = Arc::new(
+            ObjectDescriptor::new(ObjectKind::Thunk, result.payload().clone(), None).unwrap(),
+        );
+        let mut descriptors = DescriptorSpace::new([thunk.clone(), result.clone()]).unwrap();
+        let extent = thunk.allocation_extent() as usize;
+        let size = result.allocation_extent() as usize;
+        let bytes = extent * 2 + size;
+        let mut from = vec![0_u64; bytes / 8];
+        let mut spare = vec![0_u64; bytes / 8];
+        let mut old = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
+        let old_thunk = old.destination().unwrap().as_mut_ptr();
+        let mut destination = None;
+        let mut selected = from.as_mut_ptr().cast::<u8>();
+        let mut sibling = unsafe { selected.add(extent) };
+        let tag = usize::from(result.tag());
+        // Both young updates terminate at an old update. Its remembered
+        // slot belongs to the sibling copy even when the old thunk is reached first.
+        let copied = unsafe {
+            let young = write_node(selected, 2 * extent, &result, std::ptr::null_mut());
+            write_update(old_thunk, &thunk, young as usize | tag);
+            old.seal(extent, &mut descriptors).unwrap();
+            write_update(selected, &thunk, old_thunk as usize);
+            write_update(sibling, &thunk, selected as usize);
+            let roots = [
+                &mut selected as *mut *mut u8,
+                &mut sibling as *mut *mut u8,
+                old_thunk.add(8).cast::<*mut u8>(),
+            ];
+            promote_and_fixup(
+                &roots[..1],
+                &roots,
+                from.as_ptr().cast(),
+                bytes,
+                std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), bytes),
+                &mut descriptors,
+                &NoPayloads,
+                publish(std::slice::from_ref(&old), &mut destination),
+            )
+            .unwrap()
+        };
+        assert_eq!(copied.promoted_bytes, 0);
+        assert_eq!(copied.nursery_bytes, size);
+        assert_eq!([selected, sibling], [old_thunk; 2]);
+        assert_eq!(
+            unsafe { old_thunk.add(8).cast::<usize>().read() },
+            spare.as_ptr() as usize | tag
+        );
+    }
+
     #[test]
     fn promotion_counts_an_evaluating_cycle_but_elides_updated_thunks() {
         let node = descriptor();
@@ -569,7 +675,10 @@ mod tests {
         assert_eq!(result.promoted_bytes, 3 * extent);
         assert_eq!(result.nursery_bytes, 0);
         let child = |encoded, layout: &ObjectDescriptor, state| {
-            assert_eq!(arena.admit(encoded).unwrap(), Some(encoded));
+            assert_eq!(
+                arena.admit(encoded).unwrap().map(StableReference::encoded),
+                Some(encoded)
+            );
             let object = untag(encoded) as *mut u8;
             unsafe {
                 assert_eq!(layout.state(object, extent).unwrap(), state);
