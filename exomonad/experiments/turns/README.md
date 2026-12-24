@@ -19,8 +19,10 @@ checking an assertion against its implementation.
 A successful read of a new range in the same slot can replace earlier
 page results with their locations and retained operation references. The
 read and the context edit run in an ordinary synchronous Haskell tool.
-The edit takes effect at successful settlement. Concurrent reads may still
-be outstanding. Only editable, identifiable earlier results in recent
+The edit takes effect at successful settlement. Both page tools run in
+response order, so a recall and a new read in the same response see a
+consistent sequence. Other tools can still be in flight. Only editable,
+identifiable earlier results in recent
 history are candidates. Failed reads leave the earlier page in place.
 The original result is historical evidence even if the file later changes.
 The actor can read the current file again with `browse` or retrieve the

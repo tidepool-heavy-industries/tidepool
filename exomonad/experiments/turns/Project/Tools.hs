@@ -14,7 +14,7 @@ import GHC.Generics (Generic)
 import Tidepool.Agent.Watch (Watches)
 import Tidepool.Agent.Contract
   ( AsServerT, HaskellTools, haskellTools, KnownToolEffects, ConcurrentEffects
-  , type (:-), Sync, Call, ReloadInput, ReloadError, ReloadOutcome, standardReload, presentWith, syncTool, tool )
+  , type (:-), Sync, Call, ReloadInput, ReloadError, ReloadOutcome, standardReload, presentWith, syncTool, raiseContextOrdered )
 import Tidepool.Effects.Core (BoundWorktree, Commands, Console, Jev, Reflect, ResultReference)
 import Tidepool.Agent.Reply (Replies)
 import qualified Tidepool.Command.Tools as Command
@@ -26,7 +26,7 @@ data WorkspaceTools effects mode = WorkspaceTools
   , shell :: Command.ShellTools mode
   , review :: ReviewTools.ReviewTools mode
   , browse :: mode :- Sync (Call Browse.Input (Either Text Browse.Page))
-  , recall_page :: mode :- Call ResultReference (Either Text Text)
+  , recall_page :: mode :- Sync (Call ResultReference (Either Text Text))
   , reload :: mode :- Sync (Call ReloadInput (Either ReloadError ReloadOutcome))
   }
   deriving (Generic)
@@ -45,7 +45,7 @@ tools = WorkspaceTools
   , browse = presentWith (either id Browse.browseText) $ syncTool
       "Read numbered source lines (1-based, inclusive). Prefer this for reading files. Reuse a slot to put away its previous page. Use different slots to compare pages. Use recall_page with the reference in the old page marker for historical contents."
       Browse.readPage
-  , recall_page = presentWith (either id id) $ tool
+  , recall_page = presentWith (either id id) $ syncTool
       "Read a historical browse result. Pass the exact reference object from a superseded page marker. For current file contents use browse."
-      Browse.recallPage
+      (raiseContextOrdered . Browse.recallPage)
   }
