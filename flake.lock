@@ -37,17 +37,17 @@
     "harnessWeb": {
       "flake": false,
       "locked": {
-        "lastModified": 1797837643,
-        "narHash": "sha256-+ehjnjBphmwALUy/UJmEpkVDS45daqObk7e+zUeuHVY=",
+        "lastModified": 1798093934,
+        "narHash": "sha256-UqO6spXKAXxLlL4igT1/O383HxOHSpHmv7Z7DjNpKSs=",
         "owner": "tidepool-heavy-industries",
         "repo": "exomonad-harness",
-        "rev": "386e2fa1ea2200dcf8fedd43180c6902504beae9",
+        "rev": "b18f1b3fe1c5eb754db11c67102f9002e5afe0d3",
         "type": "github"
       },
       "original": {
         "owner": "tidepool-heavy-industries",
         "repo": "exomonad-harness",
-        "rev": "386e2fa1ea2200dcf8fedd43180c6902504beae9",
+        "rev": "b18f1b3fe1c5eb754db11c67102f9002e5afe0d3",
         "type": "github"
       }
     },
