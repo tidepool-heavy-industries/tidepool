@@ -110,7 +110,7 @@ pub(crate) enum HostCompletion {
     Failed {
         stage: FailedHostStage,
         cleanup: DrainCleanup,
-        cause: Box<dyn std::error::Error>,
+        cause: super::HostCommandError,
     },
     Completed {
         cleanup: DrainCleanup,
@@ -168,7 +168,7 @@ impl HostCompletion {
             Err(cause) => Self::Failed {
                 stage: FailedHostStage::HostRun,
                 cleanup,
-                cause,
+                cause: super::HostCommandError::other(cause),
             },
         }
     }
@@ -177,7 +177,7 @@ impl HostCompletion {
     #[cfg(test)]
     pub fn into_cleanup_result(self) -> Result<(), Box<dyn std::error::Error>> {
         match self {
-            Self::Failed { cause, .. } => Err(cause),
+            Self::Failed { cause, .. } => Err(cause.into()),
             Self::Completed { cleanup } if cleanup.is_confirmed() => Ok(()),
             Self::Completed { .. } => {
                 Err(std::io::Error::other("natural host cleanup remains unconfirmed").into())
@@ -447,6 +447,43 @@ mod tests {
         let natural: serde_json::Value =
             serde_json::from_slice(&std::fs::read(natural).unwrap()).unwrap();
         assert_eq!(natural["termination"], "natural_completion");
+    }
+
+    #[test]
+    fn preparation_cleanup_preserves_admission_refusal_and_compiler_failure_exit_policy() {
+        for (cause, exit) in [
+            (
+                HostCommandError::from(boot_stage_refusal("startup ownership", "journal changed")),
+                HOST_BOOT_REFUSAL_EXIT,
+            ),
+            (HostCommandError::other("compiler failed"), 1),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let host = issue_host(root.path());
+            let generation = host.incarnation().0;
+            let options = host_options(root.path(), "root-preparation");
+            let message = cause.to_string();
+            let completion = HostCompletion::Failed {
+                stage: FailedHostStage::RootPreparation,
+                cleanup: DrainCleanup {
+                    forest: Vec::new(),
+                    ..clean()
+                },
+                cause,
+            };
+            drop(host);
+            let error = settle_host_completion(Ok(completion), &options, generation).unwrap_err();
+            assert_eq!(error.exit_code(), exit);
+            let status = read_retained_run_status(&options.status_path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.phase, RunPhase::Failed { error: message });
+            let (path, cleanup) = read(root.path(), &options.run_id, generation).unwrap();
+            assert!(cleanup.is_confirmed());
+            let wire: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(wire["termination"], "root_preparation_failed");
+        }
     }
 
     #[test]

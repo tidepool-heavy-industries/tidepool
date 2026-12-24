@@ -2368,6 +2368,11 @@ pub struct RootStartupRelease {
 }
 
 impl RootStartupRelease {
+    /// The exact intent journalled with the root's reserved identity.
+    pub fn intent(&self) -> &crate::RootStartupIntent {
+        &self.intent
+    }
+
     pub fn actor(&self) -> ActorRef {
         self.actor
     }
@@ -14536,9 +14541,12 @@ where
         Ok((actor, task))
     }
 
+    /// Construct the durable intent once, after reserving the fresh or
+    /// recovered identity and before publishing the pending application.
     pub async fn admit_pending_root<F>(
         &self,
         admission: ResidentRootAdmission<H, O>,
+        identity: Option<ActorRef>,
         intent: F,
     ) -> Result<
         (
@@ -14552,30 +14560,7 @@ where
         F: FnOnce(ActorRef) -> crate::RootStartupIntent + Send,
     {
         let (actor, task, release) = self
-            .admit_pending_root_inner(admission, None, Some(intent))
-            .await?;
-        Ok((
-            actor,
-            task,
-            release.expect("journal startup retains its release"),
-        ))
-    }
-
-    pub async fn admit_pending_root_with_identity(
-        &self,
-        admission: ResidentRootAdmission<H, O>,
-        identity: ActorRef,
-        intent: crate::RootStartupIntent,
-    ) -> Result<
-        (
-            LocalActorRef,
-            ractor::concurrency::JoinHandle<()>,
-            RootStartupRelease,
-        ),
-        ractor::SpawnErr,
-    > {
-        let (actor, task, release) = self
-            .admit_pending_root_inner(admission, Some(identity), Some(move |_| intent))
+            .admit_pending_root_inner(admission, identity, Some(intent))
             .await?;
         Ok((
             actor,

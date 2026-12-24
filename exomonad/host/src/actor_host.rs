@@ -933,17 +933,12 @@ pub enum ActorHostReadiness {
         root: ActorRef,
         address: std::net::SocketAddr,
     },
-    /// One predecessor conversation was independently verified and its
-    /// replacement native application was admitted for the same logical actor.
-    ActorRecovered {
-        predecessor: ActorRef,
-        actor: ActorRef,
-    },
-    /// Durable evidence was insufficient to reconstruct one actor. This is
-    /// reported even when the actor had no native-process directory.
-    ActorUnavailable {
-        predecessor: ActorRef,
-        reason: String,
+    /// The Store and journal committed the replacement. A recovered
+    /// conversation can still be blocked on an unfinished effect.
+    RecoveryObserved {
+        root: ActorRef,
+        conversation_predecessor: Option<ActorRef>,
+        unavailable: Vec<ActorRef>,
     },
 }
 
@@ -1803,8 +1798,11 @@ enum StartupRecoveryRefusal {
         "root application lacks its required atomic startup intent; retained state is unavailable"
     )]
     MissingRootStartupIntent,
-    #[error("root startup lost its retained public recovery domain at {path}")]
-    MissingIssuedRecoveryStore { path: PathBuf },
+    #[error("root startup lost its retained {store} at {path}")]
+    MissingIssuedRecoveryStore {
+        store: embedded_recovery::RecoveryStore,
+        path: PathBuf,
+    },
     #[error("initial context for {actor:?} requires reconciliation after host interruption")]
     InterruptedInitialContext { actor: ActorRef },
 }
@@ -1910,7 +1908,7 @@ async fn acknowledge_completed_run_release(
         HostCompletion::Completed { cleanup } => HostCompletion::Failed {
             stage: FailedHostStage::HostRun,
             cleanup,
-            cause: runtime_error(detail),
+            cause: crate::exomonad::HostCommandError::other(runtime_error(detail)),
         },
         HostCompletion::IntentionalDrain { cleanup, retained } => {
             HostCompletion::IntentionalDrain {
@@ -2054,9 +2052,10 @@ async fn run_owned(
     )
     .await
     .map_err(|error| crate::exomonad::boot_stage_refusal("actor journal", error))?;
-    let startup_records = embedded_recovery::observe_boot(&actor_recovery, &run_root)
-        .await
-        .map_err(|error| crate::exomonad::boot_stage_refusal("startup prerequisites", error))?;
+    let embedded_startup =
+        embedded_recovery::observe_boot(&actor_recovery, &run_root, &host_incarnation)
+            .await
+            .map_err(|error| crate::exomonad::boot_stage_refusal("startup prerequisites", error))?;
     let run_journal_mode = JournalOpenMode::Resume;
     let mut embedded_service = embedded_service::EmbeddedService::prepare_owned(
         &run_root,
@@ -2083,14 +2082,6 @@ async fn run_owned(
             embedded_service.set_test_transport(factory(&embedded_service.runtime, &config));
         }
     }
-    let mut embedded_startup = embedded_recovery::EmbeddedStartupRecovery {
-        lease: Arc::clone(&host_incarnation),
-        journal: Arc::clone(&actor_recovery),
-        store: embedded_service.runtime.store(),
-        root_binding_path: config.root_binding_path.clone(),
-        manifest: None,
-    };
-    let startup_observation = embedded_startup.observe_manifest(startup_records);
     let web = tidepool_handlers::WebHandler::default();
     #[cfg(test)]
     let web = test_hooks
@@ -2126,7 +2117,7 @@ async fn run_owned(
                 source_layers.as_ref(),
                 Arc::clone(&host_incarnation),
                 run_journal_mode,
-                Some(startup_observation),
+                Some(&embedded_startup),
                 settlement,
             )
         }) {
@@ -2135,10 +2126,31 @@ async fn run_owned(
                 failure
                     .release_settled_draft(APPLICATION_SHUTDOWN_TIMEOUT)
                     .await;
-                return Err(Box::<dyn std::error::Error>::from(failure));
+                // Compiler settlement adds its own close evidence around the
+                // factory error. A boot refusal still requires operator action.
+                if std::error::Error::source(&failure)
+                    .is_some_and(|cause| cause.is::<crate::exomonad::HostBootRefusal>())
+                {
+                    return Err(
+                        crate::exomonad::boot_stage_refusal("root preparation", failure).into(),
+                    );
+                }
+                return Err(crate::exomonad::HostCommandError::other(failure));
             }
         };
-        let prior_actor_records = actor_recovery.records().await?;
+        // Revalidate after compilation. Identity, Store selection and status
+        // must all use the same pre-admission journal prefix.
+        let prior_actor_records = actor_recovery
+            .validated_records()
+            .await
+            .map_err(|error| crate::exomonad::boot_stage_refusal("startup ownership", error))?;
+        let conversation_predecessor = embedded_startup
+            .store_owner(
+                &embedded_service.runtime.store(),
+                &run_root,
+                &prior_actor_records,
+            )
+            .map_err(|error| crate::exomonad::boot_stage_refusal("startup ownership", error))?;
         let accepted_source = active_source_identity(&run_root, config.workspace_inputs.is_some())?;
         let bootstrap_identity = root
             .compile_input_identity()
@@ -2154,7 +2166,8 @@ async fn run_owned(
             Some(worktree_admission.clone()),
             host_incarnation.incarnation(),
         )
-        .await?;
+        .await
+        .map_err(crate::exomonad::HostCommandError::other)?;
         let forest = forest
             .with_recovery_journal(actor_recovery.clone())
             .with_child_session_factory(child_session_factory)
@@ -2172,16 +2185,21 @@ async fn run_owned(
             forest
         };
         let _ = &program;
-        Ok::<_, Box<dyn std::error::Error>>((
+        Ok::<_, crate::exomonad::HostCommandError>((
             (forest, deployments, root_admission),
-            (prior_actor_records, accepted_source, bootstrap_identity),
+            (
+                prior_actor_records,
+                accepted_source,
+                bootstrap_identity,
+                conversation_predecessor,
+            ),
             recovery_store,
         ))
     }
     .await;
     let (
         (forest, deployments, root_admission),
-        (prior_actor_records, accepted_source, bootstrap_identity),
+        (prior_actor_records, accepted_source, bootstrap_identity, conversation_predecessor),
         recovery_store,
     ) = match handoff {
         Ok(handoff) => handoff,
@@ -2253,68 +2271,34 @@ async fn run_owned(
         )
         .await
         .map_err(crate::exomonad::HostCommandError::other)?;
-    let mut startup_intent = embedded_startup
-        .intent(
-            &run_root,
-            recovered_root
-                .map(|(_, identity)| identity)
-                .unwrap_or(ActorRef::first(exomonad_actor::ActorId(0))),
-            accepted_source.clone(),
-            bootstrap_identity.clone(),
+    let conversation = |actor| {
+        embedded_recovery::conversation(&embedded_recovery::host_identity(
+            &run_root, "/root", actor,
+        ))
+    };
+    let (root_actor, mut root_task, startup_release) = forest
+        .admit_pending_root(
+            root_admission,
+            recovered_root.map(|(_, actor)| actor),
+            |actor| exomonad_actor::RootStartupIntent {
+                bootstrap_identity,
+                predecessor: recovered_root.map(|(previous, _)| previous),
+                manifest_predecessor: embedded_startup.manifest.as_ref().map(|(actor, _)| *actor),
+                manifest: embedded_startup.manifest.map(|(_, pin)| pin),
+                store_predecessor: conversation_predecessor.map(conversation),
+                binding_path: config.root_binding_path.clone(),
+                accepted_source: accepted_source.clone(),
+                conversation: conversation(actor),
+            },
         )
+        .instrument(tracing::info_span!(target: "tidepool::actor_host::startup", "root_admission"))
         .await
-        .map_err(|error| crate::exomonad::boot_stage_refusal("startup ownership", error))?;
-    let (root_actor, mut root_task, startup_release) = async {
-        Ok::<_, Box<dyn std::error::Error>>(match recovered_root {
-            Some((_, identity)) => {
-                forest
-                    .admit_pending_root_with_identity(
-                        root_admission,
-                        identity,
-                        startup_intent.clone(),
-                    )
-                    .await?
-            }
-            None => {
-                let mut intent = startup_intent.clone();
-                let run_root = run_root.clone();
-                forest
-                    .admit_pending_root(root_admission, move |identity| {
-                        intent.conversation = embedded_recovery::conversation(
-                            &embedded_recovery::host_identity(&run_root, "/root", identity),
-                        );
-                        intent
-                    })
-                    .await?
-            }
-        })
-    }
-    .instrument(tracing::info_span!(target: "tidepool::actor_host::startup", "root_admission"))
-    .await?;
-    startup_intent.conversation = embedded_recovery::conversation(
-        &embedded_recovery::host_identity(&run_root, "/root", root_actor.identity()),
-    );
+        .map_err(crate::exomonad::HostCommandError::other)?;
     #[cfg(test)]
     embedded_recovery_tests::startup_checkpoint("admitted");
-    if let Err(error) = actor_recovery
-        .prepare_application_with_intent(
-            root_actor.identity(),
-            config.root_binding_path.clone(),
-            accepted_source.clone(),
-            Some(embedded_recovery::conversation(
-                &embedded_recovery::host_identity(&run_root, "/root", root_actor.identity()),
-            )),
-        )
-        .await
-    {
-        forest.shutdown().await;
-        return Err(runtime_error(format!(
-            "root application ownership could not be journalled before declaration recovery: {error}"
-        )).into());
-    }
     let declaration_recovery = async {
-        let intent = &startup_intent;
         let release = &startup_release;
+        let intent = release.intent();
         let service = &embedded_service;
         let placement = forest
             .root_recovery_placement(root_actor.identity())
@@ -2388,7 +2372,7 @@ async fn run_owned(
             .await
             .map_err(|error| runtime_error(error.to_string()))?;
         // A root can die during admission, before it has a conversation to resume.
-        let root_attachment = if intent.store_predecessor.is_some() {
+        let root_attachment = if conversation_predecessor.is_some() {
             embedded_harness::RootAttachment::resumed(committed.summary())
         } else if recovered_root.is_some() {
             embedded_harness::RootAttachment::InterruptedStartup
@@ -2413,6 +2397,18 @@ async fn run_owned(
             )
             .await
             .map_err(runtime_error)?;
+        if recovered_root.is_some() {
+            let unavailable = prior_actor_records
+                .iter()
+                .filter(|record| record.startup.is_none() && needs_host_recovery(record))
+                .map(|record| record.admission.actor)
+                .collect();
+            let _ = readiness.send(ActorHostReadiness::RecoveryObserved {
+                root: release.actor(),
+                conversation_predecessor,
+                unavailable,
+            });
+        }
         #[cfg(test)]
         embedded_recovery_tests::startup_checkpoint("bound");
         // Install source authority for this exact root before startup can run.
@@ -2484,41 +2480,6 @@ async fn run_owned(
         return Err(runtime_error(summary).into());
     }
 
-    let unavailable_records = prior_actor_records
-        .iter()
-        .filter(|record| {
-            needs_host_recovery(record) && record.admission.actor.id != root_actor.identity().id
-        })
-        .map(|record| record.admission.actor)
-        .collect::<Vec<_>>();
-    for predecessor in &unavailable_records {
-        readiness
-            .send(ActorHostReadiness::ActorUnavailable {
-                predecessor: *predecessor,
-                reason: "durable actor resources or replayable launch state could not be verified"
-                    .into(),
-            })
-            .ok();
-    }
-    if host_incarnation.incarnation() != exomonad_actor::Incarnation::FIRST {
-        let notice_path = run_root.join("host-recovery-notice.txt");
-        let mut notice = std::fs::read_to_string(&notice_path).unwrap_or_default();
-        let unavailable = unavailable_records
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        notice.push_str(&format!(
-            " Durable actor reconstruction admitted: {}. Durable actors still unavailable: {}.",
-            "none",
-            if unavailable.is_empty() {
-                "none".into()
-            } else {
-                unavailable.join(", ")
-            },
-        ));
-        tidepool_atomic_write::write_durable(&notice_path, notice.as_bytes())
-            .map_err(crate::exomonad::HostCommandError::other)?;
-    }
     worktree_authority.install_grant(root_actor.identity().into(), ActorWorktreeGrant::Repository);
     let provision_forest = forest.clone();
     let provision_authority = worktree_authority.clone();
@@ -3588,7 +3549,7 @@ fn compile_root(
     source: Option<&Arc<crate::exomonad::source::ExomonadSourceReload>>,
     host_incarnation: Arc<HostIncarnationLease>,
     run_journal_mode: JournalOpenMode,
-    embedded_startup: Option<embedded_recovery::ObservedStartupRecovery<'_>>,
+    embedded_startup: Option<&embedded_recovery::ObservedStartupRecovery>,
     settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<
     (
@@ -3632,7 +3593,7 @@ fn compile_root(
         startup
             .validate_manifest(
                 &library,
-                run_root,
+                &config.root_binding_path,
                 active_source_identity(run_root, config.workspace_inputs.is_some())?.as_deref(),
             )
             .map_err(|error| crate::exomonad::boot_stage_refusal("startup manifest", error))?

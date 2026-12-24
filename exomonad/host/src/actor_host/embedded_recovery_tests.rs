@@ -468,7 +468,7 @@ mod process_helpers {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let refusal = runtime.block_on(async {
             let mut config = configuration(&root);
             // These histories author/reopen source around an already admitted
             // journal fixture. They share configuration derivation with launch;
@@ -513,11 +513,16 @@ mod process_helpers {
                 root:root.clone(), phase:phase.clone(), calls:AtomicUsize::new(0),
             });
             let observed = async {
-                loop {
-                    match incoming.recv().await.unwrap() {
+                let mut transfer = None;
+                while let Some(update) = incoming.recv().await {
+                    match update {
+                        ActorHostReadiness::RecoveryObserved { root, conversation_predecessor, .. } => {
+                            transfer = conversation_predecessor.map(|previous| (previous, root));
+                        }
                         ActorHostReadiness::EmbeddedReady {root:actor, address} => {
                             std::fs::write(root.join(format!("{phase}.ready")), serde_json::to_vec(&json!({
-                                "actor":actor, "address":address.to_string(), "pid":std::process::id()
+                                "actor":actor, "address":address.to_string(), "pid":std::process::id(),
+                                "transfer":transfer
                             })).unwrap()).unwrap();
                         }
                         ActorHostReadiness::CoordinationFailed {error,..} => panic!("production startup failed: {error}"),
@@ -525,11 +530,26 @@ mod process_helpers {
                     }
                 }
             };
-            tokio::select! {
-                result = run_with_test_transport(config, ready, lease, transport) => panic!("production host exited: {result:?}"),
-                _ = observed => unreachable!(),
+            let host = run_with_test_transport(config, ready, lease, transport);
+            tokio::pin!(host);
+            // The sender can close before the host finishes releasing its lease.
+            let result = tokio::select! {
+                result = &mut host => result,
+                () = observed => host.await,
+            };
+            match result {
+                Err(error) | Ok(crate::exomonad::host_shutdown::HostCompletion::Failed {
+                    cause: error, ..
+                }) => error,
+                Ok(completion) => panic!("production host exited: {completion:?}"),
             }
         });
+        // The parent checks the same retry decision the service manager sees.
+        let code = refusal.exit_code();
+        eprintln!("production host failed: {refusal}");
+        drop(refusal);
+        drop(runtime);
+        std::process::exit(code);
     }
 }
 
@@ -880,25 +900,35 @@ async fn actor_refused(root: &Path, phase: &str, process: &mut Process, expected
     process.child.wait().unwrap();
 }
 
-async fn refused(root: &Path, phase: &str, process: &mut Process, expected: &str) {
+async fn refused(
+    root: &Path,
+    phase: &str,
+    process: &mut Process,
+    expected: &str,
+) -> std::process::ExitStatus {
     tokio::time::timeout(Duration::from_secs(360), async {
         loop {
-            if let Some(status) = process.child.try_wait().unwrap() {
+            let exited = process.child.try_wait().unwrap();
+            assert!(
+                !root.join(format!("{phase}.ready")).try_exists().unwrap()
+                    && !root.join(format!("{phase}.calls")).try_exists().unwrap(),
+                "invalid recovery reached provider admission: {}",
+                process.diagnostic()
+            );
+            if let Some(status) = exited {
                 let log = process.diagnostic();
                 assert!(
                     !status.success(),
                     "invalid recovery unexpectedly exited successfully: {log}"
                 );
                 assert!(log.contains(expected), "wrong recovery refusal: {log}");
-                assert!(!root.join(format!("{phase}.ready")).exists());
-                assert!(!root.join(format!("{phase}.calls")).exists());
-                return;
+                return status;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("invalid recovery did not refuse before provider readiness");
+    .expect("invalid recovery did not refuse before provider readiness")
 }
 
 /// Ordinary recovery processes reopen the same frozen model permissions
@@ -961,6 +991,7 @@ async fn production_startup_and_cold_successor_preserve_bound_conversation_witho
     let mut first = start(root, "first");
     let first_pid = first.child.id();
     let first_ready = ready(root, "first", &mut first).await;
+    assert_eq!(first_ready["transfer"], serde_json::Value::Null);
     let old_actor: ActorRef = serde_json::from_value(first_ready["actor"].clone()).unwrap();
     let old = embedded_recovery::host_identity(&root.join("run"), "/root", old_actor);
     input(first_ready["address"].as_str().unwrap(), &old, None).await;
@@ -1001,6 +1032,7 @@ async fn production_startup_and_cold_successor_preserve_bound_conversation_witho
     );
     let second_ready = ready(root, "second", &mut second).await;
     let new_actor: ActorRef = serde_json::from_value(second_ready["actor"].clone()).unwrap();
+    assert_eq!(second_ready["transfer"], json!([old_actor, new_actor]));
     assert_eq!(old_actor.id, new_actor.id);
     assert_eq!(new_actor.incarnation.0, old_actor.incarnation.0 + 1);
     let new = embedded_recovery::host_identity(&root.join("run"), "/root", new_actor);
@@ -1890,6 +1922,38 @@ async fn production_missing_recovery_store_refuses_bound_root_without_rewriting_
     )
     .unwrap()
     .is_some());
+    // An openable but empty Store is just as much a loss as a missing file.
+    // Keep the original database and its WAL together across both refusals.
+    let harness = root.join("run/harness");
+    let retained = root.join("run/retained-harness");
+    let conversation_db = harness.join("store.sqlite");
+    std::fs::rename(&harness, &retained).unwrap();
+    std::fs::create_dir(&harness).unwrap();
+    let require_refusal = async |phase: &str, diagnostic: &str| {
+        let mut process = launch(root, phase, RecoveryExpectation::RefuseStartup);
+        let exit = refused(root, phase, &mut process, diagnostic).await;
+        assert_eq!(
+            exit.code(),
+            Some(crate::exomonad::HOST_BOOT_REFUSAL_EXIT),
+            "{}",
+            process.diagnostic()
+        );
+        assert_eq!(std::fs::read(&journal).unwrap(), journal_bytes);
+    };
+    const LOST_CONVERSATION: &str = "root startup lost its retained conversation";
+    const LOST_NOTEBOOK: &str = "root startup lost its retained public recovery domain";
+    drop(harness::store::Store::open(&conversation_db).unwrap());
+    require_refusal("empty-conversation-store", LOST_CONVERSATION).await;
+    assert!(harness::store::Store::open(&conversation_db)
+        .unwrap()
+        .agent(&harness::model::AgentPath("/root".into()))
+        .unwrap()
+        .is_none());
+    std::fs::rename(&harness, root.join("run/empty-harness")).unwrap();
+    require_refusal("missing-conversation-store", LOST_CONVERSATION).await;
+    assert!(!conversation_db.try_exists().unwrap());
+    std::fs::rename(retained, &harness).unwrap();
+
     let mut retained_files = Vec::new();
     for suffix in ["", "-wal", "-shm"] {
         let original = root.join(format!("run/recovery.sqlite{suffix}"));
@@ -1900,26 +1964,22 @@ async fn production_missing_recovery_store_refuses_bound_root_without_rewriting_
             retained_files.push((retained, bytes));
         }
     }
-    let mut refused_root = launch(
-        root,
-        "missing-recovery-store",
-        RecoveryExpectation::RefuseStartup,
+    require_refusal("missing-recovery-store", LOST_NOTEBOOK).await;
+    assert!(
+        !database.try_exists().unwrap(),
+        "refusal must not recreate a known-issued recovery store"
     );
-    refused(
-        root,
-        "missing-recovery-store",
-        &mut refused_root,
-        "root startup lost its retained public recovery domain",
+    drop(tidepool_runtime::session::RunRecoveryStore::create(&database).unwrap());
+    require_refusal("empty-recovery-store", LOST_NOTEBOOK).await;
+    assert!(tidepool_runtime::session::observe_declaration_domain(
+        &database,
+        tidepool_runtime::session::RecoveryDomainId::Root,
     )
-    .await;
-    assert_eq!(std::fs::read(&journal).unwrap(), journal_bytes);
+    .unwrap()
+    .is_none());
     for (retained, bytes) in retained_files {
         assert_eq!(std::fs::read(&retained).unwrap(), bytes);
     }
-    assert!(
-        !root.join("run/recovery.sqlite").exists(),
-        "refusal must not recreate a known-issued recovery store"
-    );
     finish_fixture(retained_root);
 }
 
@@ -1928,9 +1988,10 @@ async fn production_repeated_startup_crashes_roll_split_owners_forward_without_r
     tidepool_testing::eval_harness::require_extract();
     let retained_root = fixture().await;
     let root = retained_root.as_path();
+    let mut released = None;
     for (index, checkpoint) in [
         "admitted", "manifest", "manifest", "store", "manifest", "manifest", "store", "bound",
-        "released",
+        "released", "manifest", "admitted",
     ]
     .into_iter()
     .enumerate()
@@ -1955,6 +2016,9 @@ async fn production_repeated_startup_crashes_roll_split_owners_forward_without_r
             head.application.as_ref().unwrap().conversation.is_some(),
             matches!(checkpoint, "bound" | "released")
         );
+        if checkpoint == "released" {
+            released = Some(head.admission.actor);
+        }
         if index == 5 {
             let intent = head.startup.as_ref().unwrap();
             assert_ne!(
@@ -1975,6 +2039,17 @@ async fn production_repeated_startup_crashes_roll_split_owners_forward_without_r
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!root.join("finally-ready.calls").exists());
     let actor: ActorRef = serde_json::from_value(final_ready["actor"].clone()).unwrap();
+    let conversation = released.unwrap();
+    let records = exomonad_actor::ActorRecoveryJournal::read_observed(
+        &root.join("run/actor-lifecycle.v2.jsonl"),
+    )
+    .unwrap();
+    let head = latest_durable_root_application(&records).unwrap().unwrap();
+    let intent = head.startup.as_ref().unwrap();
+    assert_ne!(intent.predecessor, intent.manifest_predecessor);
+    assert_ne!(intent.predecessor, Some(conversation));
+    assert_ne!(intent.manifest_predecessor, Some(conversation));
+    assert_eq!(final_ready["transfer"], json!([conversation, actor]));
     let identity = embedded_recovery::host_identity(&root.join("run"), "/root", actor);
     input(final_ready["address"].as_str().unwrap(), &identity, None).await;
     wait_calls(root, "finally-ready").await;
@@ -2159,6 +2234,7 @@ async fn production_interrupted_notebook_effect_blocks_continuation_without_repl
     let mut recovered = start(root, "interrupt-recovered");
     let second = ready(root, "interrupt-recovered", &mut recovered).await;
     let successor: ActorRef = serde_json::from_value(second["actor"].clone()).unwrap();
+    assert_eq!(second["transfer"], json!([actor, successor]));
     assert_ne!(actor, successor);
     let records = exomonad_actor::ActorRecoveryJournal::read_observed(&journal).unwrap();
     let startup = records

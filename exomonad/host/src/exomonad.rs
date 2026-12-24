@@ -1314,6 +1314,8 @@ pub struct RunStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable_actors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Confirmed conversation transfers. Readiness and continuity of live
+    /// Haskell bindings are separate observations.
     pub recovered_actors: Vec<RecoveredActorObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Latest host-owned observation, retained after host exit.
@@ -2685,6 +2687,34 @@ fn write_coordination_failure(
     persist_status(status_path, &status)
 }
 
+fn write_actor_recovery(
+    status_path: &Path,
+    run_id: &str,
+    host_generation: u64,
+    root: ActorRef,
+    conversation_predecessor: Option<ActorRef>,
+    unavailable: Vec<ActorRef>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut status = decode_run_status(&std::fs::read(status_path)?)?;
+    if status.run_id != run_id || status.host_generation != host_generation {
+        return Ok(false);
+    }
+    status.recovered_actors = conversation_predecessor
+        .map(|predecessor| RecoveredActorObservation {
+            predecessor,
+            actor: root,
+        })
+        .into_iter()
+        .collect();
+    status.unavailable_actors = unavailable
+        .into_iter()
+        .map(|actor| format!("{}-{}", actor.id.0, actor.incarnation.0))
+        .collect();
+    status.unavailable_actors.sort();
+    persist_status(status_path, &status)?;
+    Ok(true)
+}
+
 fn write_actor_observations(
     status_path: &Path,
     run_id: &str,
@@ -2814,7 +2844,7 @@ fn settle_host_completion(
                     stage: host_shutdown::PublicationStage::TerminalStatus,
                     source,
                     cleanup,
-                    retained: Some(cause),
+                    retained: Some(cause.into()),
                 }));
             }
             if let Err(source) = host_shutdown::publish_receipt(
@@ -2835,10 +2865,10 @@ fn settle_host_completion(
                     stage: host_shutdown::PublicationStage::Receipt,
                     source: source.into(),
                     cleanup,
-                    retained: Some(cause),
+                    retained: Some(cause.into()),
                 }));
             }
-            Err(HostCommandError::other(cause))
+            Err(cause)
         }
         Ok(host_shutdown::HostCompletion::Completed { cleanup }) => {
             match write_host_terminal_status(&options, generation, RunPhase::Exited) {
@@ -2923,11 +2953,6 @@ async fn run_host(
     )
     .map_err(boot_refusal)?;
     let accepted_source = admission.active_source().to_owned();
-    let mut unavailable_actors = Vec::new();
-    let mut actor_observations = None;
-    let mut actor_observer: Option<
-        tokio::sync::watch::Receiver<crate::actor_host::HostActorObservation>,
-    > = None;
     let lost_state = recovery_lost_state(host_generation);
     let configuration = admission.frozen().config().map_err(boot_refusal)?;
     if configuration.launch.backend != ExomonadBackend::Embedded {
@@ -2985,8 +3010,7 @@ async fn run_host(
                 restored_source: Some(accepted_source.clone()),
             },
         )
-        .at_generation(host_generation)
-        .with_unavailable_actors(unavailable_actors.clone());
+        .at_generation(host_generation);
         status.lost_state = lost_state.clone();
         write_status(&options.status_path, &status)?;
     }
@@ -3011,7 +3035,7 @@ async fn run_host(
     };
     if host_generation > 1 {
         let notice = format!(
-            "Host replacement attempt [{}:{}]. Reopened accepted source {} after the command resource owner confirmed predecessor cleanup. Prior process-local computations and bindings, if any, are unavailable. Unresolved tool calls are not replayed. Inspect durable actor and command observations before starting new work.",
+            "Host replacement attempt [{}:{}]. Reopened accepted source {} after the command resource owner confirmed predecessor cleanup. Prior process-local computations and bindings, if any, are unavailable. Unresolved tool calls are not replayed. See status.json for confirmed conversation transfers, unavailable actors and command observations for this generation.",
             options.run_id, host_generation, accepted_source
         );
         tidepool_atomic_write::write_durable(
@@ -3019,30 +3043,22 @@ async fn run_host(
             notice.as_bytes(),
         )
         .map_err(HostCommandError::other)?;
-    }
-    let mut recovered_actors = Vec::new();
-    if host_generation > 1 {
-        let status = observe_run_runtime(
-            RunStatus::new(
-                &options.run_id,
-                &options.workspace,
-                &options.session,
-                options.agent.clone(),
-                RunPhase::Recovering {
-                    stage: RecoveryStage::RestoringActors,
-                    restored_source: Some(accepted_source.clone()),
-                },
-            )
-            .at_generation(host_generation)
-            .with_unavailable_actors(unavailable_actors.clone()),
-            &command_resources,
-            &recovered_actors,
-            &lost_state,
+        let mut status = RunStatus::new(
+            &options.run_id,
+            &options.workspace,
+            &options.session,
+            options.agent.clone(),
+            RunPhase::Recovering {
+                stage: RecoveryStage::RestoringActors,
+                restored_source: Some(accepted_source.clone()),
+            },
         )
-        .await;
+        .at_generation(host_generation);
+        status.lost_state = lost_state;
+        status.resource_service = observe_resource_service(&command_resources).await;
         write_status(&options.status_path, &status)?;
     }
-    let (readiness_tx, mut readiness_rx) = mpsc::unbounded_channel();
+    let (readiness_tx, readiness_rx) = mpsc::unbounded_channel();
     let actor_config = admission
         .into_host_config(
             options.agent.clone(),
@@ -3075,161 +3091,133 @@ async fn run_host(
         run_id = %options.run_id
     ));
 
+    observe_host_run(
+        &options.status_path,
+        &options.run_id,
+        host_generation,
+        readiness_rx,
+        run,
+        || observe_resource_service(&command_resources),
+    )
+    .await
+}
+
+async fn observe_host_run<T, F: std::future::Future<Output = ResourceServiceObservation>>(
+    status_path: &Path,
+    run_id: &str,
+    host_generation: u64,
+    mut readiness_rx: mpsc::UnboundedReceiver<crate::actor_host::ActorHostReadiness>,
+    run: impl std::future::Future<Output = T>,
+    observe_resources: impl Fn() -> F,
+) -> T {
+    use crate::actor_host::{ActorHostReadiness, HostActorObservation};
+    let mut actor_observer: Option<tokio::sync::watch::Receiver<HostActorObservation>> = None;
+    let publish = |observer: &mut tokio::sync::watch::Receiver<HostActorObservation>| {
+        let actors = observer.borrow_and_update().clone();
+        if let Err(error) = write_actor_observations(status_path, run_id, host_generation, actors) {
+            tracing::error!(%error, "could not publish actor availability");
+        }
+    };
     tokio::pin!(run);
+    let mut finished = None;
     loop {
-        tokio::select! {
+        let event = tokio::select! {
+            result = &mut run, if finished.is_none() => {
+                // The host can publish a transfer and finish in one poll.
+                // Drain accepted facts, but never promote a stopped listener.
+                finished = Some(result);
+                readiness_rx.close();
+                continue;
+            }
             changed = async {
                 match actor_observer.as_mut() {
                     Some(observer) => observer.changed().await,
                     None => std::future::pending().await,
                 }
-            } => {
-                if changed.is_err() {
-                    actor_observer = None;
-                    continue;
+            }, if finished.is_none() => {
+                match (changed, &mut actor_observer) {
+                    (Ok(()), Some(actors)) => publish(actors),
+                    _ => actor_observer = None,
                 }
-                let actors = actor_observer.as_mut().unwrap().borrow_and_update().clone();
-                actor_observations = Some(actors.clone());
-                if let Err(error) = write_actor_observations(
-                    &options.status_path, &options.run_id, host_generation,
-                    actors,
+                continue;
+            }
+            Some(event) = readiness_rx.recv() => event,
+            else => {
+                // A final watch update may race the end of the event stream.
+                if let Some(actors) = &mut actor_observer {
+                    publish(actors);
+                }
+                return finished.expect("the run is polled until completion");
+            }
+        };
+        match event {
+            ActorHostReadiness::ActorsObserved { mut actors } => {
+                publish(&mut actors);
+                actor_observer = Some(actors);
+            }
+            ActorHostReadiness::CoordinationFailed { root, error } => {
+                tracing::error!(actor = ?root, %error, "root coordination failed; preserving native application");
+                let latest_actors = actor_observer
+                    .as_mut()
+                    .map(|observer| observer.borrow_and_update().clone());
+                if let Err(error) = write_coordination_failure(
+                    status_path,
+                    run_id,
+                    host_generation,
+                    latest_actors,
+                    &error,
                 ) {
-                    tracing::error!(%error, "could not publish actor availability");
+                    tracing::error!(%error, "could not publish root failure");
                 }
             }
-            readiness = readiness_rx.recv() => match readiness {
-                Some(crate::actor_host::ActorHostReadiness::ActorsObserved { mut actors }) => {
-                    let initial = actors.borrow_and_update().clone();
-                    if let Err(error) = write_actor_observations(
-                        &options.status_path, &options.run_id, host_generation, initial.clone(),
-                    ) {
-                        tracing::error!(%error, "could not publish initial actor availability");
-                    }
-                    actor_observations = Some(initial);
-                    actor_observer = Some(actors);
+            ActorHostReadiness::EmbeddedReady { root, address } => {
+                if finished.is_some() {
+                    continue;
                 }
-                Some(crate::actor_host::ActorHostReadiness::CoordinationFailed { root, error }) => {
-                    tracing::error!(actor = ?root, %error, "root coordination failed; preserving native application");
-                    let latest_actors = actor_observer.as_mut()
-                        .map(|observer| observer.borrow_and_update().clone());
-                    if let Some(actors) = &latest_actors {
-                        actor_observations = Some(actors.clone());
-                    }
-                    if let Err(error) = write_coordination_failure(
-                        &options.status_path,
-                        &options.run_id,
-                        host_generation,
-                        latest_actors,
-                        &error,
-                    ) {
-                        tracing::error!(%error, "could not publish root failure; host remains active");
-                    }
-                }
-                Some(crate::actor_host::ActorHostReadiness::EmbeddedReady { root, address }) => {
-                    if let Some(observer) = actor_observer.as_mut() {
-                        actor_observations = Some(observer.borrow_and_update().clone());
-                    }
-                    let mut status = match std::fs::read(&options.status_path)
-                        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
-                        .and_then(|bytes| decode_run_status(&bytes)) {
-                        Ok(status) if status.run_id == options.run_id && status.host_generation == host_generation => status,
-                        Ok(_) => continue,
-                        Err(error) => {
-                            tracing::error!(%error, "could not read status for embedded readiness");
-                            continue;
-                        }
-                    };
-                    status = observe_run_runtime(status, &command_resources, &recovered_actors, &lost_state).await;
-                    // Resource observation awaits. Read the latest selection again before
-                    // admitting a readiness event that may have been queued for an old root.
-                    if let Some(observer) = actor_observer.as_mut() {
-                        actor_observations = Some(observer.borrow_and_update().clone());
-                    }
-                    if let Some(actors) = &actor_observations {
-                        status.replace_actor_observations(host_generation, actors.clone());
-                    }
-                    let admitted = status.admit_embedded_ready(root, address);
-                    if let Err(error) = write_status(&options.status_path, &status) {
-                        tracing::error!(%error, "could not publish embedded readiness; host remains active");
-                    }
-                    if admitted {
-                        tracing::info!(run_id = %options.run_id, actor = ?root, %address,
-                            "Exomonad embedded browser service is ready");
-                    }
-                }
-                Some(crate::actor_host::ActorHostReadiness::ActorRecovered { predecessor, actor }) => {
-                    let observation = RecoveredActorObservation { predecessor, actor };
-                    if !recovered_actors.contains(&observation) {
-                        recovered_actors.push(observation);
-                        recovered_actors.sort_by_key(|recovered| {
-                            (recovered.actor.id, recovered.actor.incarnation)
-                        });
-                    }
-                    unavailable_actors.retain(|unavailable| {
-                        unavailable
-                            .split_once('-')
-                            .and_then(|(id, _)| id.parse::<u64>().ok())
-                            != Some(predecessor.id.0)
-                    });
-                    match std::fs::read(&options.status_path)
-                        .map_err(Box::<dyn std::error::Error>::from)
-                        .and_then(|bytes| decode_run_status(&bytes))
+                // Select both the generation and the actor after the resource wait.
+                let resources = observe_resources().await;
+                let mut status = match read_retained_run_status(status_path) {
+                    Ok(Some(status))
+                        if status.run_id == run_id && status.host_generation == host_generation =>
                     {
-                        Ok(mut status) if status.host_generation == host_generation => {
-                            status.unavailable_actors = unavailable_actors.clone();
-                            let status = observe_run_runtime(
-                                status,
-                                &command_resources,
-                                &recovered_actors,
-                                &lost_state,
-                            ).await;
-                            if let Err(error) = write_status(&options.status_path, &status) {
-                                tracing::error!(%error, "could not publish recovered actor status");
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "recovered actor became ready before run status could be updated");
-                        }
+                        status
                     }
-                    tracing::info!(
-                        predecessor = %predecessor,
-                        actor = %actor,
-                        "actor conversation recovered in a fresh incarnation"
+                    Ok(_) => continue,
+                    Err(error) => {
+                        tracing::error!(%error, "could not read status for embedded readiness");
+                        continue;
+                    }
+                };
+                status.resource_service = resources;
+                if let Some(actors) = actor_observer.as_mut() {
+                    status.replace_actor_observations(
+                        host_generation,
+                        actors.borrow_and_update().clone(),
                     );
                 }
-                Some(crate::actor_host::ActorHostReadiness::ActorUnavailable { predecessor, reason }) => {
-                    let label = format!("{}-{}", predecessor.id.0, predecessor.incarnation.0);
-                    if !unavailable_actors.contains(&label) {
-                        unavailable_actors.push(label);
-                        unavailable_actors.sort();
-                    }
-                    match std::fs::read(&options.status_path)
-                        .map_err(Box::<dyn std::error::Error>::from)
-                        .and_then(|bytes| decode_run_status(&bytes))
-                    {
-                        Ok(mut status) if status.host_generation == host_generation => {
-                            status.unavailable_actors = unavailable_actors.clone();
-                            let status = observe_run_runtime(
-                                status,
-                                &command_resources,
-                                &recovered_actors,
-                                &lost_state,
-                            ).await;
-                            if let Err(error) = write_status(&options.status_path, &status) {
-                                tracing::error!(%error, "could not publish unavailable actor status");
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::debug!(%error, "unavailable actor preceded initial run status");
-                        }
-                    }
-                    tracing::warn!(actor = %predecessor, %reason, "durable actor remains unavailable");
+                let admitted = status.admit_embedded_ready(root, address);
+                if let Err(error) = write_status(status_path, &status) {
+                    tracing::error!(%error, "could not publish embedded readiness");
+                } else if admitted {
+                    tracing::info!(run_id, actor = ?root, %address, "Exomonad embedded browser service is ready");
                 }
-                None => return run.await,
-            },
-            result = &mut run => return result,
+            }
+            ActorHostReadiness::RecoveryObserved {
+                root,
+                conversation_predecessor,
+                unavailable,
+            } => {
+                if let Err(error) = write_actor_recovery(
+                    status_path,
+                    run_id,
+                    host_generation,
+                    root,
+                    conversation_predecessor,
+                    unavailable,
+                ) {
+                    tracing::error!(%error, "could not publish actor recovery");
+                }
+            }
         }
     }
 }
@@ -3606,11 +3594,6 @@ impl RunStatus {
         self
     }
 
-    fn with_unavailable_actors(mut self, actors: Vec<String>) -> Self {
-        self.unavailable_actors = actors;
-        self
-    }
-
     fn replace_actor_observations(
         &mut self,
         host_generation: u64,
@@ -3710,38 +3693,30 @@ impl RunStatus {
     }
 }
 
-async fn observe_run_runtime(
-    mut status: RunStatus,
+async fn observe_resource_service(
     resources: &std::sync::Arc<exomonad_node::command_resources::CommandResourceClient>,
-    recovered_actors: &[RecoveredActorObservation],
-    lost_state: &[String],
-) -> RunStatus {
-    status.recovered_actors = recovered_actors.to_vec();
-    status.lost_state = lost_state.to_vec();
-    status.resource_service =
-        match tokio::time::timeout(Duration::from_secs(2), resources.observation()).await {
-            Ok(Ok(observation)) => ResourceServiceObservation {
-                healthy: Some(true),
-                resources: Some(observation),
-                detail: None,
-            },
-            Ok(Err(error)) => ResourceServiceObservation {
-                healthy: Some(false),
-                resources: None,
-                detail: Some(format!(
-                    "resource service unavailable; accepted commands remain retained: {error}"
-                )),
-            },
-            Err(_) => ResourceServiceObservation {
-                healthy: Some(false),
-                resources: None,
-                detail: Some(
-                    "resource service observation timed out; accepted commands remain retained"
-                        .into(),
-                ),
-            },
-        };
-    status
+) -> ResourceServiceObservation {
+    match tokio::time::timeout(Duration::from_secs(2), resources.observation()).await {
+        Ok(Ok(observation)) => ResourceServiceObservation {
+            healthy: Some(true),
+            resources: Some(observation),
+            detail: None,
+        },
+        Ok(Err(error)) => ResourceServiceObservation {
+            healthy: Some(false),
+            resources: None,
+            detail: Some(format!(
+                "resource service unavailable; accepted commands remain retained: {error}"
+            )),
+        },
+        Err(_) => ResourceServiceObservation {
+            healthy: Some(false),
+            resources: None,
+            detail: Some(
+                "resource service observation timed out; accepted commands remain retained".into(),
+            ),
+        },
+    }
 }
 
 fn write_status(path: &Path, status: &RunStatus) -> Result<(), Box<dyn std::error::Error>> {
@@ -6144,6 +6119,30 @@ mod tests {
         ));
         assert!(recovered.root.is_none());
         assert_eq!(recovered.lost_state, recovery_lost_state(2));
+        let successor = ActorRef {
+            id: root.id,
+            incarnation: lease.incarnation(),
+        };
+        assert!(write_actor_recovery(
+            &options.status_path,
+            "run-1",
+            2,
+            successor,
+            Some(root),
+            vec![]
+        )
+        .unwrap());
+        write_host_terminal_status(&options, 2, RunPhase::Exited).unwrap();
+        let stopped = read_retained_run_status(&options.status_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stopped.recovered_actors,
+            [RecoveredActorObservation {
+                predecessor: root,
+                actor: successor
+            }]
+        );
         for wrong_run in [false, true] {
             let mut conflicting = recovered.clone();
             if wrong_run {
@@ -6201,6 +6200,168 @@ mod tests {
         );
         assert!(!status.admit_embedded_ready(root, "127.0.0.1:1234".parse().unwrap()));
         assert!(status.admit_embedded_ready(next, "127.0.0.1:1234".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn host_exit_preserves_transfer_and_final_actors_without_admitting_queued_readiness() {
+        use crate::actor_host::ActorHostReadiness;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.json");
+        let status = RunStatus::new(
+            "run-1",
+            directory.path(),
+            "exomonad-work",
+            test_agent_defaults(),
+            RunPhase::Starting,
+        )
+        .at_generation(2);
+        persist_status(&path, &status).unwrap();
+        let read = || read_retained_run_status(&path).unwrap().unwrap();
+        let root = ActorRef::first(exomonad_actor::ActorId(8));
+        let predecessor = ActorRef::first(exomonad_actor::ActorId(7));
+        let terminal = exomonad_actor::ActorTerminal {
+            kind: exomonad_actor::ActorExitKind::Interrupted,
+            summary: "root interrupted".into(),
+            diagnostic: None,
+        };
+        let (actor_tx, actors) = tokio::sync::watch::channel(root_observation(root, None, vec![]));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let run = async {
+            tx.send(ActorHostReadiness::ActorsObserved { actors })
+                .unwrap();
+            // Install the watch before completing with both queues nonempty.
+            while read().root.is_none() {
+                tokio::task::yield_now().await;
+            }
+            tx.send(ActorHostReadiness::RecoveryObserved {
+                root,
+                conversation_predecessor: Some(predecessor),
+                unavailable: vec![],
+            })
+            .unwrap();
+            tx.send(ActorHostReadiness::EmbeddedReady {
+                root,
+                address: "127.0.0.1:1234".parse().unwrap(),
+            })
+            .unwrap();
+            actor_tx.send_replace(root_observation(root, Some(terminal.clone()), vec![]));
+            7u8
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            observe_host_run(&path, "run-1", 2, rx, run, || async {
+                panic!("a stopped host must not refresh listener readiness")
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 7);
+        let observed = read();
+        assert_eq!(
+            observed.recovered_actors,
+            [RecoveredActorObservation {
+                predecessor,
+                actor: root
+            }]
+        );
+        assert_eq!(
+            observed.phase,
+            RunPhase::Failed {
+                error: terminal.summary.clone()
+            }
+        );
+        let observed = observed.root.unwrap();
+        assert_eq!(observed.actor, root);
+        assert_eq!(observed.terminal, Some(terminal));
+        assert_eq!(observed.readiness, RootReadiness::Awaiting);
+    }
+
+    #[tokio::test]
+    async fn readiness_rechecks_generation_after_resource_observation() {
+        use crate::actor_host::ActorHostReadiness;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.json");
+        let status = RunStatus::new(
+            "run-1",
+            directory.path(),
+            "exomonad-work",
+            test_agent_defaults(),
+            RunPhase::Starting,
+        )
+        .at_generation(2);
+        persist_status(&path, &status).unwrap();
+        let root = ActorRef::first(exomonad_actor::ActorId(8));
+        let (_actor_tx, actors) = tokio::sync::watch::channel(root_observation(root, None, vec![]));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let observed = tokio::sync::Notify::new();
+        let run = async {
+            tx.send(ActorHostReadiness::ActorsObserved { actors })
+                .unwrap();
+            tx.send(ActorHostReadiness::EmbeddedReady {
+                root,
+                address: "127.0.0.1:1234".parse().unwrap(),
+            })
+            .unwrap();
+            observed.notified().await;
+        };
+        let next = status.at_generation(3);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            observe_host_run(&path, "run-1", 2, rx, run, || async {
+                persist_status(&path, &next).unwrap();
+                observed.notify_one();
+                ResourceServiceObservation::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_retained_run_status(&path).unwrap().unwrap(), next);
+    }
+
+    #[test]
+    fn conversation_transfer_is_generation_scoped_and_independent_of_readiness() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.json");
+        let phase = RunPhase::Recovering {
+            stage: RecoveryStage::RestoringActors,
+            restored_source: None,
+        };
+        let status = RunStatus::new(
+            "run-1",
+            directory.path(),
+            "exomonad-work",
+            test_agent_defaults(),
+            phase.clone(),
+        )
+        .at_generation(4);
+        persist_status(&path, &status).unwrap();
+        let root = ActorRef::first(exomonad_actor::ActorId(8));
+        let predecessor = ActorRef::first(exomonad_actor::ActorId(7));
+        let other = ActorRef {
+            id: predecessor.id,
+            incarnation: exomonad_actor::Incarnation(2),
+        };
+        let publish = |run: &str, generation| {
+            write_actor_recovery(&path, run, generation, root, Some(predecessor), vec![other])
+                .unwrap()
+        };
+        let read = || decode_run_status(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!publish("run-2", 4));
+        assert!(!publish("run-1", 3));
+        assert_eq!(read(), status);
+        assert!(publish("run-1", 4));
+        let observed = read();
+        assert_eq!(observed.phase, phase);
+        assert_eq!(observed.unavailable_actors, ["7-2"]);
+        assert_eq!(
+            observed.recovered_actors,
+            [RecoveredActorObservation {
+                predecessor,
+                actor: root
+            }]
+        );
+        write_coordination_failure(&path, "run-1", 4, None, &"startup interrupted").unwrap();
+        assert_eq!(read().recovered_actors, observed.recovered_actors);
     }
 
     #[test]

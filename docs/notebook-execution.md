@@ -52,6 +52,12 @@ available now. The views follow the same name selection as compilation.
 Two captured scopes can have the same restored declarations and different
 unavailable names. Store readiness is a separate observation.
 
+The operator's `status.json` records a conversation transfer only after
+the Store and journal confirm it. The predecessor identifies the last
+conversation owner. An interrupted startup can leave a newer journal entry
+or notebook manifest. A transfer alone does not establish interactive
+readiness or permission to resume an interrupted operation.
+
 An interrupted effect can have changed the outside world even if none of
 the cell's names was published. Check the operation and its external result
 before deciding what to do next. A new input can be admitted while unresolved

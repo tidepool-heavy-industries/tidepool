@@ -1,22 +1,87 @@
 //! Durable attachment belongs to the existing journal, Store and retained run
 //! lease. This adapter carries their authority across the attachment barrier.
 
-use super::HostIncarnationLease;
+use super::{HostIncarnationLease, StartupRecoveryRefusal};
+use exomonad_actor::{DurableActorApplication, DurableActorRecord, RootStartupManifestPin};
 
-pub(super) struct EmbeddedStartupRecovery {
-    pub(super) lease: Arc<HostIncarnationLease>,
-    pub(super) journal: Arc<ActorRecoveryJournal>,
-    pub(super) store: Arc<harness::store::Store>,
-    pub(super) root_binding_path: PathBuf,
-    pub(super) manifest: Option<(ActorRef, exomonad_actor::RootStartupManifestPin)>,
+#[derive(Clone, Copy, Debug)]
+pub(super) enum RecoveryStore {
+    Notebook,
+    Conversation,
 }
-/// Observe retained prerequisites before opening either mutable recovery store.
+
+impl RecoveryStore {
+    fn path(self, run_root: &Path) -> PathBuf {
+        match self {
+            Self::Notebook => super::root_declaration_recovery::store_path(run_root),
+            Self::Conversation => run_root.join("harness/store.sqlite"),
+        }
+    }
+
+    /// Both a missing file and an open database without its owner must
+    /// satisfy the same journal evidence. Before the first bound application
+    /// the two stores can have advanced independently.
+    fn issued_on(self, chain: &[&DurableActorRecord]) -> bool {
+        chain.iter().any(|record| {
+            record
+                .application
+                .as_ref()
+                .is_some_and(|app| app.conversation.is_some())
+                || record.startup.as_ref().is_some_and(|intent| match self {
+                    Self::Notebook => intent.manifest.is_some(),
+                    Self::Conversation => intent.store_predecessor.is_some(),
+                })
+        })
+    }
+
+    fn existing_file(self, run_root: &Path) -> std::io::Result<Option<PathBuf>> {
+        let path = self.path(run_root);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => Ok(Some(path)),
+            Ok(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "recovery store is not a regular file",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn missing(self, run_root: &Path) -> StartupRecoveryRefusal {
+        StartupRecoveryRefusal::MissingIssuedRecoveryStore {
+            store: self,
+            path: self.path(run_root),
+        }
+    }
+}
+
+impl std::fmt::Display for RecoveryStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Notebook => "public recovery domain",
+            Self::Conversation => "conversation",
+        })
+    }
+}
+
+/// Immutable observations made before opening either mutable recovery store.
+/// Admission revalidates the exact manifest pin after compiler preparation.
+pub(super) struct ObservedStartupRecovery {
+    application: Option<DurableActorApplication>,
+    pub(super) manifest: Option<(ActorRef, RootStartupManifestPin)>,
+}
+
 pub(super) async fn observe_boot(
     journal: &ActorRecoveryJournal,
     run_root: &Path,
-) -> Result<Vec<exomonad_actor::DurableActorRecord>, Box<dyn std::error::Error>> {
+    lease: &HostIncarnationLease,
+) -> Result<ObservedStartupRecovery, Box<dyn std::error::Error>> {
+    if !lease.owns_run(run_root)? {
+        return Err("startup binding lacks its exact run lease".into());
+    }
     let records = journal.validated_records().await?;
-    if let Some(head) = super::latest_durable_root_application(&records)? {
+    let chain = super::root_startup_chain(&records)?;
+    let application = if let Some(head) = chain.first() {
         if journal
             .initial_context(head.admission.actor)
             .await?
@@ -28,183 +93,109 @@ pub(super) async fn observe_boot(
                 )
             })
         {
-            return Err(super::StartupRecoveryRefusal::InterruptedInitialContext {
+            return Err(StartupRecoveryRefusal::InterruptedInitialContext {
                 actor: head.admission.actor,
             }
             .into());
         }
+        Some(
+            head.application
+                .clone()
+                .ok_or("root startup application is absent")?,
+        )
+    } else {
+        None
+    };
+    if RecoveryStore::Conversation.issued_on(&chain)
+        && RecoveryStore::Conversation
+            .existing_file(run_root)?
+            .is_none()
+    {
+        return Err(RecoveryStore::Conversation.missing(run_root).into());
     }
-    let chain = super::root_startup_chain(&records)?;
-    let native_issued = chain.iter().any(|record| {
-        record
-            .startup
-            .as_ref()
-            .is_some_and(|intent| intent.manifest.is_some())
-            || record
-                .application
-                .as_ref()
-                .is_some_and(|application| application.conversation.is_some())
-    });
-    let conversation_issued = chain.iter().any(|record| {
-        record
-            .startup
-            .as_ref()
-            .is_some_and(|intent| intent.store_predecessor.is_some())
-            || record
-                .application
-                .as_ref()
-                .is_some_and(|application| application.conversation.is_some())
-    });
-    for (issued, path) in [
-        (
-            native_issued,
-            super::root_declaration_recovery::store_path(run_root),
-        ),
-        (conversation_issued, run_root.join("harness/store.sqlite")),
-    ] {
-        if !issued {
-            continue;
-        }
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_file() => {}
-            Ok(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "issued recovery store is not a regular file",
-                )
-                .into())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(
-                    super::StartupRecoveryRefusal::MissingIssuedRecoveryStore { path }.into(),
-                );
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(records)
-}
-
-impl EmbeddedStartupRecovery {
-    /// Pair the boot owner's captured journal prefix with its compiler adapter.
-    pub(super) fn observe_manifest(
-        &mut self,
-        records: Vec<exomonad_actor::DurableActorRecord>,
-    ) -> ObservedStartupRecovery<'_> {
-        ObservedStartupRecovery {
-            startup: self,
-            records,
-        }
-    }
-
-    pub(super) async fn intent(
-        &self,
-        run_root: &Path,
-        actor: ActorRef,
-        accepted_source: Option<String>,
-        bootstrap_identity: String,
-    ) -> Result<exomonad_actor::RootStartupIntent, Box<dyn std::error::Error>> {
-        let records = self.journal.validated_records().await?;
-        let head = super::latest_durable_root_application(&records)?;
-        let mut store_predecessor = None;
-        for record in super::root_startup_chain(&records)? {
-            let identity = host_identity(run_root, "/root", record.admission.actor);
-            if self.store.embedded_binding_matches(&identity)? {
-                store_predecessor = Some(conversation(&identity));
+    // A domain attach may create the first empty domain. Resolve the retained
+    // selection before that is possible, including after an interrupted transfer.
+    let mut manifest = None;
+    if let Some(path) = RecoveryStore::Notebook.existing_file(run_root)? {
+        for record in &chain {
+            let actor = record.admission.actor;
+            let owner = tidepool_runtime::session::RecoveryPublicOwner::new(
+                &super::root_declaration_recovery::root_path(),
+                actor.incarnation.0,
+            )
+            .ok_or("root startup owner has no incarnation")?;
+            if let Some(pin) = RootStartupManifestPin::observe_for_actor(&path, &owner)? {
+                manifest = Some((actor, pin));
                 break;
             }
         }
-        if store_predecessor.is_none()
-            && self
-                .store
-                .agent(&harness::model::AgentPath("/root".into()))?
-                .is_some()
+    }
+    if manifest.is_none() && RecoveryStore::Notebook.issued_on(&chain) {
+        return Err(RecoveryStore::Notebook.missing(run_root).into());
+    }
+    Ok(ObservedStartupRecovery {
+        application,
+        manifest,
+    })
+}
+
+impl ObservedStartupRecovery {
+    /// A crash may leave the notebook, journal and conversation on different
+    /// predecessors. Keep the exact actor whose binding the Store confirmed.
+    pub(super) fn store_owner(
+        &self,
+        store: &harness::store::Store,
+        run_root: &Path,
+        records: &[DurableActorRecord],
+    ) -> Result<Option<ActorRef>, Box<dyn std::error::Error>> {
+        let chain = super::root_startup_chain(records)?;
+        for record in &chain {
+            let actor = record.admission.actor;
+            if store.embedded_binding_matches(&host_identity(run_root, "/root", actor))? {
+                if self.manifest.is_none() {
+                    return Err("root Store binding has no retained public manifest".into());
+                }
+                return Ok(Some(actor));
+            }
+        }
+        if store
+            .agent(&harness::model::AgentPath("/root".into()))?
+            .is_some()
         {
             return Err("root Store owner is outside the exact startup chain".into());
         }
-        if store_predecessor.is_some() && self.manifest.is_none() {
-            return Err("root Store binding has no retained public manifest".into());
+        if RecoveryStore::Conversation.issued_on(&chain) {
+            return Err(RecoveryStore::Conversation.missing(run_root).into());
         }
-        Ok(exomonad_actor::RootStartupIntent {
-            bootstrap_identity,
-            predecessor: head.map(|record| record.admission.actor),
-            manifest_predecessor: self.manifest.as_ref().map(|(actor, _)| *actor),
-            manifest: self.manifest.as_ref().map(|(_, pin)| pin.clone()),
-            store_predecessor,
-            binding_path: self.root_binding_path.clone(),
-            accepted_source,
-            conversation: conversation(&host_identity(run_root, "/root", actor)),
-        })
+        Ok(None)
     }
-}
-/// Owner-observed journal facts paired with their startup adapter. These
-/// observations select a retained manifest; they do not authorize its successor.
-pub(super) struct ObservedStartupRecovery<'a> {
-    startup: &'a mut EmbeddedStartupRecovery,
-    records: Vec<exomonad_actor::DurableActorRecord>,
-}
 
-impl ObservedStartupRecovery<'_> {
-    /// Runtime validates the manifest against the journal snapshot obtained
-    /// before compiler preparation, without calling the async journal owner.
     pub(super) fn validate_manifest(
-        self,
+        &self,
         library: &tidepool_runtime::session::SessionLib,
-        run_root: &Path,
+        binding_path: &Path,
         accepted_source: Option<&str>,
     ) -> Result<Option<tidepool_runtime::session::RecoveryPublicOwner>, Box<dyn std::error::Error>>
     {
-        if !self.startup.lease.owns_run(run_root)? {
-            return Err("startup binding lacks its exact run lease".into());
-        }
-        let records = &self.records;
-        if let Some(head) = super::latest_durable_root_application(records)? {
-            let application = head
-                .application
-                .as_ref()
-                .ok_or("root startup application is absent")?;
+        if let Some(application) = &self.application {
             if application.accepted_source.as_deref() != accepted_source
-                || application.binding_path != self.startup.root_binding_path
+                || application.binding_path != binding_path
             {
                 return Err("root startup changed its accepted source or binding path".into());
             }
         }
-        let path = super::root_declaration_recovery::store_path(run_root);
+        if let Some((_, pin)) = &self.manifest {
+            if !library.validate_recovered_public_owner(&pin.public_owner.owner)? {
+                return Err("root startup lost its selected public owner".into());
+            }
+            return Ok(Some(pin.public_owner.owner.clone()));
+        }
         if library.recovered_domain_presence()?
-            != tidepool_runtime::session::RecoveredDomainPresence::Published
+            == tidepool_runtime::session::RecoveredDomainPresence::Published
         {
-            if super::root_startup_chain(records)?.iter().any(|record| {
-                record
-                    .startup
-                    .as_ref()
-                    .is_some_and(|intent| intent.manifest.is_some())
-                    || record
-                        .application
-                        .as_ref()
-                        .is_some_and(|application| application.conversation.is_some())
-            }) {
-                return Err("root startup lost its retained public recovery domain".into());
-            }
-            return Ok(None);
+            return Err("root recovery domain owner is outside the exact startup chain".into());
         }
-        for record in super::root_startup_chain(records)? {
-            let owner = tidepool_runtime::session::RecoveryPublicOwner::new(
-                &super::root_declaration_recovery::root_path(),
-                record.admission.actor.incarnation.0,
-            )
-            .ok_or("root startup owner has no incarnation")?;
-            let Some(pin) =
-                exomonad_actor::RootStartupManifestPin::observe_for_actor(&path, &owner)?
-            else {
-                continue;
-            };
-            if library.validate_recovered_public_owner(&pin.public_owner.owner)? {
-                let predecessor = pin.public_owner.owner.clone();
-                self.startup.manifest = Some((record.admission.actor, pin));
-                return Ok(Some(predecessor));
-            }
-        }
-        Err("root recovery domain owner is outside the exact startup chain".into())
+        Ok(None)
     }
 }
 use exomonad_actor::{
