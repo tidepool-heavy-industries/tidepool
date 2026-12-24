@@ -406,22 +406,34 @@ fn w5_a5_static_and_already_old_results_are_noops() {
 
 #[test]
 fn w5_a5_stable_gate_rejects_forged_outside_references() {
+    use tidepool_heap::execution_descriptor::DescriptorTraceError::{
+        InvalidManagedPointer, InvalidManagedTag,
+    };
+    use tidepool_heap::managed_reference::untag;
     let program = static_constructor_program();
-    for kind in 0..3 {
+    for invalid in [
+        |_| (0, InvalidManagedPointer { address: 0 }),
+        |_| (0x1000, InvalidManagedPointer { address: 0x1000 }),
+        |address: usize| {
+            (
+                (address + 8) | 1,
+                InvalidManagedPointer {
+                    address: address + 8,
+                },
+            )
+        },
+        |address| (address | 2, InvalidManagedTag { address, tag: 2 }),
+    ] {
         let mut invocation = enter(&program);
         let slot = invocation.results.as_mut_ptr().cast::<*mut u8>();
-        let static_ref = unsafe { *slot as usize };
-        let forged = match kind {
-            0 => 0x1000_usize,
-            1 => (tidepool_heap::managed_reference::untag(static_ref) + 8) | 1,
-            _ => tidepool_heap::managed_reference::untag(static_ref) | 2,
-        };
+        let (forged, expected) = invalid(untag(unsafe { *slot as usize }));
         unsafe { *slot = forged as *mut u8 };
         let error = invocation.promote_result(0).unwrap_err();
         assert_scope_clear(&invocation);
-        assert!(matches!(
-            error,
-            ExecutionError::Runtime(failure) if matches!(failure.cause, RuntimeError::BadPointer { .. })
-        ));
+        let ExecutionError::Runtime(failure) = error else {
+            panic!("expected a runtime refusal, got {error:?}");
+        };
+        assert_eq!(failure.cause, RuntimeError::PromotionPreparation(expected));
+        assert_eq!(unsafe { *slot as usize }, forged);
     }
 }

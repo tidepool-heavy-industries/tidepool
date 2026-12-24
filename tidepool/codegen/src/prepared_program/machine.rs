@@ -287,7 +287,9 @@ pub struct CollectionPressure {
     pub external_bytes: usize,
     /// Old-space regions that address lookups must consider.
     pub old_arenas: usize,
-    /// Reserved arena storage including unused promotion capacity.
+    /// Bytes occupied by objects, whether reachable or awaiting collection.
+    pub used_arena_bytes: usize,
+    /// Reserved arena storage including spare capacity after compaction.
     pub arena_bytes: usize,
 }
 
@@ -1339,6 +1341,7 @@ impl<'code> PreparedMachine<'code> {
             external_bytes: self.machine.retained_external_bytes(),
             old_arenas: self.old_space.prepared_arenas.len(),
             arena_bytes: self.old_space.prepared_arenas.reserved_bytes(),
+            used_arena_bytes: self.old_space.prepared_bytes_used(),
         }
     }
 
@@ -12943,6 +12946,66 @@ mod tests {
         );
         assert!(machine.release(small));
         assert!(machine.release(large));
+    }
+
+    #[test]
+    fn promotion_reserves_only_the_selected_graph_among_live_siblings() {
+        // Each chain occupies at least 256 KiB. Charging four unselected
+        // siblings would cross the runtime's MiB threshold for a major GC.
+        const DEPTH: usize = 16 * 1024;
+        let (mut machine, program) = PreparedMachine::new(
+            boxed_shape_program(930, 931),
+            PreparedMachineOptions {
+                nursery_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        machine.pin(program).unwrap();
+        let realm = RealmId::fresh();
+        let chain = build_boxed(&mut machine, realm, DEPTH, 930, 931).unwrap();
+        let chain_bytes = machine.old_bytes_live();
+        let before = machine.collection_pressure();
+        assert!(chain_bytes >= 256 * 1024);
+        assert!(before.arena_bytes >= chain_bytes);
+
+        let mut units = Vec::new();
+        for _ in 0..4 {
+            let unit = machine
+                .managed_builder(|mut builder| {
+                    let unit = builder.constructor(DataConId(930), [])?;
+                    let mut sibling =
+                        builder.constructor(DataConId(931), [ManagedField::Borrow(&unit)])?;
+                    for _ in 1..DEPTH {
+                        sibling =
+                            builder.constructor(DataConId(931), [ManagedField::Node(sibling)])?;
+                    }
+                    assert_eq!(builder.temporary_root_metrics().1, 2);
+                    builder.finish(realm, unit)
+                })
+                .unwrap();
+            units.push(unit);
+        }
+        let after = machine.collection_pressure();
+        let allocated: usize = machine
+            .machine
+            .old_space_arena_ranges()
+            .into_iter()
+            .map(|(start, end)| end as usize - start as usize)
+            .sum();
+        assert_eq!(after.arena_bytes, allocated);
+        assert_eq!(after.used_arena_bytes, machine.old_bytes_live());
+        let unit_bytes = machine.old_bytes_live() - chain_bytes;
+        assert!(unit_bytes > 0 && unit_bytes < 1024);
+        assert_eq!(after.arena_bytes - before.arena_bytes, unit_bytes);
+
+        assert!(machine.release(chain));
+        let token = machine.quiesce().unwrap();
+        assert_eq!(machine.collect_major(token).unwrap().old_bytes, unit_bytes);
+        for unit in units {
+            let observed = machine.observe_handle(program, unit, 100).unwrap();
+            assert_eq!(boxed_depth(&observed, 930, 931), Some(0));
+            assert!(machine.release(unit));
+        }
     }
 
     /// Slice 1c: a value graph reached from two handles (the outer value and

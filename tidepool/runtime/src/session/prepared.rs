@@ -2721,7 +2721,14 @@ pub struct PreparedEngine {
 struct CollectionBaseline {
     completed: u64,
     survivors: CollectionPressure,
-    live_bytes: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CollectionTrigger {
+    Storage,
+    ArenaCount,
+    ProgramCount,
+    DescriptorCount,
 }
 
 impl CollectionBaseline {
@@ -2729,7 +2736,7 @@ impl CollectionBaseline {
     /// session still collects every four installations. A large one can
     /// accumulate at most four waves of eight single-program displays.
     /// Parcel imports may add arenas without installing a single image.
-    fn due(&self, current: CollectionPressure) -> bool {
+    fn trigger(&self, current: CollectionPressure) -> Option<CollectionTrigger> {
         const MIN_INSTALLS: usize = 4;
         const MAX_GROWTH: usize = 32;
         const GROWTH_BYTES: usize = 1024 * 1024;
@@ -2741,14 +2748,36 @@ impl CollectionBaseline {
         // Charge a MiB of combined growth, including before the first
         // collection. A percentage of a few live words is too small to
         // justify scanning thousands of programs after one tiny promotion.
-        let bytes = (current.arena_bytes - live.arena_bytes)
-            + current.external_bytes.saturating_sub(live.external_bytes)
-            + (current.instance_bytes - live.instance_bytes);
-        bytes >= GROWTH_BYTES
-            || added.max(arenas) >= MAX_GROWTH
-            || (added >= MIN_INSTALLS
-                && (added >= live.programs.div_ceil(16)
-                    || descriptors >= live.descriptor_rows.div_ceil(16).max(1)))
+        let arena_bytes = current.arena_bytes - live.arena_bytes;
+        let external_bytes = current.external_bytes.saturating_sub(live.external_bytes);
+        let instance_bytes = current.instance_bytes - live.instance_bytes;
+        let trigger = if arena_bytes + external_bytes + instance_bytes >= GROWTH_BYTES {
+            Some(CollectionTrigger::Storage)
+        } else if arenas >= MAX_GROWTH {
+            Some(CollectionTrigger::ArenaCount)
+        } else if added >= MAX_GROWTH
+            || (added >= MIN_INSTALLS && added >= live.programs.div_ceil(16))
+        {
+            Some(CollectionTrigger::ProgramCount)
+        } else if added >= MIN_INSTALLS && descriptors >= live.descriptor_rows.div_ceil(16).max(1) {
+            Some(CollectionTrigger::DescriptorCount)
+        } else {
+            None
+        };
+        tracing::debug!(target: "exomonad_harness::timing",
+            timing_kind = "collection_pressure",
+            completed = self.completed,
+            trigger = ?trigger,
+            new_arenas = arenas,
+            new_programs = added,
+            new_descriptors = descriptors,
+            new_arena_bytes = arena_bytes,
+            new_external_bytes = external_bytes,
+            new_instance_bytes = instance_bytes,
+            current_old_bytes = current.used_arena_bytes,
+            previous_live_bytes = live.used_arena_bytes,
+            "native collection pressure since last major");
+        trigger
     }
 }
 
@@ -4984,7 +5013,10 @@ impl PreparedEngine {
     /// retired. Surface the machine's latched failure before sampling it.
     pub fn quiesce_and_collect(&mut self) -> Result<MajorCollectionOutcome, PreparedRuntimeError> {
         if self.disposition() == MachineDisposition::Reusable
-            && !self.last_major.due(self.machine.collection_pressure())
+            && self
+                .last_major
+                .trigger(self.machine.collection_pressure())
+                .is_none()
         {
             return Ok(MajorCollectionOutcome::NotDue);
         }
@@ -5023,7 +5055,6 @@ impl PreparedEngine {
         self.last_major = CollectionBaseline {
             completed: self.last_major.completed + 1,
             survivors: self.machine.collection_pressure(),
-            live_bytes: receipt.old_bytes,
         };
         Ok(MajorCollectionOutcome::Collected)
     }
@@ -5052,7 +5083,7 @@ impl PreparedEngine {
     pub fn heap_stats(&self) -> tidepool_codegen::machine::HeapStats {
         tidepool_codegen::machine::HeapStats {
             nursery_bytes: 0,
-            live_bytes: self.last_major.live_bytes,
+            live_bytes: self.last_major.survivors.used_arena_bytes,
             gc_count: self.last_major.completed,
             fragments: self.machine.collection_pressure().programs as u64,
         }
@@ -5063,7 +5094,7 @@ impl PreparedEngine {
     /// `RetirementReceipt::old_bytes` reported, not a live recount.
     #[must_use]
     pub fn old_bytes(&self) -> usize {
-        self.last_major.live_bytes
+        self.last_major.survivors.used_arena_bytes
     }
 
     /// Transfer immutable admitted evidence to a surviving member of its
@@ -6529,11 +6560,11 @@ pub(super) mod tests {
             descriptor_rows: 8885,
             old_arenas: 1,
             arena_bytes: 64,
+            used_arena_bytes: 64,
             external_bytes: 100,
             instance_bytes: 2 * 1024 * 1024,
         };
         let baseline = CollectionBaseline {
-            live_bytes: 64,
             completed: 1,
             survivors: live,
         };
@@ -6545,39 +6576,54 @@ pub(super) mod tests {
                 instance_bytes: live.instance_bytes + n * 128,
                 ..live
             };
-            assert_eq!(baseline.due(tiny), n == 32);
             assert_eq!(
-                baseline.due(CollectionPressure {
+                baseline.trigger(tiny),
+                (n == 32).then_some(CollectionTrigger::ProgramCount)
+            );
+            assert_eq!(
+                baseline.trigger(CollectionPressure {
                     old_arenas: 1 + n,
                     ..live
                 }),
-                n == 32
+                (n == 32).then_some(CollectionTrigger::ArenaCount)
             );
         }
-        assert!(!baseline.due(CollectionPressure {
-            programs: 3204,
-            descriptor_rows: 8885 + 555,
-            ..live
-        }));
-        assert!(baseline.due(CollectionPressure {
-            programs: 3204,
-            descriptor_rows: 8885 + 556,
-            ..live
-        }));
+        assert_eq!(
+            baseline.trigger(CollectionPressure {
+                programs: 3204,
+                descriptor_rows: 8885 + 555,
+                ..live
+            }),
+            None
+        );
+        assert_eq!(
+            baseline.trigger(CollectionPressure {
+                programs: 3204,
+                descriptor_rows: 8885 + 556,
+                ..live
+            }),
+            Some(CollectionTrigger::DescriptorCount)
+        );
         let almost = CollectionPressure {
             instance_bytes: live.instance_bytes + 512 * 1024,
             external_bytes: live.external_bytes + 512 * 1024 - 1,
             ..live
         };
-        assert!(!baseline.due(almost));
-        assert!(baseline.due(CollectionPressure {
-            arena_bytes: 65,
-            ..almost
-        }));
-        assert!(CollectionBaseline::default().due(CollectionPressure {
-            arena_bytes: 1024 * 1024,
-            ..Default::default()
-        }));
+        assert_eq!(baseline.trigger(almost), None);
+        assert_eq!(
+            baseline.trigger(CollectionPressure {
+                arena_bytes: 65,
+                ..almost
+            }),
+            Some(CollectionTrigger::Storage)
+        );
+        assert_eq!(
+            CollectionBaseline::default().trigger(CollectionPressure {
+                arena_bytes: 1024 * 1024,
+                ..Default::default()
+            }),
+            Some(CollectionTrigger::Storage)
+        );
     }
 
     #[test]

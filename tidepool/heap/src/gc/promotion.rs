@@ -78,9 +78,22 @@ pub enum PromotionFailure {
     Incomplete(PromotionDiagnostic),
 }
 
+// SAFETY: the borrowed arenas own their descriptors and do not move or
+// mutate their storage during admission.
+unsafe impl DescriptorOldSpace for &[DescriptorArena] {
+    fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
+        for arena in *self {
+            if let Some(reference) = arena.admit(encoded)? {
+                return Ok(Some(reference));
+            }
+        }
+        Ok(None)
+    }
+}
+
 struct PromotedAndOld<'a> {
     promoted: &'a DescriptorArena,
-    previous: Option<&'a dyn DescriptorOldSpace>,
+    previous: &'a [DescriptorArena],
 }
 
 // SAFETY: both owners remain borrowed throughout fixup; the freshly copied
@@ -89,110 +102,62 @@ unsafe impl DescriptorOldSpace for PromotedAndOld<'_> {
     fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
         match self.promoted.admit(encoded)? {
             Some(reference) => Ok(Some(reference)),
-            None => self.previous.map_or(Ok(None), |owner| owner.admit(encoded)),
+            None => self.previous.admit(encoded),
         }
     }
 }
 
-/// # Safety
-/// Source, destination, spare nursery and root slots are disjoint, initialized
-/// and owned through success/error/native unwind. `selected` slots occur in
-/// `all_roots`, a complete machine snapshot after generated frames have unwound.
-/// OldSpace has installed destination ownership BEFORE calling. On success the
-/// caller publishes the spare nursery immediately, without a fallible step.
-/// On Incomplete it must not execute, observe, or discard either live space.
-/// Cancellation is intentionally absent inside this operation.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the unsafe promotion boundary keeps independent spaces, root sets, descriptors, and old-space ownership explicit"
-)]
-pub unsafe fn promote_and_fixup(
-    selected: &[*mut *mut u8],
-    all_roots: &[*mut *mut u8],
-    from_start: *const u8,
-    from_used: usize,
-    nursery_spare: &mut [u8],
-    destination: &mut DescriptorArena,
-    descriptors: &mut DescriptorSpace,
-    previous: Option<&dyn DescriptorOldSpace>,
-) -> Result<PromotionResult, PromotionFailure> {
-    promote_and_fixup_inner(
-        selected,
-        all_roots,
-        from_start,
-        from_used,
-        nursery_spare,
-        destination,
-        descriptors,
-        previous,
-        None,
-    )
-}
-
-/// Selectively promote with authenticated external payload edges. This keeps
-/// the existing promotion/fixup protocol and only extends each Cheney copy
-/// phase with the owner-provided bounded slots.
+/// Size and promote the selected graph, then repair every sibling root.
+/// The allocation is issued from the exact source and slots used for copying.
+/// `publish` gives it a stable owner before any forwarding writes, returning
+/// the previously sealed arenas and the same new allocation.
 ///
 /// # Safety
-/// All requirements of [`promote_and_fixup`] apply. `external` must satisfy
-/// [`ExternalPayloadOwner`]'s authentication and exclusivity contract, and
-/// every returned slot must remain allocated, initialized, and exclusively
-/// available to the collector through both Cheney copies and native unwind.
+/// The nursery, spare, old arenas and complete root snapshot are disjoint,
+/// initialized and exclusively owned through success, error and native unwind.
+/// Root slots in old objects may be part of the snapshot. No mutator may run
+/// during sizing, publication or either copy. The external owner supplies the
+/// same authenticated spans throughout that interval. On success publish the
+/// spare nursery immediately. On Incomplete do not execute, observe or discard
+/// either live space.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the unsafe promotion boundary keeps independent spaces, root sets, descriptors, old-space, and external ownership explicit"
+    reason = "promotion keeps source, root sets, spare, descriptors and storage owners explicit"
 )]
-pub unsafe fn promote_and_fixup_with_external(
+pub unsafe fn promote_and_fixup<'d>(
     selected: &[*mut *mut u8],
     all_roots: &[*mut *mut u8],
     from_start: *const u8,
     from_used: usize,
     nursery_spare: &mut [u8],
-    destination: &mut DescriptorArena,
     descriptors: &mut DescriptorSpace,
-    previous: Option<&dyn DescriptorOldSpace>,
     external: &dyn ExternalPayloadOwner,
-) -> Result<PromotionResult, PromotionFailure> {
-    promote_and_fixup_inner(
-        selected,
-        all_roots,
-        from_start,
-        from_used,
-        nursery_spare,
-        destination,
-        descriptors,
-        previous,
-        Some(external),
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the unsafe promotion boundary keeps independent spaces, root sets, descriptors, old-space, and optional external ownership explicit"
-)]
-unsafe fn promote_and_fixup_inner(
-    selected: &[*mut *mut u8],
-    all_roots: &[*mut *mut u8],
-    from_start: *const u8,
-    from_used: usize,
-    nursery_spare: &mut [u8],
-    destination: &mut DescriptorArena,
-    descriptors: &mut DescriptorSpace,
-    previous: Option<&dyn DescriptorOldSpace>,
-    external: Option<&dyn ExternalPayloadOwner>,
+    publish: impl FnOnce(DescriptorArena) -> (&'d [DescriptorArena], &'d mut DescriptorArena),
 ) -> Result<PromotionResult, PromotionFailure> {
     use PromotionFailure::{Incomplete, Preparation};
-    let both = raw::prepare_promotion(
+    let (both, arena) = raw::prepare_promotion(
         selected,
         all_roots,
         from_start,
         from_used,
-        destination.destination().map_err(Preparation)?,
         nursery_spare,
         descriptors,
+        external,
     )
     .map_err(Preparation)?;
-    let (promoted, mut siblings) = match both.promote(previous, external) {
+    // No payload metadata allocation may fail once any root has moved.
+    let payload_count = both.payload_count;
+    let mut promoted_external_payloads = Vec::new();
+    promoted_external_payloads
+        .try_reserve_exact(payload_count)
+        .map_err(|_| Preparation(DescriptorTraceError::MetadataAllocation))?;
+    let expected = arena.allocation_range();
+    let (previous, destination) = publish(arena);
+    if destination.allocation_range() != expected {
+        return Err(Preparation(DescriptorTraceError::MetadataIntegrity));
+    }
+    let bytes = destination.destination().map_err(Preparation)?;
+    let (promoted, mut siblings) = match both.promote(bytes, &previous) {
         Ok(result) => result,
         Err(cause) => {
             return Err(Incomplete(PromotionDiagnostic::copying(
@@ -202,16 +167,13 @@ unsafe fn promote_and_fixup_inner(
             )))
         }
     };
-    let mut promoted_external_payloads = Vec::new();
-    let payload_count = siblings.visited_external_payloads().count();
-    promoted_external_payloads
-        .try_reserve(payload_count)
-        .map_err(|_| {
-            Incomplete(PromotionDiagnostic::post_copy(
-                DescriptorTraceError::MetadataAllocation,
-            ))
-        })?;
-    promoted_external_payloads.extend(siblings.visited_external_payloads());
+    let payloads = siblings.visited_external_payloads();
+    if promoted.bytes_copied != expected.len() || payloads.len() != payload_count {
+        return Err(Incomplete(PromotionDiagnostic::post_copy(
+            DescriptorTraceError::MetadataIntegrity,
+        )));
+    }
+    promoted_external_payloads.extend(payloads);
     siblings
         .seal_promoted(destination, promoted.bytes_copied)
         .map_err(|cause| Incomplete(PromotionDiagnostic::post_copy(cause)))?;
@@ -223,13 +185,15 @@ unsafe fn promote_and_fixup_inner(
     // promotion. Only this operation has written Forwarded states since then.
     // Updated compression may point at a different descriptor, including an
     // already admitted static/old target; exact-target admission is the proof.
-    let nursery = siblings.copy(Some(&admitted), external).map_err(|cause| {
-        Incomplete(PromotionDiagnostic::copying(
-            PromotionPhase::SiblingFixup,
-            cause,
-            descriptors,
-        ))
-    })?;
+    let nursery = siblings
+        .copy(Some(&admitted), Some(external))
+        .map_err(|cause| {
+            Incomplete(PromotionDiagnostic::copying(
+                PromotionPhase::SiblingFixup,
+                cause,
+                descriptors,
+            ))
+        })?;
     Ok(PromotionResult {
         promoted_bytes: promoted.bytes_copied,
         nursery_bytes: nursery.bytes_copied,
@@ -312,7 +276,7 @@ pub unsafe fn compact_descriptor_arenas(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution_descriptor::{DescriptorState, ObjectDescriptor};
+    use crate::execution_descriptor::{DescriptorState, ObjectDescriptor, ObjectKind};
     use crate::external_storage::{
         ExternalPointerSlots, ExternalStorageKind, ExternalStorageValidationError,
     };
@@ -340,6 +304,13 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    fn publish<'a>(
+        previous: &'a [DescriptorArena],
+        destination: &'a mut Option<DescriptorArena>,
+    ) -> impl FnOnce(DescriptorArena) -> (&'a [DescriptorArena], &'a mut DescriptorArena) {
+        move |arena| (previous, destination.insert(arena))
     }
 
     unsafe fn write_node(
@@ -402,7 +373,7 @@ mod tests {
         let mut source = vec![0_u64; source_bytes / 8];
         let mut spare = vec![0_u64; source_bytes / 8];
         let mut descriptors = DescriptorSpace::new([Arc::clone(&descriptor)]).unwrap();
-        let mut destination = DescriptorArena::reserve(source_bytes, &mut descriptors).unwrap();
+        let mut destination = None;
         let (a, b, c) = unsafe {
             let base = source.as_mut_ptr().cast::<u8>();
             let c = write_node(base, extent * 2, &descriptor, std::ptr::null_mut());
@@ -426,12 +397,14 @@ mod tests {
                 source.as_ptr().cast(),
                 source_bytes,
                 std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), source_bytes),
-                &mut destination,
                 &mut descriptors,
-                None,
+                &NoPayloads,
+                publish(&[], &mut destination),
             )
         }
         .unwrap();
+        let destination = destination.unwrap();
+        assert_eq!(destination.allocation_range().len(), extent * 2);
         assert_eq!(result.promoted_bytes, extent * 2);
         assert_eq!(result.nursery_bytes, extent);
         let promoted_child = unsafe {
@@ -478,7 +451,7 @@ mod tests {
                 }
                 let mut source = vec![0u64; bytes / 8];
                 let mut spare = vec![0u64; bytes / 8];
-                let mut arena = DescriptorArena::reserve(bytes, &mut descriptors).unwrap();
+                let mut arena = None;
                 let base = source.as_mut_ptr().cast::<u8>();
                 let mut roots = [0, 1, 2].map(|i| unsafe {
                     let child = if edges[i] == 3 {
@@ -503,9 +476,9 @@ mod tests {
                         base,
                         bytes,
                         std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), bytes),
-                        &mut arena,
                         &mut descriptors,
-                        None,
+                        &NoPayloads,
+                        publish(&[], &mut arena),
                     )
                 }
                 .unwrap();
@@ -513,6 +486,8 @@ mod tests {
                     result.promoted_bytes,
                     extent * promoted.count_ones() as usize
                 );
+                let arena = arena.unwrap();
+                assert_eq!(arena.allocation_range().len(), result.promoted_bytes);
                 assert_eq!(result.nursery_bytes, bytes - result.promoted_bytes);
                 let mut seen = std::collections::HashSet::new();
                 for (i, &root) in roots.iter().enumerate() {
@@ -542,13 +517,86 @@ mod tests {
     }
 
     #[test]
+    fn promotion_counts_an_evaluating_cycle_but_elides_updated_thunks() {
+        let node = descriptor();
+        let layout =
+            |kind| Arc::new(ObjectDescriptor::new(kind, node.payload().clone(), None).unwrap());
+        let continuation = layout(ObjectKind::Continuation);
+        let thunk = layout(ObjectKind::Thunk);
+        let mut descriptors =
+            DescriptorSpace::new([node.clone(), thunk.clone(), continuation.clone()]).unwrap();
+        let extent = node.allocation_extent() as usize;
+        assert_eq!(thunk.allocation_extent() as usize, extent);
+        assert_eq!(continuation.allocation_extent() as usize, extent);
+        let bytes = 4 * extent;
+        let mut source = vec![0_u64; bytes / 8];
+        let mut spare = vec![0_u64; bytes / 8];
+        let base = source.as_mut_ptr().cast::<u8>();
+        // The cycle is continuation -> evaluating -> updated -> node -> continuation.
+        // Only the updated cell can be bypassed.
+        unsafe {
+            write_node(base, 0, &continuation, base.add(extent));
+            let evaluating = write_node(base, extent, &thunk, base.add(2 * extent));
+            evaluating
+                .cast::<usize>()
+                .write(thunk.initial_header_word() | DescriptorState::Evaluating as usize);
+            let target = base.add(3 * extent) as usize | usize::from(node.tag());
+            let updated = base.add(2 * extent);
+            updated
+                .cast::<usize>()
+                .write(thunk.initial_header_word() | DescriptorState::Updated as usize);
+            updated.add(8).cast::<usize>().write(target);
+            write_node(base, 3 * extent, &node, base);
+        }
+        let mut roots = [base, unsafe { base.add(2 * extent) }];
+        let slots = roots.each_mut().map(std::ptr::from_mut);
+        let mut arena = None;
+        let result = unsafe {
+            promote_and_fixup(
+                &slots[..1],
+                &slots,
+                base,
+                bytes,
+                std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), bytes),
+                &mut descriptors,
+                &NoPayloads,
+                publish(&[], &mut arena),
+            )
+        }
+        .unwrap();
+        let arena = arena.unwrap();
+        assert_eq!(arena.allocation_range().len(), 3 * extent);
+        assert_eq!(result.promoted_bytes, 3 * extent);
+        assert_eq!(result.nursery_bytes, 0);
+        let child = |encoded, layout: &ObjectDescriptor, state| {
+            assert_eq!(arena.admit(encoded).unwrap(), Some(encoded));
+            let object = untag(encoded) as *mut u8;
+            unsafe {
+                assert_eq!(layout.state(object, extent).unwrap(), state);
+                object
+                    .add(layout.trace_offsets()[0] as usize)
+                    .cast::<usize>()
+                    .read()
+            }
+        };
+        let evaluating = child(roots[0] as usize, &continuation, DescriptorState::Live);
+        let target = child(evaluating, &thunk, DescriptorState::Evaluating);
+        assert_eq!(target, roots[1] as usize);
+        assert_eq!(tag_of(target), node.tag());
+        assert_eq!(
+            child(target, &node, DescriptorState::Live),
+            roots[0] as usize
+        );
+    }
+
+    #[test]
     fn short_fixup_destination_refuses_before_promotion() {
         let descriptor = descriptor();
         let extent = descriptor.allocation_extent() as usize;
         let mut source = vec![0u64; extent / 8];
         let mut spare = vec![0u64; extent / 8 - 1];
         let mut descriptors = DescriptorSpace::new([descriptor.clone()]).unwrap();
-        let mut arena = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
+        let mut arena = None;
         let base = source.as_mut_ptr().cast::<u8>();
         let mut root = unsafe { write_node(base, 0, &descriptor, std::ptr::null_mut()) };
         let roots = [std::ptr::from_mut(&mut root)];
@@ -560,9 +608,9 @@ mod tests {
                 base,
                 extent,
                 std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), extent - 8),
-                &mut arena,
                 &mut descriptors,
-                None,
+                &NoPayloads,
+                publish(&[], &mut arena),
             )
         }
         .unwrap_err();
@@ -571,7 +619,7 @@ mod tests {
         ) if required==extent && available==extent-8));
         assert_eq!(initial, source);
         assert_eq!(root, base);
-        assert_eq!(arena.bytes_used(), 0);
+        assert!(arena.is_none(), "no destination was published");
     }
 
     #[test]
@@ -582,7 +630,7 @@ mod tests {
         let mut source = vec![0_u64; source_bytes / 8];
         let mut spare = vec![0_u64; source_bytes / 8];
         let mut descriptors = DescriptorSpace::new([Arc::clone(&descriptor)]).unwrap();
-        let mut destination = DescriptorArena::reserve(source_bytes, &mut descriptors).unwrap();
+        let mut destination = None;
         let root_object = unsafe {
             let base = source.as_mut_ptr().cast::<u8>();
             write_node(base, 0, &descriptor, (base as usize + 8) as *mut u8)
@@ -596,9 +644,9 @@ mod tests {
                 source.as_ptr().cast(),
                 source_bytes,
                 std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), source_bytes),
-                &mut destination,
                 &mut descriptors,
-                None,
+                &NoPayloads,
+                publish(&[], &mut destination),
             )
         }
         .unwrap_err();
@@ -619,7 +667,7 @@ mod tests {
                     && value == root_object as usize + 8));
         let state = unsafe { descriptor.state(root_object, extent) }.unwrap();
         assert_eq!(state, DescriptorState::Forwarded);
-        assert!(!destination.allocation_range().is_empty());
+        assert!(!destination.unwrap().allocation_range().is_empty());
     }
 
     #[test]
@@ -630,7 +678,7 @@ mod tests {
         for corrupt_sibling in [true, false] {
             let mut source = vec![0_u64; extent / 8];
             let mut spare = vec![0_u64; extent / 8];
-            let mut destination = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
+            let mut destination = None;
             let mut selected = unsafe {
                 write_node(
                     source.as_mut_ptr().cast(),
@@ -653,9 +701,9 @@ mod tests {
                     source.as_ptr().cast(),
                     extent,
                     std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), extent),
-                    &mut destination,
                     &mut descriptors,
-                    None,
+                    &NoPayloads,
+                    publish(&[], &mut destination),
                 )
             };
             if corrupt_sibling {
@@ -677,7 +725,7 @@ mod tests {
                         indirection: None,
                     })
                 );
-                assert_eq!(destination.bytes_used(), extent);
+                assert_eq!(destination.unwrap().bytes_used(), extent);
             } else {
                 result.unwrap();
                 assert_eq!(descriptors.copy_failure_origin(), None);
@@ -700,7 +748,7 @@ mod tests {
         let mut source = vec![0_u64; extent / 8];
         let mut spare = vec![0_u64; extent / 8];
         let mut descriptors = DescriptorSpace::new([Arc::clone(&thunk)]).unwrap();
-        let mut destination = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
+        let mut destination = None;
         let invalid = 0xdead_0008;
         let mut root = source.as_mut_ptr().cast::<u8>();
         unsafe {
@@ -717,9 +765,9 @@ mod tests {
                 source.as_ptr().cast(),
                 extent,
                 std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), extent),
-                &mut destination,
                 &mut descriptors,
-                None,
+                &NoPayloads,
+                publish(&[], &mut destination),
             )
         }
         .unwrap_err();
@@ -755,7 +803,7 @@ mod tests {
         let mut source = vec![0_u64; extent / 8];
         let mut spare = vec![0_u64; extent / 8];
         let mut descriptors = DescriptorSpace::new([Arc::clone(&descriptor)]).unwrap();
-        let mut destination = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
+        let mut destination = None;
         let mut previous = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
         let source_object = unsafe {
             write_node(
@@ -793,9 +841,9 @@ mod tests {
                 source.as_ptr().cast(),
                 extent,
                 std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), extent),
-                &mut destination,
                 &mut descriptors,
-                Some(&previous),
+                &NoPayloads,
+                publish(std::slice::from_ref(&previous), &mut destination),
             )
         }
         .unwrap();
@@ -955,7 +1003,10 @@ mod tests {
 
     #[test]
     fn selected_external_alias_promotes_payload_once_and_fixup_reuses_old_leaf() {
-        struct Payload(std::cell::UnsafeCell<*mut u8>);
+        struct Payload {
+            slot: std::cell::UnsafeCell<*mut u8>,
+            reads: std::cell::Cell<usize>,
+        }
         // SAFETY: the test owner remains live and is accessed only by the
         // single-threaded collector during this copy.
         unsafe impl crate::external_storage::ExternalPayloadOwner for Payload {
@@ -964,7 +1015,7 @@ mod tests {
                 published: *mut u8,
                 kind: ExternalStorageKind,
             ) -> Result<ExternalPointerSlots, ExternalStorageValidationError> {
-                if published != self.0.get().cast() {
+                if published != self.slot.get().cast() {
                     return Err(ExternalStorageValidationError::Untracked(
                         published as usize,
                     ));
@@ -975,8 +1026,9 @@ mod tests {
                         actual: ExternalStorageKind::BoxedArray,
                     });
                 }
+                self.reads.set(self.reads.get() + 1);
                 // SAFETY: this span is the owner-authenticated one-slot view.
-                Ok(unsafe { ExternalPointerSlots::from_validated(self.0.get(), 1) })
+                Ok(unsafe { ExternalPointerSlots::from_validated(self.slot.get(), 1) })
             }
         }
 
@@ -990,28 +1042,33 @@ mod tests {
         };
         let external =
             Arc::new(ObjectDescriptor::external(ExternalStorageKind::BoxedArray, &target).unwrap());
-        let leaf = Arc::new(
-            ObjectDescriptor::constructor(1, StorageLayout::for_reps(&target, &[]).unwrap(), None)
-                .unwrap(),
-        );
+        let leaf = descriptor();
         let extent = external.allocation_extent() as usize;
         assert_eq!(extent, leaf.allocation_extent() as usize);
-        let source_bytes = extent * 3;
+        let source_bytes = extent * 4;
         let mut source = vec![0_u64; source_bytes / 8];
         let mut spare = vec![0_u64; source_bytes / 8];
         let mut descriptors =
             DescriptorSpace::new([Arc::clone(&external), Arc::clone(&leaf)]).unwrap();
-        let mut destination = DescriptorArena::reserve(source_bytes, &mut descriptors).unwrap();
-        let (selected_object, sibling_object, leaf_object, payload) = unsafe {
+        let mut destination = None;
+        let (selected_object, sibling_object, payload) = unsafe {
             let base = source.as_mut_ptr().cast::<u8>();
-            let leaf_object = write_node(base, extent * 2, &leaf, std::ptr::null_mut());
-            let payload = Rc::new(Payload(std::cell::UnsafeCell::new(
-                (leaf_object as usize | usize::from(leaf.tag())) as *mut u8,
-            )));
-            let published = payload.0.get().cast::<u8>();
+            let payload = Rc::new(Payload {
+                slot: std::cell::UnsafeCell::new(std::ptr::null_mut()),
+                reads: std::cell::Cell::new(0),
+            });
+            let published = payload.slot.get().cast::<u8>();
             let selected = write_external(base, 0, &external, published);
             let sibling = write_external(base, extent, &external, published);
-            (selected, sibling, leaf_object, payload)
+            // A second wrapper in the selected graph closes a cycle through
+            // the same physical payload. The sibling uses it again in fixup.
+            let alias = write_external(base, 3 * extent, &external, published);
+            let child = write_node(base, 2 * extent, &leaf, alias);
+            payload
+                .slot
+                .get()
+                .write((child as usize | usize::from(leaf.tag())) as *mut u8);
+            (selected, sibling, payload)
         };
         let mut selected_root = selected_object;
         let mut sibling_root = sibling_object;
@@ -1021,61 +1078,91 @@ mod tests {
         ];
         let selected = [all_roots[0]];
         let result = unsafe {
-            promote_and_fixup_with_external(
+            promote_and_fixup(
                 &selected,
                 &all_roots,
                 source.as_ptr().cast(),
                 source_bytes,
                 std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), source_bytes),
-                &mut destination,
                 &mut descriptors,
-                None,
                 &*payload,
+                publish(&[], &mut destination),
             )
         }
         .unwrap();
-        assert_eq!(result.promoted_bytes, extent * 2);
+        let destination = destination.unwrap();
+        assert_eq!(destination.allocation_range().len(), extent * 3);
+        assert_eq!(result.promoted_bytes, extent * 3);
         assert_eq!(result.nursery_bytes, extent);
         assert_eq!(result.promoted_external_payloads.len(), 1);
         assert_eq!(
             result.promoted_external_payloads[0],
-            (payload.0.get() as usize, ExternalStorageKind::BoxedArray)
+            (payload.slot.get() as usize, ExternalStorageKind::BoxedArray)
         );
-        let payload_value = unsafe { *payload.0.get() as usize };
+        let payload_value = unsafe { *payload.slot.get() as usize };
         assert_eq!(
             untag(payload_value),
             destination.allocation_range().start + extent
         );
         assert_eq!(tag_of(payload_value), leaf.tag());
-        let _ = leaf_object;
+        assert!(payload.reads.get() <= 3, "at most one lookup per phase");
+        let alias = unsafe { ((untag(payload_value) + 8) as *const usize).read() };
+        assert_eq!(alias, destination.allocation_range().start + 2 * extent);
 
         // A later copy authenticates the same external owner but refuses its
         // corrupt managed element without reading the element's target.
         let invalid = 0xdead_0008;
-        unsafe { *payload.0.get() = invalid as *mut u8 };
+        unsafe { *payload.slot.get() = invalid as *mut u8 };
         let mut next_source = vec![0_u64; extent / 8];
         let mut next_spare = vec![0_u64; extent / 8];
-        let mut next_destination = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
+        let mut next_destination = None;
         let mut next_root = unsafe {
             write_external(
                 next_source.as_mut_ptr().cast(),
                 0,
                 &external,
-                payload.0.get().cast(),
+                payload.slot.get().cast(),
             )
         };
         let roots = [&mut next_root as *mut *mut u8];
-        let failure = unsafe {
-            promote_and_fixup_with_external(
+        // Refusing access to a payload during sizing leaves storage untouched.
+        // An authenticated payload containing a bad edge instead fails during
+        // copying, with the failing slot and its original cause preserved.
+        let refusal = unsafe {
+            promote_and_fixup(
                 &roots,
                 &roots,
                 next_source.as_ptr().cast(),
                 extent,
                 std::slice::from_raw_parts_mut(next_spare.as_mut_ptr().cast(), extent),
-                &mut next_destination,
                 &mut descriptors,
-                None,
+                &NoPayloads,
+                publish(&[], &mut next_destination),
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(
+            refusal,
+            PromotionFailure::Preparation(DescriptorTraceError::ExternalPayload(
+                ExternalStorageValidationError::Untracked(published)
+            )) if published == payload.slot.get() as usize
+        ));
+        assert!(next_destination.is_none());
+        assert_eq!(next_root, next_source.as_mut_ptr().cast());
+        assert_eq!(
+            unsafe { external.state(next_root, extent) }.unwrap(),
+            DescriptorState::Live
+        );
+        let failure = unsafe {
+            promote_and_fixup(
+                &roots,
+                &roots,
+                next_source.as_ptr().cast(),
+                extent,
+                std::slice::from_raw_parts_mut(next_spare.as_mut_ptr().cast(), extent),
+                &mut descriptors,
                 &*payload,
+                publish(&[], &mut next_destination),
             )
         }
         .unwrap_err();
@@ -1089,7 +1176,7 @@ mod tests {
         );
         assert!(matches!(diagnostic.origin,
             Some(CopyFailureOrigin { edge: raw::CopyEdge::ExternalSlot { descriptor: header, payload: published, kind: ExternalStorageKind::BoxedArray, slot, value, .. }, indirection: None })
-                if header == external.initial_header_word() && published == payload.0.get() as usize
-                    && slot == payload.0.get() as usize && value == invalid));
+                if header == external.initial_header_word() && published == payload.slot.get() as usize
+                    && slot == payload.slot.get() as usize && value == invalid));
     }
 }

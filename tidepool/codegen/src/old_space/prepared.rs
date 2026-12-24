@@ -16,19 +16,22 @@ use tidepool_heap::{
     external_storage::ExternalPayloadOwner,
     gc::{
         promotion::{
-            compact_descriptor_arenas, promote_and_fixup_with_external, PromotionDiagnostic,
-            PromotionFailure,
+            compact_descriptor_arenas, promote_and_fixup, PromotionDiagnostic, PromotionFailure,
         },
         raw::CopyEdge,
     },
     managed_reference::{tag_of, tag_valid, untag},
 };
 
-fn incomplete_promotion(
-    promotion: PromotionDiagnostic,
+fn promotion_error(
+    error: PromotionFailure,
     roots: &[*mut *mut u8],
     classes: &GcRootBoundaries,
 ) -> RuntimeError {
+    let promotion = match error {
+        PromotionFailure::Preparation(cause) => return preparation_error(cause),
+        PromotionFailure::Incomplete(promotion) => promotion,
+    };
     let root_classes = match promotion.origin.map(|origin| origin.edge) {
         Some(CopyEdge::Root { slot, .. }) => Some(classes.classify(roots, slot)),
         _ => None,
@@ -117,33 +120,18 @@ impl PreparedArenas {
     }
 }
 
-struct Previous<'a>(&'a [DescriptorArena]);
-
-// SAFETY: this slice borrows only stable arenas. During promotion it
-// excludes the unfinished destination. Arenas never move their bytes.
-unsafe impl DescriptorOldSpace for Previous<'_> {
-    fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
-        for arena in self.0 {
-            if let Some(reference) = arena.admit(encoded)? {
-                return Ok(Some(reference));
-            }
-        }
-        Ok(None)
-    }
-}
-
 // SAFETY: prepared arenas are owned by this OldSpace and remain allocated for
 // the invocation lifetime. Ordinary prepared collection and observation only
 // borrow this owner while no promotion mutates the arena vector.
 unsafe impl DescriptorOldSpace for super::OldSpace {
     fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
-        Previous(&self.prepared_arenas).admit(encoded)
+        self.prepared_arenas.arenas.as_slice().admit(encoded)
     }
 }
 
 /// Arenas preceding a copy destination, including only their sealed bytes.
 /// Compaction treats these as sources and recognizes forwarded objects.
-/// Promotion uses [`Previous`] for stable-target admission instead.
+/// Promotion admits the sealed slice as stable targets instead.
 struct FrozenArenas<'a> {
     arenas: &'a [DescriptorArena],
     bytes: usize,
@@ -382,12 +370,7 @@ impl super::OldSpace {
                 Some(&nursery),
                 machine,
             )
-            .map_err(|error| match error {
-                PromotionFailure::Preparation(error) => preparation_error(error),
-                PromotionFailure::Incomplete(error) => {
-                    incomplete_promotion(error, &snapshot, &classes)
-                }
-            })?;
+            .map_err(|error| promotion_error(error, &snapshot, &classes))?;
 
             // The copy succeeded: the retiring arenas hold only forwarding
             // headers, so nothing below may leave them installed.
@@ -504,9 +487,6 @@ impl super::OldSpace {
         let mut already_stable = true;
         for &slot in selected {
             let encoded = *slot as usize;
-            if encoded == 0 {
-                return Err(crate::host_fns::bad_pointer());
-            }
             let address = tidepool_heap::managed_reference::untag(encoded);
             if address >= active_start as usize && address < active_end {
                 already_stable = false;
@@ -520,7 +500,9 @@ impl super::OldSpace {
             {
                 continue;
             }
-            return Err(crate::host_fns::bad_pointer());
+            return Err(preparation_error(
+                DescriptorTraceError::InvalidManagedPointer { address },
+            ));
         }
         if already_stable {
             return Ok(());
@@ -551,36 +533,36 @@ impl super::OldSpace {
                     .map_err(|_| RuntimeError::HeapOverflow)?;
                 prepared.spare.resize(active.len(), 0);
             }
-            let arena =
-                DescriptorArena::reserve(used, &mut prepared.space).map_err(preparation_error)?;
             self.prepared_arenas.reserve_destination()?;
-            // Ownership/range publication precede mutation; a failed destination
-            // remains owned but is never observed by a terminal invocation.
-            let range = arena.allocation_range();
-            machine.register_old_space_arena(range.start as *const u8, range.end as *const u8);
-            machine.arm_write_barrier();
-            let (previous, destination) = self.prepared_arenas.begin_copy(arena);
             let spare = std::slice::from_raw_parts_mut(
                 prepared.spare.as_mut_ptr().cast::<u8>(),
                 prepared.spare.len() * 8,
             );
-            let copied = promote_and_fixup_with_external(
+            let arenas = &mut self.prepared_arenas;
+            let empty = &mut None;
+            let copied = promote_and_fixup(
                 selected,
                 &roots,
                 state.active_start,
                 used,
                 spare,
-                destination,
                 &mut prepared.space,
-                Some(&Previous(previous.arenas)),
                 machine,
+                move |arena| {
+                    let range = arena.allocation_range();
+                    // Updated roots may all resolve to old or static targets.
+                    // No address in an empty destination can escape fixup.
+                    if range.is_empty() {
+                        return (&arenas[..], empty.insert(arena));
+                    }
+                    machine
+                        .register_old_space_arena(range.start as *const u8, range.end as *const u8);
+                    machine.arm_write_barrier();
+                    let (previous, destination) = arenas.begin_copy(arena);
+                    (previous.arenas, destination)
+                },
             )
-            .map_err(|error| match error {
-                PromotionFailure::Preparation(error) => preparation_error(error),
-                PromotionFailure::Incomplete(error) => {
-                    incomplete_promotion(error, &roots, &classes)
-                }
-            })?;
+            .map_err(|error| promotion_error(error, &roots, &classes))?;
             // Publish the consistent nursery before retention bookkeeping.
             // Any subsequent bookkeeping failure is terminal and preserves
             // every heap/payload owner through unwind.
@@ -687,7 +669,7 @@ unsafe fn scan_nursery_edges(
 fn preparation_error(error: DescriptorTraceError) -> RuntimeError {
     match error {
         DescriptorTraceError::MetadataAllocation => RuntimeError::HeapOverflow,
-        _ => crate::host_fns::bad_pointer(),
+        cause => RuntimeError::PromotionPreparation(cause),
     }
 }
 
@@ -766,6 +748,141 @@ mod tests {
         check(&arenas, 2);
         arenas.pop().unwrap();
         check(&arenas, 0);
+    }
+
+    #[test]
+    fn promotion_preparation_preserves_the_external_owner_refusal_before_forwarding() {
+        use tidepool_heap::external_storage::ExternalStorageValidationError;
+
+        let target = tidepool_repr::execution_schema::testing::target();
+        let wrapper =
+            Arc::new(ObjectDescriptor::external(ExternalStorageKind::BoxedArray, &target).unwrap());
+        let machine = MachineState::new();
+        machine
+            .install_prepared_buffer(vec![0; 64], vec![wrapper.clone()])
+            .unwrap();
+        let payload = machine
+            .allocate_external_storage(ExternalStorageKind::Bytes, 4)
+            .unwrap();
+        assert!(machine
+            .slots(payload, ExternalStorageKind::Bytes)
+            .unwrap()
+            .is_empty());
+        let (start, size) = machine.gc_active_range().unwrap();
+        let mut vmctx = unsafe { VMContext::new(start, start.add(size)) };
+        vmctx.machine_state = &machine as *const _ as *mut _;
+        let extent = wrapper.allocation_extent() as usize;
+        assert!(extent <= size);
+        // Deliberately bind a valid byte payload to a boxed-array wrapper.
+        unsafe {
+            wrapper.initialize_header(start);
+            wrapper
+                .external_payload_slot(start, extent)
+                .unwrap()
+                .write(payload);
+            vmctx.alloc_ptr = start.add(extent);
+        }
+        let mut old = super::super::OldSpace::new();
+        let mut root = start;
+        machine.register_rust_root(&mut root);
+        let refusal =
+            unsafe { old.promote_prepared(&machine, &mut vmctx, &[&mut root]) }.unwrap_err();
+        assert_eq!(
+            refusal,
+            RuntimeError::PromotionPreparation(DescriptorTraceError::ExternalPayload(
+                ExternalStorageValidationError::KindMismatch {
+                    expected: ExternalStorageKind::BoxedArray,
+                    actual: ExternalStorageKind::Bytes,
+                }
+            ))
+        );
+        let failure = machine.current_failure().unwrap();
+        assert_eq!(failure.cause, refusal);
+        assert_eq!(
+            failure.disposition,
+            crate::machine_state::MachineDisposition::Unavailable
+        );
+        assert_eq!(root, start);
+        assert_eq!(
+            unsafe { wrapper.state(start, extent) }.unwrap(),
+            DescriptorState::Live
+        );
+        assert!(old.prepared_arenas.is_empty());
+        assert!(machine.old_space_arena_ranges().is_empty());
+        machine.truncate_rust_roots(0);
+    }
+
+    #[test]
+    fn updated_roots_reaching_old_and_static_targets_add_no_arenas() {
+        use tidepool_heap::execution_descriptor::ObjectKind;
+        use tidepool_heap::static_region::StaticImage;
+        use tidepool_repr::execution_schema::ValueId;
+
+        let target = tidepool_repr::execution_schema::testing::target();
+        let layout = StorageLayout::for_reps(&target, &[]).unwrap();
+        let leaf = Arc::new(ObjectDescriptor::constructor(1, layout.clone(), None).unwrap());
+        let thunk = Arc::new(ObjectDescriptor::new(ObjectKind::Thunk, layout, None).unwrap());
+        let extent = leaf.allocation_extent() as usize;
+        let mut words = vec![0; extent / 8];
+        words[0] = leaf.initial_header_word() as u64;
+        let image =
+            StaticImage::new(words, vec![], [(ValueId(0), 0)].into(), [leaf.clone()]).unwrap();
+        let region = Arc::new(image.instantiate().unwrap());
+        let static_target = region.entry(ValueId(0)).unwrap() as *mut u8;
+        let machine = MachineState::new();
+        machine
+            .install_prepared_buffer_with_static_region(
+                vec![0; 64],
+                vec![leaf.clone(), thunk.clone()],
+                Some(region),
+            )
+            .unwrap();
+        let (start, size) = machine.gc_active_range().unwrap();
+        let mut vmctx = unsafe { VMContext::new(start, start.add(size)) };
+        vmctx.machine_state = &machine as *const _ as *mut _;
+        let mut old = super::super::OldSpace::new();
+        let mut root = (start as usize | usize::from(leaf.tag())) as *mut u8;
+        machine.try_reserve_persistent_roots(3).unwrap();
+        machine.register_persistent_root(&mut root);
+        unsafe {
+            leaf.initialize_header(start);
+            vmctx.alloc_ptr = start.add(extent);
+            old.promote_prepared(&machine, &mut vmctx, &[&mut root])
+                .unwrap();
+        }
+        let registered = machine.old_space_arena_ranges();
+        assert_eq!(registered.len(), 1);
+        let mut roots = [root, static_target];
+        let slots = roots.each_mut().map(std::ptr::from_mut);
+        for slot in slots {
+            machine.register_persistent_root(slot);
+        }
+        // More than a full collection interval of zero-byte promotions.
+        for _ in 0..40 {
+            let (start, size) = machine.gc_active_range().unwrap();
+            assert_eq!(vmctx.alloc_ptr, start);
+            assert!(2 * thunk.allocation_extent() as usize <= size);
+            unsafe {
+                for (slot, target) in slots.into_iter().zip([root, static_target]) {
+                    let object = vmctx.alloc_ptr;
+                    object
+                        .cast::<usize>()
+                        .write(thunk.initial_header_word() | DescriptorState::Updated as usize);
+                    object.add(8).cast::<*mut u8>().write(target);
+                    vmctx.alloc_ptr = object.add(thunk.allocation_extent() as usize);
+                    slot.write(object);
+                }
+                old.promote_prepared(&machine, &mut vmctx, &slots).unwrap();
+            }
+            assert_eq!(roots, [root, static_target]);
+            assert_eq!(old.prepared_arenas.len(), 1);
+            assert_eq!(old.prepared_arenas.reserved_bytes(), extent);
+            assert_eq!(machine.old_space_arena_ranges(), registered);
+        }
+        let compacted = unsafe { old.compact_prepared(&machine, &mut vmctx) }.unwrap();
+        assert_eq!(compacted.after_bytes, extent);
+        assert_eq!(roots, [root, static_target]);
+        machine.clear_persistent_roots();
     }
 
     fn compact_shared_payload(nursery_alias: bool) {

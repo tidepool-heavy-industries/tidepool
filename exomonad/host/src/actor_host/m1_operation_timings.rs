@@ -19,6 +19,8 @@ pub(super) struct OperationTimings {
     // The bootstrap checkout is already retained in native.
     resident_checkouts: Vec<InvocationSummary>,
     image_registry: Vec<ImageBucket>,
+    // Pressure checks and completion in the order seen by this operation.
+    collection_events: Vec<serde_json::Value>,
 }
 
 /// Client elapsed times are truncated to integer milliseconds by the issuer.
@@ -247,13 +249,27 @@ impl OperationTimings {
 #[derive(Default)]
 struct SummaryHeader {
     selected: bool,
-    invocation: bool,
+    kind: TimingKind,
+}
+
+#[derive(Default)]
+enum TimingKind {
+    Invocation,
+    Collection,
+    #[default]
+    Other,
 }
 
 impl tracing::field::Visit for SummaryHeader {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         match field.name() {
-            "timing_kind" => self.invocation = value == "invocation_summary",
+            "timing_kind" => {
+                self.kind = match value {
+                    "invocation_summary" => TimingKind::Invocation,
+                    "collection_pressure" | "native_collection" => TimingKind::Collection,
+                    _ => TimingKind::Other,
+                }
+            }
             "sequence" => {
                 self.selected = matches!(
                     value,
@@ -352,24 +368,34 @@ pub(super) fn record(
         }
         return;
     }
-    let summary = meta.target() == "exomonad_harness::timing";
-    if summary {
-        let mut header = SummaryHeader::default();
+    let timing = meta.target() == "exomonad_harness::timing";
+    let mut header = SummaryHeader::default();
+    if timing {
         event.record(&mut header);
-        if !header.invocation || !header.selected {
-            return;
+        match header.kind {
+            TimingKind::Collection => {}
+            TimingKind::Invocation if header.selected => {}
+            _ => return,
         }
     }
-    if summary || is_compiler_phase(meta) {
+    if timing || is_compiler_phase(meta) {
         let mut fields = String::new();
         JsonFields::new()
             .format_fields(Writer::new(&mut fields), event)
             .expect("JSON measurement fields");
-        if !summary {
+        if !timing {
             let phase =
                 serde_json::from_str(&fields).expect("typed compiler phase in milliseconds");
             if let Some(timings) = clients.0.lock().timings.get_mut(&operation) {
                 timings.compiler_phase(meta.target(), phase);
+            }
+            return;
+        }
+        if matches!(header.kind, TimingKind::Collection) {
+            if let Some(timings) = clients.0.lock().timings.get_mut(&operation) {
+                timings
+                    .collection_events
+                    .push(serde_json::from_str(&fields).expect("native collection event"));
             }
             return;
         }

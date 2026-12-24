@@ -1,7 +1,7 @@
 //! Cheney's semi-space copying GC for raw HeapObjects.
 
 use super::evacuate::ExportLayout;
-use crate::descriptor_region::{DescriptorOldSpace, DescriptorSourceSpace};
+use crate::descriptor_region::{DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace};
 use crate::execution_descriptor::{
     DescriptorState, DescriptorTraceError, ObjectDescriptor, ObjectKind,
 };
@@ -79,8 +79,10 @@ pub struct DescriptorSpace {
     object_starts: Vec<u64>,
     root_slots: Vec<usize>,
     selected_slots: Vec<usize>,
-    updated_visited: Vec<u64>,
-    updated_path: Vec<usize>,
+    // Before forwarding, promotion uses the walk to count selected objects.
+    // During a copy it tracks one updated-thunk path for cycle detection.
+    visited: Vec<u64>,
+    walk: Vec<usize>,
     external_payloads: HashMap<usize, ExternalStorageKind>,
     /// Headers and static ranges inserted since the open [`OwnersMark`], if
     /// any. The catalog is address sorted, so rollback removes logged starts
@@ -230,8 +232,8 @@ impl DescriptorSpace {
             object_starts: Vec::new(),
             root_slots: Vec::new(),
             selected_slots: Vec::new(),
-            updated_visited: Vec::new(),
-            updated_path: Vec::new(),
+            visited: Vec::new(),
+            walk: Vec::new(),
             external_payloads: HashMap::new(),
             owner_log: None,
             forwarding_log: None,
@@ -418,28 +420,28 @@ impl DescriptorSpace {
         }
         self.object_starts[..words].fill(0);
         let visited_words = words;
-        if visited_words > self.updated_visited.len() {
-            self.updated_visited
-                .try_reserve_exact(visited_words - self.updated_visited.len())
+        if visited_words > self.visited.len() {
+            self.visited
+                .try_reserve_exact(visited_words - self.visited.len())
                 .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
-            self.updated_visited.resize(visited_words, 0);
+            self.visited.resize(visited_words, 0);
         }
-        self.updated_visited[..visited_words].fill(0);
-        self.prepare_updated_path(used)
+        self.visited[..visited_words].fill(0);
+        self.prepare_walk(used)
     }
 
-    /// Reserve room for the longest updated-thunk chain a source of `used`
-    /// bytes can hold, so no path step allocates after forwarding begins.
-    fn prepare_updated_path(&mut self, used: usize) -> Result<(), DescriptorTraceError> {
+    /// A walk contains at most one entry per object. Reserve its longest
+    /// possible path before forwarding begins.
+    fn prepare_walk(&mut self, used: usize) -> Result<(), DescriptorTraceError> {
         let max_objects = used / 16 + usize::from(!used.is_multiple_of(16));
-        self.reserve_updated_path(max_objects)
+        self.reserve_walk(max_objects)
     }
 
-    fn reserve_updated_path(&mut self, max_objects: usize) -> Result<(), DescriptorTraceError> {
-        self.updated_path.clear();
-        if max_objects > self.updated_path.capacity() {
-            self.updated_path
-                .try_reserve_exact(max_objects - self.updated_path.len())
+    fn reserve_walk(&mut self, max_objects: usize) -> Result<(), DescriptorTraceError> {
+        self.walk.clear();
+        if max_objects > self.walk.capacity() {
+            self.walk
+                .try_reserve_exact(max_objects - self.walk.len())
                 .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
         }
         Ok(())
@@ -455,18 +457,18 @@ impl DescriptorSpace {
         self.object_starts[index / 64] & (1_u64 << (index % 64)) != 0
     }
 
-    fn mark_updated(&mut self, offset: usize) -> bool {
+    fn mark_visited(&mut self, offset: usize) -> bool {
         let index = offset / 8;
         let word = index / 64;
         let bit = 1_u64 << (index % 64);
-        let was_set = self.updated_visited[word] & bit != 0;
-        self.updated_visited[word] |= bit;
+        let was_set = self.visited[word] & bit != 0;
+        self.visited[word] |= bit;
         was_set
     }
 
-    fn clear_updated(&mut self, offset: usize) {
+    fn clear_visited(&mut self, offset: usize) {
         let index = offset / 8;
-        self.updated_visited[index / 64] &= !(1_u64 << (index % 64));
+        self.visited[index / 64] &= !(1_u64 << (index % 64));
     }
 
     fn static_reference(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
@@ -560,40 +562,38 @@ impl CopySource<'_> {
         }
     }
 
-    /// Record `address` on the updated-thunk path being resolved; `true` when
-    /// it is already on that path (a cycle). The reserved path capacity is
-    /// the bound: exceeding it is an integrity failure, never an allocation
-    /// after forwarding has begun.
-    fn enter_updated(
+    /// Append each authenticated start once. Return true for an alias or cycle.
+    /// The pre-reserved capacity must suffice even after forwarding begins.
+    fn seen_or_push(
         &self,
         address: usize,
         descriptors: &mut DescriptorSpace,
     ) -> Result<bool, DescriptorTraceError> {
         let repeat = match *self {
-            CopySource::Region { base, .. } => descriptors.mark_updated(address - base),
+            CopySource::Region { base, .. } => descriptors.mark_visited(address - base),
             // Retiring arenas share no origin to key a bitmap on, so the
             // path itself is the visited set. An updated chain is a short
             // indirection run bounded by the reserved capacity.
-            CopySource::Arenas(_) => descriptors.updated_path.contains(&address),
+            CopySource::Arenas(_) => descriptors.walk.contains(&address),
         };
         if repeat {
             return Ok(true);
         }
-        if descriptors.updated_path.len() == descriptors.updated_path.capacity() {
+        if descriptors.walk.len() == descriptors.walk.capacity() {
             return Err(DescriptorTraceError::MetadataIntegrity);
         }
-        descriptors.updated_path.push(address);
+        descriptors.walk.push(address);
         Ok(false)
     }
 
-    fn leave_updated_path(&self, descriptors: &mut DescriptorSpace) {
+    fn clear_walk(&self, descriptors: &mut DescriptorSpace) {
         if let CopySource::Region { base, .. } = *self {
-            for index in 0..descriptors.updated_path.len() {
-                let address = descriptors.updated_path[index];
-                descriptors.clear_updated(address - base);
+            for index in 0..descriptors.walk.len() {
+                let address = descriptors.walk[index];
+                descriptors.clear_visited(address - base);
             }
         }
-        descriptors.updated_path.clear();
+        descriptors.walk.clear();
     }
 }
 
@@ -661,33 +661,34 @@ impl PreparedCopy<'_> {
 
     pub(super) fn visited_external_payloads(
         &self,
-    ) -> impl Iterator<Item = (usize, ExternalStorageKind)> + '_ {
+    ) -> impl ExactSizeIterator<Item = (usize, ExternalStorageKind)> + '_ {
         self.descriptors.visited_external_payloads()
     }
 }
 
-pub(super) struct PreparedPromotion<'a, 'd> {
+pub(super) struct PreparedPromotion<'a> {
     siblings: PreparedCopy<'a>,
-    destination: &'d mut [u8],
+    external: &'a dyn ExternalPayloadOwner,
+    pub(super) payload_count: usize,
 }
 
-impl<'a> PreparedPromotion<'a, '_> {
+impl<'a> PreparedPromotion<'a> {
     /// # Safety
     /// Hold the same exclusive root set and source through this copy, arena
     /// sealing and the returned sibling pass. No mutator may run between them.
     pub(super) unsafe fn promote(
         self,
-        previous: Option<&dyn DescriptorOldSpace>,
-        external: Option<&dyn ExternalPayloadOwner>,
+        destination: &mut [u8],
+        previous: &dyn DescriptorOldSpace,
     ) -> Result<(CopyResult, PreparedCopy<'a>), DescriptorTraceError> {
         let copy = self.siblings;
         let promoted = copy_prevalidated_from_source(
             Roots::Selected,
             &copy.source,
-            self.destination,
+            destination,
             copy.descriptors,
-            previous,
-            external,
+            Some(previous),
+            Some(self.external),
         )?;
         Ok((promoted, copy))
     }
@@ -854,17 +855,66 @@ unsafe fn prepare_descriptor_copy<'a>(
     })
 }
 
-pub(super) unsafe fn prepare_promotion<'a, 'd>(
+/// Count only objects that will occupy the selected destination. The copier
+/// remains responsible for admitting every reference and diagnosing malformed
+/// edges in copy order. Only authenticated nursery starts can add bytes. No
+/// outside pointer, interior word or header from an old arena is read here.
+///
+/// # Safety
+/// The nursery starts, root slots and walk scratch have just been prepared.
+/// No mutation can occur before the copy consumes the very same snapshot.
+unsafe fn selected_bytes(
+    source: &CopySource<'_>,
+    descriptors: &mut DescriptorSpace,
+    external: &dyn ExternalPayloadOwner,
+) -> Result<usize, DescriptorTraceError> {
+    let enqueue = |encoded, descriptors: &mut DescriptorSpace| {
+        let address = untag(encoded);
+        match source.locate(address, descriptors) {
+            Ok(Some(_)) => source.seen_or_push(address, descriptors).map(|_| ()),
+            Ok(None) | Err(DescriptorTraceError::InvalidManagedPointer { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    };
+    for index in 0..descriptors.selected_slots.len() {
+        let slot = descriptors.selected_slots[index] as *const *mut u8;
+        enqueue(slot.read() as usize, descriptors)?;
+    }
+    let mut scan = 0;
+    let mut bytes = 0usize;
+    while scan < descriptors.walk.len() {
+        let object = descriptors.walk[scan] as *mut u8;
+        scan += 1;
+        // The start map proves both the pinned header and its full extent.
+        let descriptor = &*descriptor_at(object);
+        let extent = descriptor.allocation_extent() as usize;
+        if descriptor.state(object, extent)? != DescriptorState::Updated {
+            bytes = bytes
+                .checked_add(extent)
+                .ok_or(DescriptorTraceError::InvalidRange)?;
+        }
+        visit_object_edges(
+            Roots::Selected,
+            object,
+            descriptor,
+            descriptors,
+            Some(external),
+            |_, value, descriptors| enqueue(value, descriptors),
+        )?;
+    }
+    Ok(bytes)
+}
+
+pub(super) unsafe fn prepare_promotion<'a>(
     selected: &[*mut *mut u8],
     all_roots: &[*mut *mut u8],
     from_start: *const u8,
     from_used: usize,
-    destination: &'d mut [u8],
     nursery_spare: &'a mut [u8],
     descriptors: &'a mut DescriptorSpace,
-) -> Result<PreparedPromotion<'a, 'd>, DescriptorTraceError> {
+    external: &'a dyn ExternalPayloadOwner,
+) -> Result<(PreparedPromotion<'a>, DescriptorArena), DescriptorTraceError> {
     let source = region(from_start, from_used)?;
-    let promoted = check_destination(&source, destination, Extent::Whole)?;
     let spare = check_destination(&source, nursery_spare, Extent::Whole)?;
     prepare_slots(&mut descriptors.root_slots, all_roots)?;
     prepare_slots(&mut descriptors.selected_slots, selected)?;
@@ -875,16 +925,24 @@ pub(super) unsafe fn prepare_promotion<'a, 'd>(
     {
         return Err(DescriptorTraceError::InvalidRange);
     }
-    check_slots(descriptors, &source, &[promoted, spare])?;
+    check_slots(descriptors, &source, &[spare])?;
     prepare_nursery(from_start as usize, from_used, descriptors)?;
-    Ok(PreparedPromotion {
-        destination,
+    let bytes = selected_bytes(&source, descriptors, external);
+    let payload_count = descriptors.external_payloads.len();
+    source.clear_walk(descriptors);
+    descriptors.external_payloads.clear();
+    // This fresh allocation cannot overlap the live slots or either semispace.
+    let destination = DescriptorArena::reserve(bytes?, descriptors)?;
+    let prepared = PreparedPromotion {
+        external,
+        payload_count,
         siblings: PreparedCopy {
             source,
             tospace: nursery_spare,
             descriptors,
         },
-    })
+    };
+    Ok((prepared, destination))
 }
 
 /// Sealed arenas already own an exact start map. Only the path, roots
@@ -903,8 +961,8 @@ fn prepare_arenas<'a>(
     check_slots(descriptors, &source, &[destination])?;
 
     match extent {
-        Extent::Whole => descriptors.prepare_updated_path(source.bytes())?,
-        Extent::Reachable(layout) => descriptors.reserve_updated_path(layout.updated)?,
+        Extent::Whole => descriptors.prepare_walk(source.bytes())?,
+        Extent::Reachable(layout) => descriptors.reserve_walk(layout.updated)?,
     }
     descriptors.external_payloads.clear();
     descriptors
@@ -959,6 +1017,74 @@ pub(super) unsafe fn copy_reachable_from_space(
     outcome
 }
 
+/// Promotion sizing and all copies must traverse the same slots. Updated
+/// thunks expose only their target. An aliased external payload expands once
+/// per phase, excluding physical slots already handled as roots.
+///
+/// # Safety
+/// `object` is an exact, initialized start with the given pinned descriptor.
+/// Its slots and all owner-authenticated external slots remain exclusively
+/// available throughout the walk.
+unsafe fn visit_object_edges(
+    roots: Roots,
+    object: *mut u8,
+    descriptor: &ObjectDescriptor,
+    descriptors: &mut DescriptorSpace,
+    external: Option<&dyn ExternalPayloadOwner>,
+    mut visit: impl FnMut(*mut *mut u8, usize, &mut DescriptorSpace) -> Result<(), DescriptorTraceError>,
+) -> Result<(), DescriptorTraceError> {
+    let extent = descriptor.allocation_extent() as usize;
+    if let Some(kind) = descriptor.external_kind() {
+        let owner = external.ok_or(DescriptorTraceError::MissingExternalOwner)?;
+        let published = descriptor.external_payload_slot(object, extent)?.read();
+        if let Some(slots) = descriptors.expand_external(published, kind, owner)? {
+            for slot in slots {
+                if roots
+                    .slots(descriptors)
+                    .binary_search(&(slot as usize))
+                    .is_ok()
+                {
+                    continue;
+                }
+                let value = slot.read() as usize;
+                descriptors.copy_indirection = None;
+                visit(slot, value, descriptors).map_err(|error| {
+                    descriptors.record_copy_failure(CopyEdge::ExternalSlot {
+                        object: object as usize,
+                        descriptor: descriptor.initial_header_word(),
+                        payload: published as usize,
+                        kind,
+                        slot: slot as usize,
+                        value,
+                    });
+                    error
+                })?;
+            }
+        }
+        return Ok(());
+    }
+
+    let mut result = Ok(());
+    descriptor.for_each_trace_slot(object, extent, |slot| {
+        if result.is_err() {
+            return;
+        }
+        let value = slot.read() as usize;
+        descriptors.copy_indirection = None;
+        result = visit(slot, value, descriptors).map_err(|error| {
+            descriptors.record_copy_failure(CopyEdge::ObjectField {
+                object: object as usize,
+                descriptor: descriptor.initial_header_word(),
+                offset: slot as usize - object as usize,
+                slot: slot as usize,
+                value,
+            });
+            error
+        });
+    })?;
+    result
+}
+
 unsafe fn copy_prevalidated_from_source(
     roots: Roots,
     source: &CopySource<'_>,
@@ -1009,55 +1135,14 @@ unsafe fn copy_prevalidated_from_source(
                 available: free - scan,
             });
         }
-        if let Some(kind) = descriptor.external_kind() {
-            let owner = external.ok_or(DescriptorTraceError::MissingExternalOwner)?;
-            let payload_slot = descriptor.external_payload_slot(object, extent)?;
-            let published = std::ptr::read(payload_slot);
-            if let Some(slots) = descriptors.expand_external(published, kind, owner)? {
-                for slot in slots {
-                    // A payload slot captured in the initial root snapshot was
-                    // already evacuated above. Do not rewrite it a second time.
-                    if roots
-                        .slots(descriptors)
-                        .binary_search(&(slot as usize))
-                        .is_ok()
-                    {
-                        continue;
-                    }
-                    let value = std::ptr::read(slot).cast::<u8>() as usize;
-                    descriptors.copy_indirection = None;
-                    let relocated = evacuate_descriptor(
-                        value,
-                        source,
-                        to_base,
-                        tospace.len(),
-                        &mut free,
-                        descriptors,
-                        admitted,
-                    )
-                    .map_err(|error| {
-                        descriptors.record_copy_failure(CopyEdge::ExternalSlot {
-                            object: object as usize,
-                            descriptor: descriptor.initial_header_word(),
-                            payload: published as usize,
-                            kind,
-                            slot: slot as usize,
-                            value,
-                        });
-                        error
-                    })?;
-                    std::ptr::write(slot, relocated as *mut u8);
-                }
-            }
-        } else {
-            let mut edge_error = None;
-            descriptor.for_each_trace_slot(object, extent, |slot| {
-                if edge_error.is_some() {
-                    return;
-                }
-                let value = std::ptr::read(slot).cast::<u8>() as usize;
-                descriptors.copy_indirection = None;
-                match evacuate_descriptor(
+        visit_object_edges(
+            roots,
+            object,
+            descriptor,
+            descriptors,
+            external,
+            |slot, value, descriptors| {
+                let relocated = evacuate_descriptor(
                     value,
                     source,
                     to_base,
@@ -1065,24 +1150,11 @@ unsafe fn copy_prevalidated_from_source(
                     &mut free,
                     descriptors,
                     admitted,
-                ) {
-                    Ok(relocated) => std::ptr::write(slot, relocated as *mut u8),
-                    Err(error) => {
-                        descriptors.record_copy_failure(CopyEdge::ObjectField {
-                            object: object as usize,
-                            descriptor: descriptor.initial_header_word(),
-                            offset: slot as usize - object as usize,
-                            slot: slot as usize,
-                            value,
-                        });
-                        edge_error = Some(error);
-                    }
-                }
-            })?;
-            if let Some(error) = edge_error {
-                return Err(error);
-            }
-        }
+                )?;
+                slot.write(relocated as *mut u8);
+                Ok(())
+            },
+        )?;
         scan += extent;
     }
     Ok(CopyResult { bytes_copied: free })
@@ -1361,7 +1433,7 @@ unsafe fn resolve_updated(
     descriptors: &mut DescriptorSpace,
     admitted: Option<&dyn DescriptorOldSpace>,
 ) -> Result<usize, DescriptorTraceError> {
-    descriptors.updated_path.clear();
+    descriptors.walk.clear();
     let mut current = first;
     let mut current_tag = first_tag;
     loop {
@@ -1514,7 +1586,7 @@ unsafe fn resolve_updated(
                 tag: current_tag,
             });
         }
-        if source.enter_updated(address, descriptors)? {
+        if source.seen_or_push(address, descriptors)? {
             return Err(DescriptorTraceError::UpdatedCycle { address });
         }
         let target = std::ptr::read(current.add(8).cast::<usize>());
@@ -1556,13 +1628,13 @@ unsafe fn forward_updated_path(
     descriptors: &mut DescriptorSpace,
     relocated: usize,
 ) -> Result<(), DescriptorTraceError> {
-    for index in 0..descriptors.updated_path.len() {
-        let thunk = descriptors.updated_path[index];
+    for index in 0..descriptors.walk.len() {
+        let thunk = descriptors.walk[index];
         let descriptor = &*descriptor_at(thunk as *const u8);
         descriptors.log_forwarding(thunk)?;
         descriptor.install_forwarding_tagged(thunk as *mut u8, relocated);
     }
-    source.leave_updated_path(descriptors);
+    source.clear_walk(descriptors);
     Ok(())
 }
 
@@ -3314,9 +3386,9 @@ mod descriptor_copy_tests {
                 assert_eq!(std::slice::from_raw_parts(base, total), original.as_slice());
                 assert!(space.forwarding_log.is_none());
                 assert!(
-                    space.updated_path.capacity() <= aliases.len(),
+                    space.walk.capacity() <= aliases.len(),
                     "copied one object via four thunks but reserved {} update slots",
-                    space.updated_path.capacity()
+                    space.walk.capacity()
                 );
             }
 
@@ -3455,7 +3527,7 @@ mod descriptor_copy_tests {
         let larger_source_bytes = thunk_extent * larger_chain_len + result_extent;
         space.prepare_starts(larger_source_bytes).unwrap();
         assert!(
-            space.updated_path.capacity() >= larger_source_bytes.div_ceil(16),
+            space.walk.capacity() >= larger_source_bytes.div_ceil(16),
             "updated path scratch must be ready before the larger collection mutates heap objects"
         );
         unsafe {

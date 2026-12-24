@@ -204,9 +204,12 @@ The currently emitted strict subset is:
   payload slot;
 - forcing of managed roots through the prepared force adapter, with roots
   snapshotted before each force and the heap reader reconstructed afterward;
-- invocation-local selective promotion with complete-root sibling fixup in one
-  no-mutator interval, exact-start old/static admission, and terminal
-  `IncompletePromotion` handling;
+- invocation-local selective promotion with complete-root sibling fixup.
+  In one no-mutator interval the collector authenticates the nursery once,
+  sizes the reachable selected objects, reserves their destination and
+  copies them. Aliases count once and updated thunks contribute only their
+  targets. Even a zero-byte promotion repairs sibling roots. Old and static
+  objects require exact starts. An incomplete copy retires the invocation;
 - scalar physical arguments/results, including `Int`, `Word`, `Float`,
   `Double`, exact-signature integer/floating families, `double2Int#`,
   `plusAddr#`, `chr#`, `eqChar#`, `clz8#`, `subWordC#` (wrapped `Word64`

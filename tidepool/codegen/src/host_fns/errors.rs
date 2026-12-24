@@ -104,6 +104,10 @@ pub enum RuntimeError {
     CpuAccounting(crate::execution_cpu::CpuAccountingFailure),
     #[error("incomplete GC root snapshot: {0}")]
     IncompleteRootSnapshot(FrameWalkError),
+    /// The collector refused an invalid graph before forwarding. Allocation
+    /// refusals at this boundary remain recoverable heap overflows.
+    #[error("retention promotion preparation: {0}")]
+    PromotionPreparation(tidepool_heap::execution_descriptor::DescriptorTraceError),
     /// Selective retention forwarded part of a prepared nursery but could not
     /// complete sibling fixup. Both semispaces and descriptor owners must be
     /// retained through unwind; the invocation is permanently unavailable.
@@ -142,6 +146,7 @@ impl RuntimeError {
             | Self::BadFunPtrTag(_)
             | Self::BadThunkState(_)
             | Self::IncompleteRootSnapshot(_)
+            | Self::PromotionPreparation(_)
             | Self::IncompletePromotion(_) => MachineDisposition::Unavailable,
             Self::DivisionByZero
             | Self::UnsupportedCapability(_)
