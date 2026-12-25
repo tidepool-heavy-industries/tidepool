@@ -101,13 +101,6 @@ rust_filegroup(
     name = "tidepool_bin_sources",
     mapped_srcs = {
         "Cargo.toml": "bridge/facade/Cargo.toml",
-        "src/bin/tidepool-compile-report.rs": "bridge/facade/src/bin/tidepool-compile-report.rs",
-        "src/compile_report/classify.rs": "bridge/facade/src/compile_report/classify.rs",
-        "src/compile_report/mod.rs": "bridge/facade/src/compile_report/mod.rs",
-        "src/compile_report/read.rs": "bridge/facade/src/compile_report/read.rs",
-        "src/compile_report/report.rs": "bridge/facade/src/compile_report/report.rs",
-        "src/haskell_sources.rs": "bridge/facade/src/haskell_sources.rs",
-        "src/lib.rs": "bridge/facade/src/lib.rs",
         "src/main.rs": "bridge/facade/src/main.rs",
     },
     visibility = ["PUBLIC"],
@@ -147,13 +140,6 @@ rust_filegroup(
     mapped_srcs = {
         "Cargo.toml": "bridge/facade/Cargo.toml",
         "src/bin/tidepool-compile-report.rs": "bridge/facade/src/bin/tidepool-compile-report.rs",
-        "src/compile_report/classify.rs": "bridge/facade/src/compile_report/classify.rs",
-        "src/compile_report/mod.rs": "bridge/facade/src/compile_report/mod.rs",
-        "src/compile_report/read.rs": "bridge/facade/src/compile_report/read.rs",
-        "src/compile_report/report.rs": "bridge/facade/src/compile_report/report.rs",
-        "src/haskell_sources.rs": "bridge/facade/src/haskell_sources.rs",
-        "src/lib.rs": "bridge/facade/src/lib.rs",
-        "src/main.rs": "bridge/facade/src/main.rs",
     },
     visibility = ["PUBLIC"],
 )

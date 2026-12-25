@@ -4,18 +4,6 @@ load("//build/rust:execution_contract.bzl", "test_execution_contract")
 load("@prelude//:rules.bzl", "cxx_library", "export_file", "filegroup")
 load("@prelude//rust:sources.bzl", "rust_filegroup")
 
-tidepool_rust_binary(
-    name = "view_helper_fixture",
-    package_name = "exomonad-host",
-    package_dir = "exomonad/host",
-    version = "0.1.0",
-    crate_root = "exomonad/host/src/bin/exomonad-view-helper.rs",
-    edition = "2021",
-    srcs_filegroup = "//exomonad/host:exomonad-view-helper_sources",
-    deps = [":exomonad_node"],
-    visibility = ["PUBLIC"],
-)
-
 rust_filegroup(
     name = "exomonad_node_sources",
     mapped_srcs = {
@@ -75,6 +63,41 @@ tidepool_rust_library(
         "//third-party/rust:tokio",
         "//third-party/rust:tracing",
         "//tidepool/repr:tidepool_repr",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+rust_filegroup(
+    name = "exomonad-view-helper_sources",
+    mapped_srcs = {
+        "Cargo.toml": "exomonad/node/Cargo.toml",
+        "src/bin/exomonad-view-helper.rs": "exomonad/node/src/bin/exomonad-view-helper.rs",
+    },
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_binary(
+    name = "exomonad-view-helper",
+    package_name = "exomonad-node",
+    package_dir = "exomonad/node",
+    version = "0.1.0",
+    crate_root = "exomonad/node/src/bin/exomonad-view-helper.rs",
+    edition = "2021",
+    srcs_filegroup = ":exomonad-view-helper_sources",
+    deps = [
+        "//bridge/atomic-write:tidepool_atomic_write",
+        "//third-party/rust:libc",
+        "//third-party/rust:parking_lot",
+        "//third-party/rust:reqwest",
+        "//third-party/rust:rustix",
+        "//third-party/rust:serde",
+        "//third-party/rust:serde_json",
+        "//third-party/rust:tempfile",
+        "//third-party/rust:thiserror",
+        "//third-party/rust:tokio",
+        "//third-party/rust:tracing",
+        "//tidepool/repr:tidepool_repr",
+        ":exomonad_node",
     ],
     visibility = ["PUBLIC"],
 )
@@ -365,7 +388,7 @@ tidepool_rust_test_cases(
     binary = ":overlay_rotation_binary",
     execution_contract = ":overlay_rotation_binary_execution_contract",
     execution_family = "ordinary",
-    companion_executables = {'exomonad-view-helper': ':view_helper_fixture'},
+    companion_executables = {'exomonad-view-helper': '//exomonad/node:exomonad-view-helper'},
     jobs = 1,
     timeout = 600,
     test_rule_timeout_ms = 14400000,
@@ -377,7 +400,7 @@ tidepool_rust_test_cases(
     binary = ":overlay_rotation_binary",
     execution_contract = ":overlay_rotation_binary_execution_contract",
     execution_family = "delegated",
-    companion_executables = {'exomonad-view-helper': ':view_helper_fixture'},
+    companion_executables = {'exomonad-view-helper': '//exomonad/node:exomonad-view-helper'},
     jobs = 1,
     timeout = 600,
     test_rule_timeout_ms = 14400000,
@@ -389,7 +412,7 @@ tidepool_rust_test_cases(
     binary = ":overlay_rotation_binary",
     execution_contract = ":overlay_rotation_binary_execution_contract",
     execution_family = "measurements",
-    companion_executables = {'exomonad-view-helper': ':view_helper_fixture'},
+    companion_executables = {'exomonad-view-helper': '//exomonad/node:exomonad-view-helper'},
     jobs = 1,
     timeout = 600,
     test_rule_timeout_ms = 14400000,
@@ -407,6 +430,7 @@ filegroup(
     srcs = {
         "exomonad/node/BUCK": "BUCK",
         "exomonad/node/Cargo.toml": "Cargo.toml",
+        "exomonad/node/src/bin/exomonad-view-helper.rs": "src/bin/exomonad-view-helper.rs",
         "exomonad/node/src/command_resources.rs": "src/command_resources.rs",
         "exomonad/node/src/command_resources/custody_tests.rs": "src/command_resources/custody_tests.rs",
         "exomonad/node/src/command_resources/journal.rs": "src/command_resources/journal.rs",

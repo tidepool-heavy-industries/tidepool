@@ -924,6 +924,132 @@
         }
       }
     },
+    "//exomonad/assets:exomonad_assets_unit_tests_binary": {
+      "aliases": {},
+      "contract": {
+        "binary": "//exomonad/assets:exomonad_assets_unit_tests_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "EXOMONAD_WORKSPACE_GITLINK",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/assets:exomonad_assets_unit_tests"
+        }
+      }
+    },
+    "//exomonad/cli:exomonad_namespace_entry_binary": {
+      "aliases": {},
+      "contract": {
+        "binary": "//exomonad/cli:exomonad_namespace_entry_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "EXOMONAD_WORKSPACE_GITLINK",
+              "TIDEPOOL_TEST_FIXTURE_ROOT",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/cli:exomonad_namespace_entry"
+        }
+      }
+    },
+    "//exomonad/cli:exomonad_unit_tests_binary": {
+      "aliases": {},
+      "contract": {
+        "binary": "//exomonad/cli:exomonad_unit_tests_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "EXOMONAD_WORKSPACE_GITLINK",
+              "TIDEPOOL_TEST_FIXTURE_ROOT",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/cli:exomonad_unit_tests"
+        }
+      }
+    },
+    "//exomonad/cli:exomonad_workspace_check_binary": {
+      "aliases": {},
+      "contract": {
+        "binary": "//exomonad/cli:exomonad_workspace_check_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "rooted",
+            "disposition": "ordinary",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+            },
+            "isolation": "process",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "EXOMONAD_WORKSPACE_GITLINK",
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_TEST_FIXTURE_ROOT",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/cli:exomonad_workspace_check"
+        }
+      }
+    },
     "//exomonad/host:exomonad_action_surface_binary": {
       "aliases": {},
       "contract": {
@@ -1776,9 +1902,7 @@
               ],
               "modules": [
                 "haskell_sources",
-                "model_turn",
                 "operator",
-                "run_map",
                 "actor_host::embedded_policy::tests",
                 "actor_host::embedded_policy::operation_settlement_tests",
                 "actor_host::model_free::tests",
@@ -1864,117 +1988,6 @@
         }
       }
     },
-    "//exomonad/host:exomonad_namespace_entry_binary": {
-      "aliases": {},
-      "contract": {
-        "binary": "//exomonad/host:exomonad_namespace_entry_binary",
-        "families": {
-          "ordinary": {
-            "compiler": "none",
-            "disposition": "ordinary",
-            "env": {
-              "EXOMONAD_NIX_OFFLINE": "1"
-            },
-            "isolation": "process",
-            "members": {
-              "all": true
-            },
-            "resource_env": [
-              "EXOMONAD_NIX_BIN",
-              "EXOMONAD_WORKSPACE_GITLINK",
-              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
-              "PATH",
-              "TIDEPOOL_TEST_FIXTURE_ROOT",
-              "TIDEPOOL_TEST_SYSTEMCTL",
-              "TIDEPOOL_TEST_SYSTEMD_RUN"
-            ]
-          }
-        },
-        "schema": 1
-      },
-      "targets": {
-        "ordinary": {
-          "disposition": "ordinary",
-          "target": "//exomonad/host:exomonad_namespace_entry"
-        }
-      }
-    },
-    "//exomonad/host:exomonad_unit_tests_binary": {
-      "aliases": {},
-      "contract": {
-        "binary": "//exomonad/host:exomonad_unit_tests_binary",
-        "families": {
-          "ordinary": {
-            "compiler": "none",
-            "disposition": "ordinary",
-            "env": {
-              "EXOMONAD_NIX_OFFLINE": "1"
-            },
-            "isolation": "process",
-            "members": {
-              "all": true
-            },
-            "resource_env": [
-              "EXOMONAD_NIX_BIN",
-              "EXOMONAD_WORKSPACE_GITLINK",
-              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
-              "PATH",
-              "TIDEPOOL_TEST_FIXTURE_ROOT",
-              "TIDEPOOL_TEST_SYSTEMCTL",
-              "TIDEPOOL_TEST_SYSTEMD_RUN"
-            ]
-          }
-        },
-        "schema": 1
-      },
-      "targets": {
-        "ordinary": {
-          "disposition": "ordinary",
-          "target": "//exomonad/host:exomonad_unit_tests"
-        }
-      }
-    },
-    "//exomonad/host:exomonad_workspace_check_binary": {
-      "aliases": {},
-      "contract": {
-        "binary": "//exomonad/host:exomonad_workspace_check_binary",
-        "families": {
-          "ordinary": {
-            "compiler": "rooted",
-            "disposition": "ordinary",
-            "env": {
-              "EXOMONAD_NIX_OFFLINE": "1",
-              "TIDEPOOL_KEEP_TEST_LOGS": "1"
-            },
-            "isolation": "process",
-            "members": {
-              "all": true
-            },
-            "resource_env": [
-              "EXOMONAD_NIX_BIN",
-              "EXOMONAD_WORKSPACE_GITLINK",
-              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
-              "PATH",
-              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
-              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
-              "TIDEPOOL_EXTRACT",
-              "TIDEPOOL_EXTRACT_WORKER",
-              "TIDEPOOL_PRELUDE_DIR",
-              "TIDEPOOL_TEST_FIXTURE_ROOT",
-              "TIDEPOOL_TEST_SYSTEMCTL",
-              "TIDEPOOL_TEST_SYSTEMD_RUN"
-            ]
-          }
-        },
-        "schema": 1
-      },
-      "targets": {
-        "ordinary": {
-          "disposition": "ordinary",
-          "target": "//exomonad/host:exomonad_workspace_check"
-        }
-      }
-    },
     "//exomonad/host:host_protocol_acceptance_binary": {
       "aliases": {},
       "contract": {
@@ -2007,34 +2020,6 @@
         }
       }
     },
-    "//exomonad/host:run_map_binary": {
-      "aliases": {},
-      "contract": {
-        "binary": "//exomonad/host:run_map_binary",
-        "families": {
-          "ordinary": {
-            "compiler": "none",
-            "disposition": "ordinary",
-            "env": {},
-            "isolation": "process",
-            "members": {
-              "all": true
-            },
-            "resource_env": [
-              "TIDEPOOL_TEST_SYSTEMCTL",
-              "TIDEPOOL_TEST_SYSTEMD_RUN"
-            ]
-          }
-        },
-        "schema": 1
-      },
-      "targets": {
-        "ordinary": {
-          "disposition": "ordinary",
-          "target": "//exomonad/host:run_map"
-        }
-      }
-    },
     "//exomonad/jev-integration:jev-integration_unit_tests_binary": {
       "aliases": {},
       "contract": {
@@ -2060,6 +2045,34 @@
         "ordinary": {
           "disposition": "ordinary",
           "target": "//exomonad/jev-integration:jev-integration_unit_tests"
+        }
+      }
+    },
+    "//exomonad/model-turn:exomonad_model_turn_unit_tests_binary": {
+      "aliases": {},
+      "contract": {
+        "binary": "//exomonad/model-turn:exomonad_model_turn_unit_tests_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/model-turn:exomonad_model_turn_unit_tests"
         }
       }
     },
@@ -2319,6 +2332,99 @@
         }
       }
     },
+    "//exomonad/run-map:exomonad_run_map_unit_tests_binary": {
+      "aliases": {},
+      "contract": {
+        "binary": "//exomonad/run-map:exomonad_run_map_unit_tests_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/run-map:exomonad_run_map_unit_tests"
+        }
+      }
+    },
+    "//exomonad/run-map:run_map_binary": {
+      "aliases": {},
+      "contract": {
+        "binary": "//exomonad/run-map:run_map_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/run-map:run_map"
+        }
+      }
+    },
+    "//exomonad/run-state:exomonad_run_state_unit_tests_binary": {
+      "aliases": {
+        "//exomonad/run-state:inference_selection_tests": {
+          "family": "ordinary",
+          "tests": [
+            "inference_selection::tests::legacy_config_remains_openai_and_new_config_is_explicit",
+            "inference_selection::tests::qualified_config_refuses_cross_backend_and_legacy_effort_ambiguity",
+            "inference_selection::tests::gemini_config_admits_only_argon_and_typed_efforts"
+          ]
+        }
+      },
+      "contract": {
+        "binary": "//exomonad/run-state:exomonad_run_state_unit_tests_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/run-state:exomonad_run_state_unit_tests"
+        }
+      }
+    },
     "//exomonad/tool:exomonad_tool_unit_tests_binary": {
       "aliases": {},
       "contract": {
@@ -2344,6 +2450,34 @@
         "ordinary": {
           "disposition": "ordinary",
           "target": "//exomonad/tool:exomonad_tool_unit_tests"
+        }
+      }
+    },
+    "//exomonad/workspace:exomonad_workspace_unit_tests_binary": {
+      "aliases": {},
+      "contract": {
+        "binary": "//exomonad/workspace:exomonad_workspace_unit_tests_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/workspace:exomonad_workspace_unit_tests"
         }
       }
     },
@@ -4996,38 +5130,50 @@
         }
       }
     },
-    "exomonad-host": {
+    "exomonad-assets": {
+      "binaries": {},
+      "directory": "exomonad/assets",
+      "integration": {},
+      "libraries": {
+        "exomonad_assets": {
+          "build": "//exomonad/assets:exomonad_assets",
+          "test": "//exomonad/assets:exomonad_assets_unit_tests",
+          "test_build": "//exomonad/assets:exomonad_assets_unit_tests_binary"
+        }
+      }
+    },
+    "exomonad-cli": {
       "binaries": {
         "exomonad": {
-          "build": "//exomonad/host:exomonad",
-          "test": "//exomonad/host:exomonad_unit_tests",
-          "test_build": "//exomonad/host:exomonad_unit_tests_binary"
-        },
-        "exomonad-view-helper": {
-          "build": "//exomonad/host:exomonad-view-helper"
+          "build": "//exomonad/cli:exomonad",
+          "test": "//exomonad/cli:exomonad_unit_tests",
+          "test_build": "//exomonad/cli:exomonad_unit_tests_binary"
         }
       },
+      "directory": "exomonad/cli",
+      "integration": {
+        "exomonad_namespace_entry": {
+          "test": "//exomonad/cli:exomonad_namespace_entry",
+          "test_build": "//exomonad/cli:exomonad_namespace_entry_binary"
+        },
+        "exomonad_workspace_check": {
+          "test": "//exomonad/cli:exomonad_workspace_check",
+          "test_build": "//exomonad/cli:exomonad_workspace_check_binary"
+        }
+      },
+      "libraries": {}
+    },
+    "exomonad-host": {
+      "binaries": {},
       "directory": "exomonad/host",
       "integration": {
         "exomonad_action_surface": {
           "test": "//exomonad/host:exomonad_action_surface",
           "test_build": "//exomonad/host:exomonad_action_surface_binary"
         },
-        "exomonad_namespace_entry": {
-          "test": "//exomonad/host:exomonad_namespace_entry",
-          "test_build": "//exomonad/host:exomonad_namespace_entry_binary"
-        },
-        "exomonad_workspace_check": {
-          "test": "//exomonad/host:exomonad_workspace_check",
-          "test_build": "//exomonad/host:exomonad_workspace_check_binary"
-        },
         "host_protocol_acceptance": {
           "test": "//exomonad/host:host_protocol_acceptance",
           "test_build": "//exomonad/host:host_protocol_acceptance_binary"
-        },
-        "run_map": {
-          "test": "//exomonad/host:run_map",
-          "test_build": "//exomonad/host:run_map_binary"
         }
       },
       "libraries": {
@@ -5050,8 +5196,24 @@
         }
       }
     },
-    "exomonad-node": {
+    "exomonad-model-turn": {
       "binaries": {},
+      "directory": "exomonad/model-turn",
+      "integration": {},
+      "libraries": {
+        "exomonad_model_turn": {
+          "build": "//exomonad/model-turn:exomonad_model_turn",
+          "test": "//exomonad/model-turn:exomonad_model_turn_unit_tests",
+          "test_build": "//exomonad/model-turn:exomonad_model_turn_unit_tests_binary"
+        }
+      }
+    },
+    "exomonad-node": {
+      "binaries": {
+        "exomonad-view-helper": {
+          "build": "//exomonad/node:exomonad-view-helper"
+        }
+      },
       "directory": "exomonad/node",
       "integration": {
         "command_resources": {
@@ -5075,6 +5237,35 @@
         }
       }
     },
+    "exomonad-run-map": {
+      "binaries": {},
+      "directory": "exomonad/run-map",
+      "integration": {
+        "run_map": {
+          "test": "//exomonad/run-map:run_map",
+          "test_build": "//exomonad/run-map:run_map_binary"
+        }
+      },
+      "libraries": {
+        "exomonad_run_map": {
+          "build": "//exomonad/run-map:exomonad_run_map",
+          "test": "//exomonad/run-map:exomonad_run_map_unit_tests",
+          "test_build": "//exomonad/run-map:exomonad_run_map_unit_tests_binary"
+        }
+      }
+    },
+    "exomonad-run-state": {
+      "binaries": {},
+      "directory": "exomonad/run-state",
+      "integration": {},
+      "libraries": {
+        "exomonad_run_state": {
+          "build": "//exomonad/run-state:exomonad_run_state",
+          "test": "//exomonad/run-state:exomonad_run_state_unit_tests",
+          "test_build": "//exomonad/run-state:exomonad_run_state_unit_tests_binary"
+        }
+      }
+    },
     "exomonad-tool": {
       "binaries": {},
       "directory": "exomonad/tool",
@@ -5084,6 +5275,18 @@
           "build": "//exomonad/tool:exomonad_tool",
           "test": "//exomonad/tool:exomonad_tool_unit_tests",
           "test_build": "//exomonad/tool:exomonad_tool_unit_tests_binary"
+        }
+      }
+    },
+    "exomonad-workspace": {
+      "binaries": {},
+      "directory": "exomonad/workspace",
+      "integration": {},
+      "libraries": {
+        "exomonad_workspace": {
+          "build": "//exomonad/workspace:exomonad_workspace",
+          "test": "//exomonad/workspace:exomonad_workspace_unit_tests",
+          "test_build": "//exomonad/workspace:exomonad_workspace_unit_tests_binary"
         }
       }
     },

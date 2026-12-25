@@ -1217,17 +1217,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "exomonad-assets"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tidepool-toolchain",
+]
+
+[[package]]
+name = "exomonad-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "exomonad-actor",
+ "exomonad-host",
+ "exomonad-node",
+ "exomonad-run-map",
+ "harness",
+ "serde_json",
+ "tempfile",
+ "tidepool-codegen",
+ "tokio",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "exomonad-host"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
  "blake3",
- "clap",
  "exomonad-actor",
+ "exomonad-assets",
  "exomonad-model",
+ "exomonad-model-turn",
  "exomonad-node",
+ "exomonad-run-map",
+ "exomonad-run-state",
  "exomonad-tool",
+ "exomonad-workspace",
  "exomonad-worktree",
  "frunk",
  "futures-util",
@@ -1277,6 +1309,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "exomonad-model-turn"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "exomonad-actor",
+ "exomonad-tool",
+ "harness",
+ "serde",
+ "serde_json",
+ "tidepool-bridge-effects",
+ "tidepool-handlers",
+ "tidepool-mcp",
+ "tidepool-repr",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "exomonad-node"
 version = "0.1.0"
 dependencies = [
@@ -1297,6 +1347,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "exomonad-run-map"
+version = "0.1.0"
+dependencies = [
+ "exomonad-actor",
+ "exomonad-node",
+ "exomonad-run-state",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tidepool-toolchain",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "exomonad-run-state"
+version = "0.1.0"
+dependencies = [
+ "exomonad-actor",
+ "exomonad-node",
+ "harness",
+ "serde",
+ "serde_json",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "exomonad-tool"
 version = "0.1.0"
 dependencies = [
@@ -1305,6 +1385,20 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "exomonad-workspace"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tidepool-atomic-write",
+ "toml",
 ]
 
 [[package]]

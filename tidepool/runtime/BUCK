@@ -716,8 +716,6 @@ rust_filegroup(
         "//bridge/haskell:rust_input_test_prepared_stg_FreerResumeExpectations_json": "bridge/haskell/test-prepared-stg/FreerResumeExpectations.json",
         "//bridge/haskell:rust_input_test_source_boot_fixtures_OptionalSupport_hs": "bridge/haskell/test-source-boot/fixtures/OptionalSupport.hs",
         "Cargo.toml": "tidepool/runtime/Cargo.toml",
-        "//bridge/protocol:generated[tidepool_runtime_src_generated_ask_rs]": "tidepool/runtime/src/generated/ask.rs",
-        "//bridge/protocol:generated[tidepool_runtime_src_generated_mod_rs]": "tidepool/runtime/src/generated/mod.rs",
         "src/typed_receive_test_support.rs": "tidepool/runtime/src/typed_receive_test_support.rs",
         "tests/candidate_native_demand.rs": "tidepool/runtime/tests/candidate_native_demand.rs",
         "tests/checked_quoter_program.rs": "tidepool/runtime/tests/checked_quoter_program.rs",

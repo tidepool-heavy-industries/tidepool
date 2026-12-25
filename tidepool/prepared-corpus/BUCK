@@ -40,10 +40,7 @@ rust_filegroup(
     name = "prepared-corpus_sources",
     mapped_srcs = {
         "Cargo.toml": "tidepool/prepared-corpus/Cargo.toml",
-        "fixtures/prepared-corpus-expectations.json": "tidepool/prepared-corpus/fixtures/prepared-corpus-expectations.json",
         "src/bin/prepared-corpus.rs": "tidepool/prepared-corpus/src/bin/prepared-corpus.rs",
-        "src/lib.rs": "tidepool/prepared-corpus/src/lib.rs",
-        "src/watchdog.rs": "tidepool/prepared-corpus/src/watchdog.rs",
     },
     visibility = ["PUBLIC"],
 )
@@ -74,10 +71,7 @@ rust_filegroup(
     name = "prepared-corpus_unit_tests_sources",
     mapped_srcs = {
         "Cargo.toml": "tidepool/prepared-corpus/Cargo.toml",
-        "fixtures/prepared-corpus-expectations.json": "tidepool/prepared-corpus/fixtures/prepared-corpus-expectations.json",
         "src/bin/prepared-corpus.rs": "tidepool/prepared-corpus/src/bin/prepared-corpus.rs",
-        "src/lib.rs": "tidepool/prepared-corpus/src/lib.rs",
-        "src/watchdog.rs": "tidepool/prepared-corpus/src/watchdog.rs",
     },
     visibility = ["PUBLIC"],
 )
