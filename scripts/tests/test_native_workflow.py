@@ -407,6 +407,34 @@ class NativeWorkflowTests(unittest.TestCase):
         _, calls = self.invoke(["check"])
         self.assertEqual(calls[0].args, ("build", ["//pkg:example", "//pkg:scenario_binary", "//pkg:unit"]))
 
+    def test_typecheck_focuses_on_the_library_and_its_unit_harness(self):
+        data = self.mixed_metadata()
+        data["packages"]["example"]["binaries"]["cli"] = {"build": "//pkg:cli"}
+        with patch.object(workflow, "roster", return_value=data), \
+             patch.object(workflow, "buck", return_value=7) as buck, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(workflow.main(["typecheck", "example", "example"]), 7)
+        buck.assert_called_once_with("build", ["//pkg:example[check]", "//pkg:unit[check]"], profile="fast-dev")
+
+    def test_typecheck_accepts_exact_build_labels_and_packages_without_unit_or_library_targets(self):
+        packages = copy.deepcopy(ROSTER)
+        packages["derive"] = {"libraries": {"derive": {"build": "//derive:derive"}}, "binaries": {}, "integration": {}}
+        packages["cli"] = {"libraries": {}, "integration": {}, "binaries": {"cli": {
+            "build": "//cli:cli", "test": "//cli:tests", "test_build": "//cli:unit"}}}
+        with patch.object(workflow, "roster", return_value=self.metadata(packages)), \
+             patch.object(workflow, "buck", return_value=0) as buck, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(workflow.main(["--profile", "debug", "typecheck", "derive", "cli",
+                                            "root//pkg:scenario_binary"]), 0)
+        buck.assert_called_once_with("build", ["//cli:cli[check]", "//cli:unit[check]", "//derive:derive[check]",
+                                               "//pkg:scenario_binary[check]"], profile="debug")
+
+    def test_typecheck_refuses_empty_unknown_and_execution_selectors_before_buck(self):
+        for args in ([], ["unknown"], ["example", "//pkg:unknown"], ["//pkg:unit_all"], ["//pkg:unit[check]"]):
+            with self.subTest(args=args), patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), \
+                 patch.object(workflow, "buck") as buck, contextlib.redirect_stderr(io.StringIO()), \
+                 self.assertRaises(ValueError if args else SystemExit):
+                workflow.main(["typecheck", *args])
+            buck.assert_not_called()
+
     def test_package_check_compiles_all_consumer_kinds_without_unselected_packages(self):
         packages = copy.deepcopy(ROSTER)
         packages["example"]["binaries"]["tool"] = {
