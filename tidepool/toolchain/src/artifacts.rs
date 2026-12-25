@@ -2133,6 +2133,7 @@ pub enum PhysicalNativeGroup<'a> {
 /// An exact historical HOME occurrence and its recorded Original carrier.
 /// This lends immutable definition facts, never runtime source authority.
 pub struct PhysicalHistoricalNativeGroup<'a> {
+    pub(crate) target: &'a PreparedProgram,
     binding: crate::artifact_inventory::ArtifactBinding,
     original: &'a crate::recovery_artifacts::CertifiedRecoveryProduct,
     group: &'a certified_products::PendingCertifiedGroup,
@@ -2387,6 +2388,7 @@ impl<'a> ResolvedNativeSourceProducts<'a> {
         }
         Ok(PhysicalNativeGroup::Historical(
             PhysicalHistoricalNativeGroup {
+                target: self.prepared,
                 binding: artifact,
                 original,
                 group: product,

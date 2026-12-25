@@ -327,7 +327,7 @@ impl HistoricalNativeSources {
     pub(super) fn select(
         &self,
         group: &tidepool_toolchain::artifacts::PhysicalHistoricalNativeGroup<'_>,
-        selected: &[super::RuntimePublishedSource],
+        execution: &tidepool_toolchain::checked_cell::ExactCompiledItem,
     ) -> HistoricalNativeSourceChoice {
         let sites: Vec<_> = group.sites().collect();
         let mut originals = Vec::new();
@@ -345,9 +345,9 @@ impl HistoricalNativeSources {
                 }
             }
         }
-        for published in selected {
+        for published in &self.published {
             if let Some(origin) = &published.origin {
-                if group.supplied_by(&published.selection)
+                if execution.selects_native_publication(group, &published.selection)
                     && !originals.iter().any(|held| Arc::ptr_eq(held, origin))
                 {
                     originals.push(origin.clone());

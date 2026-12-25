@@ -485,7 +485,21 @@ fn notebook_generation_refuses_a_world_issued_for_another_source_selection() {
 }
 
 #[test]
+fn dependency_only_call_uses_the_publications_original_source() {
+    publication_source_history(HelperUse::DependencyOnly);
+}
+
+#[test]
 fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
+    publication_source_history(HelperUse::Explicit);
+}
+
+enum HelperUse {
+    Explicit,
+    DependencyOnly,
+}
+
+fn publication_source_history(usage: HelperUse) {
     let root = tempfile::tempdir().unwrap();
     let (recipe, selection, compiled) = competing_source_publications(root.path());
     let open = |id| {
@@ -534,29 +548,33 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
                     .unwrap()
             })
         };
-    // The notebook that receives this publication has a different source issuer.
+    // Both roots own the same native helper. A notebook can use it through
+    // its own public role, or as a dependency of the only published root.
+    let helper = selection.public_root();
+    let parent = tidepool_toolchain::declaration_join::ExactModuleIdentity {
+        unit: "main".into(),
+        module: "PublishedRival".into(),
+    };
+    let (published, other) = match usage {
+        HelperUse::Explicit => (helper, &parent),
+        HelperUse::DependencyOnly => (&parent, helper),
+    };
     let issuer = resident.mint_notebook_scope_with_lease(None).unwrap();
-    let publication = install(
-        &mut resident,
-        issuer.original_source(),
-        selection.public_root(),
-    );
+    let publication = install(&mut resident, issuer.original_source(), published);
     let rival_issuer = resident.mint_notebook_scope_with_lease(None).unwrap();
-    let rival = install(
-        &mut resident,
-        rival_issuer.original_source(),
-        &tidepool_toolchain::declaration_join::ExactModuleIdentity {
-            unit: "main".into(),
-            module: "PublishedRival".into(),
-        },
-    );
+    let rival = install(&mut resident, rival_issuer.original_source(), other);
+    let sources = match usage {
+        HelperUse::Explicit => vec![publication.publication(), rival.publication()],
+        HelperUse::DependencyOnly => vec![publication.publication()],
+    };
+    let published_count = sources.len();
     let rival_selection = rival.selection().clone();
     let accepted_selection = publication.selection().clone();
     let before = resident.public_visibility_snapshot_in(scope).unwrap();
     let admitted = resident
         .capture_published_source_bootstrap_world(
             scope,
-            vec![publication.publication(), rival.publication()],
+            sources,
             Some(bootstrap),
             &recipe.reference,
             source.original_source(),
@@ -607,29 +625,45 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         &source,
         &recipe,
         &execution,
-        "import qualified PublishedAwait\npicked <- pure (PublishedAwait.waitFor 13)",
+        "import qualified PublishedAwait\nseed <- pure (13 :: Int)\npicked <- pure (PublishedAwait.waitFor seed)",
     );
     let item = prefix.cell_program().items().last().unwrap();
-    let selected = item.native().unwrap().selected_source_originals();
-    assert_eq!(
-        selected.len(),
-        1,
-        "one issued target selects one of two published roots"
-    );
-    assert!(selected[0].same_publication_birth(&accepted_selection));
-    let history = &resident.state.lib().tips[&execution.private_scope()].native_sources;
+    let target = item.native().unwrap();
+    let first_target = prefix
+        .cell_program()
+        .items()
+        .iter()
+        .find_map(|item| item.native())
+        .unwrap();
+    assert!(!Arc::ptr_eq(first_target, target));
+    let selected = target.selected_source_originals();
+    let selected_count = selected.len();
+    let history = prefix.historical_native_sources();
     let competing = history.selected_publications(std::slice::from_ref(&rival_selection));
     assert_eq!(competing.len(), 1);
-    assert!(Arc::ptr_eq(
-        competing[0].origin.as_ref().unwrap(),
-        rival_issuer.original_source()
-    ));
-    let forwarded = history.selected_publications(selected);
-    assert_eq!(forwarded.len(), 1);
-    assert!(Arc::ptr_eq(
-        forwarded[0].origin.as_ref().unwrap(),
-        issuer.original_source()
-    ));
+    match usage {
+        HelperUse::Explicit => {
+            assert_eq!(selected.len(), 1);
+            assert!(selected[0].same_publication_birth(&accepted_selection));
+            assert!(Arc::ptr_eq(
+                competing[0].origin.as_ref().unwrap(),
+                rival_issuer.original_source()
+            ));
+            let forwarded = history.selected_publications(selected);
+            assert_eq!(forwarded.len(), 1);
+            assert!(Arc::ptr_eq(
+                forwarded[0].origin.as_ref().unwrap(),
+                issuer.original_source()
+            ));
+        }
+        HelperUse::DependencyOnly => {
+            assert!(
+                selected.is_empty(),
+                "a helper grants no lexical publication"
+            );
+            assert!(competing[0].origin.is_none());
+        }
+    }
     let products = item
         .native_products()
         .unwrap()
@@ -649,27 +683,33 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
             if group.sites().next().is_none() {
                 continue;
             }
-            assert!(Arc::ptr_eq(
-                history
-                    .select(&group, &competing)
+            assert!(
+                !first_target.selects_native_publication(&group, &accepted_selection),
+                "a different target in the same input world cannot claim this occurrence"
+            );
+            let mut only_rival = HistoricalNativeSources::default();
+            only_rival.retain_publication(&rival.publication());
+            assert!(
+                only_rival
+                    .select(&group, target)
                     .original()
                     .unwrap()
-                    .unwrap(),
-                rival_issuer.original_source(),
-            ));
+                    .is_none(),
+                "shared physical code cannot replace the original source"
+            );
             assert!(
                 group.supplied_by(&accepted_selection) && group.supplied_by(&rival_selection),
                 "both acquired births contain the same protected-source carrier"
             );
             assert!(Arc::ptr_eq(
-                history
-                    .select(&group, &forwarded)
-                    .original()
-                    .unwrap()
-                    .unwrap(),
+                history.select(&group, target).original().unwrap().unwrap(),
                 issuer.original_source()
             ));
-            assert!(history.select(&group, &[]).original().unwrap().is_none());
+            assert!(HistoricalNativeSources::default()
+                .select(&group, target)
+                .original()
+                .unwrap()
+                .is_none());
             shared = true;
         }
     }
@@ -699,13 +739,13 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         .same_recorded_facts(&expected));
     assert_eq!(
         persistent.lib().published_source_selections_in(scope).len(),
-        2
+        published_count
     );
     let original = persistent
         .lib()
         .published_source_selections_in(scope)
         .iter()
-        .find(|recorded| recorded.public_root() == selection.public_root())
+        .find(|recorded| recorded.public_root() == published)
         .unwrap()
         .clone();
     let mut reopened =
@@ -719,17 +759,9 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
             .selected_publications(std::slice::from_ref(&original))
     };
     assert!(selected(&reopened)[0].origin.is_none());
-    let receipt = install(
-        &mut reopened,
-        recovered_issuer.original_source(),
-        selection.public_root(),
-    );
+    let receipt = install(&mut reopened, recovered_issuer.original_source(), published);
     let unrelated = reopened.mint_notebook_scope_with_lease(None).unwrap();
-    let foreign = install(
-        &mut reopened,
-        unrelated.original_source(),
-        selection.public_root(),
-    );
+    let foreign = install(&mut reopened, unrelated.original_source(), published);
     let before = reopened.public_visibility_snapshot_in(scope);
     let bootstrap = reopened
         .begin_durable_public_bootstrap(owner.clone(), scope)
@@ -796,10 +828,18 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         .unwrap();
     let linked = products.linked_native_target().unwrap();
     assert!(original.is_recovered_birth_of(&accepted_selection));
-    let history = &reopened.state.lib().tips[&execution.private_scope()].native_sources;
-    let live_publication = [publication.publication()];
+    let history = prefix.historical_native_sources();
+    let target = item.native().unwrap();
+    assert_eq!(target.selected_source_originals().len(), selected_count);
+    let mut live_publication = HistoricalNativeSources::default();
+    live_publication.retain_publication(&publication.publication());
     let mut checked = false;
     for acquired in linked.acquired() {
+        if !matches!(acquired.grant(), tidepool_toolchain::linked_native::NativeCodeGrant::Home { product, .. }
+            if product.owner().module == "PublishedAwait")
+        {
+            continue;
+        }
         let tidepool_toolchain::artifacts::PhysicalNativeGroup::Historical(group) =
             products.physical_group_for(linked, &acquired).unwrap()
         else {
@@ -807,15 +847,11 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         };
         if group.sites().next().is_some() && group.supplied_by(&original) {
             assert!(Arc::ptr_eq(
-                history
-                    .select(&group, &restored)
-                    .original()
-                    .unwrap()
-                    .unwrap(),
+                history.select(&group, target).original().unwrap().unwrap(),
                 recovered_issuer.original_source(),
             ));
-            assert!(history
-                .select(&group, &live_publication)
+            assert!(live_publication
+                .select(&group, target)
                 .original()
                 .unwrap()
                 .is_none());

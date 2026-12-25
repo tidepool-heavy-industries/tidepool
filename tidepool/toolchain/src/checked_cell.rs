@@ -3584,6 +3584,32 @@ impl ExactCompiledItem {
         &self.source_originals
     }
 
+    /// An explicit selection fixes the source of shared code even if its live
+    /// origin is missing. For a dependency alone the output projection can omit
+    /// its publisher. Check the exact birth in the cell's input world instead.
+    /// This grants no additional lexical imports to the cell.
+    pub fn selects_native_publication(
+        &self,
+        group: &crate::artifacts::PhysicalHistoricalNativeGroup<'_>,
+        publication: &crate::artifacts::PublishedSourceOriginalSelection,
+    ) -> bool {
+        if !std::ptr::eq(self.target.as_ref(), group.target) || !group.supplied_by(publication) {
+            return false;
+        }
+        if self
+            .source_originals
+            .iter()
+            .any(|root| root.same_publication_birth(publication))
+        {
+            return true;
+        }
+        publication.retained_by(&self.item.cell.declaration_context)
+            && !self
+                .source_originals
+                .iter()
+                .any(|root| group.supplied_by(root))
+    }
+
     /// Exact native-site selection sealed with this typed target. The original
     /// execution inventory may also retain earlier entries' installed groups.
     pub fn selected_native_sites(&self) -> &SelectedNativeSites {

@@ -44,15 +44,22 @@ impl PublishedSourceOriginalSelection {
     pub fn same_publication_birth(&self, other: &Self) -> bool {
         self.public_root == other.public_root
             && self.revision == other.revision
-            && self
-                .context
-                .compiler_source_support()
+            && self.retained_by(&other.context)
+    }
+
+    pub(crate) fn retained_by(&self, context: &ExactDeclarationContext) -> bool {
+        let support = context.compiler_source_support();
+        support
+            .compiler_roles()
+            .get(&self.public_root)
+            .and_then(|role| role.publication())
+            .is_some_and(|role| role.source_revision() == self.revision)
+            && support
                 .publication_birth(&self.public_root)
                 .zip(
-                    other
-                        .context
+                    self.context
                         .compiler_source_support()
-                        .publication_birth(&other.public_root),
+                        .publication_birth(&self.public_root),
                 )
                 .is_some_and(|(left, right)| Arc::ptr_eq(left, right))
     }
