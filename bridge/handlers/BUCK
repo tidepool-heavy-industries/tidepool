@@ -282,7 +282,7 @@ test_execution_contract(
 
 test_execution_contract(
     name = "tidepool_handlers_unit_tests_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//bridge/handlers:tidepool_handlers_unit_tests_binary\", \"families\": {\"live\": {\"compiler\": \"portable\", \"disposition\": \"manual_measurement\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"handlers::llm::tests::live_tests\", \"handlers::jev::tests::live_tests\", \"handlers::web::tests::live_tests\"]}, \"resource_env\": [\"LD_LIBRARY_PATH\", \"TIDEPOOL_COMPILER_DEPLOYMENT\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"ordinary\": {\"compiler\": \"portable\", \"disposition\": \"ordinary\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [\"handlers::llm::tests::live_tests\", \"handlers::jev::tests::live_tests\", \"handlers::web::tests::live_tests\"], \"modules\": [\"handlers\", \"tests\"]}, \"resource_env\": [\"LD_LIBRARY_PATH\", \"TIDEPOOL_COMPILER_DEPLOYMENT\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//bridge/handlers:tidepool_handlers_unit_tests_binary\", \"families\": {\"live\": {\"compiler\": \"portable\", \"disposition\": \"manual_measurement\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"handlers::llm::tests::live_tests\", \"handlers::jev::tests::live_tests\", \"handlers::web::tests::live_tests\"]}, \"resource_env\": [\"LD_LIBRARY_PATH\", \"TIDEPOOL_COMPILER_DEPLOYMENT\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [\"tests::test_jit_console_kv_family\", \"handlers::entropy::tests::test_jit_entropy_family\", \"handlers::exec::tests::test_jit_exec_family\", \"handlers::fs::tests::test_jit_fs_repo_root_family\", \"handlers::fs::tests::test_jit_fs_read_glob_tempdir_family\", \"handlers::git::tests::test_jit_git_family\", \"handlers::http::tests::test_jit_http_family\", \"handlers::llm::tests::test_jit_llm_structured_family\", \"handlers::time::tests::test_jit_time_family\"], \"exclude_modules\": [\"handlers::llm::tests::live_tests\", \"handlers::jev::tests::live_tests\", \"handlers::web::tests::live_tests\"], \"modules\": [\"handlers\", \"tests\"]}, \"resource_env\": [\"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"owned\": {\"compiler\": \"owned-rooted\", \"disposition\": \"ordinary\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [\"tests::test_jit_console_kv_family\", \"handlers::entropy::tests::test_jit_entropy_family\", \"handlers::exec::tests::test_jit_exec_family\", \"handlers::fs::tests::test_jit_fs_repo_root_family\", \"handlers::fs::tests::test_jit_fs_read_glob_tempdir_family\", \"handlers::git::tests::test_jit_git_family\", \"handlers::http::tests::test_jit_http_family\", \"handlers::llm::tests::test_jit_llm_structured_family\", \"handlers::time::tests::test_jit_time_family\"], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": []}, \"resource_env\": [\"TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT\", \"TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
     visibility = ["PUBLIC"],
 )
 
@@ -291,16 +291,26 @@ tidepool_rust_test_cases(
     binary = ":tidepool_handlers_unit_tests_binary",
     execution_contract = ":tidepool_handlers_unit_tests_binary_execution_contract",
     execution_family = "ordinary",
+
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "tidepool_handlers_owned_tests",
+    binary = ":tidepool_handlers_unit_tests_binary",
+    execution_contract = ":tidepool_handlers_unit_tests_binary_execution_contract",
+    execution_family = "owned",
     resources = [
         "//bridge/haskell:facade_embedded_sources",
-        "//build/package:compiler_deployment",
-        "//build/package:tidepool_extract_runtime_libraries",
+        "//build/package:compiler_service_deployment",
     ],
     resource_env = {
-        "LD_LIBRARY_PATH": "$(location //build/package:tidepool_extract_runtime_libraries)",
-        "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_deployment)",
+        "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT": "$(location //build/package:compiler_service_deployment)/compiler-deployment.json",
+        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin",
         "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
-        "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES": "$(location //build/package:tidepool_extract_runtime_libraries)",
         "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
         "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
     },

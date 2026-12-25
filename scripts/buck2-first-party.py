@@ -1214,8 +1214,22 @@ def unit_families(package, target):
         }
     if package == "tidepool-handlers":
         live = ["handlers::llm::tests::live_tests", "handlers::jev::tests::live_tests", "handlers::web::tests::live_tests"]
+        jit = [
+            "tests::test_jit_console_kv_family",
+            "handlers::entropy::tests::test_jit_entropy_family",
+            "handlers::exec::tests::test_jit_exec_family",
+            "handlers::fs::tests::test_jit_fs_repo_root_family",
+            "handlers::fs::tests::test_jit_fs_read_glob_tempdir_family",
+            "handlers::git::tests::test_jit_git_family",
+            "handlers::http::tests::test_jit_http_family",
+            "handlers::llm::tests::test_jit_llm_structured_family",
+            "handlers::time::tests::test_jit_time_family",
+        ]
         return {
-            "ordinary": TestFamily(CompilerOwnership.PORTABLE, base, {"modules": ["handlers", "tests"], "exclude_modules": live}),
+            "ordinary": TestFamily(CompilerOwnership.NONE, pure_inputs(), {
+                "modules": ["handlers", "tests"], "exclude_modules": live, "exclude_exact": jit,
+            }),
+            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"exact": jit}),
             "live": TestFamily(CompilerOwnership.PORTABLE, base, {"modules": live}, FamilyDisposition.MANUAL),
         }
     if package == "tidepool-codegen":
@@ -1363,7 +1377,11 @@ def homogeneous_execution_setup(package, directory, binary, target, *, execution
         return execution_family_arguments(binary, "ordinary", family) + f"\n    jobs = 1,\n    timeout = {family.timeout},\n    test_rule_timeout_ms = {14_400_000},"
     inputs = test_runtime_inputs(package, target, unit=unit)
     compiler = CompilerOwnership.PORTABLE if inputs.haskell_worker else CompilerOwnership.NONE
-    if (package == "exomonad-actor" and target == "actor") or (package == "tidepool-runtime" and target == "session"):
+    if (package, target) in {
+        ("exomonad-actor", "actor"),
+        ("exomonad-host", "exomonad_action_surface"),
+        ("tidepool-runtime", "session"),
+    }:
         compiler = CompilerOwnership.OWNED_ROOTED
         inputs = rooted_runtime_inputs(inputs)
     if package == "exomonad-host" and target == "exomonad_workspace_check":

@@ -1362,8 +1362,7 @@ tidepool_rust_isolated_test(
     resources = [
         "//bridge/haskell:facade_embedded_sources",
         "//bridge/testing:haskell_test_fixtures",
-        "//build/package:compiler_deployment",
-        "//build/package:tidepool_extract_runtime_libraries",
+        "//build/package:compiler_service_deployment",
         "//build/rust:workspace_git_bundle",
         "//build/rust:workspace_gitlink",
         "toolchains//:exomonad_runtime_tools",
@@ -1372,11 +1371,10 @@ tidepool_rust_isolated_test(
         "EXOMONAD_NIX_BIN": "$(location toolchains//:exomonad_runtime_tools)/bin/nix",
         "EXOMONAD_WORKSPACE_GITLINK": "$(location //build/rust:workspace_gitlink)",
         "EXOMONAD_WORKSPACE_GIT_BUNDLE": "$(location //build/rust:workspace_git_bundle)",
-        "LD_LIBRARY_PATH": "$(location //build/package:tidepool_extract_runtime_libraries)",
         "PATH": "$(location toolchains//:exomonad_runtime_tools)/bin",
-        "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_deployment)",
+        "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT": "$(location //build/package:compiler_service_deployment)/compiler-deployment.json",
+        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin",
         "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
-        "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES": "$(location //build/package:tidepool_extract_runtime_libraries)",
         "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
         "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
         "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
@@ -1742,7 +1740,7 @@ filegroup(
 
 test_execution_contract(
     name = "exomonad_action_surface_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//exomonad/host:exomonad_action_surface_binary\", \"families\": {\"ordinary\": {\"compiler\": \"portable\", \"disposition\": \"ordinary\", \"env\": {\"EXOMONAD_NIX_OFFLINE\": \"1\", \"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_NIX_BIN\", \"EXOMONAD_WORKSPACE_GITLINK\", \"EXOMONAD_WORKSPACE_GIT_BUNDLE\", \"LD_LIBRARY_PATH\", \"PATH\", \"TIDEPOOL_COMPILER_DEPLOYMENT\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_HASKELL_ACTORS_DIR\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_TEST_FIXTURE_ROOT\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//exomonad/host:exomonad_action_surface_binary\", \"families\": {\"ordinary\": {\"compiler\": \"owned-rooted\", \"disposition\": \"ordinary\", \"env\": {\"EXOMONAD_NIX_OFFLINE\": \"1\", \"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_NIX_BIN\", \"EXOMONAD_WORKSPACE_GITLINK\", \"EXOMONAD_WORKSPACE_GIT_BUNDLE\", \"PATH\", \"TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT\", \"TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_HASKELL_ACTORS_DIR\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_TEST_FIXTURE_ROOT\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
     visibility = ["PUBLIC"],
 )
 

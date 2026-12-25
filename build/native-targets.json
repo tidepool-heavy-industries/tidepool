@@ -183,15 +183,23 @@
             ]
           },
           "ordinary": {
-            "compiler": "portable",
+            "compiler": "none",
             "disposition": "ordinary",
-            "env": {
-              "TIDEPOOL_KEEP_TEST_LOGS": "1"
-            },
+            "env": {},
             "isolation": "process",
             "members": {
               "exact": [],
-              "exclude_exact": [],
+              "exclude_exact": [
+                "tests::test_jit_console_kv_family",
+                "handlers::entropy::tests::test_jit_entropy_family",
+                "handlers::exec::tests::test_jit_exec_family",
+                "handlers::fs::tests::test_jit_fs_repo_root_family",
+                "handlers::fs::tests::test_jit_fs_read_glob_tempdir_family",
+                "handlers::git::tests::test_jit_git_family",
+                "handlers::http::tests::test_jit_http_family",
+                "handlers::llm::tests::test_jit_llm_structured_family",
+                "handlers::time::tests::test_jit_time_family"
+              ],
               "exclude_modules": [
                 "handlers::llm::tests::live_tests",
                 "handlers::jev::tests::live_tests",
@@ -203,10 +211,37 @@
               ]
             },
             "resource_env": [
-              "LD_LIBRARY_PATH",
-              "TIDEPOOL_COMPILER_DEPLOYMENT",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
+          "owned": {
+            "compiler": "owned-rooted",
+            "disposition": "ordinary",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+            },
+            "isolation": "process",
+            "members": {
+              "exact": [
+                "tests::test_jit_console_kv_family",
+                "handlers::entropy::tests::test_jit_entropy_family",
+                "handlers::exec::tests::test_jit_exec_family",
+                "handlers::fs::tests::test_jit_fs_repo_root_family",
+                "handlers::fs::tests::test_jit_fs_read_glob_tempdir_family",
+                "handlers::git::tests::test_jit_git_family",
+                "handlers::http::tests::test_jit_http_family",
+                "handlers::llm::tests::test_jit_llm_structured_family",
+                "handlers::time::tests::test_jit_time_family"
+              ],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": []
+            },
+            "resource_env": [
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
               "TIDEPOOL_EXTRACT",
-              "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES",
               "TIDEPOOL_EXTRACT_WORKER",
               "TIDEPOOL_PRELUDE_DIR",
               "TIDEPOOL_TEST_SYSTEMCTL",
@@ -224,6 +259,10 @@
         "ordinary": {
           "disposition": "ordinary",
           "target": "//bridge/handlers:tidepool_handlers_ordinary_tests"
+        },
+        "owned": {
+          "disposition": "ordinary",
+          "target": "//bridge/handlers:tidepool_handlers_owned_tests"
         }
       }
     },
@@ -891,7 +930,7 @@
         "binary": "//exomonad/host:exomonad_action_surface_binary",
         "families": {
           "ordinary": {
-            "compiler": "portable",
+            "compiler": "owned-rooted",
             "disposition": "ordinary",
             "env": {
               "EXOMONAD_NIX_OFFLINE": "1",
@@ -905,11 +944,10 @@
               "EXOMONAD_NIX_BIN",
               "EXOMONAD_WORKSPACE_GITLINK",
               "EXOMONAD_WORKSPACE_GIT_BUNDLE",
-              "LD_LIBRARY_PATH",
               "PATH",
-              "TIDEPOOL_COMPILER_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
               "TIDEPOOL_EXTRACT",
-              "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES",
               "TIDEPOOL_EXTRACT_WORKER",
               "TIDEPOOL_HASKELL_ACTORS_DIR",
               "TIDEPOOL_PRELUDE_DIR",
