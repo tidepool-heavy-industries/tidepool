@@ -56,14 +56,9 @@ filegroup(
     },
 )
 
-filegroup(
-    name = "authored_exomonad_tree",
-    srcs = {".exomonad": "//build/rust:workspace_authored_tree"},
-)
-
 native_source_snapshot(
     name = "authored_workspace_snapshot",
-    trees = [(":authored_exomonad_tree", "")],
+    trees = [("//build/rust:workspace_authored_tree", "")],
     reject_symlinks = True,
     # Match workspace::copy_authored at every directory depth, case-sensitively.
     exclude_names = ["logs", "sessions", "runtime", "build", ".git", "dist-newstyle", "target"],
@@ -72,7 +67,7 @@ native_source_snapshot(
 filegroup(
     name = "authored_workspace_inputs",
     srcs = dict(
-        {"": ":authored_workspace_snapshot"},
+        {".exomonad": ":authored_workspace_snapshot"},
         **{source: source for source in ["flake.nix", "flake.lock"]},
     ),
     visibility = ["PUBLIC"],
@@ -88,7 +83,10 @@ filegroup(
 filegroup(
     name = "qualification_inputs",
     srcs = dict(
-        {"exomonad/examples/workspace": ":authored_workspace_inputs"},
+        {
+            ".exomonad/workspace": ":authored_workspace_snapshot",
+            "exomonad/examples/workspace": ":facade_scaffold_sources",
+        },
         **{"exomonad/examples/workspace/" + source: source for source in glob(["BUCK", "*.bzl", "test-authored-inputs.sh", "test_authored_inputs.py"])},
     ),
     visibility = ["PUBLIC"],
@@ -107,7 +105,8 @@ sh_test(
         "TEST_SOURCE": "$(location :authored_workspace_input_test_source)",
         "AUTHORED_TREE": "$(location :authored_workspace_tree)",
         "FACADE_TREE": "$(location :facade_test_sources)",
-        "QUALIFICATION_TREE": "$(location :authored_workspace_test_snapshot)/exomonad/examples/workspace",
+        "SCAFFOLD_TREE": "$(location :facade_scaffold_sources)",
+        "QUALIFICATION_TREE": "$(location :authored_workspace_test_snapshot)",
         "PATH": read_root_config("nix", "action_path"),
     },
     resources = [
@@ -115,6 +114,7 @@ sh_test(
         ":authored_workspace_input_test_source",
         ":authored_workspace_tree",
         ":facade_test_sources",
+        ":facade_scaffold_sources",
         ":authored_workspace_test_snapshot",
     ],
     visibility = ["PUBLIC"],

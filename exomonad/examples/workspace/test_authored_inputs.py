@@ -37,15 +37,25 @@ class AuthoredWorkspaceInputTests(unittest.TestCase):
         for path in expected:
             self.assertEqual(actual[path], expected[path], path)
 
-    def test_qualification_snapshot_preserves_authored_bytes_and_build_sources(self):
-        expected = authored_files(Path(os.environ["AUTHORED_TREE"]))
+    def test_qualification_preserves_scaffold_and_pinned_workspace_separately(self):
+        authored = authored_files(Path(os.environ["AUTHORED_TREE"]))
+        scaffold = all_files(Path(os.environ["SCAFFOLD_TREE"]))
+        self.assertIn(".exomonad/AgentSpec.hs", scaffold)
+        self.assertIn(".exomonad/AgentSpec.hs", authored)
+        expected = {"exomonad/examples/workspace/" + path: data
+                    for path, data in scaffold.items()}
+        expected.update({".exomonad/workspace/" + path.removeprefix(".exomonad/"): data
+                         for path, data in authored.items() if path.startswith(".exomonad/")})
+
         actual = all_files(Path(os.environ["QUALIFICATION_TREE"]))
-        self.assertIn("BUCK", actual)
-        build_sources = {path: contents for path, contents in actual.items()
-                         if path in {"BUCK", "test-authored-inputs.sh", "test_authored_inputs.py"}
-                         or ("/" not in path and path.endswith(".bzl"))}
-        actual = {path: contents for path, contents in actual.items()
-                  if path not in build_sources}
+        self.assertIn("exomonad/examples/workspace/BUCK", actual)
+        for path in list(actual):
+            source = Path(path)
+            if source.parent == Path("exomonad/examples/workspace") and (
+                source.name in {"BUCK", "test-authored-inputs.sh", "test_authored_inputs.py"}
+                or source.suffix == ".bzl"
+            ):
+                del actual[path]
         self.assertEqual(set(actual), set(expected))
         for path in expected:
             self.assertEqual(actual[path], expected[path], path)
