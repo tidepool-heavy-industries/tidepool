@@ -30,7 +30,8 @@ pub(crate) async fn run(
             "no Haskell recipe checks configured in haskell.checks",
         ));
     }
-    let entries = select_checks(&selected.checks, recipe)?;
+    let entries =
+        exomonad_workspace::select_checks(&selected.checks, recipe).map_err(runtime_error)?;
     for entry in entries {
         println!("Recipe {entry}; definitions {}", selected.identity());
         let prepared = tokio::task::block_in_place(|| prepare_recipe(entry, selected))?;
@@ -262,19 +263,6 @@ impl std::fmt::Display for RecipeTurnFailure {
 impl std::error::Error for RecipeTurnFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
-    }
-}
-
-fn select_checks<'a>(checks: &'a [String], recipe: Option<&str>) -> Result<Vec<&'a String>> {
-    match recipe {
-        None => Ok(checks.iter().collect()),
-        Some(requested) => match checks.iter().find(|entry| entry.as_str() == requested) {
-            Some(entry) => Ok(vec![entry]),
-            None => Err(runtime_error(format!(
-                "recipe {requested:?} is not configured; choose one of: {}",
-                checks.join(", ")
-            ))),
-        },
     }
 }
 
@@ -1130,7 +1118,6 @@ impl DispatchEffect for Driver {
 #[cfg(test)]
 mod tests {
     use super::resolve_scope_bubblewrap;
-    use super::select_checks;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
@@ -1774,31 +1761,6 @@ mod tests {
                 _ => unreachable!(),
             }
         }
-    }
-
-    #[test]
-    fn recipe_selector_matches_one_configured_entry_exactly() {
-        let checks = vec![
-            "Project.Checks.workbench".to_owned(),
-            "Project.JevChecks.reflex".to_owned(),
-        ];
-
-        assert_eq!(
-            select_checks(&checks, Some("Project.JevChecks.reflex")).unwrap(),
-            vec![&checks[1]]
-        );
-        assert_eq!(
-            select_checks(&checks, None).unwrap(),
-            vec![&checks[0], &checks[1]]
-        );
-    }
-
-    #[test]
-    fn recipe_selector_rejects_unconfigured_entries() {
-        let checks = vec!["Project.Checks.workbench".to_owned()];
-        let error = select_checks(&checks, Some("Project.Checks.missing")).unwrap_err();
-        assert!(error.to_string().contains("Project.Checks.missing"));
-        assert!(error.to_string().contains("Project.Checks.workbench"));
     }
 }
 

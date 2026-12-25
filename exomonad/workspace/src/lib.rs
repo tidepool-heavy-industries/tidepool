@@ -177,6 +177,23 @@ pub fn authored_workspace_root(source_roots: &[PathBuf]) -> String {
     joined.to_string_lossy().replace('\\', "/")
 }
 
+/// Select the first exact match or all configured checks in declaration order.
+pub fn select_checks<'a>(
+    checks: &'a [String],
+    recipe: Option<&str>,
+) -> std::result::Result<Vec<&'a String>, String> {
+    match recipe {
+        None => Ok(checks.iter().collect()),
+        Some(requested) => match checks.iter().find(|entry| entry.as_str() == requested) {
+            Some(entry) => Ok(vec![entry]),
+            None => Err(format!(
+                "recipe {requested:?} is not configured; choose one of: {}",
+                checks.join(", ")
+            )),
+        },
+    }
+}
+
 pub fn entry_module(entry: &str) -> Result<&str> {
     let Some((module, function)) = entry.rsplit_once('.') else {
         return Err(format!("Haskell entry must be Module.function: {entry}").into());
@@ -199,6 +216,33 @@ fn valid_module(module: &str) -> bool {
             chars.next().is_some_and(|c| c.is_ascii_uppercase())
                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
         })
+}
+
+#[test]
+fn recipe_selector_matches_one_configured_entry_exactly() {
+    let checks = vec![
+        "Project.Checks.workbench".to_owned(),
+        "Project.JevChecks.reflex".to_owned(),
+    ];
+
+    assert_eq!(
+        select_checks(&checks, Some("Project.JevChecks.reflex")).unwrap(),
+        vec![&checks[1]]
+    );
+    assert_eq!(
+        select_checks(&checks, None).unwrap(),
+        vec![&checks[0], &checks[1]]
+    );
+}
+
+#[test]
+fn recipe_selector_rejects_unconfigured_entries() {
+    let checks = vec!["Project.Checks.workbench".to_owned()];
+    let error = select_checks(&checks, Some("Project.Checks.missing")).unwrap_err();
+    assert_eq!(
+        error,
+        r#"recipe "Project.Checks.missing" is not configured; choose one of: Project.Checks.workbench"#,
+    );
 }
 
 #[cfg(test)]
