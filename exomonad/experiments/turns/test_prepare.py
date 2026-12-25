@@ -4,6 +4,7 @@ import io
 import json
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -12,7 +13,13 @@ import prepare
 
 HERE = Path(__file__).resolve().parent
 SPEC = "module AgentSpec (agentSpec) where\nagentSpec = ()\n"
-CONFIG = 'spec = "AgentSpec.agentSpec"\n'
+CONFIG = '''[haskell]
+modules = ["Project.Work"]
+spec = "AgentSpec.agentSpec"
+checks = [
+  "Project.CollaborationChecks.collaboration",
+]
+'''
 
 
 def git(repo, *args):
@@ -65,9 +72,15 @@ class PrepareTests(unittest.TestCase):
         base = (self.project / "BaseSpec.hs").read_text()
         self.assertEqual(base, SPEC.replace("module AgentSpec", "module BaseSpec"))
         config = (self.project / "config.toml").read_text()
-        self.assertTrue(config.startswith(CONFIG))
+        installed = tomllib.loads(config)
+        self.assertEqual(installed["haskell"], {
+            **tomllib.loads(CONFIG)["haskell"],
+            "checks": ["Project.ForkChecks.mixed", "Project.CollaborationChecks.collaboration"],
+        })
+        self.assertEqual(installed["launch"]["embedded"]["inference_limits"]["max_inflight"], 7)
         self.assertIn(f"credential_file = {json.dumps(str(self.credential))}", config)
-        modules = ["Browse.hs", "Project/Tools.hs", "AgentSpec.hs", "TurnContext.hs", "TurnEvents.hs", "Cartridges.hs"]
+        modules = ["Browse.hs", "Project/Tools.hs", "Project/Forks.hs", "Project/ForkChecks.hs",
+                   "AgentSpec.hs", "TurnContext.hs", "TurnEvents.hs", "Cartridges.hs"]
         sources = [HERE / m for m in modules] + list((HERE / "Cartridges").rglob("*.hs"))
         for source in sources:
             relative = source.relative_to(HERE)

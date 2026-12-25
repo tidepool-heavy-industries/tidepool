@@ -24,7 +24,9 @@ def prepare(workspace, credential, systemd_slice, example=False):
     config = project / "config.toml"
     source = config.read_text()
     original = 'spec = "AgentSpec.agentSpec"'
-    if "[launch." in source or source.count(original) != 1 or (workspace / "challenge").exists():
+    checks = "\nchecks = [\n"
+    if ("[launch." in source or source.count(original) != 1 or source.count(checks) != 1
+            or (workspace / "challenge").exists()):
         raise SystemExit("This experiment requires a new project")
     spec = project / "AgentSpec.hs"
     base = spec.read_text()
@@ -35,19 +37,23 @@ def prepare(workspace, credential, systemd_slice, example=False):
         out.write(secrets.token_urlsafe(32))
     with (project / "BaseSpec.hs").open("x") as out:
         out.write(base.replace("module AgentSpec", "module BaseSpec"))
-    modules = ["Browse.hs", "Project/Tools.hs", "TurnEvents.hs", "TurnContext.hs", "Cartridges.hs"]
+    modules = ["Browse.hs", "Project/Tools.hs", "Project/Forks.hs", "Project/ForkChecks.hs",
+               "TurnEvents.hs", "TurnContext.hs", "Cartridges.hs"]
     for module in modules:
         (project / module).parent.mkdir(exist_ok=True)
         with (project / module).open("x") as out:
             out.write((HERE / module).read_text())
     shutil.copytree(HERE / "Cartridges", project / "Cartridges")
     spec.write_text((HERE / "AgentSpec.hs").read_text())
-    with config.open("a") as out:
+    with config.open("w") as out:
+        out.write(source.replace(checks, checks + '  "Project.ForkChecks.mixed",\n'))
         if systemd_slice:
             out.write(f"\n[launch]\nsystemd_slice = {json.dumps(systemd_slice)}\n")
         out.write('\n[launch.embedded]\nprovider = "deepseek"\nlisten = "127.0.0.1:0"\n')
         out.write(f"credential_file = {json.dumps(str(credential))}\n")
         out.write(f"session_secret_file = {json.dumps(str(secret))}\n")
+        # One coordinator can continue while six independent workers infer.
+        out.write("\n[launch.embedded.inference_limits]\nmax_inflight = 7\n")
     if example:
         subprocess.run([sys.executable, "-B", HERE / "case/exercise.py", "setup", workspace], check=True)
         git("add", "--", "challenge")

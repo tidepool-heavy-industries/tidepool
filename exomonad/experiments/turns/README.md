@@ -200,6 +200,37 @@ For a standalone example, pass `--example` to `prepare.py` and use
 in a temporary directory with a timeout and cleared environment. It provides
 no sandbox.
 
+## Split a change across checkouts
+
+Give the lead a question that benefits from shared reasoning and independent
+edits. For example, decide which parts of the source checkout each worktree
+operation must preserve, then assign one test file per worker. Have the lead
+settle the common invariant before capturing its context. Give each worker
+the prepared commit, its own paths, a local check and a reason to report
+a blocker. A captured worker has the lead's earlier conversation too.
+
+The trial supplies `Project.Forks`. Its `forkTasks` uses each task's source
+commit as the base of a separate worktree and delegates the batch to
+`Project.WorkflowExamples.admitCandidates`. One checkpoint serves the whole
+batch. The provider allows seven concurrent inferences so six workers can
+run while the lead continues. The lead can inspect admission and checkpoint
+release separately, then use `awaitCandidates` on the original admissions.
+
+After committing, a worker can use `candidateHere` to get the commit from
+its own bound checkout. Pass the checks it actually ran and the checks
+still owed. Each worker must settle its request with `respond`. Ending a
+turn with prose leaves that request open. The worker's claim and the
+checkout observed at submission are separate evidence.
+
+Run `"$EXO" check --workspace "$trial/work" --recipe Project.ForkChecks.mixed`
+to exercise the notebook protocol without inference. The recipe includes a
+missing commit, a stopped worker, a typed blocker and a submitted commit.
+For a live assignment, review each candidate against its submission evidence
+and inspect the actual diff. When accepted commits are disjoint and share
+a base, a Git octopus merge can join them. Verify the parents and compare
+the resulting tree with the union of the approved changes before taking
+the patch back to the source checkout.
+
 ## Follow the work
 
 The runner submits once and checks the same operation if acknowledgement is
