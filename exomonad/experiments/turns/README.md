@@ -242,7 +242,9 @@ both commits arrive. Worktrees share Git refs, so this takes cooperation.
 Run the test commit against the starting point and the proposed fix. If
 integration changes a test, compare its assertions with the submitted tree.
 The `coverage_bypass` question flags a switch from observing a result to
-calling an internal helper directly.
+calling an internal helper directly. `coverage_masked` asks whether two
+independent failures could each satisfy the same rejection assertion.
+Try removing one cause at a time before drawing a conclusion.
 
 After committing, a worker can use `candidateHere` to get the commit from
 its own bound checkout. Pass the checks it actually ran and the checks
@@ -270,12 +272,15 @@ Exercise both outcomes without inference.
 ```
 
 `mixed` keeps the submitted commit visible alongside a missing commit, a
-stopped worker and a typed blocker. `submittedCandidates` uses `traverse`
-so any incomplete row prevents a proposal for the whole batch. `joined`
-records the finalized worktrees before the first reply, then receives six
-submissions in reverse order. It checks that every response came from a
-distinct recorded checkout and verifies assignments, commits, merge parents
-and final file entries.
+stopped worker and a typed blocker. It replays each failure alone and beside
+a valid submission so one refusal cannot hide a missing check. It also pairs
+the workers' claims with the recorded checkouts to distinguish a blocker,
+a mismatched commit and uncommitted edits.
+
+`joined` records the finalized worktrees before the first reply, then
+receives six submissions in reverse order. It checks that every response
+came from a distinct recorded checkout and verifies assignments, commits,
+merge parents and final file entries.
 
 For a live assignment, review each candidate against its submission evidence
 and inspect the actual diff. When accepted commits are disjoint and share

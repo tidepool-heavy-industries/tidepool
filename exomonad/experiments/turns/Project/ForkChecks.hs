@@ -40,6 +40,8 @@ mixed = do
   check ("only admitted tasks activated, got " <> T.pack (show labels))
     (all (`elem` labels) ["first", "cancel", "last"])
   void $ turn lead "let [_,_,CandidateRequested _ worker _ _,_] = candidateAdmissions batch\n_ <- stopAgent worker"
+  draft <- checkpoint (worker "last") "last" "draft\n" "partial candidate"
+  Tidepool.Check.writeFile (worker "last") "last" "uncommitted edits\n"
   void $ turn (worker "last") "respond (Blocked \"Need a decision\" [] :: Outcome Candidate)"
   tip <- checkpoint (worker "first") "first" "new contents\n" "first candidate"
   void $ turn (worker "first") $ T.unlines
@@ -55,6 +57,43 @@ mixed = do
     , "    (Produced candidate, Blocked \"Need a decision\" []) -> candidate == Candidate " <> gitOidLiteral tip <> " [\"local\"] [\"joined\"] && reviewCandidateAtSubmission candidate (responseWorktree ok) == Right candidate"
     , "    _ -> False"
     , "  _ -> False"
+    ]
+  -- The shape above is known. Replay each failure alone and next to a
+  -- valid submission, where dropping the failed row would look like success.
+  void $ turn lead $ T.unlines
+    [ "let CandidateObservationReady [ok, missing, stopped, blocked] = observed"
+    , "let CandidateResponseReceived assigned actor reply = ok"
+    , "let CandidateResponseReceived pending other issue = blocked"
+    , "let Produced offered = responseValue reply"
+    , "let select rows = submittedCandidates (CandidateObservationReady rows)"
+    , "let veto row = select [row] == Nothing && select [ok, row] == Nothing"
+    , "let claim outcome = CandidateResponseReceived assigned actor (reply { responseValue = outcome })"
+    , "let draft = offered { candidateCommit = " <> gitOidLiteral draft <> " }"
+    ]
+  assertCell lead "complete batches return exactly their proposals"
+    "select [] == Just [] && select [ok] == Just [(assigned, offered)]"
+  assertCell lead "a refused spawn vetoes the batch" "veto missing"
+  assertCell lead "a cancelled worker vetoes the batch" "veto stopped"
+  assertCell lead "a refused request vetoes the batch"
+    "veto (CandidateRequestNotAdmitted assigned actor (RequestReservationRejected ReplyUnauthorized))"
+  assertCell lead "a failed observation yields no proposals"
+    "submittedCandidates (CandidateObservationFailed (AwaitRejected ReplyInvalidReadiness)) == Nothing"
+  assertCell lead "submitting the starting commit vetoes the batch"
+    "veto (CandidateResponseReceived (assigned { taskSource = candidateCommit offered }) actor reply)"
+
+  -- The blocked worker also has uncommitted edits. Vary the claim on
+  -- each real receipt to isolate blocking, HEAD mismatch and dirtiness.
+  assertCell lead "a blocker vetoes even a clean submission"
+    "veto (claim (responseValue issue))"
+  assertCell lead "a different commit vetoes a clean submission" $ T.unlines
+    [ "candidateCommit draft /= taskSource assigned"
+    , "  && candidateCommit draft /= candidateCommit offered"
+    , "  && veto (claim (Produced draft))"
+    ]
+  assertCell lead "uncommitted changes veto a matching commit" $ T.unlines
+    [ "candidateCommit draft /= taskSource pending"
+    , "  && candidateAtSubmission draft (responseWorktree issue) == Right draft"
+    , "  && veto (CandidateResponseReceived pending other (issue { responseValue = Produced draft }))"
     ]
   unchanged <- git lead ["rev-parse", "HEAD"]
   check "the candidate belongs to its own checkout" (unchanged == base && tip /= base)

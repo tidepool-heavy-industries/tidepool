@@ -28,6 +28,7 @@ questions :: Topic -> [(Text, Text)]
 questions Coverage =
   [ ("coverage_table", "Is a test enumerating several inputs under one shared assertion? Require visible cases and an assertion, including a loop or parameterized test.")
   , ("coverage_broad_error", "Does a visible negative test accept a broad error category that includes a different failure from the one being discussed? Identify both the assertion and the competing cause in the evidence.")
+  , ("coverage_masked", "Does one test input or batch have two independent reasons for rejection, so removing either check would still satisfy the assertion? Require both reasons and the shared assertion in view. Exclude tests that isolate each reason.")
   , ("coverage_specific", "Do the visible assertions already check the precise failure cause or exact result being investigated, including any relevant payload?")
   , ("coverage_contradiction", "Does the agent explicitly claim a test input is missing while a visible test already contains that exact input? A test with a weaker assertion can still contain the input. Require both the claim and matching input.")
   , ("coverage_distinguished", "Does the agent explicitly distinguish a missing input from an existing input with an insufficient assertion?")
