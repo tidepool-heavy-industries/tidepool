@@ -322,15 +322,33 @@ fn notifications_have_one_way_admission_and_owner_receipt_observation() {
 }
 
 #[test]
-fn command_observation_preserves_independent_output_failure_in_both_wire_languages() {
+fn command_completion_and_fallible_output_capture_have_separate_wire_contracts() {
+    // Watches retain completion. Tidepool.Command.await requests bounded output
+    // separately, so a stream error can accompany a successful exit.
     let commands = tidepool_protocol::effects::commands::commands();
     let wire = tidepool_protocol::gen::wire_rs::file(&commands).contents;
-    assert!(wire.contains("pub result: CommandResult,"));
-    assert!(wire.contains("pub output: Result<CommandOutput, CommandError>,"));
-    assert!(!wire.contains("pub output: Result<CommandError, CommandOutput>,"));
+    assert!(wire.contains(concat!(
+        "pub struct CommandCompletion {\n",
+        "    pub job: String,\n",
+        "    pub command: Vec<String>,\n",
+        "    pub source: Option<CommandSource>,\n",
+        "    pub result: CommandResult,\n",
+        "}",
+    )));
+    let requests = tidepool_protocol::gen::suspension_req_rs::file(&commands, "exomonad/actor");
+    assert!(requests
+        .contents
+        .contains("CommandOutputWith(String, i64),"));
+
     let haskell = tidepool_protocol::gen::decl_rs::file(&commands).contents;
-    assert!(haskell.contains("observedCommandResult :: CommandResult"));
-    assert!(haskell.contains("observedCommandOutput :: Either CommandError CommandOutput"));
+    assert!(haskell.contains(concat!(
+        "data CommandCompletion = CommandCompletion { completionJob :: Text, ",
+        "completionCommand :: [Text], completionSource :: Maybe CommandSource, ",
+        "completionResult :: CommandResult }",
+    )));
+    assert!(haskell.contains(
+        "CommandOutputWith :: Text -> Int -> Commands (Either CommandError CommandOutput)"
+    ));
 }
 
 #[test]
