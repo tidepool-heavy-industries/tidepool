@@ -1,4 +1,5 @@
 //! Lightweight native-command actors. The backend retains ownership of OS processes.
+use crate::local_actor::ResourceCleanup;
 use crate::request::ResourceCleanupOwner;
 use crate::{ActorRef, KernelContext};
 use futures_util::future::BoxFuture;
@@ -329,6 +330,16 @@ impl Shared {
         )
     }
 
+    fn cleanup_at_timeout(&self, id: &str, budget: Duration) -> CommandCleanup {
+        if self.cleanup_is_confirmed() {
+            CommandCleanup::CommandClean
+        } else {
+            CommandCleanup::CommandCleanupUnknown(format!(
+                "command {id} cleanup was not confirmed within {budget:?}"
+            ))
+        }
+    }
+
     async fn cleanup(&self, id: &str) -> CommandCleanup {
         let current = self.phase.borrow().clone();
         let CommandStatus::CommandFinished(result) = current else {
@@ -346,15 +357,7 @@ impl Shared {
             // Unconfirmed within the bound: leave phase untouched so the next
             // poll retries the backend instead of latching an unconfirmed
             // cleanup into settled state.
-            Err(_) => {
-                return if self.cleanup_is_confirmed() {
-                    CommandCleanup::CommandClean
-                } else {
-                    CommandCleanup::CommandCleanupUnknown(format!(
-                        "cleanup was not confirmed within {BACKEND_CALL_TIMEOUT:?}"
-                    ))
-                };
-            }
+            Err(_) => return self.cleanup_at_timeout(id, BACKEND_CALL_TIMEOUT),
         };
         self.phase.send_modify(|phase| {
             if let CommandStatus::CommandFinished(result) = phase {
@@ -371,24 +374,55 @@ impl Shared {
         cleanup
     }
 
+    async fn retire(&self, id: &str) -> CommandCleanup {
+        // Retirement follows JobActor::post_stop. Even a finished process can
+        // leave descendants, and accepting cancellation does not prove release.
+        if self.cleanup_is_confirmed() {
+            return CommandCleanup::CommandClean;
+        }
+        let backend = self.backend.lock().clone();
+        let Some(backend) = backend else {
+            return self.cleanup(id).await;
+        };
+        self.settle_after_cancel(id, BACKEND_CALL_TIMEOUT, async {
+            drop(backend.control(id, CommandControl::Cancel).await);
+            self.cleanup(id).await
+        })
+        .await
+    }
+
+    // Retirement supplies the cancellation and first probe under one deadline.
+    // Invocation cleanup already has the post-cancellation terminal observation.
+    async fn settle_after_cancel(
+        &self,
+        id: &str,
+        budget: Duration,
+        first: impl std::future::Future<Output = CommandCleanup>,
+    ) -> CommandCleanup {
+        let settle = async {
+            let mut observed = first.await;
+            while observed == CommandCleanup::CommandRetained {
+                // Match the command resource owner's observation cadence.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                observed = self.cleanup(id).await;
+            }
+            observed
+        };
+        tokio::time::timeout(budget, settle)
+            .await
+            .unwrap_or_else(|_| self.cleanup_at_timeout(id, budget))
+    }
+
     async fn resource_cleanup(
         &self,
         id: &str,
-        mode: crate::local_actor::ResourceCleanup,
+        mode: ResourceCleanup,
     ) -> crate::CleanupComponentOutcome {
-        // The resource owner waits for JobActor::post_stop before retirement.
-        // Its confirmed result needs no further cancellation. An unclean
-        // terminal result can still retain external descendants, so retirement
-        // retries cancellation before asking the backend for cleanup evidence.
-        if matches!(mode, crate::local_actor::ResourceCleanup::Retire)
-            && !self.cleanup_is_confirmed()
-        {
-            let backend = self.backend.lock().clone();
-            if let Some(backend) = backend {
-                drop(backend.control(id, CommandControl::Cancel).await);
-            }
-        }
-        match self.cleanup(id).await {
+        let cleanup = match mode {
+            ResourceCleanup::Observe => self.cleanup(id).await,
+            ResourceCleanup::Retire => self.retire(id).await,
+        };
+        match cleanup {
             CommandCleanup::CommandClean => crate::CleanupComponentOutcome::Confirmed,
             CommandCleanup::CommandRetained => crate::CleanupComponentOutcome::Unconfirmed(
                 format!("command {id} retains descendants"),
@@ -952,18 +986,41 @@ impl CommandJobs {
         total_wait: Duration,
     ) -> InvocationCommandCleanupObservation {
         let cleanup = async {
-            let initial = self.status(caller, id).await;
-            if let Ok(CommandStatus::CommandFinished(result)) = initial {
+            let shared = match self.shared(id) {
+                Ok(shared) => shared,
+                Err(error) => {
+                    return InvocationCommandCleanupObservation::AfterCancellation {
+                        cancellation: Err(error),
+                        terminal: None,
+                    };
+                }
+            };
+            if let CommandStatus::CommandFinished(result) = shared.status(caller, id).await {
                 if result.cleanup == CommandCleanup::CommandClean {
                     return InvocationCommandCleanupObservation::CleanAtEntry(result);
                 }
             }
             let cancellation = self.control(caller, id, CommandControl::Cancel).await;
+            let started = tokio::time::Instant::now();
             let terminal = match self
                 .wait(caller, id, finite_wait_millis(terminal_wait))
                 .await
             {
-                Ok(CommandStatus::CommandFinished(result)) => Some(result),
+                Ok(CommandStatus::CommandFinished(mut result)) => {
+                    // A refused control must not confer cleanup authority. Process
+                    // completion and observing release share the terminal budget.
+                    if cancellation.is_ok() && result.cleanup == CommandCleanup::CommandRetained {
+                        let remaining = terminal_wait.saturating_sub(started.elapsed());
+                        result.cleanup = shared
+                            .settle_after_cancel(
+                                id,
+                                remaining.min(BACKEND_CALL_TIMEOUT),
+                                std::future::ready(result.cleanup),
+                            )
+                            .await;
+                    }
+                    Some(result)
+                }
                 _ => None,
             };
             InvocationCommandCleanupObservation::AfterCancellation {
@@ -1891,7 +1948,176 @@ mod bounded_backend_tests {
         );
     }
 
-    #[tokio::test]
+    async fn completed_invocation_job() -> (CommandJobs, Arc<RetirementBackend>, CommandCompletion)
+    {
+        let backend = RetirementBackend::new(CommandCleanup::CommandRetained);
+        let (shared, actor, task) = admitted_retirement_job(backend.clone()).await;
+        backend.finished.send_replace(true);
+        task.await.unwrap();
+        let CommandStatus::CommandFinished(result) = shared.phase.borrow().clone() else {
+            panic!("the job must already be terminal");
+        };
+        let completion = CommandCompletion {
+            job: "retirement-job".into(),
+            command: shared.command.clone(),
+            source: None,
+            result,
+        };
+        let jobs = CommandJobs::default();
+        jobs.entries
+            .lock()
+            .insert(completion.job.clone(), Entry { actor, shared });
+        jobs.record_completion(&completion.job, completion.clone())
+            .unwrap();
+        (jobs, backend, completion)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invocation_cleanup_waits_for_descendants_after_command_completion() {
+        let (jobs, backend, completion) = completed_invocation_job().await;
+        let id = &completion.job;
+        let owner = jobs.owner(id).unwrap();
+        let (entry, reply) = backend.queue_probe();
+        reply.send(CommandCleanup::CommandRetained).unwrap();
+        let (cancelled, reply) = backend.queue_probe();
+        reply.send(CommandCleanup::CommandRetained).unwrap();
+        backend.cleanup.send_replace(CommandCleanup::CommandClean);
+
+        let start = tokio::time::Instant::now();
+        let observed = jobs
+            .observe_invocation_cleanup(owner, id, Duration::from_secs(1), Duration::from_secs(2))
+            .await;
+
+        assert!(matches!(
+            observed,
+            InvocationCommandCleanupObservation::AfterCancellation {
+                cancellation: Ok(()),
+                terminal: Some(CommandResult {
+                    outcome: CommandOutcome::CommandExited(0),
+                    cleanup: CommandCleanup::CommandClean,
+                }),
+            }
+        ));
+        assert!(start.elapsed() > Duration::ZERO && start.elapsed() < Duration::from_secs(1));
+        entry.await.unwrap();
+        cancelled.await.unwrap();
+        assert_eq!(backend.probes(), 3);
+        assert_eq!(backend.cancellations(), 1);
+        assert_eq!(jobs.completion(id).unwrap(), Some(completion));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invocation_cleanup_bounds_retained_descendants_and_preserves_unknowns() {
+        for answer in [
+            CommandCleanup::CommandRetained,
+            CommandCleanup::CommandCleanupUnknown("resource owner unavailable".into()),
+        ] {
+            let (jobs, backend, completion) = completed_invocation_job().await;
+            let id = &completion.job;
+            let owner = jobs.owner(id).unwrap();
+            backend.cleanup.send_replace(answer.clone());
+            let terminal_wait = Duration::from_millis(250);
+            let start = tokio::time::Instant::now();
+            let observed = jobs
+                .observe_invocation_cleanup(owner, id, terminal_wait, Duration::from_secs(2))
+                .await;
+            let InvocationCommandCleanupObservation::AfterCancellation {
+                cancellation: Ok(()),
+                terminal: Some(result),
+            } = observed
+            else {
+                panic!("keep the command result and the cancellation acknowledgement");
+            };
+            assert_eq!(result.outcome, completion.result.outcome);
+            assert_eq!(backend.cancellations(), 1);
+            if answer == CommandCleanup::CommandRetained {
+                assert_eq!(start.elapsed(), terminal_wait);
+                assert!(backend.probes() > 2);
+                assert_ne!(result.cleanup, CommandCleanup::CommandClean);
+            } else {
+                assert_eq!(start.elapsed(), Duration::ZERO);
+                assert_eq!(backend.probes(), 2);
+                assert_eq!(result.cleanup, answer);
+            }
+            assert_eq!(jobs.completion(id).unwrap(), Some(completion));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invocation_cleanup_never_probes_for_foreign_callers_or_delays_normal_control() {
+        let (jobs, backend, completion) = completed_invocation_job().await;
+        let id = &completion.job;
+        let owner = jobs.owner(id).unwrap();
+        let foreign = ActorRef::first(ActorId(owner.id.0 + 1));
+        let start = tokio::time::Instant::now();
+        let observed = jobs
+            .observe_invocation_cleanup(foreign, id, Duration::from_secs(1), Duration::from_secs(2))
+            .await;
+        assert!(matches!(
+            observed,
+            InvocationCommandCleanupObservation::AfterCancellation {
+                cancellation: Err(CommandError::CommandUnauthorized),
+                terminal: Some(result),
+            } if result == completion.result
+        ));
+        assert_eq!(backend.cancellations(), 0);
+        assert_eq!(backend.probes(), 0);
+
+        jobs.control(owner, id, CommandControl::Cancel)
+            .await
+            .unwrap();
+        assert_eq!(backend.cancellations(), 1);
+        assert_eq!(backend.probes(), 1);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_retirement_waits_for_descendants_after_cancellation() {
+        let backend = RetirementBackend::new(CommandCleanup::CommandRetained);
+        let (shared, actor, task) = admitted_retirement_job(backend.clone()).await;
+        actor.stop(None);
+        task.await.unwrap();
+        assert_eq!(backend.cancellations(), 1, "post_stop cancelled the job");
+        assert!(!shared.cleanup_is_confirmed());
+
+        // The owner observes a populated allocation immediately after cancellation.
+        // Only a subsequent probe of the same job can confirm its release.
+        let (entered, answer) = backend.queue_probe();
+        let start = tokio::time::Instant::now();
+        let (outcome, ()) = tokio::join!(
+            shared.resource_cleanup("retirement-job", ResourceCleanup::Retire),
+            async {
+                entered.await.unwrap();
+                backend.cleanup.send_replace(CommandCleanup::CommandClean);
+                answer.send(CommandCleanup::CommandRetained).unwrap();
+            }
+        );
+        assert_eq!(outcome, crate::CleanupComponentOutcome::Confirmed);
+        assert!(start.elapsed() > Duration::ZERO && start.elapsed() < BACKEND_CALL_TIMEOUT);
+        assert!(shared.cleanup_is_confirmed());
+        assert_eq!(backend.probes(), 2);
+        assert_eq!(
+            backend.cancellations(),
+            2,
+            "only one cancel during retirement"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_retirement_shares_one_deadline_for_cancel_and_cleanup() {
+        let shared = finished_shared_with_hanging_backend();
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            shared
+                .resource_cleanup("retirement-job", ResourceCleanup::Retire)
+                .await,
+            crate::CleanupComponentOutcome::Unconfirmed(_)
+        ));
+        assert_eq!(start.elapsed(), BACKEND_CALL_TIMEOUT);
+        assert!(!shared.cleanup_is_confirmed());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn resource_retirement_retries_unclean_jobs_until_cleanup_is_confirmed() {
         use crate::local_actor::ResourceCleanup::{Observe, Retire};
         for cleanup in [
@@ -1913,10 +2139,13 @@ mod bounded_backend_tests {
                 let initial_cancellations = usize::from(owner_stops);
                 assert_eq!(backend.cancellations(), initial_cancellations);
                 assert!(!shared.cleanup_is_confirmed());
+                let start = tokio::time::Instant::now();
                 assert!(matches!(
                     shared.resource_cleanup("retirement-job", Observe).await,
                     crate::CleanupComponentOutcome::Unconfirmed(_)
                 ));
+                assert_eq!(start.elapsed(), Duration::ZERO);
+                assert_eq!(backend.probes(), 1, "observation probes only once");
                 assert_eq!(
                     backend.cancellations(),
                     initial_cancellations,
@@ -1931,7 +2160,15 @@ mod bounded_backend_tests {
                     initial_cancellations + 1,
                     "unclean descendants receive cancellation"
                 );
-                assert_eq!(backend.probes(), 2);
+                let probes = backend.probes();
+                if cleanup == CommandCleanup::CommandRetained {
+                    assert_eq!(start.elapsed(), BACKEND_CALL_TIMEOUT);
+                    assert!(probes > 2, "retained descendants get another observation");
+                } else {
+                    assert_eq!(start.elapsed(), Duration::ZERO);
+                    assert_eq!(probes, 2, "unknown cleanup fails without polling");
+                }
+                assert!(!shared.cleanup_is_confirmed());
                 backend.cleanup.send_replace(CommandCleanup::CommandClean);
                 assert_eq!(
                     shared.resource_cleanup("retirement-job", Retire).await,
@@ -1940,7 +2177,7 @@ mod bounded_backend_tests {
                 assert_eq!(backend.cancellations(), initial_cancellations + 2);
                 assert_eq!(
                     backend.probes(),
-                    3,
+                    probes + 1,
                     "the external owner must confirm cleanup"
                 );
                 for mode in [Retire, Observe] {
@@ -1950,7 +2187,7 @@ mod bounded_backend_tests {
                     );
                 }
                 assert_eq!(backend.cancellations(), initial_cancellations + 2);
-                assert_eq!(backend.probes(), 3);
+                assert_eq!(backend.probes(), probes + 1);
             }
         }
     }
