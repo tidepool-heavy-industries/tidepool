@@ -26,27 +26,28 @@ throws label action = do
   result <- try @ErrorCall action
   require label (case result of Left _ -> True; Right _ -> False)
 
--- Native GHC compiles and executes the exact cell emitted by the exported
--- helper. The actor fixture's scoped binding deliberately has a typed value.
+-- The recipe workbench supplies the qualified helpers before any turn.
+-- Compile the entire emitted cell as a bare action, including layout, and
+-- discard its result as the resident actor does.
 data CellOutcome = CellAccepted | CellRejected | CellFailed deriving (Eq, Show)
 instance Exception CellOutcome
 
 runCell :: FilePath -> FilePath -> Text -> IO CellOutcome
 runCell support scratch source = do
   createDirectoryIfMissing True scratch
-  let (imports, expression) = span (Text.isPrefixOf "import ") (Text.lines source)
-      moduleSource = Text.unlines
+  let moduleSource = Text.unlines
         ([ "{-# LANGUAGE DataKinds, OverloadedStrings #-}"
          , "module Main where"
          , "import Control.Exception (evaluate)"
+         , "import Control.Monad (void)"
          , "import Control.Monad.Freer (Eff, run)"
-         ] ++ imports ++
-         [ "scopedValue :: Int"
+         , "import qualified Tidepool.Check (assertThat, assertEventually, assertEventuallyBy)"
+         , "scopedValue :: Int"
          , "scopedValue = 42"
          , "main :: IO ()"
-         , "main = evaluate (run (cell :: Eff '[] ()))"
+         , "main = evaluate (run (void cell :: Eff '[] ()))"
          , "cell ="
-         ] ++ map ("  " <>) expression)
+         ] ++ map ("  " <>) (Text.lines source))
       path = scratch ++ "/Cell.hs"
       binary = scratch ++ "/cell"
   Text.writeFile path moduleSource
@@ -110,15 +111,15 @@ cellCheck label awaited source expected = do
   require label (case result of Left outcome -> outcome == expected; Right _ -> False)
   readIORef successes
 
-typedCellCheck :: IO ()
-typedCellCheck = do
+typedCellCheck :: String -> Text -> CellOutcome -> IO ()
+typedCellCheck label predicate expected = do
   support <- requiredInput "TIDEPOOL_TEST_EFFECTS_DIR"
   successes <- newIORef []
-  let executeSource source = runCell support "native-contract-cells/typed-sample" source >>= throwIO
+  let executeSource source = runCell support ("native-contract-cells/" ++ label) source >>= throwIO
   result <- try @CellOutcome $ host successes executeSource $ do
     actor <- Check.root
-    Check.awaitCellBy actor "typed sample" "(== 42)" "pure scopedValue"
-  require "typed sample cell" (case result of Left CellAccepted -> True; _ -> False)
+    Check.awaitCellBy actor (Text.pack label) predicate "pure scopedValue"
+  require label (case result of Left outcome -> outcome == expected; Right _ -> False)
 
 tests :: TestTree
 tests = testGroup "native helper contract"
@@ -171,7 +172,10 @@ tests = testGroup "native helper contract"
         Left failure -> "(120,\"last-sentinel\")" `Text.isInfixOf` Text.pack (show failure)
         Right _ -> False)
       require "typed bound" (count == 120)
-  , testCase "typed sample cell executes in actor scope" typedCellCheck
+  , testCase "typed sample cell executes in actor scope" $
+      typedCellCheck "typed-sample" "(== 42)" CellAccepted
+  , testCase "typed sample cell rejects an observation that never matches" $
+      typedCellCheck "typed-mismatch" "(== 43)" CellFailed
   , testCase "pure assertion executes in actor scope" $
       cellCheck "scoped-true" False "scopedValue == 42" CellAccepted >> pure ()
   , testCase "case-expression assertion preserves layout" $

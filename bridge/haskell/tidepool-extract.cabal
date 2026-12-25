@@ -964,16 +964,14 @@ test-suite model-turn-test
   default-language: GHC2024
   ghc-options: -Wall
 
-test-suite native-helper-contract
+common check-cells
   import:           tasty-tests
-  type:             exitcode-stdio-1.0
-  main-is:          NativeContract.hs
-  hs-source-dirs:   test-check generated/effects lib actors
   other-modules:
     Tidepool.Aeson
     Tidepool.Aeson.FromJSON
     Tidepool.Aeson.KeyMap
     Tidepool.Aeson.Lens
+    Tidepool.Aeson.Schema
     Tidepool.Aeson.Scientific
     Tidepool.Aeson.Value
     Tidepool.Check
@@ -983,6 +981,8 @@ test-suite native-helper-contract
     Tidepool.Duration
     Tidepool.Effects.Core
     Tidepool.FilePath
+    Tidepool.Inspection.Display
+    Tidepool.Inspection.Tree
     Tidepool.Internal.RequestSite
     Tidepool.Internal.ActorRef
     Tidepool.Internal.ActorExit
@@ -993,43 +993,24 @@ test-suite native-helper-contract
     Tidepool.Records.Bridged
     Tidepool.Records.Stable
     Tidepool.Render
+    Tidepool.View.Types
   build-depends:    base >= 4.20 && < 5, freer-simple, text, containers, lens, safe, errors, witherable, directory, process
   default-language: GHC2024
   ghc-options: -Wall -Wno-simplifiable-class-constraints
 
+test-suite native-helper-contract
+  import:           check-cells
+  type:             exitcode-stdio-1.0
+  main-is:          NativeContract.hs
+  hs-source-dirs:   test-check generated/effects generated/protocol lib actors
+
 test-suite pinned-source-contract
-  import:           tasty-tests
+  import:           check-cells
   type:             exitcode-stdio-1.0
   main-is:          PinnedContract.hs
-  hs-source-dirs:   test-check generated/pinned generated/effects lib actors
+  hs-source-dirs:   test-check generated/pinned generated/effects generated/protocol lib actors
   other-modules:
     Project.Checks
-    Tidepool.Aeson
-    Tidepool.Aeson.FromJSON
-    Tidepool.Aeson.KeyMap
-    Tidepool.Aeson.Lens
-    Tidepool.Aeson.Scientific
-    Tidepool.Aeson.Value
-    Tidepool.Check
-    Tidepool.Data.Text
-    Tidepool.Data.Time
-    Tidepool.Double
-    Tidepool.Duration
-    Tidepool.Effects.Core
-    Tidepool.FilePath
-    Tidepool.Internal.RequestSite
-    Tidepool.Internal.ActorRef
-    Tidepool.Internal.ActorExit
-    Tidepool.Patch
-    Tidepool.Prelude
-    Tidepool.QQ.Fmt.Runtime
-    Tidepool.Records
-    Tidepool.Records.Bridged
-    Tidepool.Records.Stable
-    Tidepool.Render
-  build-depends:    base >= 4.20 && < 5, freer-simple, text, containers, lens, safe, errors, witherable, directory, process
-  default-language: GHC2024
-  ghc-options: -Wall -Wno-simplifiable-class-constraints
 
 test-suite automation-helper-contract
   import:           tasty-tests

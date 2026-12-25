@@ -289,57 +289,97 @@ impl InferenceConfig {
     }
 }
 
+/// A defaults-only workspace can rehearse delegation in a recipe without
+/// configuring any inference transport. A child can only inherit this exact
+/// choice. The identity is local to the frozen selection, never a live catalog.
+pub(crate) fn recipe_primary(
+    selection: &str,
+    defaults: AgentInferenceDefaults,
+    ordinary: Vec<exomonad_tool::ActorEffectKey>,
+) -> Result<exomonad_actor::ActorCapabilities, String> {
+    use exomonad_tool::ModelOperation;
+    defaults.validate()?;
+    let model = ResolvedModel {
+        provider: "recipe".into(),
+        model: defaults.model,
+        reasoning: defaults.reasoning,
+        allowed_efforts: vec![defaults.reasoning],
+    };
+    root_grants(
+        &format!("recipe-{selection}"),
+        "primary",
+        [("primary", &model)],
+        &[ModelOperation::SpawnAgent, ModelOperation::ForkAgent],
+        ordinary,
+    )
+}
+
+fn root_grants<'a>(
+    catalog: &str,
+    primary: &str,
+    models: impl IntoIterator<Item = (&'a str, &'a ResolvedModel)>,
+    operations: &[exomonad_tool::ModelOperation],
+    mut ordinary: Vec<exomonad_tool::ActorEffectKey>,
+) -> Result<exomonad_actor::ActorCapabilities, String> {
+    use exomonad_actor::{
+        ActorCapabilities, AdmittedModelIdentity, ConversationPermission, ModelGrant,
+        ModelPermissions,
+    };
+    use exomonad_tool::ModelPermission;
+    let mut grants = Vec::new();
+    let mut own = None;
+    for (key, selected) in models {
+        let identity = AdmittedModelIdentity::new(
+            catalog.to_owned(),
+            key.to_owned(),
+            selected.provider.clone(),
+            selected.model.clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        if key == primary {
+            own = Some(
+                ConversationPermission::new(identity.clone(), selected.allowed_efforts.clone())
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        for &operation in operations {
+            grants.push(
+                ModelGrant::new(
+                    ModelPermission {
+                        operation,
+                        family: identity.family(),
+                    },
+                    identity.clone(),
+                    selected.allowed_efforts.clone(),
+                )
+                .map_err(|error| error.to_string())?,
+            );
+        }
+    }
+    let own = own.ok_or("catalog primary model is missing")?;
+    let permissions = ModelPermissions::new(grants).map_err(|error| error.to_string())?;
+    ordinary.retain(|key| key.model_permission().is_none());
+    ordinary.extend(permissions.effect_keys());
+    ActorCapabilities::admit(ordinary, permissions, Some(own)).map_err(|error| error.to_string())
+}
+
 impl ResolvedCatalog {
     pub(crate) fn root_capabilities(
         &self,
-        mut ordinary: Vec<exomonad_tool::ActorEffectKey>,
+        ordinary: Vec<exomonad_tool::ActorEffectKey>,
     ) -> Result<exomonad_actor::ActorCapabilities, String> {
-        use exomonad_actor::{
-            ActorCapabilities, AdmittedModelIdentity, ConversationPermission, ModelGrant,
-            ModelPermissions,
-        };
-        use exomonad_tool::{ModelOperation, ModelPermission};
-        if !self.models.contains_key(&self.primary) {
-            return Err("catalog primary model is missing".into());
-        }
-        let mut grants = Vec::new();
-        let mut own = None;
-        for (key, selected) in &self.models {
-            let identity = AdmittedModelIdentity::new(
-                self.identity.clone(),
-                key.clone(),
-                selected.provider.clone(),
-                selected.model.clone(),
-            )
-            .map_err(|error| error.to_string())?;
-            if key == &self.primary {
-                own = Some(
-                    ConversationPermission::new(identity.clone(), selected.allowed_efforts.clone())
-                        .map_err(|error| error.to_string())?,
-                );
-            }
-            for operation in [
+        use exomonad_tool::ModelOperation;
+        root_grants(
+            &self.identity,
+            &self.primary,
+            self.models.iter().map(|(key, model)| (key.as_str(), model)),
+            &[
                 ModelOperation::SpawnAgent,
                 ModelOperation::ForkAgent,
                 ModelOperation::ModelCall,
-            ] {
-                grants.push(
-                    ModelGrant::new(
-                        ModelPermission {
-                            operation,
-                            family: identity.family(),
-                        },
-                        identity.clone(),
-                        selected.allowed_efforts.clone(),
-                    )
-                    .map_err(|error| error.to_string())?,
-                );
-            }
-        }
-        let permissions = ModelPermissions::new(grants).map_err(|error| error.to_string())?;
-        ordinary.retain(|key| key.model_permission().is_none());
-        ordinary.extend(permissions.effect_keys());
-        ActorCapabilities::admit(ordinary, permissions, own).map_err(|error| error.to_string())
+            ],
+            ordinary,
+        )
     }
 
     pub(crate) fn render_haskell_models(&self) -> Result<String, String> {
@@ -596,6 +636,33 @@ mod tests {
         let catalog = config.resolve().unwrap();
         assert!(catalog.providers.contains_key("openai-one"));
         assert!(!catalog.providers.contains_key("openai-two"));
+    }
+
+    #[test]
+    fn defaults_only_recipes_can_delegate_exactly_the_declared_choice() {
+        use exomonad_tool::ModelOperation;
+        let defaults = AgentInferenceDefaults::deepseek_default();
+        let caps = recipe_primary("selection", defaults.clone(), vec![]).unwrap();
+        let other = recipe_primary("other", defaults.clone(), vec![]).unwrap();
+        let choice = caps.conversation_permission().unwrap();
+        let key = choice.model();
+        let different = Reasoning::for_backend(Backend::DeepSeek, "max").unwrap();
+        assert_eq!(key.model(), &defaults.model);
+        assert!(choice.permits(key, defaults.reasoning));
+        assert!(!choice.permits(key, different));
+        for operation in [ModelOperation::SpawnAgent, ModelOperation::ForkAgent] {
+            let grants = caps.model_permissions();
+            assert!(grants.permits(operation, key, defaults.reasoning));
+            assert!(!grants.permits(operation, key, different));
+            assert!(!other
+                .model_permissions()
+                .permits(operation, key, defaults.reasoning));
+        }
+        assert!(!caps.model_permissions().permits(
+            ModelOperation::ModelCall,
+            key,
+            defaults.reasoning
+        ));
     }
 
     #[test]

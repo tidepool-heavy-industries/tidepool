@@ -39,23 +39,18 @@ pub(crate) async fn run(
                 .map_err(runtime_error)?;
         let mut driver = Driver::start(workspace, selected.clone()).await?;
         let result = driver.execute(&prepared);
-        let cleanup = driver.shutdown_session().await;
+        let assertions = driver.assertions;
+        let Shutdown { cleanup, retained } = driver.finish().await;
         #[cfg(test)]
         let cleanup_detail = format!("{cleanup:?}");
         let result = result.map_err(|mut error| {
-            let mut retained = driver
-                .installations
-                .values()
-                .map(|installation| retained_actor_evidence(&installation.actor))
-                .collect::<Vec<_>>();
-            retained.sort();
             error.detail.push_str(&format!(
                 "\nRetained actor lifecycle after recipe shutdown (includes shutdown retirement):\n{}",
                 retained.join("\n")
             ));
             error
         });
-        let result = counted_check_outcome(entry, result, driver.assertions.len(), cleanup);
+        let result = counted_check_outcome(entry, result, assertions, cleanup);
         #[cfg(test)]
         if let Some(root) = diagnostics {
             use super::hosted_test_context::{
@@ -87,8 +82,6 @@ pub(crate) async fn run(
             )
             .map_err(runtime_error)?;
         }
-        driver.installations.clear();
-        driver.pending.clear();
         let count = result?;
         println!("Recipe {entry}: {count} assertions passed");
     }
@@ -310,42 +303,37 @@ fn prepare_recipe(entry: &str, selected: &FrozenWorkspace) -> Result<PreparedRec
     })
 }
 
+/// The repository and the assertion count span restarts. Everything that can
+/// address a live actor or a particular run belongs to one recipe session.
 struct Driver {
-    // Retain storage until resident shutdown and custody cleanup finish.
+    swarm: Swarm,
     repository: tempfile::TempDir,
-    runtime: tempfile::TempDir,
-    config: ActorHostConfig,
-    session: Option<ModelFreeSession>,
-    output_store: Option<Arc<harness::store::Store>>,
-    shutting_down: bool,
-    installations: HashMap<ActorRef, LocalResidentInstallation>,
-    pending: VecDeque<LocalResidentDeployment>,
-    assertions: Vec<String>,
+    assertions: usize,
     executor: tokio::runtime::Handle,
-    round: usize,
-    resource_policy: exomonad_node::command_resources::CommandResourcePolicy,
-    resource_run: String,
-    command_resources: Option<Arc<exomonad_node::command_resources::CommandResourceClient>>,
-    command_producers: HashSet<ActorRef>,
+}
+
+enum Swarm {
+    Running(Box<RecipeSession>),
+    Closed(Shutdown),
+}
+
+struct Shutdown {
+    cleanup: Result<Vec<exomonad_actor::ForestRootShutdown>>,
+    retained: Vec<String>,
+}
+
+impl Shutdown {
+    fn add_failure(&mut self, detail: String) {
+        self.cleanup = Err(match &self.cleanup {
+            Ok(_) => runtime_error(detail),
+            Err(previous) => runtime_error(format!("{previous}; {detail}")),
+        });
+    }
 }
 
 impl Driver {
-    async fn acquire_session(config: &ActorHostConfig) -> Result<ModelFreeSession> {
-        // Every recipe incarnation supplies the selected spec with Reflect.
-        // Its typed unavailable service preserves the absence of a provider.
-        ModelFreeSession::start_with_conversation(
-            config,
-            |admission| admission,
-            Some(Arc::new(|_, _| {
-                Box::pin(async { Err(exomonad_actor::ConversationUnavailable::Unbound) })
-            })),
-        )
-        .await
-    }
-
     async fn start(workspace: &Path, selected: FrozenWorkspace) -> Result<Self> {
         let repository = tempfile::tempdir()?;
-        let runtime = tempfile::tempdir()?;
         let git = exomonad_worktree::GitCli::new();
         git.init_repository(repository.path(), &["--quiet"])?;
         git.try_run(
@@ -376,95 +364,72 @@ impl Driver {
                 "candidate workspace",
             ],
         )?;
-        let defaults = selected.config()?;
-        let resource_policy = defaults.resources.clone();
-        let config = crate::exomonad::run_admission::HostRuntimeBindings {
-            systemd_slice: None,
-            command_resources: None,
-            executable: std::env::current_exe()?,
-            session: "unused-in-recipe-check".into(),
-            pane_environment: crate::exomonad::pane_environment(),
-            jev: None,
-            inference_auth: None,
-        }
-        .bind(
-            selected,
-            "selection-0".into(),
-            repository.path().to_path_buf(),
-            tidepool_atomic_write::DirectoryAnchor::open_existing(runtime.path())?
-                .child("selection-0")?,
-            defaults.defaults,
-        )?;
-        let session = Self::acquire_session(&config).await?;
-        let installations =
-            HashMap::from([(session.actor.identity(), session.root_installation.clone())]);
+        let root = RecipeSession::new_root()?;
+        let session = RecipeSession::start(repository.path(), root, selected).await?;
         Ok(Self {
+            swarm: Swarm::Running(Box::new(session)),
             repository,
-            runtime,
-            config,
-            session: Some(session),
-            output_store: None,
-            shutting_down: false,
-            installations,
-            pending: VecDeque::new(),
-            assertions: Vec::new(),
+            assertions: 0,
             executor: tokio::runtime::Handle::current(),
-            round: 0,
-            resource_policy,
-            resource_run: format!("recipe-{}", uuid::Uuid::new_v4().simple()),
-            command_resources: None,
-            command_producers: HashSet::new(),
         })
     }
 
-    fn session(&self) -> Result<&ModelFreeSession> {
-        self.session
-            .as_ref()
-            .ok_or_else(|| runtime_error("recipe session is closed"))
-    }
-
-    fn actor_key(&self, actor: ActorRef) -> Result<CheckActor> {
-        Ok((
-            self.session()?.session_root.path().display().to_string(),
-            actor.id.0.try_into()?,
-            actor.incarnation.0.try_into()?,
-        ))
-    }
-
-    fn installation(&self, key: CheckActor) -> Result<&LocalResidentInstallation> {
-        if key.0 != self.session()?.session_root.path().display().to_string() {
-            return Err(runtime_error("check actor belongs to an earlier swarm"));
+    fn active(&mut self) -> Result<&mut RecipeSession> {
+        match &mut self.swarm {
+            Swarm::Running(session) => Ok(session),
+            Swarm::Closed(_) => Err(runtime_error("recipe session is closed")),
         }
-        let actor = ActorRef {
-            id: exomonad_actor::ActorId(key.1.try_into()?),
-            incarnation: exomonad_actor::Incarnation(key.2.try_into()?),
-        };
-        self.installations
-            .get(&actor)
-            .ok_or_else(|| runtime_error("check actor has no installed resident policy"))
     }
 
-    fn directory(&self, key: CheckActor) -> Result<PathBuf> {
-        let installation = self.installation(key)?;
-        if installation.actor.identity() == self.session()?.actor.identity() {
-            return Ok(self.repository.path().to_path_buf());
+    async fn close(&mut self) -> &mut Shutdown {
+        // Keep the directory until the last owner settles. Drop all policy
+        // and session handles before waiting for physical lease release.
+        let release = if let Swarm::Running(live) = &mut self.swarm {
+            let mut released = live.session.host_incarnation.release_observation();
+            let _storage = Arc::clone(&live.session.session_root);
+            self.swarm = Swarm::Closed(live.retire().await);
+            await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT).await
+        } else {
+            Ok(())
+        };
+        let Swarm::Closed(report) = &mut self.swarm else {
+            unreachable!()
+        };
+        if let Err(detail) = release {
+            report.add_failure(detail);
         }
-        let [worktree] = installation.launch_worktrees.as_slice() else {
-            return Err(runtime_error("check operation requires one owned worktree"));
-        };
-        Ok(self
-            .session()?
-            .worktrees
-            .lookup(&exomonad_worktree::WorktreeId::from_raw(worktree))?
-            .ok_or("check worktree disappeared")?
-            .cwd()
-            .to_path_buf())
+        report
     }
 
-    fn path(&self, actor: CheckActor, path: &str) -> Result<PathBuf> {
-        tidepool_handlers::FsReadHandler::new(self.directory(actor)?)
-            .resolve(path)
-            .map_err(|error| runtime_error(format!("recipe file operation: {error:?}")))
+    async fn restart(&mut self) -> Result<String> {
+        let previous = self.close().await;
+        if let Err(error) = &previous.cleanup {
+            return Err(runtime_error(format!(
+                "cannot restart after unconfirmed recipe shutdown: {error}"
+            )));
+        }
+        let root = RecipeSession::new_root()?;
+        let selected = FrozenWorkspace::capture_for_check(self.repository.path(), root.path())?;
+        let identity = selected.identity().to_owned();
+        let session = match RecipeSession::start(self.repository.path(), root, selected).await {
+            Ok(session) => session,
+            Err(error) => {
+                if let Some(refusal) = error.downcast_ref::<model_free::UnconfirmedRootStart>() {
+                    self.close().await.add_failure(refusal.cleanup.clone());
+                }
+                return Err(error);
+            }
+        };
+        self.swarm = Swarm::Running(Box::new(session));
+        Ok(identity)
+    }
+
+    async fn finish(mut self) -> Shutdown {
+        self.close().await;
+        let Swarm::Closed(report) = self.swarm else {
+            unreachable!()
+        };
+        report
     }
 
     fn execute(
@@ -482,6 +447,192 @@ impl Driver {
         })
         .map_err(|error| render_recipe_compile_error(error, &prepared.source, &prepared.entry))?;
         Ok(())
+    }
+
+    fn service(&mut self, request: RecipeCheckReq, cx: &EffectContext<'_>) -> Result<Response> {
+        use RecipeCheckReq::*;
+        let executor = self.executor.clone();
+        let swarm = self.active()?;
+        Ok(match request {
+            RecipeRoot => cx.respond(swarm.actor_key(swarm.session.actor.identity())?)?,
+            RecipeTurn(actor, source) => {
+                cx.respond(executor.block_on(swarm.turn(actor, source))?)?
+            }
+            RecipeActivation => {
+                let activation =
+                    executor.block_on(swarm.next(|pending| pending.activations.pop_front()))?;
+                let actor = swarm
+                    .installations
+                    .get(&activation.id.actor())
+                    .ok_or("activation without installation")?;
+                let model = actor
+                    .capabilities
+                    .conversation_permission()
+                    .map(|permission| permission.model().model().value().to_owned());
+                cx.respond((
+                    swarm.actor_key(actor.actor.identity())?,
+                    (actor.label.clone(), activation.message, model),
+                ))?
+            }
+            RecipeGit(actor, arguments) => cx.respond(
+                exomonad_worktree::GitCli::new()
+                    .try_run(&swarm.directory(actor)?, &arguments)?
+                    .trimmed()
+                    .to_owned(),
+            )?,
+            RecipeWrite(actor, path, contents) => {
+                let path = swarm.path(actor, &path)?;
+                std::fs::create_dir_all(path.parent().ok_or("recipe file has no parent")?)?;
+                tidepool_atomic_write::write_durable(&path, contents.as_bytes())?;
+                cx.respond(())?
+            }
+            RecipeRead(actor, path) => {
+                cx.respond(std::fs::read_to_string(swarm.path(actor, &path)?)?)?
+            }
+            RecipePresent | RecipeNotPresented(_) | RecipeUnconfirmed(_) => {
+                let delivery =
+                    executor.block_on(swarm.next(|pending| pending.updates.pop_front()))?;
+                let presentation = delivery
+                    .begin()
+                    .ok_or("request update was no longer presentable")?;
+                let message = presentation.message().to_owned();
+                match request {
+                    RecipePresent => presentation.presented(),
+                    RecipeNotPresented(reason) => presentation.not_presented(reason),
+                    RecipeUnconfirmed(reason) => presentation.unconfirmed(reason),
+                    _ => unreachable!(),
+                }
+                cx.respond(message)?
+            }
+            RecipeAssert(name, holds) => {
+                if !holds {
+                    return Err(runtime_error(format!(
+                        "recipe assertion failed: {name}; expected: True; observed: {holds}"
+                    )));
+                }
+                println!("  passed: {name}");
+                self.assertions += 1;
+                cx.respond(())?
+            }
+            RecipeRestart => cx.respond(executor.block_on(self.restart())?)?,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    activations: VecDeque<exomonad_actor::ResidentActivation>,
+    updates: VecDeque<exomonad_actor::RequestUpdateDelivery>,
+}
+
+enum Inbox {
+    Open(Pending),
+    Draining,
+}
+
+struct RecipeSession {
+    config: ActorHostConfig,
+    session: ModelFreeSession,
+    output_store: Option<Arc<harness::store::Store>>,
+    installations: HashMap<ActorRef, LocalResidentInstallation>,
+    inbox: Inbox,
+    resource_policy: exomonad_node::command_resources::CommandResourcePolicy,
+    command_resources: Option<Arc<exomonad_node::command_resources::CommandResourceClient>>,
+    command_producers: HashSet<ActorRef>,
+}
+
+impl RecipeSession {
+    fn new_root() -> Result<Arc<tempfile::TempDir>> {
+        // The basename is also the journal, display and command run identity.
+        // Generate it with the command owner's alphanumeric spelling.
+        Ok(Arc::new(
+            tempfile::Builder::new()
+                .prefix("recipe-")
+                .rand_bytes(24)
+                .tempdir()?,
+        ))
+    }
+
+    async fn start(
+        repository: &Path,
+        root: Arc<tempfile::TempDir>,
+        selected: FrozenWorkspace,
+    ) -> Result<Self> {
+        let defaults = selected.config()?;
+        let resource_policy = defaults.resources.clone();
+        let config = crate::exomonad::run_admission::HostRuntimeBindings {
+            systemd_slice: None,
+            command_resources: None,
+            executable: std::env::current_exe()?,
+            session: "unused-in-recipe-check".into(),
+            pane_environment: crate::exomonad::pane_environment(),
+            jev: None,
+            inference_auth: None,
+        }
+        .bind(
+            selected,
+            runtime_namespace(root.path()),
+            repository.to_path_buf(),
+            tidepool_atomic_write::DirectoryAnchor::open_existing(root.path())?,
+            defaults.defaults,
+        )?;
+        let session = ModelFreeSession::start_recipe(&config, root).await?;
+        let installations =
+            HashMap::from([(session.actor.identity(), session.root_installation.clone())]);
+        Ok(Self {
+            config,
+            session,
+            output_store: None,
+            installations,
+            inbox: Inbox::Open(Pending::default()),
+            resource_policy,
+            command_resources: None,
+            command_producers: HashSet::new(),
+        })
+    }
+
+    fn actor_key(&self, actor: ActorRef) -> Result<CheckActor> {
+        Ok((
+            self.config.run_id.clone(),
+            actor.id.0.try_into()?,
+            actor.incarnation.0.try_into()?,
+        ))
+    }
+
+    fn installation(&self, key: CheckActor) -> Result<&LocalResidentInstallation> {
+        if key.0 != self.config.run_id {
+            return Err(runtime_error("check actor belongs to an earlier swarm"));
+        }
+        let actor = ActorRef {
+            id: exomonad_actor::ActorId(key.1.try_into()?),
+            incarnation: exomonad_actor::Incarnation(key.2.try_into()?),
+        };
+        self.installations
+            .get(&actor)
+            .ok_or_else(|| runtime_error("check actor has no installed resident policy"))
+    }
+
+    fn directory(&self, key: CheckActor) -> Result<PathBuf> {
+        let installation = self.installation(key)?;
+        if installation.actor.identity() == self.session.actor.identity() {
+            return Ok(self.config.workspace.clone());
+        }
+        let [worktree] = installation.launch_worktrees.as_slice() else {
+            return Err(runtime_error("check operation requires one owned worktree"));
+        };
+        Ok(self
+            .session
+            .worktrees
+            .lookup(&exomonad_worktree::WorktreeId::from_raw(worktree))?
+            .ok_or("check worktree disappeared")?
+            .cwd()
+            .to_path_buf())
+    }
+
+    fn path(&self, actor: CheckActor, path: &str) -> Result<PathBuf> {
+        tidepool_handlers::FsReadHandler::new(self.directory(actor)?)
+            .resolve(path)
+            .map_err(|error| runtime_error(format!("recipe file operation: {error:?}")))
     }
 
     async fn turn(&mut self, key: CheckActor, source: String) -> Result<String> {
@@ -529,36 +680,22 @@ impl Driver {
         Ok(serde_json::to_string(&result)?)
     }
 
-    async fn event(&mut self, activation: bool) -> Result<LocalResidentDeployment> {
-        let matches = |event: &LocalResidentDeployment| {
-            if activation {
-                matches!(event, LocalResidentDeployment::SessionReady { .. })
-            } else {
-                matches!(event, LocalResidentDeployment::RequestUpdate { .. })
-            }
-        };
-        if let Some(index) = self.pending.iter().position(matches) {
-            return self
-                .pending
-                .remove(index)
-                .ok_or_else(|| runtime_error("missing pending check event"));
-        }
+    async fn next<T>(&mut self, take: impl Fn(&mut Pending) -> Option<T>) -> Result<T> {
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
+                let Inbox::Open(pending) = &mut self.inbox else {
+                    return Err(runtime_error("recipe session is draining"));
+                };
+                if let Some(value) = take(pending) {
+                    return Ok(value);
+                }
                 let event = self
                     .session
-                    .as_mut()
-                    .ok_or("closed check session")?
                     .deployments
                     .recv()
                     .await
                     .ok_or("check deployment stream closed")?;
-                if let Some(event) = self.handle_deployment(event).await? {
-                    if matches(&event) {
-                        return Ok(event);
-                    }
-                    self.pending.push_back(event);
-                }
+                self.handle_deployment(event).await?;
             }
         })
         .await
@@ -570,126 +707,123 @@ impl Driver {
         loop {
             let event = tokio::select! {
                 output = &mut future => return Ok(output),
-                event = self.session.as_mut().ok_or("closed check session")?.deployments.recv() =>
+                event = self.session.deployments.recv() =>
                     event.ok_or("check deployment stream closed")?,
             };
-            if let Some(event) = self.handle_deployment(event).await? {
-                self.pending.push_back(event);
-            }
+            self.handle_deployment(event).await?;
         }
     }
 
-    async fn shutdown_session(&mut self) -> Result<Vec<exomonad_actor::ForestRootShutdown>> {
-        self.shutting_down = true;
-        let mut deployment_error = None;
-        while let Some(event) = self.pending.pop_front() {
-            if let Err(error) = self.handle_deployment(event).await {
-                deployment_error.get_or_insert(error);
+    async fn retire(&mut self) -> Shutdown {
+        let cleanup = self.shutdown().await;
+        let mut retained = self
+            .installations
+            .values()
+            .map(|installation| retained_actor_evidence(&installation.actor))
+            .collect::<Vec<_>>();
+        retained.sort();
+        Shutdown { cleanup, retained }
+    }
+
+    async fn shutdown(&mut self) -> Result<Vec<exomonad_actor::ForestRootShutdown>> {
+        if let Inbox::Open(pending) = std::mem::replace(&mut self.inbox, Inbox::Draining) {
+            for delivery in pending.updates {
+                Self::decline(delivery);
             }
         }
-        let shutdown = if let Some(session) = &self.session {
-            let forest = Arc::clone(&session.forest);
-            self.pump(forest.shutdown()).await
+        let forest = Arc::clone(&self.session.forest);
+        // Delivery failures must not cancel the shutdown future. Once the
+        // channel closes the forest and its host still owe their own receipts.
+        let mut issues = Vec::new();
+        let shutdown = forest.shutdown();
+        tokio::pin!(shutdown);
+        let outcomes = loop {
+            tokio::select! {
+                biased;
+                report = &mut shutdown => break report,
+                event = self.session.deployments.recv() => match event {
+                    Some(event) => self.drain(event, &mut issues).await,
+                    None => break shutdown.await,
+                }
+            }
+        };
+        if outcomes.is_empty()
+            || !outcomes
+                .iter()
+                .all(exomonad_actor::ForestRootShutdown::is_confirmed)
+        {
+            issues.push(format!("resident forest cleanup unconfirmed: {outcomes:?}"));
+        }
+        self.join_host(&mut issues, APPLICATION_SHUTDOWN_TIMEOUT)
+            .await;
+        if let Err(error) = self.finish_resources().await {
+            issues.push(format!("command resource cleanup: {error}"));
+        }
+        if issues.is_empty() {
+            Ok(outcomes)
         } else {
-            Err(runtime_error(
-                "recipe shutdown has no resident owner observation",
-            ))
-        };
-        let outcomes = match shutdown {
-            Ok(outcomes) => outcomes,
-            Err(error) => {
-                let resources = self.finish_resources().await;
-                return Err(match resources {
-                    Ok(()) => error,
-                    Err(resources) => runtime_error(format!(
-                        "resident shutdown failed: {error}; command resource cleanup also failed: {resources}"
-                    )),
-                });
-            }
-        };
-        let hosted_result = self.await_hosted().await;
-        let resources = self.finish_resources().await;
-        drop(self.output_store.take());
-        drop(self.session.take());
-        match (hosted_result, resources) {
-            (Err(hosted), Err(resources)) => Err(runtime_error(format!(
-                "resident host cleanup failed: {hosted}; command resource cleanup also failed: {resources}"
-            ))),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            (Ok(()), Ok(())) if deployment_error.is_some() => {
-                Err(deployment_error.expect("observed deployment error"))
-            }
-            (Ok(()), Ok(()))
-                if !outcomes.is_empty()
-                    && outcomes
-                        .iter()
-                        .all(exomonad_actor::ForestRootShutdown::is_confirmed) =>
-            {
-                Ok(outcomes)
-            }
-            (Ok(()), Ok(())) => Err(runtime_error(format!(
-                "resident forest cleanup unconfirmed: {outcomes:?}"
-            ))),
+            Err(runtime_error(issues.join("; ")))
         }
     }
 
-    async fn await_hosted(&mut self) -> Result<()> {
-        loop {
-            let event = {
-                let session = self.session.as_mut().ok_or("closed check session")?;
+    async fn drain(&mut self, event: LocalResidentDeployment, issues: &mut Vec<String>) {
+        if let Err(error) = self.handle_deployment(event).await {
+            issues.push(format!("recipe deployment during shutdown: {error}"));
+        }
+    }
+
+    async fn join_host(&mut self, issues: &mut Vec<String>, timeout: Duration) {
+        let joined = tokio::time::timeout(timeout, async {
+            loop {
                 tokio::select! {
                     biased;
-                    event = session.deployments.recv() => event,
-                    result = &mut session.hosted => {
-                        result?;
-                        break;
+                    joined = &mut self.session.hosted => break joined,
+                    event = self.session.deployments.recv() => match event {
+                        Some(event) => self.drain(event, issues).await,
+                        None => break (&mut self.session.hosted).await,
                     }
                 }
-            };
-            match event {
-                Some(event) => {
-                    if let Some(event) = self.handle_deployment(event).await? {
-                        self.pending.push_back(event);
-                    }
-                }
-                None => {
-                    (&mut self.session.as_mut().ok_or("closed check session")?.hosted).await?;
-                    break;
+            }
+        })
+        .await;
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => issues.push(format!("joining hosted recipe root: {error}")),
+            Err(_) => {
+                issues.push(format!(
+                    "hosted recipe root did not join within {timeout:?}; cleanup unconfirmed"
+                ));
+                if let Err(detail) = model_free::abort_hosted(&mut self.session.hosted).await {
+                    issues.push(detail);
                 }
             }
         }
-        while let Ok(event) = self
-            .session
-            .as_mut()
-            .ok_or("closed check session")?
-            .deployments
-            .try_recv()
-        {
-            if let Some(event) = self.handle_deployment(event).await? {
-                self.pending.push_back(event);
-            }
+        while let Ok(event) = self.session.deployments.try_recv() {
+            self.drain(event, issues).await;
         }
-        Ok(())
     }
 
-    async fn handle_deployment(
-        &mut self,
-        event: LocalResidentDeployment,
-    ) -> Result<Option<LocalResidentDeployment>> {
+    fn decline(delivery: exomonad_actor::RequestUpdateDelivery) {
+        if let Some(presentation) = delivery.begin() {
+            presentation.not_presented("recipe session is shutting down".into());
+        }
+    }
+
+    async fn handle_deployment(&mut self, event: LocalResidentDeployment) -> Result<()> {
         match event {
             LocalResidentDeployment::DisplayPublished(request) => {
                 if self.output_store.is_none() {
-                    match display_output::open_run_store(self.session()?.session_root.path()) {
+                    match display_output::open_run_store(self.session.session_root.path()) {
                         Ok(store) => self.output_store = Some(store),
                         Err(error) => {
                             request.answer(exomonad_actor::DisplayPublicationOutcome::Unconfirmed(
                                 format!("recipe output store is unavailable: {error}"),
                             ));
-                            return Ok(None);
+                            return Ok(());
                         }
                     }
                 }
-                let session = self.session()?;
+                let session = &self.session;
                 display_output::publish(
                     &session.forest,
                     self.output_store
@@ -700,10 +834,10 @@ impl Driver {
                     None,
                     &request,
                 );
-                Ok(None)
+                Ok(())
             }
             LocalResidentDeployment::PolicyInstalled(installation) => {
-                let session = self.session()?;
+                let session = &self.session;
                 let workspace_ready = (|| -> Result<()> {
                     if let [worktree] = installation.launch_worktrees.as_slice() {
                         let tree = session
@@ -747,7 +881,7 @@ impl Driver {
                 if let Some(admission) = admission {
                     admission.acknowledge(actor)?;
                 }
-                Ok(None)
+                Ok(())
             }
             LocalResidentDeployment::CommandBackend(request) => {
                 let resources = match &self.command_resources {
@@ -755,13 +889,8 @@ impl Driver {
                     None => crate::exomonad::resources::connect_existing(
                         self.resource_policy.clone(),
                         exomonad_node::command_resources::CommandRunIdentity::new(
-                            self.resource_run.clone(),
-                            self.session
-                                .as_ref()
-                                .ok_or("recipe session unavailable")?
-                                .host_incarnation
-                                .incarnation()
-                                .0,
+                            self.config.run_id.clone(),
+                            self.session.host_incarnation.incarnation().0,
                         )?,
                     )
                     .await
@@ -783,11 +912,7 @@ impl Driver {
                                     "cannot resolve bubblewrap for recipe commands: {error}"
                                 ))
                             })?;
-                        let session = self.session().map_err(|error| {
-                            tidepool_bridge_effects::CommandError::CommandUnavailable(
-                                error.to_string(),
-                            )
-                        })?;
+                        let session = &self.session;
                         Ok(Arc::new(commands::HostCommandBackend::new(
                             resources,
                             request.owner,
@@ -810,15 +935,15 @@ impl Driver {
                     self.command_producers.insert(request.owner);
                 }
                 request.supply(backend);
-                Ok(None)
+                Ok(())
             }
             LocalResidentDeployment::NotificationSend(command) => {
                 command.rejected(exomonad_actor::NotificationError::Unavailable);
-                Ok(None)
+                Ok(())
             }
             LocalResidentDeployment::NotificationPoll(command) => {
                 command.observed(Err(exomonad_actor::NotificationError::Unavailable));
-                Ok(None)
+                Ok(())
             }
             LocalResidentDeployment::ReleaseAwait(request) => {
                 let release = match self.seal_actor(request.actor).await {
@@ -828,37 +953,42 @@ impl Driver {
                     )),
                 };
                 request.answer(release);
-                Ok(None)
+                Ok(())
             }
             LocalResidentDeployment::Retired { actor, terminal } => {
                 tracing::info!(target: "exomonad_actor::lifecycle", ?actor, ?terminal,
                     cleanup = ?self.installations.get(&actor).and_then(|installation| installation.actor.terminal().cleanup()),
                     "recipe actor retired");
-                self.session()?.authority.remove_grant(actor.into());
+                self.session.authority.remove_grant(actor.into());
                 if let Err(error) = self.seal_actor(actor).await {
                     tracing::warn!(?actor, %error, "recipe command producer retirement remains unconfirmed");
                 }
-                Ok(None)
+                Ok(())
             }
-            LocalResidentDeployment::RequestUpdate { delivery } if self.shutting_down => {
-                if let Some(presentation) = delivery.begin() {
-                    presentation.not_presented("recipe session is shutting down".into());
+            LocalResidentDeployment::RequestUpdate { delivery } => {
+                match &mut self.inbox {
+                    Inbox::Open(pending) => pending.updates.push_back(delivery),
+                    Inbox::Draining => Self::decline(delivery),
                 }
-                Ok(None)
+                Ok(())
             }
-            event @ (LocalResidentDeployment::SessionReady { .. }
-            | LocalResidentDeployment::RequestUpdate { .. }) => Ok(Some(event)),
+            LocalResidentDeployment::SessionReady { activation } => {
+                if let Inbox::Open(pending) = &mut self.inbox {
+                    pending.activations.push_back(activation);
+                }
+                Ok(())
+            }
             LocalResidentDeployment::ChildExited { notice } => {
                 tracing::info!(target: "exomonad_actor::lifecycle", owner = ?notice.owner,
                     child = ?notice.child.identity(), terminal = ?notice.terminal,
                     cleanup = ?notice.child.terminal().cleanup(), "recipe child exited");
-                Ok(None)
+                Ok(())
             }
             LocalResidentDeployment::ModelNotice(_)
             | LocalResidentDeployment::RequestCancellation { .. } => {
                 // Recipe effects observe the actor/request owners directly. These
                 // notices neither acknowledge requests nor certify target cleanup.
-                Ok(None)
+                Ok(())
             }
         }
     }
@@ -900,104 +1030,6 @@ impl Driver {
                 failures.join("; ")
             )))
         }
-    }
-
-    async fn restart(&mut self) -> Result<String> {
-        self.shutdown_session().await?;
-        self.installations.clear();
-        self.pending.clear();
-        self.round += 1;
-        self.resource_run = format!("recipe-{}", uuid::Uuid::new_v4().simple());
-        self.config.run_directory =
-            tidepool_atomic_write::DirectoryAnchor::open_existing(self.runtime.path())?
-                .child(format!("selection-{}", self.round))?;
-        let selected =
-            FrozenWorkspace::capture(self.repository.path(), &self.config.run_directory.path())?;
-        let identity = selected.identity().to_owned();
-        let defaults = selected.config()?;
-        self.config.model = defaults.defaults.model;
-        self.config.reasoning = defaults.defaults.reasoning.into();
-        self.config.workspace_inputs = Some(selected);
-        let session = Self::acquire_session(&self.config).await?;
-        self.installations
-            .insert(session.actor.identity(), session.root_installation.clone());
-        self.session = Some(session);
-        self.shutting_down = false;
-        Ok(identity)
-    }
-
-    fn service(&mut self, request: RecipeCheckReq, cx: &EffectContext<'_>) -> Result<Response> {
-        use RecipeCheckReq::*;
-        let executor = self.executor.clone();
-        Ok(match request {
-            RecipeRoot => cx.respond(self.actor_key(self.session()?.actor.identity())?)?,
-            RecipeTurn(actor, source) => {
-                cx.respond(executor.block_on(self.turn(actor, source))?)?
-            }
-            RecipeActivation => {
-                let LocalResidentDeployment::SessionReady { activation } =
-                    executor.block_on(self.event(true))?
-                else {
-                    return Err(runtime_error("expected activation"));
-                };
-                let actor = self
-                    .installations
-                    .get(&activation.id.actor())
-                    .ok_or("activation without installation")?;
-                let model = actor
-                    .capabilities
-                    .conversation_permission()
-                    .map(|permission| permission.model().model().value().to_owned());
-                cx.respond((
-                    self.actor_key(actor.actor.identity())?,
-                    (actor.label.clone(), activation.message, model),
-                ))?
-            }
-            RecipeGit(actor, arguments) => cx.respond(
-                exomonad_worktree::GitCli::new()
-                    .try_run(&self.directory(actor)?, &arguments)?
-                    .trimmed()
-                    .to_owned(),
-            )?,
-            RecipeWrite(actor, path, contents) => {
-                let path = self.path(actor, &path)?;
-                std::fs::create_dir_all(path.parent().ok_or("recipe file has no parent")?)?;
-                tidepool_atomic_write::write_durable(&path, contents.as_bytes())?;
-                cx.respond(())?
-            }
-            RecipeRead(actor, path) => {
-                cx.respond(std::fs::read_to_string(self.path(actor, &path)?)?)?
-            }
-            RecipePresent | RecipeNotPresented(_) | RecipeUnconfirmed(_) => {
-                let LocalResidentDeployment::RequestUpdate { delivery } =
-                    executor.block_on(self.event(false))?
-                else {
-                    return Err(runtime_error("expected request update"));
-                };
-                let presentation = delivery
-                    .begin()
-                    .ok_or("request update was no longer presentable")?;
-                let message = presentation.message().to_owned();
-                match request {
-                    RecipePresent => presentation.presented(),
-                    RecipeNotPresented(reason) => presentation.not_presented(reason),
-                    RecipeUnconfirmed(reason) => presentation.unconfirmed(reason),
-                    _ => unreachable!(),
-                }
-                cx.respond(message)?
-            }
-            RecipeAssert(name, holds) => {
-                if !holds {
-                    return Err(runtime_error(format!(
-                        "recipe assertion failed: {name}; expected: True; observed: {holds}"
-                    )));
-                }
-                println!("  passed: {name}");
-                self.assertions.push(name);
-                cx.respond(())?
-            }
-            RecipeRestart => cx.respond(executor.block_on(self.restart())?)?,
-        })
     }
 }
 
@@ -1181,7 +1213,8 @@ mod tests {
                 vec!["Project.EpochStartupChecks.installedOriginalEpoch".into()];
         });
         let selection = tempfile::tempdir().unwrap();
-        let selected = FrozenWorkspace::capture(workspace.path(), selection.path()).unwrap();
+        let selected =
+            FrozenWorkspace::capture_for_check(workspace.path(), selection.path()).unwrap();
         // This is the production recipe issuer, including its lifecycle ticket.
         // An enclosing raw compiler transaction would refuse ForeignTransaction.
         let prepared = prepare_recipe(
@@ -1216,7 +1249,8 @@ mod tests {
                 vec!["Project.EpochStartupChecks.installedOriginalEpoch".into()];
         });
         let selection = tempfile::tempdir().unwrap();
-        let selected = FrozenWorkspace::capture(workspace.path(), selection.path()).unwrap();
+        let selected =
+            FrozenWorkspace::capture_for_check(workspace.path(), selection.path()).unwrap();
         run(
             workspace.path(),
             &selected,
@@ -1245,7 +1279,8 @@ mod tests {
             project.haskell.checks = vec!["Project.RecipeBoundaryChecks.displayPublication".into()];
         });
         let selection = tempfile::tempdir().unwrap();
-        let selected = FrozenWorkspace::capture(workspace.path(), selection.path()).unwrap();
+        let selected =
+            FrozenWorkspace::capture_for_check(workspace.path(), selection.path()).unwrap();
         let prepared = tokio::task::block_in_place(|| {
             prepare_recipe("Project.RecipeBoundaryChecks.displayPublication", &selected)
         })
@@ -1255,19 +1290,27 @@ mod tests {
         for round in 0..2 {
             let result = driver.execute(&prepared);
             if let Err(error) = result {
-                driver.shutdown_session().await.unwrap();
+                driver.finish().await.cleanup.unwrap();
                 panic!("actual display recipe failed: {error}");
             }
-            assert_eq!(driver.assertions.len(), round + 1);
-            let session = driver.session().unwrap();
+            assert_eq!(driver.assertions, round + 1);
+            let live = driver.active().unwrap();
+            let session = &live.session;
             let root = Arc::clone(&session.session_root);
             let actor = session.actor.identity();
+            assert_eq!(runtime_namespace(root.path()), live.config.run_id);
+            exomonad_node::command_resources::CommandRunIdentity::new(
+                live.config.run_id.clone(),
+                session.host_incarnation.incarnation().0,
+            )
+            .unwrap();
+            let released = session.host_incarnation.release_observation();
             let origin = ActorOutputOrigin {
                 run: runtime_namespace(root.path()),
                 native_actor: actor.id.0,
                 incarnation: actor.incarnation.0,
             };
-            let history = driver
+            let history = live
                 .output_store
                 .as_ref()
                 .unwrap()
@@ -1277,12 +1320,42 @@ mod tests {
             assert_eq!(history.outputs[0].emission().page.text, "True");
             origins.push(origin.clone());
             if round == 0 {
-                driver.restart().await.unwrap();
-                assert!(driver.output_store.is_none());
+                let previous = live.actor_key(actor).unwrap();
+                let previous_journal = crate::exomonad::exomonad_journal_path(
+                    &live.config.workspace,
+                    &live.config.run_id,
+                );
+                crate::exomonad::edit_fixture_project_config(
+                    &driver.repository.path().join(".exomonad"),
+                    |project| {
+                        project
+                            .launch
+                            .source_exclude
+                            .push("extra-build-output".into())
+                    },
+                );
+                let selection = driver.restart().await.unwrap();
+                let next = driver.active().unwrap();
+                assert!(next.output_store.is_none());
+                assert!(next.installation(previous).is_err());
+                assert_eq!(
+                    next.config.workspace_inputs.as_ref().unwrap().identity(),
+                    selection
+                );
+                assert_eq!(
+                    next.config.source_exclude.last().unwrap(),
+                    "extra-build-output"
+                );
+                let next_journal = crate::exomonad::exomonad_journal_path(
+                    &next.config.workspace,
+                    &next.config.run_id,
+                );
+                assert_ne!(previous_journal, next_journal);
+                assert!(previous_journal.is_file() && next_journal.is_file());
             } else {
                 let actor = session.actor.clone();
-                let key = driver.actor_key(actor.identity()).unwrap();
-                let refusal = driver
+                let key = live.actor_key(actor.identity()).unwrap();
+                let refusal = live
                     .turn(key.clone(), "pure (1 :: Bool)".into())
                     .await
                     .unwrap();
@@ -1298,25 +1371,33 @@ mod tests {
                     "{retained}"
                 );
                 assert!(actor.terminal().get().is_none());
-                let continued = driver.turn(key.clone(), "pure ()".into()).await.unwrap();
+                let continued = live.turn(key.clone(), "pure ()".into()).await.unwrap();
                 let continued: serde_json::Value = serde_json::from_str(&continued).unwrap();
                 assert_eq!(continued["status"], "committed", "{continued}");
                 let terminal = exomonad_actor::ActorTerminal::new(
                     exomonad_actor::ActorExitKind::Cancelled,
                     "exact recipe diagnostic retirement",
                 );
-                driver
-                    .pump(actor.retire_by(actor.identity(), terminal.clone()))
+                live.pump(actor.retire_by(actor.identity(), terminal.clone()))
                     .await
                     .unwrap()
                     .unwrap();
-                let rejection = driver
+                let failure = live
                     .turn(key, "pure ()".into())
                     .await
                     .unwrap_err()
-                    .to_string();
+                    .downcast::<RecipeTurnFailure>()
+                    .expect("the retired actor must refuse tool dispatch");
                 assert!(
-                    rejection.contains("actor mailbox admission is closed"),
+                    matches!(
+                        &failure.error,
+                        exomonad_actor::ResidentToolError::Unavailable(_)
+                    ),
+                    "{failure}"
+                );
+                let rejection = failure.to_string();
+                assert!(
+                    rejection.contains(&failure.error.to_string()),
                     "{rejection}"
                 );
                 assert!(
@@ -1329,8 +1410,18 @@ mod tests {
                     "{rejection}"
                 );
                 assert!(actor.terminal().cleanup().unwrap().is_confirmed());
-                driver.shutdown_session().await.unwrap();
+                std::fs::write(
+                    driver.repository.path().join(".exomonad/config.toml"),
+                    "invalid = [",
+                )
+                .unwrap();
+                assert!(driver.restart().await.is_err());
+                assert!(driver.active().is_err());
             }
+            assert!(matches!(
+                *released.borrow(),
+                host_incarnation::HostLeaseRelease::Released
+            ));
             let reopened = display_output::open_run_store(root.path()).unwrap();
             let recovered = reopened.actor_output_page(&origin, 0, 10).unwrap();
             assert_eq!(recovered.outputs.len(), 1);
@@ -1343,7 +1434,52 @@ mod tests {
                 history.outputs[0].emission()
             );
         }
+        let cleanup = driver.finish().await.cleanup.unwrap();
+        assert!(!cleanup.is_empty());
+        assert!(cleanup
+            .iter()
+            .all(exomonad_actor::ForestRootShutdown::is_confirmed));
         assert_ne!(origins[0].run, origins[1].run);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recipe_restart_requires_the_previous_physical_host_release() {
+        use super::*;
+
+        let workspace = tempfile::tempdir().unwrap();
+        crate::actor_host::test_campaign::scaffold_workspace(workspace.path());
+        crate::exomonad::edit_fixture_project_config(
+            &workspace.path().join(".exomonad"),
+            |project| project.haskell.modules.clear(),
+        );
+        let selection = tempfile::tempdir().unwrap();
+        let selected =
+            FrozenWorkspace::capture_for_check(workspace.path(), selection.path()).unwrap();
+        let mut driver = Driver::start(workspace.path(), selected).await.unwrap();
+        let live = driver.active().unwrap();
+        let _storage = Arc::clone(&live.session.session_root);
+        let lease = Arc::clone(&live.session.host_incarnation);
+        let mut released = lease.release_observation();
+        let refusal = driver.restart().await.unwrap_err();
+        assert!(
+            refusal.to_string().contains("physical host lease"),
+            "{refusal}"
+        );
+        assert!(driver.active().is_err());
+        assert!(matches!(
+            *released.borrow(),
+            host_incarnation::HostLeaseRelease::Pending
+        ));
+        drop(lease);
+        await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT)
+            .await
+            .unwrap();
+        // A later release cannot rewrite the refused transition.
+        let retained = driver.finish().await.cleanup.unwrap_err();
+        assert!(
+            refusal.to_string().contains(&retained.to_string()),
+            "{retained}"
+        );
     }
 
     #[test]
@@ -1451,7 +1587,8 @@ mod tests {
         )
         .unwrap();
         let selection = tempfile::tempdir().unwrap();
-        let selected = FrozenWorkspace::capture(workspace.path(), selection.path()).unwrap();
+        let selected =
+            FrozenWorkspace::capture_for_check(workspace.path(), selection.path()).unwrap();
         // Source capture and preparation do not require runtime assertions.
         let refusal = run(workspace.path(), &selected, None).await.unwrap_err();
         let refusal = refusal
@@ -1476,15 +1613,14 @@ mod tests {
                 .await
                 .unwrap();
             let execution = driver.execute(&prepared);
-            assert_eq!(driver.assertions.len(), expected);
-            let cleanup = driver.shutdown_session().await.unwrap();
+            assert_eq!(driver.assertions, expected);
+            let count = driver.assertions;
+            let cleanup = driver.finish().await.cleanup.unwrap();
             assert!(!cleanup.is_empty());
             assert!(cleanup
                 .iter()
                 .all(exomonad_actor::ForestRootShutdown::is_confirmed));
-            assert!(driver.session.is_none());
-            let outcome =
-                counted_check_outcome(&entry, execution, driver.assertions.len(), Ok(cleanup));
+            let outcome = counted_check_outcome(&entry, execution, count, Ok(cleanup));
             match name {
                 "generic" => assert!(matches!(
                     outcome.unwrap_err().primary,

@@ -10,7 +10,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ROOT_POLICY_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 const FAILED_START_FOREST_SHUTDOWN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(35);
-const FAILED_START_HOSTED_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const ABORT_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(super) struct ModelFreeSession {
     pub session_root: Arc<tempfile::TempDir>,
@@ -30,18 +30,33 @@ pub(super) struct ModelFreeSession {
     pub root_installation: exomonad_actor::LocalResidentInstallation,
 }
 
+enum SessionPurpose {
+    Recipe(Arc<tempfile::TempDir>),
+    #[cfg(test)]
+    Campaign,
+}
+
 impl ModelFreeSession {
-    /// Install the root's conversation reader before deriving its effect row.
-    /// A missing reader leaves Reflect unavailable; an installed reader can
-    /// return either history or a typed unavailable result.
-    pub async fn start_with_conversation(
+    /// Every recipe incarnation starts with the same assertion vocabulary.
+    /// A reader exposes Reflect while retaining the typed absence of a provider.
+    pub(super) async fn start_recipe(
         config: &ActorHostConfig,
-        transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
-        conversation: Option<exomonad_actor::ConversationReader>,
+        root: Arc<tempfile::TempDir>,
     ) -> Result<Self> {
-        Self::start_with_model_factory(config, transform, conversation, None).await
+        Self::start_configured(
+            config,
+            std::convert::identity,
+            Some(Arc::new(|_, _| {
+                Box::pin(async { Err(exomonad_actor::ConversationUnavailable::Unbound) })
+            })),
+            None,
+            SessionPurpose::Recipe(root),
+            |forest, _, _| Ok(forest),
+        )
+        .await
     }
 
+    #[cfg(test)]
     pub(super) async fn start_with_model_factory(
         config: &ActorHostConfig,
         transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
@@ -53,7 +68,7 @@ impl ModelFreeSession {
             transform,
             conversation,
             model_factory,
-            ROOT_POLICY_INSTALL_TIMEOUT,
+            SessionPurpose::Campaign,
             |forest, _, _| Ok(forest),
         )
         .await
@@ -73,7 +88,7 @@ impl ModelFreeSession {
             transform,
             conversation,
             model_factory,
-            ROOT_POLICY_INSTALL_TIMEOUT,
+            SessionPurpose::Campaign,
             |forest, program, _| Ok(forest.with_child_bootstrap_program(program)),
         )
         .await
@@ -90,7 +105,7 @@ impl ModelFreeSession {
             transform,
             None,
             None,
-            ROOT_POLICY_INSTALL_TIMEOUT,
+            SessionPurpose::Campaign,
             |forest, _, _| Ok(forest.with_form_host(host)),
         )
         .await
@@ -101,7 +116,7 @@ impl ModelFreeSession {
         transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
         conversation: Option<exomonad_actor::ConversationReader>,
         model_factory: Option<Arc<dyn exomonad_actor::CellModelFactory>>,
-        root_policy_install_timeout: std::time::Duration,
+        purpose: SessionPurpose,
         configure_forest: impl FnOnce(
             ResidentForest<ExomonadHandlerStack, CapturedOutput>,
             Arc<tidepool_runtime::session::CompiledTurn>,
@@ -109,7 +124,22 @@ impl ModelFreeSession {
         )
             -> Result<ResidentForest<ExomonadHandlerStack, CapturedOutput>>,
     ) -> Result<Self> {
-        let session_root = Arc::new(tempfile::tempdir()?);
+        let (session_root, capabilities) = match &purpose {
+            SessionPurpose::Recipe(root) => (
+                Arc::clone(root),
+                recipe_capabilities(
+                    config
+                        .workspace_inputs
+                        .as_ref()
+                        .ok_or("a recipe needs a frozen workspace")?,
+                )?,
+            ),
+            #[cfg(test)]
+            SessionPurpose::Campaign => (
+                Arc::new(tempfile::tempdir()?),
+                admitted_capabilities(config.workspace_inputs.as_ref())?,
+            ),
+        };
         let session_directory =
             tidepool_atomic_write::DirectoryAnchor::open_existing(session_root.path())?;
         let host_incarnation = Arc::new(HostIncarnationLease::claim(&session_directory)?);
@@ -146,12 +176,18 @@ impl ModelFreeSession {
                     tidepool_handlers::WebHandler::default(),
                     source_layers.as_ref(),
                     Arc::clone(&host_incarnation),
-                    super::JournalOpenMode::Create,
-                    None,
+                    RootStart::ModelFree(capabilities),
                     settlement,
                 )
             },
         )?;
+        let source = match purpose {
+            SessionPurpose::Recipe(_) => source.with_imports(
+                "qualified Tidepool.Check (assertThat, assertEventually, assertEventuallyBy)",
+            ),
+            #[cfg(test)]
+            SessionPurpose::Campaign => source,
+        };
         let (forest, mut deployments, root_admission) = ResidentForest::from_prepared_root(
             source,
             root,
@@ -190,7 +226,7 @@ impl ModelFreeSession {
             layers.bind_run(actor.identity().into());
         }
         let root_installation = match tokio::time::timeout(
-            root_policy_install_timeout,
+            ROOT_POLICY_INSTALL_TIMEOUT,
             deployments.recv(),
         )
         .await
@@ -246,7 +282,7 @@ impl ModelFreeSession {
                     forest,
                     hosted,
                     format!(
-                        "timed out after {root_policy_install_timeout:?} waiting for root policy installation"
+                        "timed out after {ROOT_POLICY_INSTALL_TIMEOUT:?} waiting for root policy installation"
                     ),
                 )
                 .await);
@@ -274,7 +310,7 @@ async fn failed_root_start_cleanup(
     mut hosted: tokio::task::JoinHandle<()>,
     cause: String,
 ) -> Box<dyn std::error::Error> {
-    let mut details = vec![cause];
+    let mut details = Vec::new();
     match tokio::time::timeout(FAILED_START_FOREST_SHUTDOWN_TIMEOUT, forest.shutdown()).await {
         Ok(outcomes) => {
             for outcome in outcomes.into_iter().filter(|outcome| !outcome.is_confirmed()) {
@@ -286,15 +322,36 @@ async fn failed_root_start_cleanup(
         )),
     }
 
+    if let Err(error) = abort_hosted(&mut hosted).await {
+        details.push(error);
+    }
+    if details.is_empty() {
+        return runtime_error(cause);
+    }
+    Box::new(UnconfirmedRootStart {
+        cause,
+        cleanup: details.join("; "),
+    })
+}
+
+/// Post-admission startup can fail independently of the previous swarm.
+#[derive(Debug, thiserror::Error)]
+#[error("{cause}; startup cleanup unconfirmed: {cleanup}")]
+pub(super) struct UnconfirmedRootStart {
+    cause: String,
+    pub(super) cleanup: String,
+}
+
+pub(super) async fn abort_hosted(
+    hosted: &mut tokio::task::JoinHandle<()>,
+) -> std::result::Result<(), String> {
     hosted.abort();
-    match tokio::time::timeout(FAILED_START_HOSTED_JOIN_TIMEOUT, &mut hosted).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) if error.is_cancelled() => {}
-        Ok(Err(error)) => details.push(format!("joining hosted root after abort: {error}")),
-        Err(_) => details.push(format!(
-            "hosted root abort join exceeded {FAILED_START_HOSTED_JOIN_TIMEOUT:?}; completion is unconfirmed"
+    match tokio::time::timeout(ABORT_JOIN_TIMEOUT, hosted).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) if error.is_cancelled() => Ok(()),
+        Ok(Err(error)) => Err(format!("joining hosted root after abort: {error}")),
+        Err(_) => Err(format!(
+            "hosted root abort join exceeded {ABORT_JOIN_TIMEOUT:?}; completion is unconfirmed"
         )),
     }
-
-    runtime_error(details.join("; "))
 }

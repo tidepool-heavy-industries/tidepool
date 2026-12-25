@@ -34,18 +34,17 @@ pinnedContract = do
   source <- case captured of
     Left (Captured cell) -> pure cell
     Right _ -> error "pinned fixture did not submit its assertion cell"
-  let (imports, expression) = span (Text.isPrefixOf "import ") (Text.lines source)
-      moduleSource = Text.unlines $
+  let moduleSource = Text.unlines $
         [ "{-# LANGUAGE DataKinds, OverloadedStrings #-}"
         , "module Main where"
         , "import Control.Exception (evaluate)"
         , "import Control.Monad.Freer (Eff, run)"
         , "import Ext.Tiny"
-        ] ++ imports ++
-        [ "main :: IO ()"
+        , "import qualified Tidepool.Check (assertThat)"
+        , "main :: IO ()"
         , "main = evaluate (run (cell :: Eff '[] ()))"
         , "cell ="
-        ] ++ map ("  " <>) expression
+        ] ++ map ("  " <>) (Text.lines source)
       path = scratch ++ "/PinnedCell.hs"
       binary = scratch ++ "/pinned-cell"
   Text.writeFile (scratch ++ "/actual-cell.hs") source

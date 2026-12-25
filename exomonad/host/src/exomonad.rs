@@ -1460,9 +1460,20 @@ async fn check_recipe_outcome(
     let workspace = resolve_workspace(workspace)?;
     let scratch = tempfile::tempdir()?;
     let selected = workspace::FrozenWorkspace::capture_for_check(&workspace, scratch.path())?;
+    let run_recipes = recipes || recipe.is_some();
+    let capabilities = if run_recipes {
+        crate::actor_host::recipe_capabilities(&selected)?
+    } else {
+        crate::actor_host::admitted_capabilities(Some(&selected))?
+    };
     let missing_effects = crate::actor_host::run_compiler_preparation(|settlement| {
         crate::actor_host::validate_workspace_program(&selected, scratch.path(), settlement)?;
-        crate::actor_host::spec_effect_preflight(&selected, scratch.path(), settlement)
+        crate::actor_host::spec_effect_preflight(
+            &selected,
+            &capabilities,
+            scratch.path(),
+            settlement,
+        )
     })?;
     println!("Workspace definitions compile: {}", selected.identity());
     println!(
@@ -1475,7 +1486,7 @@ async fn check_recipe_outcome(
     println!(
         "Agent spec installability: every public child profile compiles the selected spec installation."
     );
-    if recipes || recipe.is_some() {
+    if run_recipes {
         crate::actor_host::recipe_checks::run(&workspace, &selected, recipe.as_deref()).await?;
         println!(
             "Recipe checks finished in isolated resident sessions; no native workers or providers launched."

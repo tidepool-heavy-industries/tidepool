@@ -27,5 +27,5 @@ unboundAcrossRestart = do
 displayPublication :: Member RecipeCheck effects => Eff effects ()
 displayPublication = do
   actor <- root
-  _ <- turn actor "display True"
-  check "recipe assertion follows confirmed display" True
+  awaitCellBy actor "recipe assertion follows confirmed display" "(== (42 :: Int))"
+    "do { _ <- display True; pure 42 }"

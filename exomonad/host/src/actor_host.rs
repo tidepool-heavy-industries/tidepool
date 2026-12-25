@@ -640,6 +640,21 @@ pub(crate) fn admitted_capabilities(
         .map(|capabilities| capabilities.unwrap_or_default())
 }
 
+pub(crate) fn recipe_capabilities(
+    workspace: &crate::exomonad::workspace::FrozenWorkspace,
+) -> Result<exomonad_actor::ActorCapabilities, Box<dyn std::error::Error>> {
+    if workspace.model_catalog.is_some() {
+        return Ok(admitted_capabilities(Some(workspace))?);
+    }
+    Ok(crate::exomonad::model_catalog::recipe_primary(
+        workspace.identity(),
+        workspace.config()?.defaults,
+        exomonad_actor::ActorCapabilities::default()
+            .effect_keys()
+            .to_vec(),
+    )?)
+}
+
 fn next_actor_incarnation(actor: ActorRef) -> Result<ActorRef, Box<dyn std::error::Error>> {
     Ok(ActorRef {
         id: actor.id,
@@ -1781,12 +1796,6 @@ fn active_source_identity(
     ))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JournalOpenMode {
-    Create,
-    Resume,
-}
-
 #[derive(Debug, thiserror::Error)]
 enum StartupRecoveryRefusal {
     #[error(
@@ -2051,7 +2060,6 @@ async fn run_owned(
         embedded_recovery::observe_boot(&actor_recovery, &run_root, &host_incarnation)
             .await
             .map_err(|error| crate::exomonad::boot_stage_refusal("startup prerequisites", error))?;
-    let run_journal_mode = JournalOpenMode::Resume;
     let mut embedded_service = embedded_service::EmbeddedService::prepare_owned(
         &run_root,
         settings,
@@ -2111,8 +2119,7 @@ async fn run_owned(
                 web,
                 source_layers.as_ref(),
                 Arc::clone(&host_incarnation),
-                run_journal_mode,
-                Some(&embedded_startup),
+                RootStart::Embedded(&embedded_startup),
                 settlement,
             )
         }) {
@@ -3151,6 +3158,7 @@ pub(crate) fn validate_workspace_program(
 /// resolved later when an actor's workbench is installed.
 pub(crate) fn spec_effect_preflight(
     workspace: &crate::exomonad::workspace::FrozenWorkspace,
+    capabilities: &exomonad_actor::ActorCapabilities,
     run_root: &Path,
     settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -3181,7 +3189,6 @@ pub(crate) fn spec_effect_preflight(
     preamble = insert_preamble_imports(&preamble, &format!("qualified {module}"));
     let mut failures = Vec::new();
     {
-        let capabilities = admitted_capabilities(Some(workspace)).map_err(runtime_error)?;
         let installation =
             exomonad_actor::agent_spec::installation_expression(entry, capabilities.effect_keys());
         let dispatcher_effects = installation.dispatcher_effect_row();
@@ -3527,6 +3534,11 @@ struct CompiledRootMetadata {
     recovery_store: Arc<tidepool_runtime::session::RunRecoveryStore>,
 }
 
+enum RootStart<'a> {
+    Embedded(&'a embedded_recovery::ObservedStartupRecovery),
+    ModelFree(exomonad_actor::ActorCapabilities),
+}
+
 #[tracing::instrument(
     target = "tidepool::actor_host::startup",
     name = "compile_root",
@@ -3542,8 +3554,7 @@ fn compile_root(
     web: tidepool_handlers::WebHandler,
     source: Option<&Arc<crate::exomonad::source::ExomonadSourceReload>>,
     host_incarnation: Arc<HostIncarnationLease>,
-    run_journal_mode: JournalOpenMode,
-    embedded_startup: Option<&embedded_recovery::ObservedStartupRecovery>,
+    start: RootStart<'_>,
     settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<
     (
@@ -3583,16 +3594,35 @@ fn compile_root(
         Arc::clone(&host_incarnation),
         settlement,
     )?;
-    let predecessor = if let Some(startup) = embedded_startup {
-        startup
-            .validate_manifest(
-                &library,
-                &config.root_binding_path,
-                active_source_identity(run_root, config.workspace_inputs.is_some())?.as_deref(),
+    let journal_path = crate::exomonad::exomonad_journal_path(&config.workspace, &config.run_id);
+    if let Some(parent) = journal_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (predecessor, capabilities, journal) = match start {
+        RootStart::Embedded(startup) => {
+            let predecessor = startup
+                .validate_manifest(
+                    &library,
+                    &config.root_binding_path,
+                    active_source_identity(run_root, config.workspace_inputs.is_some())?.as_deref(),
+                )
+                .map_err(|error| crate::exomonad::boot_stage_refusal("startup manifest", error))?;
+            let capabilities =
+                admitted_capabilities(config.workspace_inputs.as_ref()).map_err(runtime_error)?;
+            let journal = tidepool_handlers::JournalHandler::resuming(
+                tidepool_handlers::SegmentPath::open_existing(journal_path)
+                    .map_err(|error| crate::exomonad::boot_stage_refusal("run journal", error))?,
+                host_incarnation.incarnation().0,
             )
-            .map_err(|error| crate::exomonad::boot_stage_refusal("startup manifest", error))?
-    } else {
-        None
+            .map_err(|error| crate::exomonad::boot_stage_refusal("run journal header", error))?;
+            (predecessor, capabilities, journal)
+        }
+        RootStart::ModelFree(capabilities) => {
+            let journal = tidepool_handlers::JournalHandler::new(
+                tidepool_handlers::SegmentPath::create_exclusive(journal_path)?,
+            )?;
+            (None, capabilities, journal)
+        }
     };
     let event_registry = WorktreeRegistry::open(worktree_directory, "registry")?;
     let event_journal = EventJournal::open(run_directory, "repo-events.jsonl")?;
@@ -3604,22 +3634,6 @@ fn compile_root(
     );
     let worktree_handler =
         ActorWorktreeHandler::new(WorktreeHandler::from_manager(worktrees), worktree_authority);
-    let journal_path = crate::exomonad::exomonad_journal_path(&config.workspace, &config.run_id);
-    if let Some(parent) = journal_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let journal = if run_journal_mode == JournalOpenMode::Create {
-        tidepool_handlers::JournalHandler::new(tidepool_handlers::SegmentPath::create_exclusive(
-            journal_path,
-        )?)?
-    } else {
-        tidepool_handlers::JournalHandler::resuming(
-            tidepool_handlers::SegmentPath::open_existing(journal_path)
-                .map_err(|error| crate::exomonad::boot_stage_refusal("run journal", error))?,
-            host_incarnation.incarnation().0,
-        )
-        .map_err(|error| crate::exomonad::boot_stage_refusal("run journal header", error))?
-    };
     // The composition root's `ChildSessionFactory`: builds a fresh, idle
     // `ResidentSession` with the root's workspace handlers for a
     // `SelectedContext` launch that owns its own machine.
@@ -3712,8 +3726,6 @@ fn compile_root(
         EffectRunPolicy::HandleOrSuspend,
         LivePayloadPolicy::HASKELL_EFFECT_VALUE,
     )?;
-    let capabilities =
-        admitted_capabilities(config.workspace_inputs.as_ref()).map_err(runtime_error)?;
     let root_model = capabilities
         .conversation_permission()
         .map(|permission| permission.model().model().clone())

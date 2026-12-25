@@ -109,31 +109,26 @@ assertEventuallyBy name matches observe = go (120 :: Int)
 -- | Evaluate a pure Bool expression in the checked actor's lexical scope.
 -- The host records success only after the assertion cell completes normally.
 assertCell :: Member RecipeCheck effects => CheckActor -> Text -> Text -> Eff effects ()
-assertCell actor name source = do
-  _ <- turn actor (assertionCell "assertThat" name source)
-  check name True
+assertCell actor name source =
+  checkExpression actor name "assertThat" [source]
 
 -- | Await a typed effectful predicate in the checked actor's lexical scope.
 awaitCell :: Member RecipeCheck effects => CheckActor -> Text -> Text -> Eff effects ()
-awaitCell actor name source = do
-  _ <- turn actor (assertionCell "assertEventually" name source)
-  check name True
+awaitCell actor name source =
+  checkExpression actor name "assertEventually" [source]
 
 -- | Await a typed sample using a pure predicate in the actor's lexical scope.
 awaitCellBy :: Member RecipeCheck effects => CheckActor -> Text -> Text -> Text -> Eff effects ()
-awaitCellBy actor name predicate source = do
-  _ <- turn actor (Text.unlines $
-    [ "import qualified Tidepool.Check"
-    , "Tidepool.Check.assertEventuallyBy " <> literal name <> " ("
-    ] ++ map ("  " <>) (Text.lines predicate) ++ ["  ) ("]
-      ++ map ("  " <>) (Text.lines source) ++ ["  ) >> pure ()"])
-  check name True
+awaitCellBy actor name predicate source =
+  checkExpression actor name "assertEventuallyBy" [predicate, source]
 
-assertionCell :: Text -> Text -> Text -> Text
-assertionCell assertion name source = Text.unlines $
-  [ "import qualified Tidepool.Check"
-  , "Tidepool.Check." <> assertion <> " " <> literal name <> " ("
-  ] ++ map ("  " <>) (Text.lines source) ++ ["  )"]
+-- The recipe workbench supplies the qualified helpers. A bare action discards
+-- its result, so observing a sample needs no extra bindings in the actor.
+checkExpression :: Member RecipeCheck effects => CheckActor -> Text -> Text -> [Text] -> Eff effects ()
+checkExpression actor name helper arguments = do
+  let argument term = " (\n" <> Text.unlines (map ("  " <>) (Text.lines term)) <> "  )"
+  _ <- turn actor ("Tidepool.Check." <> helper <> " " <> literal name <> foldMap argument arguments <> "\n")
+  check name True
 
 -- Intentionally closes this model-free swarm, then captures the edited package.
 -- Earlier CheckActor values cannot address the new swarm even if IDs repeat.
