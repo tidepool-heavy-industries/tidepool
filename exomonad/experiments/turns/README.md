@@ -216,15 +216,37 @@ batch. The provider allows seven concurrent inferences so six workers can
 run while the lead continues. The lead can inspect admission and checkpoint
 release separately, then use `awaitCandidates` on the original admissions.
 
+For a one-file split, bind the prepared commit as `base` and write the common
+contract once. The `joined` recipe builds its task list in a pure notebook
+item before launching the batch in the next item.
+
+```haskell
+let job (path, goal) = task path goal [path] "Commit only the assigned file and respond with its candidate." base
+```
+
+Map `job` over the assignments. Check for repeated paths and missing work
+before you call `forkTasks`. The task already conveys the path and source to
+each worker. Keeping the lead's survey short also keeps every capture small.
+
 After committing, a worker can use `candidateHere` to get the commit from
 its own bound checkout. Pass the checks it actually ran and the checks
 still owed. Each worker must settle its request with `respond`. Ending a
 turn with prose leaves that request open. The worker's claim and the
 checkout observed at submission are separate evidence.
 
-Run `"$EXO" check --workspace "$trial/work" --recipe Project.ForkChecks.mixed`
-to exercise the notebook protocol without inference. The recipe includes a
-missing commit, a stopped worker, a typed blocker and a submitted commit.
+Exercise both outcomes without inference.
+
+```sh
+"$EXO" check --workspace "$trial/work" --recipe Project.ForkChecks.mixed
+"$EXO" check --workspace "$trial/work" --recipe Project.ForkChecks.joined
+```
+
+`mixed` keeps the submitted commit visible alongside a missing commit, a
+stopped worker and a typed blocker. The shared `collect` step uses `traverse`
+so any incomplete row prevents a proposal for the whole batch. `joined`
+receives six submissions in reverse order and checks their assignments,
+commits, merge parents and final file entries.
+
 For a live assignment, review each candidate against its submission evidence
 and inspect the actual diff. When accepted commits are disjoint and share
 a base, a Git octopus merge can join them. Verify the parents and compare

@@ -46,7 +46,9 @@ def prepare(workspace, credential, systemd_slice, example=False):
     shutil.copytree(HERE / "Cartridges", project / "Cartridges")
     spec.write_text((HERE / "AgentSpec.hs").read_text())
     with config.open("w") as out:
-        out.write(source.replace(checks, checks + '  "Project.ForkChecks.mixed",\n'))
+        out.write(source.replace(
+            checks, checks + '  "Project.ForkChecks.mixed", "Project.ForkChecks.joined",\n'
+        ))
         if systemd_slice:
             out.write(f"\n[launch]\nsystemd_slice = {json.dumps(systemd_slice)}\n")
         out.write('\n[launch.embedded]\nprovider = "deepseek"\nlisten = "127.0.0.1:0"\n')

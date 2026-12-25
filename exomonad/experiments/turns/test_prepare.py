@@ -75,7 +75,8 @@ class PrepareTests(unittest.TestCase):
         installed = tomllib.loads(config)
         self.assertEqual(installed["haskell"], {
             **tomllib.loads(CONFIG)["haskell"],
-            "checks": ["Project.ForkChecks.mixed", "Project.CollaborationChecks.collaboration"],
+            "checks": ["Project.ForkChecks.mixed", "Project.ForkChecks.joined",
+                       "Project.CollaborationChecks.collaboration"],
         })
         self.assertEqual(installed["launch"]["embedded"]["inference_limits"]["max_inflight"], 7)
         self.assertIn(f"credential_file = {json.dumps(str(self.credential))}", config)

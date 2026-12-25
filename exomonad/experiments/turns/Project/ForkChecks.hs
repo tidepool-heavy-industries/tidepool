@@ -1,12 +1,27 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-module Project.ForkChecks (mixed) where
+module Project.ForkChecks (mixed, joined) where
 
-import Control.Monad (replicateM, void)
+import Control.Monad (forM, replicateM, void)
 import Control.Monad.Freer (Eff, Member)
 import qualified Data.Text as T
 import Tidepool.Check
+
+-- A submission is a proposal to review. Traverse all settlements so that a
+-- blocker or a stale checkout cannot silently disappear from a batch.
+collect :: Member RecipeCheck effects => CheckActor -> Eff effects ()
+collect lead = void $ turn lead $ T.unlines
+  [ "observed <- awaitCandidates (candidateAdmissions batch)"
+  , "let submitted row = case row of"
+  , "      CandidateResponseReceived t _ r | Produced c <- responseValue r"
+  , "        , candidateCommit c /= taskSource t"
+  , "        , Right checked <- reviewCandidateAtSubmission c (responseWorktree r) -> Just (t, checked)"
+  , "      _ -> Nothing"
+  , "let proposals = case observed of"
+  , "      CandidateObservationReady rows -> traverse submitted rows"
+  , "      CandidateObservationFailed _ -> Nothing"
+  ]
 
 -- Use the same import and split across notebook items as an interactive lead.
 mixed :: Member RecipeCheck effects => Eff effects ()
@@ -41,7 +56,8 @@ mixed = do
     , "Right result <- candidateHere [\"local\"] [\"joined\"]"
     , "respond (Produced result)"
     ]
-  void $ turn lead "observed <- awaitCandidates (candidateAdmissions batch)"
+  collect lead
+  assertCell lead "a partial batch cannot pass as a complete set" "proposals == Nothing"
   assertCell lead "the successful submission survives a refusal, cancellation and blocker" $ T.unlines
     [ "case observed of"
     , "  CandidateObservationReady [CandidateResponseReceived _ _ ok, CandidateSpawnNotAdmitted {}, CandidateResponseUnavailable {}, CandidateResponseReceived _ _ issue] -> case (responseValue ok, responseValue issue) of"
@@ -51,3 +67,54 @@ mixed = do
     ]
   unchanged <- git lead ["rev-parse", "HEAD"]
   check "the candidate belongs to its own checkout" (unchanged == base && tip /= base)
+
+-- Submit in reverse task order. Match workers by their assignment labels,
+-- then check the independent Git objects against the task-ordered replies.
+joined :: Member RecipeCheck effects => Eff effects ()
+joined = do
+  lead <- root
+  base <- git lead ["rev-parse", "HEAD"]
+  let files = ["one.txt", "two.txt", "three.txt", "four.txt", "five.txt", "six.txt"]
+  void $ turn lead $ T.unlines
+    [ "import Project.Forks"
+    , "let base = " <> gitOidLiteral base
+    , "let job (path, goal) = task path goal [path] \"Commit only the assigned file and respond with its candidate.\" base"
+    , "let jobs = map job [" <> T.intercalate ", " ["(" <> literal f <> ", " <> literal ("Write " <> f) <> ")" | f <- files] <> "]"
+    ]
+  void $ turn lead "Right batch <- forkTasks currentModel jobs"
+  assertCell lead "the lead released the checkpoint and all six requests were admitted" $ T.unlines
+    [ "case candidateCheckpointRelease batch of"
+    , "  Right () -> [t | CandidateRequested t _ _ _ <- candidateAdmissions batch] == jobs"
+    , "  Left _ -> False"
+    ]
+  workers <- replicateM (length files) activation
+  commits <- forM (reverse files) $ \file -> do
+    let worker = case [checkActor w | w <- workers, checkLabel w == file] of
+          [actor] -> actor
+          _ -> error ("missing or duplicate worker for " ++ T.unpack file)
+    tip <- checkpoint worker file (file <> "\n") ("Write " <> file)
+    void $ turn worker $ T.unlines
+      [ "import Project.Forks"
+      , "Right result <- candidateHere [] [\"joined checks\"]"
+      , "respond (Produced result)"
+      ]
+    parents <- git lead ["rev-list", "--parents", "-1", tip]
+    changed <- git lead ["diff", "--name-only", base, tip]
+    check ("one child commit for " <> file) (T.words parents == [tip, base] && changed == file)
+    pure tip
+  collect lead
+  let tips = reverse commits
+  assertCell lead "every proposal belongs to the assigned task and exact commit" $ T.unlines
+    [ "case proposals of"
+    , "  Just ps -> map fst ps == jobs && map (candidateCommit . snd) ps == [" <> T.intercalate ", " (map gitOidLiteral tips) <> "]"
+    , "  Nothing -> False"
+    ]
+  void $ git lead (["-c", "commit.gpgsign=false", "merge", "--no-ff", "--no-edit"] ++ tips)
+  parents <- git lead ["show", "-s", "--format=%P", "HEAD"]
+  check "octopus parents match the approved commits" (T.words parents == base : tips)
+  merged <- git lead ["diff", "--name-only", base, "HEAD"]
+  check "no extra paths were merged" (length (T.lines merged) == length files)
+  mapM_ (\(file, tip) -> do
+    submitted <- git lead ["ls-tree", tip, "--", file]
+    actual <- git lead ["ls-tree", "HEAD", "--", file]
+    check ("exact merged entry for " <> file) (not (T.null submitted) && actual == submitted)) (zip files tips)
