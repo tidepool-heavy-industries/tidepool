@@ -5,61 +5,18 @@
 //! [`exomonad_worktree::testing::TestRepo`] and [`ScriptedWriter`]. There is
 //! no mock of git anywhere.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use tidepool_atomic_write::DirectoryAnchor;
 
 use exomonad_worktree::git::inspect;
-use exomonad_worktree::testing::{fingerprint, TestRepo};
+use exomonad_worktree::testing::TestRepo;
 use exomonad_worktree::{
-    AgentRef, BindingTable, BranchName, DirtySummary, GitCli, GitOid, GitRef, InProgressKind,
-    WorktreeError, WorktreeId, WorktreeManager, WorktreeOrigin, WorktreeReceipt,
-    WorktreeRecordStatus, WorktreeRegistry, WorktreeSource, WorktreeSpec, EXOMONAD_BRANCH_PREFIX,
+    AgentRef, BindingTable, BranchName, GitCli, GitOid, GitRef, InProgressKind, WorktreeError,
+    WorktreeId, WorktreeManager, WorktreeOrigin, WorktreeReceipt, WorktreeRecordStatus,
+    WorktreeRegistry, WorktreeSource, WorktreeSpec, EXOMONAD_BRANCH_PREFIX,
 };
 
-use crate::manager_over;
-
-/// Everything a "did we dirty this repository" comparison needs: working-tree
-/// bytes, the checked-out branch, `HEAD`, and the reconciled dirty summary.
-struct SourceState {
-    fingerprint: BTreeMap<String, (Vec<u8>, u32)>,
-    branch: Option<String>,
-    head: String,
-    dirty: DirtySummary,
-}
-
-fn capture_state(git: &GitCli, path: &Path) -> SourceState {
-    let fingerprint = fingerprint::working_tree(path);
-    let branch = git
-        .run(path, &["symbolic-ref", "--short", "HEAD"])
-        .ok()
-        .map(|o| o.trimmed().to_string());
-    let head = git
-        .run(path, &["rev-parse", "HEAD"])
-        .expect("rev-parse HEAD")
-        .trimmed()
-        .to_string();
-    let dirty = inspect::dirty_summary(git, path).expect("dirty_summary");
-    SourceState {
-        fingerprint,
-        branch,
-        head,
-        dirty,
-    }
-}
-
-fn assert_untouched(before: &SourceState, after: &SourceState) {
-    assert_eq!(
-        before.fingerprint, after.fingerprint,
-        "working tree bytes must be unchanged"
-    );
-    assert_eq!(
-        before.branch, after.branch,
-        "checked-out branch must be unchanged"
-    );
-    assert_eq!(before.head, after.head, "HEAD must be unchanged");
-    assert_eq!(before.dirty, after.dirty, "dirty summary must be unchanged");
-}
+use crate::{checkout_state, manager_over, repository_state};
 
 #[test]
 fn caller_labels_do_not_enter_allocated_branch_names() {
@@ -70,7 +27,7 @@ fn caller_labels_do_not_enter_allocated_branch_names() {
     let base = tempfile::TempDir::new().expect("tempdir");
     let manager = manager_over(&repo, base.path());
     let git = GitCli::new();
-    let before = capture_state(&git, repo.path());
+    let before = checkout_state(&git, repo.path());
 
     for label in [
         "a..b",
@@ -116,7 +73,7 @@ fn caller_labels_do_not_enter_allocated_branch_names() {
                 .receipt(),
             handle.receipt()
         );
-        assert_untouched(&before, &capture_state(&git, repo.path()));
+        assert_eq!(before, checkout_state(&git, repo.path()));
     }
 }
 
@@ -129,7 +86,7 @@ fn overlong_caller_labels_do_not_change_allocated_branch_names() {
     let base = tempfile::TempDir::new().expect("tempdir");
     let manager = manager_over(&repo, base.path());
     let git = GitCli::new();
-    let before = capture_state(&git, repo.path());
+    let before = checkout_state(&git, repo.path());
     let long_component = format!("{}/tail", "x".repeat(300));
     let deep_path = format!("{}tail", "x/".repeat(110));
 
@@ -153,7 +110,7 @@ fn overlong_caller_labels_do_not_change_allocated_branch_names() {
         )
         .expect("generated branch is a valid Git ref");
         assert_eq!(handle.receipt().status, WorktreeRecordStatus::Finalized);
-        assert_untouched(&before, &capture_state(&git, repo.path()));
+        assert_eq!(before, checkout_state(&git, repo.path()));
     }
 }
 
@@ -167,19 +124,19 @@ fn clean_creation_from_current_repository_leaves_source_untouched() {
     let manager = manager_over(&repo, base.path());
     let git = GitCli::new();
 
-    let before = capture_state(&git, repo.path());
+    let before = checkout_state(&git, repo.path());
     let handle = manager
         .create(&WorktreeSpec::from_current_repository("child"))
         .expect("create");
-    let after = capture_state(&git, repo.path());
+    let after = checkout_state(&git, repo.path());
 
-    assert_untouched(&before, &after);
+    assert_eq!(before, after);
 
     assert_eq!(
         handle.branch().expect("created branch").as_str(),
         format!("{EXOMONAD_BRANCH_PREFIX}/{}", handle.id().as_str())
     );
-    assert_eq!(handle.source_head().as_str(), before.head);
+    assert_eq!(handle.source_head().as_str(), before.git.head);
     assert!(handle.cwd().exists());
     assert!(!handle.cwd().starts_with(repo.path()));
     assert!(handle.cwd().join("a.txt").exists());
@@ -506,7 +463,7 @@ fn source_checkout_registration_is_idempotent_and_non_mutating() {
     let base = tempfile::TempDir::new().expect("tempdir");
     let manager = manager_over(&repo, base.path());
     let git = GitCli::new();
-    let before = capture_state(&git, repo.path());
+    let before = checkout_state(&git, repo.path());
 
     let first = manager
         .register_source_checkout()
@@ -520,9 +477,9 @@ fn source_checkout_registration_is_idempotent_and_non_mutating() {
     assert_eq!(first.receipt().origin, WorktreeOrigin::SourceCheckout);
     assert_eq!(
         first.branch().map(|branch| branch.as_str()),
-        before.branch.as_deref()
+        before.git.branch.as_deref()
     );
-    assert_untouched(&before, &capture_state(&git, repo.path()));
+    assert_eq!(before, checkout_state(&git, repo.path()));
 }
 
 #[test]
@@ -548,27 +505,27 @@ fn source_checkout_registration_adopts_dirty_detached_checkout_by_identity() {
     let base = tempfile::TempDir::new().expect("tempdir");
     let manager = manager_over(&repo, base.path());
     let git = GitCli::new();
-    let before = capture_state(&git, repo.path());
+    let before = checkout_state(&git, repo.path());
 
     let first = manager
         .register_source_checkout()
         .expect("adopt dirty detached source");
-    let after_first = capture_state(&git, repo.path());
-    assert_untouched(&before, &after_first);
+    let after_first = checkout_state(&git, repo.path());
+    assert_eq!(before, after_first);
     assert_eq!(first.cwd(), repo.path());
     assert_eq!(first.branch(), None);
-    assert_eq!(first.receipt().source_head.as_str(), before.head);
+    assert_eq!(first.receipt().source_head.as_str(), before.git.head);
 
     // Registration identifies this checkout path. A later source change does
     // not create a second identity or rewrite the originally recorded receipt.
     repo.writer()
         .write_file("later.txt", "later")
         .expect("change source after adoption");
-    let before_second = capture_state(&git, repo.path());
+    let before_second = checkout_state(&git, repo.path());
     let second = manager
         .register_source_checkout()
         .expect("repeat adoption after source changes");
-    assert_untouched(&before_second, &capture_state(&git, repo.path()));
+    assert_eq!(before_second, checkout_state(&git, repo.path()));
     assert_eq!(first.id(), second.id());
     assert_eq!(second.receipt(), first.receipt());
     assert_eq!(
@@ -748,15 +705,15 @@ fn clean_creation_from_another_managed_worktree() {
         .commit_file("p.txt", "parent-only", "parent commit")
         .expect("commit in parent worktree");
 
-    let before = capture_state(&git, parent.cwd());
+    let before = checkout_state(&git, parent.cwd());
     let child = manager
         .create(&WorktreeSpec::from_worktree(parent.id().clone(), "child"))
         .expect("create from worktree");
-    let after = capture_state(&git, parent.cwd());
+    let after = checkout_state(&git, parent.cwd());
 
-    assert_untouched(&before, &after);
+    assert_eq!(before, after);
 
-    assert_eq!(child.source_head().as_str(), before.head);
+    assert_eq!(child.source_head().as_str(), before.git.head);
     assert!(child.cwd().join("p.txt").exists());
     match &child.receipt().origin {
         WorktreeOrigin::Worktree(id) => assert_eq!(id, parent.id()),
@@ -803,6 +760,8 @@ fn dirty_source_refuses_by_default() {
 
     let base = tempfile::TempDir::new().expect("tempdir");
     let manager = manager_over(&repo, base.path());
+    let git = GitCli::new();
+    let before = repository_state(&git, repo.path());
 
     let err = manager
         .create(&WorktreeSpec::from_current_repository("child"))
@@ -816,8 +775,9 @@ fn dirty_source_refuses_by_default() {
         other => panic!("expected SourceDirty, got {other:?}"),
     }
 
-    // Refused before any registry row or worktree materializes.
+    // Refused before any registry row, worktree, or source mutation materializes.
     assert!(manager.list().expect("list").is_empty());
+    assert_eq!(before, repository_state(&git, repo.path()));
 }
 
 #[test]
@@ -840,6 +800,8 @@ fn source_mid_rebase_refuses() {
 
     let base = tempfile::TempDir::new().expect("tempdir");
     let manager = manager_over(&repo, base.path());
+    let git = GitCli::new();
+    let before = repository_state(&git, repo.path());
 
     let err = manager
         .create(&WorktreeSpec::from_current_repository("child"))
@@ -851,6 +813,7 @@ fn source_mid_rebase_refuses() {
         ),
         "expected SourceOperationInProgress(Rebase), got {err:?}"
     );
+    assert_eq!(before, repository_state(&git, repo.path()));
 }
 
 #[test]
@@ -1234,7 +1197,7 @@ fn registry_open_refuses_a_root_inside_a_working_tree() {
     let repo_anchor = DirectoryAnchor::open_existing(repo.path()).unwrap();
     let nested = repo.path().join("nested-registry");
     let git = GitCli::new();
-    let before = capture_state(&git, repo.path());
+    let before = checkout_state(&git, repo.path());
 
     match WorktreeRegistry::open(&repo_anchor, "nested-registry") {
         Err(WorktreeError::InvalidRegistryRoot { root, inside }) => {
@@ -1252,7 +1215,7 @@ fn registry_open_refuses_a_root_inside_a_working_tree() {
         other => panic!("expected InvalidRegistryRoot, got {other:?}"),
     }
     assert!(!nested.exists(), "rejection must not create source files");
-    assert_untouched(&before, &capture_state(&git, repo.path()));
+    assert_eq!(before, checkout_state(&git, repo.path()));
 }
 
 #[cfg(unix)]
@@ -1268,7 +1231,7 @@ fn registry_open_rejects_nested_and_symlink_roots_before_creating_them() {
     let alias = repo.path().join("alias");
     std::os::unix::fs::symlink(&nested_target, &alias).expect("symlink");
     let git = GitCli::new();
-    let before = capture_state(&git, repo.path());
+    let before = checkout_state(&git, repo.path());
     for relative in ["absent/deep/registry", "alias/registry"] {
         let path = repo.path().join(relative);
         assert!(matches!(
@@ -1277,7 +1240,7 @@ fn registry_open_rejects_nested_and_symlink_roots_before_creating_them() {
         ));
         assert!(!path.exists());
     }
-    assert_untouched(&before, &capture_state(&git, repo.path()));
+    assert_eq!(before, checkout_state(&git, repo.path()));
 }
 
 #[cfg(unix)]

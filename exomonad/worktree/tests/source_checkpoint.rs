@@ -338,10 +338,16 @@ fn failed_commit_preserves_head_and_real_index() {
         .unwrap();
     git.try_run(repo.path(), &["config", "user.email", ""])
         .unwrap();
+    let before = crate::repository_state(git, repo.path());
     assert!(matches!(
         git.checkpoint_source(repo.path(), &[]),
         Err(WorktreeError::GitFailure(_))
     ));
+    assert_eq!(
+        crate::repository_state(git, repo.path()),
+        before,
+        "a failed checkpoint changed its source"
+    );
     assert_eq!(
         git.try_run(repo.path(), &["rev-parse", "HEAD"])
             .unwrap()

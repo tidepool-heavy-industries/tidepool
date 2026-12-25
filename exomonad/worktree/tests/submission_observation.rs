@@ -1,11 +1,34 @@
 //! Real-git acceptance tests for the owning submission observation.
 
-use std::path::PathBuf;
-
+use exomonad_worktree::git::inspect;
 use exomonad_worktree::testing::TestRepo;
-use exomonad_worktree::{GitCli, HeadState, InProgressKind, WorktreeError, WorktreeSpec};
+use exomonad_worktree::{
+    HeadState, InProgressKind, SubmissionObservation, WorktreeError, WorktreeHandle,
+    WorktreeManager, WorktreeSpec,
+};
 
-use crate::manager_over;
+use crate::{manager_over, repository_state};
+
+fn observe_without_mutation(
+    repo: &TestRepo,
+    manager: &WorktreeManager,
+    handle: &WorktreeHandle,
+) -> SubmissionObservation {
+    let worker = || repository_state(repo.git(), handle.cwd());
+    let source = || repository_state(repo.git(), repo.path());
+    let worker_before = worker();
+    let source_before = source();
+    let observed = manager
+        .observe_submission(handle)
+        .expect("observe submission");
+    assert_eq!(worker(), worker_before, "observation mutated the worker");
+    assert_eq!(
+        source(),
+        source_before,
+        "observation mutated the source or shared refs"
+    );
+    observed
+}
 
 #[test]
 fn in_progress_operation_is_part_of_the_same_observation() {
@@ -18,26 +41,19 @@ fn in_progress_operation_is_part_of_the_same_observation() {
     let handle = manager
         .create(&WorktreeSpec::from_current_repository("worker"))
         .expect("create worktree");
-    let git = GitCli::new();
-    let git_dir_output = git
-        .try_run(handle.cwd(), &["rev-parse", "--git-dir"])
-        .expect("resolve git dir");
-    let rendered = PathBuf::from(git_dir_output.trimmed());
-    let git_dir = if rendered.is_absolute() {
-        rendered
-    } else {
-        handle.cwd().join(rendered)
-    };
+    let git_dir = inspect::git_dir(repo.git(), handle.cwd()).unwrap();
     std::fs::write(git_dir.join("MERGE_HEAD"), handle.source_head().as_str())
         .expect("write merge marker");
 
-    let observed = manager
-        .observe_submission(&handle)
-        .expect("observe submission");
+    let observed = observe_without_mutation(&repo, &manager, &handle);
 
     assert_eq!(
         observed.working_state.operation,
         Some(InProgressKind::Merge)
+    );
+    assert_eq!(
+        std::fs::read_to_string(git_dir.join("MERGE_HEAD")).expect("MERGE_HEAD retained"),
+        handle.source_head().as_str()
     );
 }
 
@@ -58,9 +74,22 @@ fn clean_branch_observation_carries_base_and_fresh_submitted_head() {
         .commit_file("answer.txt", "done", "candidate")
         .expect("candidate commit");
 
-    let observed = manager
-        .observe_submission(&handle)
-        .expect("observe submission");
+    let local = "refs/worktree/submission";
+    repo.git()
+        .try_run(handle.cwd(), &["update-ref", local, submitted.as_str()])
+        .expect("worker-only ref");
+    assert_eq!(
+        repository_state(repo.git(), handle.cwd())
+            .refs
+            .get(local)
+            .map(String::as_str),
+        Some(submitted.as_str())
+    );
+    assert!(!repository_state(repo.git(), repo.path())
+        .refs
+        .contains_key(local));
+
+    let observed = observe_without_mutation(&repo, &manager, &handle);
 
     assert_eq!(observed.worktree_id, *handle.id());
     assert_eq!(observed.base_head, base);
@@ -88,7 +117,7 @@ fn detached_and_dirty_state_are_reported_truthfully() {
     let handle = manager
         .create(&WorktreeSpec::from_current_repository("worker"))
         .expect("create worktree");
-    let git = GitCli::new();
+    let git = repo.git();
     git.try_run(handle.cwd(), &["checkout", "--detach", "-q"])
         .expect("detach");
     let writer = repo.writer_at(handle.cwd());
@@ -103,9 +132,7 @@ fn detached_and_dirty_state_are_reported_truthfully() {
         .write_file("untracked.txt", "untracked")
         .expect("write untracked");
 
-    let observed = manager
-        .observe_submission(&handle)
-        .expect("observe submission");
+    let observed = observe_without_mutation(&repo, &manager, &handle);
 
     let oid = manager.worktree_head(&handle).expect("head");
     assert_eq!(observed.submitted_head, HeadState::Detached { oid });

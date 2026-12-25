@@ -223,6 +223,15 @@ fn source_and_build_fork_preserves_git_state_and_cargo_freshness() {
         "before\n"
     );
 
+    // The parent's files live in its mount namespace. Hash each fixture
+    // separately so that moving bytes between files cannot go unnoticed.
+    let parent_files = || {
+        shell(&parent, &view,
+        "set -e; test ! -e deleted; set -- tracked ignored untracked intent input src/main.rs build.rs Cargo.toml Cargo.lock .gitignore; git hash-object --no-filters -- \"$@\"; stat -c '%a %n' \"$@\"")
+    };
+    let parent_state = crate::git_state(&parent_git, &view);
+    let parent_bytes = parent_files();
+
     let build_layers = vec![root.join("build-base"), root.join("build-u0")];
     let outcome = parent.rotate_overlay(
         OverlayRotation::prepare(
@@ -253,9 +262,6 @@ fn source_and_build_fork_preserves_git_state_and_cargo_freshness() {
         OverlayRotationOutcome::Rotated
     ));
 
-    // Working files inherit their layers; only private Git administration is copied.
-    let parent_admin = inspect::git_dir(&parent_git, &view).unwrap();
-    let original_index = std::fs::read(parent_admin.join("index")).unwrap();
     let manager = WorktreeManager::new(
         parent_git.clone(),
         WorktreeRegistry::open(&storage_anchor, "registry").unwrap(),
@@ -301,10 +307,7 @@ fn source_and_build_fork_preserves_git_state_and_cargo_freshness() {
         WorktreeRecordStatus::Provisional
     );
     assert!(!prepared.receipt().cwd.join("src").exists());
-    assert_eq!(
-        std::fs::read(parent_admin.join("index")).unwrap(),
-        original_index
-    );
+    assert_eq!(crate::git_state(&parent_git, &view), parent_state);
     std::fs::copy(prepared.git_file(), source_root.join("source-uc/.git")).unwrap();
     let child = boundary(
         source_layers.clone(),
@@ -562,11 +565,10 @@ fn source_and_build_fork_preserves_git_state_and_cargo_freshness() {
         child_git.try_run(&view, &["diff"]).unwrap().stdout
     );
     assert!(host_manager.observe_submission(&handle).is_ok());
+    assert_eq!(crate::git_state(&parent_git, &view), parent_state);
     assert_eq!(
-        parent_git
-            .try_run(&view, &["diff", "--cached"])
-            .unwrap()
-            .stdout,
-        staged
+        parent_files(),
+        parent_bytes,
+        "parent file bytes or modes changed"
     );
 }

@@ -997,6 +997,8 @@ fn dirty_target_is_refused_before_merge_mutates_it() {
         .expect("target head")
         .trimmed()
         .to_string();
+    let target_before = crate::repository_state(repo.git(), &node_path);
+    let source_before = crate::repository_state(repo.git(), &child_path);
 
     assert!(matches!(
         try_merge(
@@ -1020,6 +1022,16 @@ fn dirty_target_is_refused_before_merge_mutates_it() {
     assert_eq!(
         std::fs::read_to_string(node_path.join("mine.txt")).expect("user state retained"),
         "user state\n"
+    );
+    assert_eq!(
+        crate::repository_state(repo.git(), &node_path),
+        target_before,
+        "a refused merge must leave the target's complete checkout state unchanged"
+    );
+    assert_eq!(
+        crate::repository_state(repo.git(), &child_path),
+        source_before,
+        "a refused merge must leave the source checkout unchanged"
     );
 }
 

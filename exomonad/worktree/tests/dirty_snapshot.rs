@@ -11,117 +11,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tidepool_atomic_write::DirectoryAnchor;
 
-use exomonad_worktree::snapshot::snapshot_source;
+use exomonad_worktree::snapshot::{snapshot_source, SnapshotReceipt};
 use exomonad_worktree::testing::{fingerprint, TestRepo};
 use exomonad_worktree::{
     GitCli, InProgressKind, WorktreeError, WorktreeId, EXOMONAD_SNAPSHOT_REF_PREFIX,
 };
 
-/// Everything about the source that `allowDirtySnapshot` must leave alone,
-/// captured fresh (never cached) so a before/after comparison is honest.
-struct SourceState {
-    head: String,
-    branch: Option<String>,
-    index_bytes: Vec<u8>,
-    diff_cached: String,
-    diff: String,
-    fingerprint: BTreeMap<String, (Vec<u8>, u32)>,
-    untracked: Vec<String>,
-    branch_list: String,
-    reflog: String,
-}
-
-fn capture_source_state(git: &GitCli, path: &Path) -> SourceState {
-    let head = git
-        .try_run(path, &["rev-parse", "HEAD"])
-        .expect("rev-parse HEAD")
-        .trimmed()
-        .to_string();
-    let branch = git
-        .run(path, &["symbolic-ref", "--short", "HEAD"])
-        .ok()
-        .map(|o| o.trimmed().to_string());
-    let index_bytes = std::fs::read(path.join(".git").join("index")).expect("read .git/index");
-    let diff_cached = git
-        .try_run(path, &["diff", "--cached"])
-        .expect("diff --cached")
-        .stdout;
-    let diff = git.try_run(path, &["diff"]).expect("diff").stdout;
-    let status = git
-        .try_run(path, &["status", "--porcelain"])
-        .expect("status --porcelain")
-        .stdout;
-    let untracked: Vec<String> = status
-        .lines()
-        .filter(|l| l.starts_with("??"))
-        .map(|l| l.trim_start_matches("??").trim().to_string())
-        .collect();
-    let branch_list = git
-        .try_run(path, &["branch", "--list"])
-        .expect("branch --list")
-        .stdout;
-    let reflog = git
-        .try_run(path, &["reflog", "show", "HEAD"])
-        .expect("reflog show HEAD")
-        .stdout;
-
-    SourceState {
-        head,
-        branch,
-        index_bytes,
-        diff_cached,
-        diff,
-        fingerprint: fingerprint::working_tree(path),
-        untracked,
-        branch_list,
-        reflog,
-    }
-}
-
-/// Properties 1, 2, 3, 4, 5, 6, and 8 of the untouched-source proof, each
-/// asserted separately so a failure names exactly what moved. Property 7
-/// (ignored files) needs the snapshot receipt too, so callers assert it
-/// alongside this.
-fn assert_source_untouched(before: &SourceState, after: &SourceState) {
-    // 1. checked-out branch and HEAD.
-    assert_eq!(before.branch, after.branch, "checked-out branch moved");
-    assert_eq!(before.head, after.head, "HEAD moved");
-    // 2. the ordinary index, byte for byte.
-    assert_eq!(
-        before.index_bytes, after.index_bytes,
-        "ordinary .git/index bytes changed"
-    );
-    // 3. staged content.
-    assert_eq!(
-        before.diff_cached, after.diff_cached,
-        "staged content changed (git diff --cached)"
-    );
-    // 4. unstaged content.
-    assert_eq!(
-        before.diff, after.diff,
-        "unstaged content changed (git diff)"
-    );
-    // 5. working-tree file bytes and mode bits.
-    assert_eq!(
-        before.fingerprint, after.fingerprint,
-        "working-tree file bytes or mode bits changed"
-    );
-    // 6. untracked files: still untracked, still present, unmodified.
-    assert_eq!(
-        before.untracked, after.untracked,
-        "the set of untracked files changed"
-    );
-    // 8a. no new branch.
-    assert_eq!(
-        before.branch_list, after.branch_list,
-        "a branch appeared or disappeared (git branch --list)"
-    );
-    // 8b. no new HEAD reflog entry.
-    assert_eq!(
-        before.reflog, after.reflog,
-        "a new HEAD reflog entry appeared"
-    );
-}
+use crate::{repository_state, RepositoryState};
 
 #[cfg(unix)]
 fn set_executable(path: &Path) {
@@ -201,20 +97,39 @@ fn build_messy_repo() -> TestRepo {
     repo
 }
 
+#[track_caller]
+fn assert_only_snapshot_added(repo: &TestRepo, before: RepositoryState, receipt: &SnapshotReceipt) {
+    let after = repository_state(repo.git(), repo.path());
+    assert_eq!(after.checkout, before.checkout);
+    assert_eq!(after.branches, before.branches);
+    let mut expected_refs = before.refs;
+    assert!(
+        expected_refs
+            .insert(
+                receipt.snapshot_ref.as_str().to_owned(),
+                receipt.snapshot_commit.as_str().to_owned(),
+            )
+            .is_none(),
+        "a snapshot must issue a new ref"
+    );
+    assert_eq!(
+        after.refs, expected_refs,
+        "only the issued snapshot ref may change"
+    );
+}
+
 #[test]
 fn dirty_source_untouched_after_snapshot() {
     let repo = build_messy_repo();
-    let before = capture_source_state(repo.git(), repo.path());
+    let before = repository_state(repo.git(), repo.path());
 
     let temp_index_dir = tempfile::TempDir::new().expect("temp index dir");
     let worktree_id = WorktreeId::from_raw("w-messy");
     let receipt = snapshot_source(repo.git(), repo.path(), &worktree_id, temp_index_dir.path())
         .expect("snapshot succeeds against a dirty, non-conflicted, submodule-clean source");
+    assert_only_snapshot_added(&repo, before, &receipt);
 
-    let after = capture_source_state(repo.git(), repo.path());
-    assert_source_untouched(&before, &after);
-
-    // 7. ignored files: still ignored, still present, NOT captured.
+    // Ignored files: still ignored, still present, NOT captured.
     assert!(
         repo.path().join("ignored.txt").exists(),
         "ignored.txt must still be present in the source"
@@ -398,7 +313,7 @@ fn refuses_when_source_is_mid_merge_and_leaves_it_untouched() {
         "test setup must actually produce a conflicted, in-progress merge"
     );
 
-    let before = capture_source_state(repo.git(), repo.path());
+    let before = repository_state(repo.git(), repo.path());
     let temp_index_dir = tempfile::TempDir::new().expect("temp index dir");
     let worktree_id = WorktreeId::from_raw("w-merge");
     let err = snapshot_source(repo.git(), repo.path(), &worktree_id, temp_index_dir.path())
@@ -408,8 +323,8 @@ fn refuses_when_source_is_mid_merge_and_leaves_it_untouched() {
         WorktreeError::SourceOperationInProgress(InProgressKind::Merge)
     );
 
-    let after = capture_source_state(repo.git(), repo.path());
-    assert_source_untouched(&before, &after);
+    let after = repository_state(repo.git(), repo.path());
+    assert_eq!(before, after);
 }
 
 #[test]
@@ -433,7 +348,7 @@ fn refuses_when_source_is_mid_rebase_and_leaves_it_untouched() {
         "test setup must actually produce a conflicted, in-progress rebase"
     );
 
-    let before = capture_source_state(repo.git(), repo.path());
+    let before = repository_state(repo.git(), repo.path());
     let temp_index_dir = tempfile::TempDir::new().expect("temp index dir");
     let worktree_id = WorktreeId::from_raw("w-rebase");
     let err = snapshot_source(repo.git(), repo.path(), &worktree_id, temp_index_dir.path())
@@ -443,8 +358,8 @@ fn refuses_when_source_is_mid_rebase_and_leaves_it_untouched() {
         WorktreeError::SourceOperationInProgress(InProgressKind::Rebase)
     );
 
-    let after = capture_source_state(repo.git(), repo.path());
-    assert_source_untouched(&before, &after);
+    let after = repository_state(repo.git(), repo.path());
+    assert_eq!(before, after);
 }
 
 #[test]
@@ -458,7 +373,7 @@ fn refuses_dirty_submodule_and_leaves_source_untouched() {
     )
     .expect("dirty submodule content");
 
-    let before = capture_source_state(repo.git(), repo.path());
+    let before = repository_state(repo.git(), repo.path());
     let temp_index_dir = tempfile::TempDir::new().expect("temp index dir");
     let worktree_id = WorktreeId::from_raw("w-dirty-submodule");
     let err = snapshot_source(repo.git(), repo.path(), &worktree_id, temp_index_dir.path())
@@ -470,8 +385,8 @@ fn refuses_dirty_submodule_and_leaves_source_untouched() {
         other => panic!("expected DirtySubmoduleUnsupported, got {other:?}"),
     }
 
-    let after = capture_source_state(repo.git(), repo.path());
-    assert_source_untouched(&before, &after);
+    let after = repository_state(repo.git(), repo.path());
+    assert_eq!(before, after);
 }
 
 /// `GIT_INDEX_FILE` routes git's own read/write to `temp_index_path` — a
@@ -490,7 +405,7 @@ fn refuses_non_utf8_temp_index_dir_and_leaves_source_untouched() {
         .commit_file("f.txt", "base\n", "base commit")
         .expect("base commit");
 
-    let before = capture_source_state(repo.git(), repo.path());
+    let before = repository_state(repo.git(), repo.path());
     let parent = tempfile::TempDir::new().expect("temp parent dir");
     // `0x80` alone is not a valid UTF-8 lead byte.
     let bad_name = OsString::from_vec(vec![b'i', b'd', 0x80, b'x']);
@@ -506,8 +421,8 @@ fn refuses_non_utf8_temp_index_dir_and_leaves_source_untouched() {
         other => panic!("expected StorageFailure, got {other:?}"),
     }
 
-    let after = capture_source_state(repo.git(), repo.path());
-    assert_source_untouched(&before, &after);
+    let after = repository_state(repo.git(), repo.path());
+    assert_eq!(before, after);
 }
 
 /// Dirty capture through the PRODUCTION path (`WorktreeManager::create` with
@@ -537,7 +452,7 @@ fn manager_level_dirty_create_captures_through_a_nonexistent_index_dir() {
         repo.path(),
     );
 
-    let before = capture_source_state(repo.git(), repo.path());
+    let before = repository_state(repo.git(), repo.path());
     let handle = manager
         .create(&WorktreeSpec {
             source: WorktreeSource::CurrentRepository,
@@ -549,16 +464,25 @@ fn manager_level_dirty_create_captures_through_a_nonexistent_index_dir() {
         handle.receipt().snapshot_ref.is_some(),
         "a dirty source must yield a snapshot ref"
     );
-    // NOT `assert_source_untouched`: the manager path legitimately adds a
-    // managed `exomonad/worktree/…` branch to the source repo (that branch IS
-    // the mechanism). What must be untouched: bytes, HEAD, checked-out
-    // branch, index, and the dirty state itself.
-    let after = capture_source_state(repo.git(), repo.path());
-    assert_eq!(before.head, after.head, "source HEAD moved");
-    assert_eq!(before.branch, after.branch, "checked-out branch changed");
-    assert_eq!(before.index_bytes, after.index_bytes, ".git/index changed");
-    assert_eq!(before.diff, after.diff, "unstaged diff changed");
-    assert_eq!(before.diff_cached, after.diff_cached, "staged diff changed");
+    let after = repository_state(repo.git(), repo.path());
+    assert_eq!(
+        before.checkout, after.checkout,
+        "the manager changed its source checkout"
+    );
+    let mut expected = before.refs;
+    let receipt = handle.receipt();
+    for name in [
+        receipt.snapshot_ref.as_ref().unwrap().as_str().to_owned(),
+        format!("refs/heads/{}", handle.branch().unwrap().as_str()),
+    ] {
+        assert!(expected
+            .insert(name, receipt.source_head.as_str().to_owned())
+            .is_none());
+    }
+    assert_eq!(
+        after.refs, expected,
+        "only the snapshot and child branch may be added"
+    );
     assert_eq!(
         std::fs::read(repo.path().join("tracked.txt")).expect("read back"),
         b"dirtied\n",
@@ -703,7 +627,7 @@ fn snapshot_treats_discovered_paths_literally() {
     for name in [":(exclude)victim", "victim", "[literal].txt"] {
         std::fs::write(repo.path().join(name), name).unwrap();
     }
-    let before = capture_source_state(repo.git(), repo.path());
+    let before = repository_state(repo.git(), repo.path());
     let scratch = tempfile::TempDir::new().unwrap();
     let receipt = snapshot_source(
         repo.git(),
@@ -722,7 +646,7 @@ fn snapshot_treats_discovered_paths_literally() {
             name
         );
     }
-    assert_source_untouched(&before, &capture_source_state(repo.git(), repo.path()));
+    assert_only_snapshot_added(&repo, before, &receipt);
 }
 
 #[test]
