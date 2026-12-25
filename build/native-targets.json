@@ -1367,7 +1367,9 @@
             "isolation": "delegated",
             "members": {
               "exact": [],
-              "exclude_exact": [],
+              "exclude_exact": [
+                "exomonad::source::tests::coherent_candidate_single_compile_checks_added_deleted_and_warmed_modules"
+              ],
               "exclude_modules": [
                 "exomonad::compiler_service",
                 "exomonad::workspace::tests",
@@ -1420,7 +1422,9 @@
             },
             "isolation": "delegated",
             "members": {
-              "exact": [],
+              "exact": [
+                "exomonad::source::tests::coherent_candidate_single_compile_checks_added_deleted_and_warmed_modules"
+              ],
               "exclude_exact": [
                 "actor_host::test_campaign::shared_launch_admission_preserves_selection_and_refuses_lost_history",
                 "actor_host::test_campaign::scripted_catalog_creation_carries_host_settings_into_frozen_inputs"

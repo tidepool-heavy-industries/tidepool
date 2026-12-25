@@ -1098,6 +1098,11 @@ def unit_families(package, target):
             'actor_host::workspace_admission_tests',
             'actor_host::workspace_cleanup',
         ]
+        # Source inspection usually reads retained files. This history also
+        # compiles the candidate through the resident preparation service.
+        owned_source_cases = [
+            "exomonad::source::tests::coherent_candidate_single_compile_checks_added_deleted_and_warmed_modules",
+        ]
         owned_exomonad = ["exomonad::compiler_service", "exomonad::workspace::tests", "exomonad::workspace::source_capture_tests", "exomonad::production_restart_acceptance_tests"]
         measurements = [
             "actor_host::agent_spec_tests::measurements", "actor_host::command_jobs_tests::measurements",
@@ -1129,7 +1134,7 @@ def unit_families(package, target):
         return {
             "pure": TestFamily(CompilerOwnership.NONE, host_pure_inputs(), {"modules": pure, "exclude_modules": ["actor_host::embedded_policy::operation_settlement_tests::installed_owner_tests"]}),
             "launch_inputs": TestFamily(CompilerOwnership.NONE, launch_inputs, {"exact": launch_inputs_cases}),
-            "hosted": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(), {"modules": [*hosted_modules, *owned_exomonad], "exclude_exact": launch_inputs_cases, "exclude_modules": [*measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", "exomonad::production_restart_acceptance_tests::process_helpers", *browser]}, delegated=True,
+            "hosted": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(), {"modules": [*hosted_modules, *owned_exomonad], "exact": owned_source_cases, "exclude_exact": launch_inputs_cases, "exclude_modules": [*measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", "exomonad::production_restart_acceptance_tests::process_helpers", *browser]}, delegated=True,
                 case_timeouts={
                     # The rejected candidate and repaired handoff took 266s and 335s
                     # in production, before the separate source preflight. Allow cold
@@ -1141,7 +1146,7 @@ def unit_families(package, target):
                     # Sixteen sequential notebook calls and two HTTP form gates took 629s.
                     "actor_host::scripted_recursive_acceptance::production_shared_worker_isolates_simultaneous_request_owners_and_replay": 1200,
                 }),
-            "cli": TestFamily(CompilerOwnership.ROOTED, host_inputs(), {"modules": ["exomonad"], "exclude_modules": [*owned_exomonad, "exomonad::host_shutdown::tests::process_helpers", "exomonad::tests::measurements"]}, delegated=True),
+            "cli": TestFamily(CompilerOwnership.ROOTED, host_inputs(), {"modules": ["exomonad"], "exclude_exact": owned_source_cases, "exclude_modules": [*owned_exomonad, "exomonad::host_shutdown::tests::process_helpers", "exomonad::tests::measurements"]}, delegated=True),
             "browser": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(browser=True), {"modules": browser}, delegated=True, timeout=900),
             "measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, measurement_inputs, {"modules": measurements, "exclude_modules": ["actor_host::scripted_three_actor_performance::roster_tests"], "exclude_exact": latency_cases}, FamilyDisposition.MANUAL, True, 1800),
             "latency_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, latency_inputs, {"exact": latency_cases}, FamilyDisposition.MANUAL, True, 1800),

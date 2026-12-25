@@ -445,6 +445,17 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         families = self.family_contract("exomonad/host", "exomonad_host_unit_tests")["families"]
         self.assertEqual(families["hosted"]["compiler"], "owned-rooted")
         self.assertEqual(families["cli"]["compiler"], "rooted")
+        spec = importlib.util.spec_from_file_location(
+            "host_family_contract", GENERATOR.parent.parent / "build/rust/execution-contract.py")
+        contract = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contract)
+        for case, expected in (
+            ("coherent_candidate_single_compile_checks_added_deleted_and_warmed_modules", "hosted"),
+            ("coherent_source_generation_retains_reads_prompts_and_recovers_without_links", "cli"),
+        ):
+            name = "exomonad::source::tests::" + case
+            owners = [key for key, family in families.items() if contract.family_matches(family, name)]
+            self.assertEqual(owners, [expected], name)
         self.assertEqual(families["measurements"]["disposition"], "manual_measurement")
         self.assertEqual(families["process_helpers"]["disposition"], "support_process")
         rules = self.rules("exomonad/host")
