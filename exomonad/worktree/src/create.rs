@@ -1033,17 +1033,18 @@ impl WorktreeManager {
         };
         let local_workspace = source_repository.join(".exomonad/workspace");
         let mut args: Vec<OsString> = Vec::new();
-        if let Some(name) = &workspace_name {
-            if git.try_exists(&local_workspace.join(".git"))? {
-                let mut override_url = OsString::from(format!("submodule.{name}.url="));
-                override_url.push(local_workspace.as_os_str());
-                args.extend([
-                    "-c".into(),
-                    override_url,
-                    "-c".into(),
-                    "protocol.file.allow=always".into(),
-                ]);
-            }
+        // Borrow the source clone for pins that have not been pushed. Git
+        // records this transport override as the new clone's origin.
+        let borrowed = workspace_name.is_some() && git.try_exists(&local_workspace.join(".git"))?;
+        if let Some(name) = workspace_name.as_ref().filter(|_| borrowed) {
+            let mut override_url = OsString::from(format!("submodule.{name}.url="));
+            override_url.push(local_workspace.as_os_str());
+            args.extend([
+                "-c".into(),
+                override_url,
+                "-c".into(),
+                "protocol.file.allow=always".into(),
+            ]);
         }
         args.extend([
             "submodule".into(),
@@ -1066,11 +1067,27 @@ impl WorktreeManager {
             expected_workspace_common.as_deref(),
         )?;
         if let Some(name) = workspace_name.filter(|_| workspace.join(".git").is_file()) {
-            // The command-scoped local URL gets an unpublished parent commit
-            // into this clone, but Git also records it as origin. Restore the
-            // initialized upstream in the child's clone alone.
+            // A command-scoped initialization can leave a working workspace
+            // without registering a URL in the shared superproject config.
+            // Only an absent key permits taking the source clone's own origin.
             let url_key = format!("submodule.{name}.url");
-            let upstream = git.try_run(cwd, &["config", "--local", "--get", &url_key])?;
+            let upstream = match git.read(cwd, &["config", "--local", "--get", &url_key]) {
+                Ok(url) => url,
+                Err(error)
+                    if borrowed
+                        && error.exit_code == Some(1)
+                        && error.stdout.is_empty()
+                        && error.stderr.is_empty() =>
+                {
+                    let _source = git.read_scope(&local_workspace)?;
+                    Self::require_repository_root(git, &local_workspace, &local_workspace)?;
+                    git.try_read(
+                        &local_workspace,
+                        &["config", "--local", "--get", "remote.origin.url"],
+                    )?
+                }
+                Err(error) => return Err(WorktreeError::GitFailure(error)),
+            };
             let _workspace = git.write_scope(&workspace)?;
             Self::require_repository_root(git, &workspace, &workspace)?;
             let expected_common = parent_git_dir.join("modules").join(&name);
@@ -1612,6 +1629,15 @@ mod submodule_gitfile_tests {
 
     #[test]
     fn normalizes_valid_linked_workspace_submodule_without_touching_parent_origin() {
+        check_linked_workspace(Some("https://example.invalid/configured.git"));
+    }
+
+    #[test]
+    fn forks_workspace_initialized_with_only_a_command_scoped_url() {
+        check_linked_workspace(None);
+    }
+
+    fn check_linked_workspace(configured_url: Option<&str>) {
         let child = TestRepo::init().unwrap();
         child
             .writer()
@@ -1650,6 +1676,27 @@ mod submodule_gitfile_tests {
             .commit_file("root.txt", "root\n", "parent seed")
             .unwrap();
 
+        let git = parent.git();
+        let key = "submodule..exomonad/workspace.url";
+        match configured_url {
+            Some(url) => git.try_run(parent.path(), &["config", "--local", key, url]),
+            None => git.try_run(parent.path(), &["config", "--local", "--unset", key]),
+        }
+        .unwrap();
+        let source = parent.path().join(".exomonad/workspace");
+        let origin = |path: &Path| {
+            git.try_read(path, &["config", "--local", "--get", "remote.origin.url"])
+                .unwrap()
+                .trimmed()
+                .to_owned()
+        };
+        let source_origin = origin(&source);
+        let config = || {
+            git.stdout_bytes(parent.path(), &["config", "--local", "-z", "--list"])
+                .unwrap()
+        };
+        let original_config = config();
+
         let target_root = tempfile::tempdir().unwrap();
         let target = target_root.path().join("target");
         parent
@@ -1675,6 +1722,9 @@ mod submodule_gitfile_tests {
         WorktreeManager::initialize_submodules(parent.git(), &target, parent.path()).unwrap();
 
         let workspace = target.join(".exomonad/workspace");
+        assert_eq!(origin(&workspace), configured_url.unwrap_or(&source_origin));
+        assert_eq!(origin(&source), source_origin);
+        assert_eq!(config(), original_config);
         assert_eq!(
             fs::canonicalize(inspect::work_tree(parent.git(), &workspace).unwrap()).unwrap(),
             fs::canonicalize(&workspace).unwrap()
