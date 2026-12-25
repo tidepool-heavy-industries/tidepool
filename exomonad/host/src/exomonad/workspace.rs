@@ -336,17 +336,7 @@ impl FrozenWorkspace {
             .iter()
             .chain(config.haskell.spec.iter())
         {
-            let Some((module, function)) = entry.rsplit_once('.') else {
-                return Err(format!("Haskell entry must be Module.function: {entry}").into());
-            };
-            if !valid_module(module)
-                || !function.starts_with(|c: char| c.is_ascii_lowercase())
-                || !function
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
-            {
-                return Err(format!("invalid Haskell entry: {entry}").into());
-            }
+            entry_module(entry)?;
         }
         for module in &config.haskell.modules {
             if !valid_module(module) {
@@ -609,6 +599,21 @@ fn resource_module(
         module_names,
         entries
     )
+}
+
+pub(crate) fn entry_module(entry: &str) -> Result<&str> {
+    let Some((module, function)) = entry.rsplit_once('.') else {
+        return Err(format!("Haskell entry must be Module.function: {entry}").into());
+    };
+    if !valid_module(module)
+        || !function.starts_with(|c: char| c.is_ascii_lowercase())
+        || !function
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
+    {
+        return Err(format!("invalid Haskell entry: {entry}").into());
+    }
+    Ok(module)
 }
 
 fn valid_module(module: &str) -> bool {

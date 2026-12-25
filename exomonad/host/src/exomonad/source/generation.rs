@@ -583,10 +583,13 @@ impl ExomonadSourceReload {
             .frozen
             .modules
             .iter()
-            .chain(&self.frozen.checks)
             .chain(also_check)
             .cloned()
             .collect::<BTreeSet<_>>();
+        for entry in &self.frozen.checks {
+            let module = crate::exomonad::workspace::entry_module(entry).map_err(unavailable)?;
+            checked.insert(module.to_owned());
+        }
         checked.extend(helper_modules);
         let old = manifest_modules(expected.source_manifests().ok_or_else(|| {
             exomonad_actor::SourceLayerReload::Unavailable(

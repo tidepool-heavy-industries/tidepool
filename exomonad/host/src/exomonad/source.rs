@@ -3048,9 +3048,23 @@ mod tests {
         drop(run);
     }
     fn generation_owner() -> (tempfile::TempDir, Arc<ExomonadSourceReload>) {
+        generation_owner_with_checks(&[])
+    }
+
+    fn generation_owner_with_checks(
+        checks: &[&str],
+    ) -> (tempfile::TempDir, Arc<ExomonadSourceReload>) {
         let (project, run) = workspace_with("module Project.Work where\nwork :: Int\nwork = 1\n");
         let config = project.path().join(".exomonad/config.toml");
         let mut text = std::fs::read_to_string(&config).unwrap();
+        if !checks.is_empty() {
+            std::fs::write(
+                project.path().join(".exomonad/Project/Checks.hs"),
+                "module Project.Checks where\nfirst = pure () :: IO ()\nsecond = first\n",
+            )
+            .unwrap();
+            text.push_str(&format!("checks = {checks:?}\n"));
+        }
         text.push_str("[prompts]\nagent = 'agent.md'\n");
         std::fs::write(config, text).unwrap();
         std::fs::write(project.path().join(".exomonad/agent.md"), "Instructions A").unwrap();
@@ -3254,7 +3268,8 @@ mod tests {
     #[test]
     fn coherent_source_generation_retains_reads_prompts_and_recovers_without_links() {
         use exomonad_actor::ActorSourceLayers;
-        let (project, reload) = generation_owner();
+        let (project, reload) =
+            generation_owner_with_checks(&["Project.Checks.first", "Project.Checks.second"]);
         let services = reload.clone().inspection_services();
         let inspection = services.source_inspection();
         let a = reload.freeze_checkpoint_layer(PrincipalId::SYSTEM).unwrap();
@@ -3280,6 +3295,10 @@ mod tests {
             .validation_imports()
             .template_text()
             .contains("Project.New ()"));
+        assert!(staged
+            .validation_imports()
+            .template_text()
+            .contains("Project.Checks ()"));
         assert_eq!(staged.previous_revision().identity, read_a.0);
         assert_eq!(staged.prompt_snapshot().instructions(), "Instructions B");
         let b = staged.source().clone();
@@ -4134,7 +4153,8 @@ mod tests {
 
     async fn coherent_candidate_history(client: exomonad_actor::CompilerPreparationClient) {
         use exomonad_actor::ActorSourceLayers;
-        let (project, reload) = generation_owner();
+        let (project, reload) =
+            generation_owner_with_checks(&["Project.Checks.first", "Project.Checks.second"]);
         let services = reload.clone().inspection_services();
         let inspection = services.source_inspection();
         let a = reload.freeze_checkpoint_layer(PrincipalId::SYSTEM).unwrap();

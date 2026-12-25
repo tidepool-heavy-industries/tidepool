@@ -287,9 +287,7 @@ struct PreparedRecipe {
 }
 
 fn prepare_recipe(entry: &str, selected: &FrozenWorkspace) -> Result<PreparedRecipe> {
-    let (module, _) = entry
-        .rsplit_once('.')
-        .ok_or("invalid configured check entry")?;
+    let module = crate::exomonad::workspace::entry_module(entry)?;
     let mut declarations = exomonad_effect_declarations();
     declarations.push(tidepool_mcp::recipe_check_decl());
     let effects = tidepool_mcp::ensure_effects_module(&declarations)?;
