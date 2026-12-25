@@ -5863,6 +5863,13 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
       removeFile packet
       -- The parser has never acquired a World and cannot read the old inputs.
       (plan,changed) <- withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
+        let malformed = recipe { worldCellSource = "pure ()\nlet reply = T.unlines\n  [ \"first\" ]\nrespond reply" }
+        refused <- try (issue compiler project { worldCellPlanRecipe = malformed })
+        case refused of
+          Left (SourceDiagnostics (Diag (Just ("<cell>", 3, 3, 3, _)) DiagError message : _))
+            | "parse error" `isInfixOf` message -> pure ()
+          Left other -> fail ("World plan lost the authored layout diagnostic: " ++ show other)
+          Right _ -> fail "World plan admitted an under-indented continuation"
         bytes <- issue compiler project
         ordinary <- issue compiler genericPlan
         changed <- forM

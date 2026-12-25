@@ -23,7 +23,7 @@ module Tidepool.Binders
   , CellSourceSpan(..)
   , CellSourceItem(..)
   , CellSplitError(..)
-  , renderCellSplitError
+  , renderCellSplitError, cellSplitSourceRejection
   , PragmaKind(..)
   , LocatedPragma(..)
   , LocatedImport, ImportIntent(..)
@@ -83,11 +83,13 @@ import GHC.Parser.Header (getOptions)
 import GHC.Parser.Lexer
   ( P, ParseResult(..)
   , Token(..)
+  , getPsErrorMessages
   , initParserState
   , lexTokenStream
   , unP
   )
 import GHC.Driver.Config.Parser (initParserOpts)
+import GHC.Driver.Errors.Types (GhcMessage(GhcPsMessage))
 import qualified GHC.Data.Strict as Strict
 import GHC.Data.StringBuffer (stringToStringBuffer)
 import GHC.Data.FastString (mkFastString, unpackFS)
@@ -103,12 +105,14 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Char (isSpace, isAlphaNum, toLower)
 import Data.Foldable (toList)
 import Data.List (foldl', intercalate, isInfixOf, isPrefixOf, nub, partition, stripPrefix)
+import qualified Data.List.NonEmpty as NE
 import Data.Maybe (mapMaybe)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
 import Tidepool.ExtractUtil (getLibdir)
+import Tidepool.DiagJson (Diag(..), SourceRejection(..), diagsFromMessages, renderInspectionDiagnostics)
 import Tidepool.TypedSegment.Types
   ( TypedSegmentPlan, typedSegmentPlanWithChecker, typedSegmentPlanDigest, GeneratedSegmentOperations(..)
   , SegmentChecker(..), checkerModuleName
@@ -294,14 +298,20 @@ data CellSourceItem = CellSourceItem
 data CellSplitError
   = CellLexFailure
   | CellStatementParseFailure CellSourceSpan
+  | CellStatementDiagnostics (NE.NonEmpty Diag)
   | CellPrologueFailure CellSourceSpan String
   | CellHeaderFailure String
   | CellDanglingOperatorFailure CellSourceSpan String
   | CellUnsupportedLocalFixity CellSourceSpan
   deriving (Eq, Show)
 
+cellSplitSourceRejection :: CellSplitError -> SourceRejection
+cellSplitSourceRejection (CellStatementDiagnostics diagnostics) = SourceDiagnostics (NE.toList diagnostics)
+cellSplitSourceRejection failure = SourceRejection (renderCellSplitError failure)
+
 renderCellSplitError :: CellSplitError -> String
 renderCellSplitError CellLexFailure = "<cell>:1:1: GHC could not lex the notebook cell"
+renderCellSplitError (CellStatementDiagnostics diagnostics) = renderInspectionDiagnostics (NE.toList diagnostics)
 renderCellSplitError (CellStatementParseFailure sourceSpan) =
   "<cell>:" ++ show (cellStartLine sourceSpan) ++ ":" ++ show (cellStartColumn sourceSpan)
     ++ ": GHC could not parse the notebook statement list"
@@ -770,7 +780,8 @@ refineExecutableSourceItems flags line
     source = cellSourceText item
     classification = classifyParsedTurn flags source (StatementList statements)
     complete bounds = Right [(CompleteSourceLine line bounds, classification)]
-    statements = case unP parseStatement state of
+    parsed = unP parseStatement state
+    statements = case parsed of
       POk _ (L _ (BodyStmt _ (L _ (HsDo _ (DoExpr Nothing) body)) _ _)) ->
         case reverse (unLoc body) of
           terminal : reversed | isSyntheticTerminal terminal -> reverse reversed
@@ -778,7 +789,20 @@ refineExecutableSourceItems flags line
       _ -> []
     parseFailure = case cellSourceDanglingOperator item of
       Just operatorText -> Left (CellDanglingOperatorFailure (cellSourceSpan item) operatorText)
+      Nothing | PFailed failed <- parsed
+              , Just diagnostics <- NE.nonEmpty (mapMaybe authoredDiagnostic
+                  (diagsFromMessages (GhcPsMessage <$> getPsErrorMessages failed))) ->
+          Left (CellStatementDiagnostics diagnostics)
       Nothing -> Left (CellStatementParseFailure (cellSourceSpan item))
+    -- The parser may point at the synthetic terminal for incomplete input.
+    -- Expose only diagnostics inside the same token span as the authored item.
+    baseLine = cellStartLine (cellSourceSpan item) - srcLocLine sourceLocation
+    authoredDiagnostic diagnostic = do
+      ("<cell>", sl, sc, el, ec) <- dFile diagnostic
+      let CellSourceSpan firstLine firstCol lastLine lastCol = cellSourceSpan item
+      if (firstLine, firstCol) <= (sl + baseLine, sc) && (el + baseLine, ec) <= (lastLine, lastCol)
+        then Just diagnostic { dFile = Just ("<cell>", sl + baseLine, sc, el + baseLine, ec) }
+        else Nothing
     -- The synthetic terminal permits a final bind or let in the parser-only
     -- wrapper. It is removed from the authored statement inventory.
     wrapperPrefix = "do {\n"
@@ -796,8 +820,7 @@ refineExecutableSourceItems flags line
       RealSrcSpan span' _ -> do
         start <- sourceOffset (realSrcSpanStart span')
         end <- sourceOffset (realSrcSpanEnd span')
-        let baseLine = cellStartLine (cellSourceSpan item) - srcLocLine sourceLocation
-            authored = ParsedStatementSpan
+        let authored = ParsedStatementSpan
                 (CellSourceSpan
                   (baseLine + srcSpanStartLine span') (srcSpanStartCol span')
                   (baseLine + srcSpanEndLine span') (srcSpanEndCol span'))

@@ -1,4 +1,4 @@
-//! Native file operations remain callable after a notebook typecheck refusal.
+//! Persona tool use through the hosted notebook and request-bound replies.
 use super::hosted_test_context::HostedTestRuntime;
 use super::test_campaign::{
     actor_output_origin, hosted_script_provider, hosted_test_settings, next_hosted_child_round,
@@ -227,4 +227,40 @@ async fn installed_file_tools_repair_a_draft_after_notebook_refusal_without_comp
             &completed.settled_output("file-repair-request")), "True");
         completed.finish();
     })).await;
+}
+
+#[tokio::test]
+async fn notebook_layout_error_reaches_the_next_request_and_can_be_repaired() {
+    let files = tempfile::tempdir().unwrap();
+    let settings = hosted_test_settings(&files, 3);
+    let (provider, mut requests) = hosted_script_provider();
+    let host = HostedTestRuntime::start(&settings, &provider)
+        .await
+        .unwrap();
+    host.run_scenario(|host| {
+        Box::pin(async move {
+            let root = host.context.conversation_identity().unwrap().actor;
+            let origin =
+                actor_output_origin(host.runtime.run_identity(), host.context.actor.identity());
+            let mut pending = VecDeque::new();
+            host.input("Correct the multiline binding.").await.unwrap();
+            let cell =
+                |indent: &str| format!("let answer = sum\n{indent}[40, 2 :: Int]\ndisplay answer");
+            next_hosted_script_round(&mut requests, &mut pending, &root)
+                .await
+                .call("layout", &cell("  "));
+            let next = next_hosted_script_round(&mut requests, &mut pending, &root).await;
+            let rejection = next.settled_output("layout");
+            let message = rejection.to_string();
+            assert!(
+                message.contains("2:3") && message.contains("parse error"),
+                "{rejection}"
+            );
+            next.call("corrected", &cell("      "));
+            let settled = next_hosted_script_round(&mut requests, &mut pending, &root).await;
+            settled.assert_authored_value(&host.runtime.store(), &origin, "corrected", "42");
+            settled.finish();
+        })
+    })
+    .await;
 }

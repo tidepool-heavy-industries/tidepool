@@ -112,13 +112,20 @@ fn activation_compile_failure_keeps_stage_typed_diagnostics_and_bounded_text() {
 
 #[test]
 fn parser_failure_routes_source_only_and_preserves_non_source_classes() {
-    use tidepool_toolchain::diag::{DiagnosticSeverity, ExtractDiag};
+    use tidepool_runtime::session::WorldInspectionError;
+    use tidepool_toolchain::diag::{DiagSpan, DiagnosticSeverity, ExtractDiag};
     let diagnostic = ExtractDiag {
-        span: None,
+        span: Some(DiagSpan {
+            file: "<cell>".into(),
+            start_line: 2,
+            start_col: 3,
+            end_line: 2,
+            end_col: 4,
+        }),
         severity: DiagnosticSeverity::Error,
         message: "parse error λ".into(),
     };
-    let source = ResidentActorWorkbenchError::CellCheck(
+    let source = ResidentActorWorkbenchError::cell_plan_failure(
         CompileError::Diagnostics(vec![diagnostic.clone()]).into(),
     );
     let ResidentActorWorkbenchError::CellCheck(source) = source else {
@@ -128,12 +135,41 @@ fn parser_failure_routes_source_only_and_preserves_non_source_classes() {
         source.items.is_none(),
         "a parser failure has no accepted source plan"
     );
+    assert_eq!(
+        source.failure_facts().fallback(),
+        tidepool_runtime::failclass::FailureFallback::CompileDiagnostic
+    );
     let tidepool_runtime::session::CellCheckCause::Compiler(CompileError::Diagnostics(retained)) =
         source.cause
     else {
         panic!("source diagnostic lost")
     };
-    assert_eq!(retained[0].message, diagnostic.message);
+    assert_eq!(retained, std::slice::from_ref(&diagnostic));
+
+    let close = tidepool_runtime::CompilerTransactionClose::Unconfirmed(
+        tidepool_extract_cmd::CompilerTransactionCloseEvidence::new(
+            tidepool_extract_cmd::CompilerTransactionCloseReason::FailedRequest,
+            tidepool_extract_cmd::CompilerTransactionRetirement::DaemonUnobserved {
+                disconnect: None,
+            },
+        ),
+    );
+    let failed_close =
+        ResidentActorWorkbenchError::cell_plan_failure(WorldInspectionError::CompilerClose {
+            primary: Some(Box::new(
+                CompileError::Diagnostics(vec![diagnostic.clone()]).into(),
+            )),
+            close: close.clone(),
+        });
+    let facts = failed_close.failure_facts();
+    assert!(facts.requires_recovery);
+    let retained = facts
+        .diagnostic
+        .expect("compound failure keeps source and close");
+    assert_eq!(retained.class, FailureClass::Infra);
+    assert_eq!(retained.compiler_close, Some(close.diagnostic()));
+    assert!(retained.message.contains(&diagnostic.message));
+
     for error in [
         CompileError::MissingOutput(PathBuf::from("missing-output")),
         CompileError::Io(std::io::Error::other("controlled IO failure")),
@@ -143,8 +179,11 @@ fn parser_failure_routes_source_only_and_preserves_non_source_classes() {
         CompileError::MalformedDiagnostics("controlled wire failure".into()),
     ] {
         let expected = classify_compile(&error);
-        let mapped = ResidentActorWorkbenchError::CellCheck(error.into());
-        assert!(matches!(mapped, ResidentActorWorkbenchError::CellCheck(_)));
+        let mapped = ResidentActorWorkbenchError::cell_plan_failure(error.into());
+        assert!(matches!(
+            mapped,
+            ResidentActorWorkbenchError::WorldInspection(_)
+        ));
         let actual = mapped
             .failure_facts()
             .diagnostic

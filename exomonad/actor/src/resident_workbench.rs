@@ -9078,6 +9078,15 @@ use failure::runtime_publication_cause;
 pub(crate) use failure::FailureResponseDelivery;
 
 impl ResidentActorWorkbenchError {
+    fn cell_plan_failure(error: tidepool_runtime::session::WorldInspectionError) -> Self {
+        match error {
+            tidepool_runtime::session::WorldInspectionError::Runtime(
+                tidepool_runtime::RuntimeError::Compile(error @ CompileError::Diagnostics(_)),
+            ) => Self::CellCheck(error.into()),
+            other => Self::WorldInspection(other),
+        }
+    }
+
     /// Keep an independently failed operation and a genuine native-abort failure.
     pub(crate) fn after_abort(self, abort: Result<(), Self>) -> Self {
         match abort {
@@ -11845,7 +11854,7 @@ where
                 )
                 .map_err(ResidentActorWorkbenchError::from)?;
             tidepool_runtime::session::turn::finish_world_cell_plan_admitted(settled)
-                .map_err(ResidentActorWorkbenchError::WorldInspection)
+                .map_err(ResidentActorWorkbenchError::cell_plan_failure)
         }))
         .await
         .map_err(ResidentActorWorkbenchError::Join)??;

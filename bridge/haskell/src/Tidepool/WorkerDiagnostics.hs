@@ -10,18 +10,17 @@ module Tidepool.WorkerDiagnostics
   ) where
 
 import Control.Exception (Exception, SomeException, fromException, throwIO)
-import Data.List (intercalate)
 import GHC.Types.SourceError (SourceError)
 import System.Exit (ExitCode(..))
 import Tidepool.RequestCompletion
   ( Completion, BodyOutcome(..), completionResult, completionFailures, completionAsync
   , cleanupStage, cleanupException )
 import Tidepool.FamilyConsistency (FamilyConsistencyRejection, renderFamilyConsistencyRejection)
-import Tidepool.Binders (CellSplitError(..), CellSourceSpan(..))
+import Tidepool.Binders (CellSplitError(..), CellSourceSpan(..), cellSplitSourceRejection)
 import Tidepool.DiagJson
   ( ReportOutcome(..), DiagSeverity(..), Diag(..), SourceRejection(..)
   , InputRejection(..), DependencyLoadFailure(..), diagsFromSourceError
-  , diagFromException, renderDiagsJson )
+  , diagFromException, renderDiagsJson, renderInspectionDiagnostics )
 
 data LocatedCellRejection = LocatedCellRejection CellSourceSpan String
   deriving Show
@@ -37,6 +36,7 @@ throwCellSplitError errorValue = case errorValue of
   CellStatementParseFailure sourceSpan ->
     throwIO (LocatedCellRejection sourceSpan
       "GHC could not parse the notebook statement list")
+  CellStatementDiagnostics{} -> throwIO (cellSplitSourceRejection errorValue)
   CellDanglingOperatorFailure sourceSpan operatorText ->
     throwIO (LocatedCellRejection sourceSpan
       ("cell ends with a dangling operator `" ++ operatorText
@@ -57,15 +57,6 @@ sourceFailureDiagnostics exception = case fromException exception of
     _ -> case fromException exception of
       Just (SourceDiagnostics diagnostics) -> Just diagnostics
       _ -> Nothing
-
-renderInspectionDiagnostics :: [Diag] -> String
-renderInspectionDiagnostics = intercalate "\n" . map render
-  where
-    render diagnostic = location diagnostic ++ dMessage diagnostic
-    location diagnostic = case dFile diagnostic of
-      Just (file, line, column, _, _) -> file ++ ":" ++ show line ++ ":" ++ show column ++ ": "
-      Nothing -> ""
-
 
 -- Capture rejection is independent of body failure and release uncertainty.
 -- A bounded diagnostic refusal with confirmed release may reuse the worker.

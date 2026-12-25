@@ -78,6 +78,7 @@ import Test.QuickCheck qualified as QC
 import Tidepool.SessionArtifacts (mkBoundBinders)
 import Tidepool.DiagJson (Diag (..), DiagSeverity(..), DependencyLoadFailure(..), diagsFromSourceError)
 import Tidepool.ExtractUtil (getLibdir, shaHex)
+import Tidepool.WorkerDiagnostics (throwCellSplitError, sourceFailureDiagnostics)
 import Tidepool.Test.Runner (requiredInput)
 import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import Tidepool.ExactScope (readExactScope)
@@ -1774,6 +1775,29 @@ multilineLetPlacement flags = do
     KExpr (sbKind (classifyWithFlags flags "let checks =\n  [1, 2]\n"))
   assertEqual "under-indented typed wave RHS is not a valid binding"
     KExpr (sbKind (classifyWithFlags flags "let findings :: [Text] =\n  [\"ready\"]\n"))
+  let reply indent = intercalate "\n" ["let reply = T.unlines",
+        indent ++ "[ \"first\"", indent ++ ", \"second\"", indent ++ "]", "respond reply"]
+  forM_ [("", 2), ("{-# LANGUAGE OverloadedStrings #-}\npure ()\n", 4)] $ \(prefix, line) -> do
+    result <- analyzeOrderedCellWithFlags flags checkTemplate (prefix ++ reply "  ")
+    case result of
+      Left rejection -> do
+        diagnostics <- splitDiagnostics rejection
+        case diagnostics of
+          Diag (Just ("<cell>", sl, 3, el, _)) DiagError message : _
+            | sl == line && el == line && "parse error" `isInfixOf` message -> pure ()
+          _ -> fail ("lost authored layout diagnostic: " ++ show diagnostics)
+      Right _ -> fail "under-indented list admitted as a let continuation"
+  fixed <- analyzeOrderedCellWithFlags flags checkTemplate (reply "      ")
+    >>= either (fail . renderCellSplitError) pure
+  assertEqual "indented list stays with the let before respond" [KBind, KExpr]
+    (map (sbKind . cellAnalysisVerdict) (cellPlanItems fixed))
+
+splitDiagnostics :: CellSplitError -> IO [Diag]
+splitDiagnostics rejection = do
+  result <- try (throwCellSplitError rejection :: IO ())
+  case result of
+    Left exception | Just diagnostics <- sourceFailureDiagnostics exception -> pure diagnostics
+    _ -> fail ("expected structured parser diagnostics: " ++ show rejection)
 
 multilineLetCompilation :: IO ()
 multilineLetCompilation = bracket temporary removeDirectoryRecursive $ \root -> do
@@ -3483,6 +3507,12 @@ semicolonStatementRefinement flags = do
     malformed <- analyzeOrderedCellWithFlags flags checkTemplate source
     case malformed of
       Left CellStatementParseFailure {} -> pure ()
+      Left rejection -> do
+        diagnostics <- splitDiagnostics rejection
+        case diagnostics of
+          Diag (Just ("<cell>", 1, _, 1, end)) DiagError _ : _
+            | end <= length source + 1 -> pure ()
+          _ -> fail ("statement diagnostic escaped authored source: " ++ show diagnostics)
       _ -> fail ("invalid statement boundary for " ++ show source ++ ": " ++ show malformed)
   where
     analyze source = analyzeOrderedCellWithFlags flags checkTemplate source
@@ -4034,6 +4064,11 @@ prologuePlans flags = do
   case disabled of
     Left (CellStatementParseFailure sourceSpan) ->
       assertEqual "disabled quasiquote syntax is rejected at its authored line" 2 (cellStartLine sourceSpan)
+    Left rejection -> do
+      diagnostics <- splitDiagnostics rejection
+      case diagnostics of
+        Diag (Just ("<cell>", 2, _, 2, _)) DiagError _ : _ -> pure ()
+        _ -> fail ("disabled quasiquote lost its authored line: " ++ show diagnostics)
     other -> fail ("NoQuasiQuotes must reject quasiquote syntax: " ++ show other)
   disabledLiteral <- analyzeCellWithFlags flags checkTemplate
     "{-# LANGUAGE NoQuasiQuotes #-}\nf = \"[bash|echo hello|]\"\n"

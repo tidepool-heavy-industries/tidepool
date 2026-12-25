@@ -13,6 +13,7 @@ module Tidepool.DiagJson
   , dependencyDiagnostic
   , diagFromException
   , renderDiagsJson
+  , renderInspectionDiagnostics
   , renderDiag
   , spanOf
   ) where
@@ -87,6 +88,14 @@ data Diag = Diag
   , dSeverity :: DiagSeverity
   , dMessage  :: String
   } deriving (Eq, Show)
+
+renderInspectionDiagnostics :: [Diag] -> String
+renderInspectionDiagnostics = intercalate "\n" . map render
+  where
+    render diagnostic = location diagnostic ++ dMessage diagnostic
+    location diagnostic = case dFile diagnostic of
+      Just (file, line, column, _, _) -> file ++ ":" ++ show line ++ ":" ++ show column ++ ": "
+      Nothing -> ""
 
 -- | Every diagnostic (errors + warnings) carried by a caught 'SourceError',
 -- in the order GHC collected them.

@@ -254,7 +254,7 @@ import Data.Foldable (toList)
 import Data.Unique qualified as RequestUnique
 import Data.Word (Word64)
 import Tidepool.CborEncode (encodeCellOut)
-import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentOperations, SegmentTemplate(..), issueTypedSegmentScaffold, prepareWorldTypedSegmentSource, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), GeneratedInstanceFailure(..), retryCellInstancePlan, cellAnalysisSource, cellPlanGenericDeclarations, cellPlanStructuralDisplayTargets)
+import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, cellSplitSourceRejection, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentOperations, SegmentTemplate(..), issueTypedSegmentScaffold, prepareWorldTypedSegmentSource, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), GeneratedInstanceFailure(..), retryCellInstancePlan, cellAnalysisSource, cellPlanGenericDeclarations, cellPlanStructuralDisplayTargets)
 import Tidepool.CheckedCell (CheckedSignature, captureCheckedSignature, rewriteHostInputType, rewriteRequestTypes
   , NativeParsedModule, unannotatedModule, nativeParsedModule, nativeImportSyntax, mapNativeModule, typecheckNativeModuleWithDiagnostics, typecheckSegmentExpressionWithDiagnostics
   , NativeAnnotations, readNativeAnnotations, nativeAnnotationHomeOwners
@@ -3871,7 +3871,7 @@ issueCellSyntax :: DynFlags -> CompilerExecutor -> PlanBasis -> IO PlannedSyntax
 issueCellSyntax flags executor basis@(PlanBasis identity producer operand syntax recipe) = do
   inherited <- worldCellInheritedImports flags syntax recipe
   plan <- analyzeOrderedCellWithImports inherited flags (cellEnvironmentSource recipe) (worldCellSource recipe)
-    >>= either (throwIO . SourceRejection . renderCellSplitError) pure
+    >>= either (throwIO . cellSplitSourceRejection) pure
   requireCompilerExecutorOpen executor
   let receipt = encodeWorldCellPlan identity producer recipe operand plan
   evaluate (PlannedSyntax basis receipt plan inherited)
@@ -3935,7 +3935,7 @@ data WorldSourceOperation result where
 worldCellInheritedImports :: DynFlags -> WorldCellSyntax -> WorldCellRecipe -> IO [LocatedImport]
 worldCellInheritedImports flags (WorldCellSyntax imports facade) recipe = do
   lexical <- analyzeOrderedCellWithFlags flags (cellEnvironmentSource recipe) (unlines imports)
-    >>= either (throwIO . SourceRejection . renderCellSplitError) pure
+    >>= either (throwIO . cellSplitSourceRejection) pure
   let declaration = case facade of
         Nothing -> []
         Just name -> [LocatedImport (CellSourceSpan 1 1 1 1)
@@ -4157,7 +4157,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
     traceStageIO "source-recipe-refused" [("detail", LogText reason)]
     throwIO WorldCellCorrupt) pure)
   let sourceText = Text.unpack (capturedGeneratedScaffoldText capturedSource)
-  effective <- liftIO (sourceModuleFlags flags sourceText >>= either (throwIO . SourceRejection . renderCellSplitError) pure)
+  effective <- liftIO (sourceModuleFlags flags sourceText >>= either (throwIO . cellSplitSourceRejection) pure)
   liftIO (requireWorldHeaderPolicy WorldAuthoredHeader path flags effective)
   demandAttempt <- liftIO $ case parseCapturedGeneratedImports effective capturedSource of
     Left reason -> pure (Left (ModuleDemandParseRejected path reason))
