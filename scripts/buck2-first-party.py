@@ -1034,6 +1034,7 @@ def unit_families(package, target):
         pure = ["haskell_sources", "model_turn", "operator", "run_map",
                 "actor_host::embedded_policy::tests",
                 "actor_host::embedded_policy::operation_settlement_tests",
+                "actor_host::model_free::tests",
                 "actor_host::scripted_three_actor_performance::roster_tests"]
         hosted_modules = [
             'actor_host::agent_spec_tests',
