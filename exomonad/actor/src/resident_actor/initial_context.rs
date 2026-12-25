@@ -1,7 +1,7 @@
 //! Internal startup invocation and its retained actor lifecycle.
 
 use super::*;
-use crate::initial_context::{InitialContextEvent, INITIAL_CONTEXT_SLOT};
+use crate::initial_context::InitialContextEvent;
 use crate::{
     ApplicationConversation, InitialContextIdentity, InitialContextObservation,
     InitialContextPublication, InitialContextState, RetainedContextSeed,
@@ -205,11 +205,7 @@ where
             }
         } else {
             let tools = tools.expect("installed startup slot");
-            let (_, operation) =
-                ensure_workbench_execution_id(WorkbenchRequest::for_retained_operation(
-                    INITIAL_CONTEXT_SLOT,
-                    serde_json::Value::Null,
-                ));
+            let operation = super::invocation_work::fresh_workbench_execution_id();
             let source = lease
                 .as_ref()
                 .expect("installed startup source")

@@ -1741,13 +1741,17 @@ impl crate::local_actor::WorkerStartupAdmission for InvocationWork {
     }
 }
 
+pub(super) fn fresh_workbench_execution_id() -> WorkbenchExecutionId {
+    WorkbenchExecutionId::from_digest(*uuid::Uuid::new_v4().as_bytes())
+}
+
 pub(super) fn ensure_workbench_execution_id(
     request: WorkbenchRequest,
 ) -> (WorkbenchRequest, WorkbenchExecutionId) {
     let execution = request
         .execution_id()
         .cloned()
-        .unwrap_or_else(|| WorkbenchExecutionId::from_digest(*uuid::Uuid::new_v4().as_bytes()));
+        .unwrap_or_else(fresh_workbench_execution_id);
     (request.with_execution_id(execution.clone()), execution)
 }
 

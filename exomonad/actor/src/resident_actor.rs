@@ -10681,7 +10681,10 @@ where
                                     crate::kernel::WorkbenchToolOperation::AfterTurn(_, turn) => {
                                         turn.payload(context.actor)
                                     }
-                                    _ => request.input.clone().expect("initial context input"),
+                                    _ => request
+                                        .initial_context_input()
+                                        .expect("initial context input")
+                                        .clone(),
                                 },
                             }
                         } else if let Some(call) = effects.resident_tool() {

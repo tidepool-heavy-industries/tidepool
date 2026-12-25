@@ -52,7 +52,8 @@ impl ContextCheckpointBoundary {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkbenchRequest {
     operation: WorkbenchOperation,
-    /// Optional structured payload mounted as @input :: Aeson.Value@.
+    /// Frontends can pass the notebook binding through endpoint selection.
+    /// It is mounted only if the selected endpoint runs authored source.
     pub input: Option<serde_json::Value>,
     /// Request the frontend's expanded diagnostic receipt when supported.
     pub verbose: Option<bool>,
@@ -71,7 +72,9 @@ pub struct WorkbenchRequest {
 enum WorkbenchOperation {
     Cell(String),
     Tool(WorkbenchToolCall),
-    Retained(String),
+    InitialContext(serde_json::Value),
+    // Only the request ID belongs to the journal. The actor owns the turn.
+    AfterTurn(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,25 +84,29 @@ pub struct WorkbenchToolCall {
 }
 
 impl WorkbenchRequest {
-    /// One host-owned invocation of already installed code. Its owner supplies
-    /// the entry separately; the label is diagnostic data, never authored source.
-    pub fn for_retained_operation(label: &str, input: serde_json::Value) -> Self {
+    fn new(operation: WorkbenchOperation) -> Self {
         Self {
-            operation: WorkbenchOperation::Retained(label.to_owned()),
-            input: Some(input),
-            verbose: None,
-            execution_id: None,
-            checkpoint_boundary: None,
-        }
-    }
-    pub fn for_tool(name: String, arguments: serde_json::Value) -> Self {
-        Self {
-            operation: WorkbenchOperation::Tool(WorkbenchToolCall { name, arguments }),
+            operation,
             input: None,
             verbose: None,
             execution_id: None,
             checkpoint_boundary: None,
         }
+    }
+
+    pub(crate) fn for_initial_context(input: serde_json::Value) -> Self {
+        Self::new(WorkbenchOperation::InitialContext(input))
+    }
+
+    pub(crate) fn for_after_turn(request: String) -> Self {
+        Self::new(WorkbenchOperation::AfterTurn(request))
+    }
+
+    pub fn for_tool(name: String, arguments: serde_json::Value) -> Self {
+        Self::new(WorkbenchOperation::Tool(WorkbenchToolCall {
+            name,
+            arguments,
+        }))
     }
 
     pub fn tool_call(&self) -> Option<&WorkbenchToolCall> {
@@ -111,13 +118,7 @@ impl WorkbenchRequest {
 
     #[must_use]
     pub fn from_cell_input(source: &str) -> Self {
-        Self {
-            operation: WorkbenchOperation::Cell(source.to_owned()),
-            input: None,
-            verbose: None,
-            execution_id: None,
-            checkpoint_boundary: None,
-        }
+        Self::new(WorkbenchOperation::Cell(source.to_owned()))
     }
 
     #[must_use]
@@ -128,11 +129,30 @@ impl WorkbenchRequest {
         }
     }
 
+    /// Only authored source can reference the notebook's JSON binding.
+    /// Installed dispatchers receive their arguments through their own entry.
+    pub(crate) fn normalized_cell_input(&self) -> Option<serde_json::Value> {
+        self.cell_source()?;
+        self.input
+            .as_ref()
+            .map(tidepool_runtime::session::normalize_workbench_input)
+    }
+
+    pub(crate) fn initial_context_input(&self) -> Option<&serde_json::Value> {
+        match &self.operation {
+            WorkbenchOperation::InitialContext(input) => Some(input),
+            _ => None,
+        }
+    }
+
     pub(crate) fn operation_label(&self) -> Option<&str> {
         match &self.operation {
             WorkbenchOperation::Cell(_) => None,
             WorkbenchOperation::Tool(call) => Some(&call.name),
-            WorkbenchOperation::Retained(label) => Some(label),
+            WorkbenchOperation::InitialContext(_) => {
+                Some(super::LifecycleSlot::InitialContext.name())
+            }
+            WorkbenchOperation::AfterTurn(_) => Some(super::LifecycleSlot::AfterTurn.name()),
         }
     }
 
@@ -179,15 +199,45 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_replay_data_never_requests_a_notebook_input() {
+        let encoded = serde_json::json!(r#"{"key":"one"}"#);
+        let context = WorkbenchRequest::for_initial_context(encoded.clone());
+        let hook = WorkbenchRequest::for_after_turn(encoded.as_str().unwrap().to_owned());
+        assert_eq!(context.normalized_cell_input(), None);
+        assert_eq!(hook.normalized_cell_input(), None);
+        assert_eq!(context.initial_context_input(), Some(&encoded));
+        assert_eq!(hook.initial_context_input(), None);
+        assert_ne!(hook, context);
+        assert_ne!(hook, WorkbenchRequest::for_after_turn("other".into()));
+        assert_ne!(
+            context,
+            WorkbenchRequest::for_initial_context(serde_json::Value::Null)
+        );
+        let mut cell = WorkbenchRequest::from_cell_input("display input");
+        assert_eq!(cell.normalized_cell_input(), None);
+        let mut unbound = WorkbenchRequest::for_tool("haskell".into(), "display input".into());
+        unbound.input = Some(encoded);
+        assert_eq!(unbound.normalized_cell_input(), None);
+        cell = crate::kernel::WorkbenchInvocationMetadata::capture(&unbound).apply(cell);
+        assert_eq!(
+            cell.normalized_cell_input(),
+            Some(serde_json::json!({"key":"one"}))
+        );
+        cell.input = Some(serde_json::Value::Null);
+        assert_eq!(cell.normalized_cell_input(), Some(serde_json::Value::Null));
+    }
+
+    #[test]
     fn named_tool_arguments_are_data_and_part_of_replay_identity() {
         let script = "cat <<'EOF'\n\":} [bash| λ |]\"\nEOF\n";
         let request = WorkbenchRequest::for_tool("bash".into(), script.into());
         assert_eq!(request.operation_label(), Some("bash"));
-        let retained = WorkbenchRequest::for_retained_operation("bash", script.into());
-        assert_eq!(retained.operation_label(), Some("bash"));
+        let retained = WorkbenchRequest::for_after_turn(script.into());
+        let same_label = WorkbenchRequest::for_tool("afterTurn".into(), script.into());
+        assert_eq!(retained.operation_label(), same_label.operation_label());
         assert!(retained.tool_call().is_none());
         assert!(retained.cell_source().is_none());
-        assert_ne!(retained, request);
+        assert_ne!(retained, same_label);
         assert_eq!(request.tool_call().unwrap().arguments, script);
         assert_eq!(request, request.clone());
         assert_ne!(

@@ -30424,7 +30424,9 @@ pub(crate) mod request_tests {
                 },
             );
             let (journal, operation, _, _) = invocation.into_parts();
-            assert_eq!(journal.input, Some(serde_json::json!("retained notebook value")));
+            assert_eq!(journal, WorkbenchRequest::for_after_turn("retained notebook value".into()));
+            assert!(journal.input.is_none());
+            assert!(journal.normalized_cell_input().is_none());
             assert!(journal.cell_source().is_none() && journal.tool_call().is_none());
             let crate::kernel::WorkbenchToolOperation::AfterTurn(_, turn) = operation else {
                 panic!("afterTurn must retain its own invocation");
@@ -30519,6 +30521,7 @@ pub(crate) mod request_tests {
                     None,
                 );
                 assert_eq!(invocation.request().input, unbound.input);
+                assert!(invocation.request().normalized_cell_input().is_none());
                 assert_eq!(invocation.request().verbose, Some(true));
                 assert_eq!(invocation.request().tool_call().unwrap().name, expected_name);
                 assert_eq!(invocation.request().execution_id(), Some(&execution));

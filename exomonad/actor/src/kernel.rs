@@ -560,10 +560,7 @@ impl ActorWorkbenchInvocation {
         input: serde_json::Value,
     ) -> Self {
         Self {
-            request: WorkbenchRequest::for_retained_operation(
-                crate::initial_context::INITIAL_CONTEXT_SLOT,
-                input,
-            ),
+            request: WorkbenchRequest::for_initial_context(input),
             operation: WorkbenchToolOperation::InitialContext(snapshot),
             hosted_checkpoint_capture: None,
             context_binding: None,
@@ -577,10 +574,7 @@ impl ActorWorkbenchInvocation {
         // This host-only action has a fresh execution identity and no provider
         // retry. Keep the turn ID in the journal, its contents only in flight.
         Self {
-            request: WorkbenchRequest::for_retained_operation(
-                crate::resident_workbench::AFTER_TURN_SLOT,
-                serde_json::Value::String(turn.request.clone()),
-            ),
+            request: WorkbenchRequest::for_after_turn(turn.request.clone()),
             operation: WorkbenchToolOperation::AfterTurn(snapshot, turn),
             hosted_checkpoint_capture: None,
             context_binding: None,

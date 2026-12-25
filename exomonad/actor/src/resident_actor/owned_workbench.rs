@@ -964,12 +964,7 @@ where
             Some(authority) => workbench.with_compilation_authority(authority.clone()),
             None => workbench,
         };
-        let workbench = workbench.with_json_input(
-            request
-                .input
-                .as_ref()
-                .map(tidepool_runtime::session::normalize_workbench_input),
-        );
+        let workbench = workbench.with_json_input(request.normalized_cell_input());
         let execution = request.execution_id().cloned();
         let reservation_owner = RequestReservationOwner::Workbench {
             execution: execution.unwrap_or_else(|| {
