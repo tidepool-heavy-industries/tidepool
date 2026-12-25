@@ -186,21 +186,25 @@ sys.exit(int(os.environ.get('BUCK_EXIT', '0')))
             "cgroup": Path("/proc/self/cgroup").read_text(),
         })
 
-    def test_cache_mode_drops_local_only_and_remote_disabled(self):
+    def test_cache_mode_drops_buck_local_flags_and_preserves_program_arguments(self):
         self.write_config(
             f"buck2 = {self.buck}\ngit = {self.action_tools}/git\n"
             f"action_path = {self.action_tools}\n"
             "[remote]\nenabled = false\nlocal = true\ncache = true\n"
         )
+        program_args = [
+            "--local-only", "-c", "remote.enabled=false", "-cremote.enabled=false",
+            "-c=remote.enabled=false", "with spaces", "", "--",
+        ]
         result = self.run_runner(
-            "build", "--local-only", "-c", "remote.enabled=false",
-            "-c", "tidepool.profile=fast-dev", "//pkg:target",
+            "run", "--local-only", "-c", "remote.enabled=false",
+            "-c", "tidepool.profile=fast-dev", "//pkg:target", "--", *program_args,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("cache mode owns execution", result.stderr)
         self.assertEqual(
             json.loads(self.buck_log.read_text())["args"],
-            ["build", "-c", "tidepool.profile=fast-dev", "//pkg:target"],
+            ["run", "-c", "tidepool.profile=fast-dev", "//pkg:target", "--", *program_args],
         )
 
     def test_ready_marker_does_not_change_explicit_remote_arguments(self):

@@ -136,6 +136,11 @@ if [[ $(remote_value cache) == true && $(remote_value enabled) == false ]]; then
   filtered=()
   while (( ${#forwarded[@]} > 0 )); do
     case "${forwarded[0]}" in
+      --)
+        # The remaining arguments belong to the invoked program.
+        filtered+=("${forwarded[@]}")
+        break
+        ;;
       --local-only)
         forwarded=("${forwarded[@]:1}")
         ;;
