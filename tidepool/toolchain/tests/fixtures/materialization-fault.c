@@ -9,9 +9,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/* The atomic-write directory-fault seam, scoped to this child's owned tree. */
-int fsync(int fd) {
-    int (*real_sync)(int) = dlsym(RTLD_NEXT, "fsync");
+/* Both atomic writes and the SQLite VFS sync inside the child's owned tree. */
+static int sync_owned(int fd, const char *call) {
+    int (*real_sync)(int) = dlsym(RTLD_NEXT, call);
     const char *root = getenv("MATERIALIZATION_FAULT_ROOT");
     const char *kind = getenv("MATERIALIZATION_FAULT_KIND");
     char descriptor[64], path[4096];
@@ -23,6 +23,18 @@ int fsync(int fd) {
         size_t root_length = strlen(root);
         if (!strncmp(path, root, root_length) &&
             (path[root_length] == 0 || path[root_length] == '/')) {
+            const char *database = getenv("MATERIALIZATION_FAULT_DATABASE");
+            if (database && !strcmp(path, database)) {
+                if (!strcmp(kind, "database-crash")) {
+                    /* Database pages are on disk but the rollback journal is still hot. */
+                    if (!real_sync(fd)) _exit(86);
+                    return -1;
+                }
+                if (!strcmp(kind, "database-fail")) {
+                    errno = EIO;
+                    return -1;
+                }
+            }
             const char *log = getenv("MATERIALIZATION_FAULT_LOG");
             int output = syscall(SYS_openat, AT_FDCWD, log,
                                  O_WRONLY | O_CREAT | O_APPEND, 0600);
@@ -40,3 +52,6 @@ int fsync(int fd) {
     }
     return real_sync(fd);
 }
+
+int fsync(int fd) { return sync_owned(fd, "fsync"); }
+int fdatasync(int fd) { return sync_owned(fd, "fdatasync"); }

@@ -743,15 +743,9 @@ mod tests {
         )
         .unwrap();
         let before = context.artifact_view().selected_native_groups();
-        // Held immutable custody survives its original files. A fresh acquisition
-        // must still authenticate those files and reject their corruption.
-        std::fs::write(
-            durable
-                .path()
-                .join(references[1].fragment_paths().next().unwrap()),
-            b"corrupt native product",
-        )
-        .unwrap();
+        // A fresh acquisition must detect damage even when a held context still owns the bytes.
+        let [body, _] = &references[1].fragment_fixtures(durable.path())[0];
+        body.replace(b"corrupt native product");
         assert!(ExactDeclarationContext::capture_recovery(
             durable.path(),
             &references,

@@ -16482,6 +16482,9 @@ fn materialization_failure(error: recovery_artifacts::RecoveryArtifactError) -> 
         }
         recovery_artifacts::RecoveryArtifactError::Io(error) => CompileError::Io(error),
         error @ (recovery_artifacts::RecoveryArtifactError::Unreadable { .. }
+        | recovery_artifacts::RecoveryArtifactError::InvalidCapturedPayload(_)
+        | recovery_artifacts::RecoveryArtifactError::FragmentUnavailable(_)
+        | recovery_artifacts::RecoveryArtifactError::FragmentMismatch(_)
         | recovery_artifacts::RecoveryArtifactError::CompletedSourceEvidence { .. }) => {
             compiler_evidence_failure(
                 crate::certified_products::CertificationError::CapturedModulePayload(error),
@@ -24091,10 +24094,8 @@ mod tests {
         let RecoveryPayloadReference::Original(retained) = &retained[0] else {
             panic!("original payload")
         };
-        let retained_path = scratch
-            .path()
-            .join(retained.fragment_paths().next().unwrap());
-        std::fs::write(&retained_path, b"damaged retained product").unwrap();
+        let [retained_body, _] = &retained.fragment_fixtures(scratch.path())[0];
+        retained_body.replace(b"damaged retained product");
         let new_payloads = source
             .materialize_recovery_artifacts(
                 scratch.path(),
@@ -24116,10 +24117,7 @@ mod tests {
             new_payloads[1],
             RecoveryPayloadReference::Canonical(product.module_interface.clone())
         );
-        assert_eq!(
-            std::fs::read(&retained_path).unwrap(),
-            b"damaged retained product"
-        );
+        assert_eq!(retained_body.read().unwrap(), b"damaged retained product");
         assert!(
             source
                 .materialize_recovery_artifacts(
@@ -30290,6 +30288,36 @@ mod tests {
                 }
             })
         );
+        let key = crate::recovery_artifacts::FragmentKey::Witness([17; 32]);
+        for (error, class, failure) in [
+            (
+                RecoveryArtifactError::FragmentUnavailable(key),
+                FailureClass::Infra,
+                CompilerEvidenceFailure::FragmentUnavailable { key },
+            ),
+            (
+                RecoveryArtifactError::FragmentMismatch(key),
+                FailureClass::VersionSkew,
+                CompilerEvidenceFailure::FragmentMismatch { key },
+            ),
+            (
+                RecoveryArtifactError::InvalidCapturedPayload(path.clone()),
+                FailureClass::VersionSkew,
+                CompilerEvidenceFailure::Read {
+                    path: path.clone(),
+                    failure: EvidenceReadCause::InvalidPayload,
+                },
+            ),
+        ] {
+            let envelope = classify_compile(&materialization_failure(error));
+            assert_eq!(envelope.class, class);
+            let decoded: Option<CompileFailureCause> =
+                serde_json::from_slice(&serde_json::to_vec(&envelope.cause).unwrap()).unwrap();
+            assert_eq!(
+                decoded,
+                Some(CompileFailureCause::CompilerEvidence { failure })
+            );
+        }
         assert_eq!(
             classify_compile(&materialization_failure(
                 RecoveryArtifactError::DigestMismatch(path)

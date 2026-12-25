@@ -236,6 +236,12 @@ pub enum CompilerEvidenceFailure {
         path: std::path::PathBuf,
         failure: EvidenceReadCause,
     },
+    FragmentUnavailable {
+        key: crate::recovery_artifacts::FragmentKey,
+    },
+    FragmentMismatch {
+        key: crate::recovery_artifacts::FragmentKey,
+    },
     ByteLimit {
         owner: EvidenceByteLimitOwner,
         actual: usize,
@@ -263,6 +269,7 @@ pub enum EvidenceReadCause {
     Unavailable,
     Unreadable,
     DigestMismatch,
+    InvalidPayload,
     NotFile,
     SizeLimit {
         actual: u64,
@@ -313,6 +320,18 @@ impl From<&crate::certified_products::CertificationError> for CompilerEvidenceFa
                     failure: (**failure).clone(),
                 }
             }
+            CertificationError::CapturedModulePayload(
+                RecoveryArtifactError::FragmentUnavailable(key),
+            ) => Self::FragmentUnavailable { key: *key },
+            CertificationError::CapturedModulePayload(RecoveryArtifactError::FragmentMismatch(
+                key,
+            )) => Self::FragmentMismatch { key: *key },
+            CertificationError::CapturedModulePayload(
+                RecoveryArtifactError::InvalidCapturedPayload(path),
+            ) => Self::Read {
+                path: path.clone(),
+                failure: EvidenceReadCause::InvalidPayload,
+            },
             CertificationError::CapturedModulePayload(RecoveryArtifactError::Unavailable(path)) => {
                 Self::Read {
                     path: path.clone(),
@@ -459,9 +478,13 @@ pub fn classify_compile(err: &CompileError) -> FailureEnvelope {
             let failure = CompilerEvidenceFailure::from(error.as_ref());
             let class = match failure {
                 CompilerEvidenceFailure::Read {
-                    failure: EvidenceReadCause::NonAbsolutePath | EvidenceReadCause::DigestMismatch,
+                    failure:
+                        EvidenceReadCause::NonAbsolutePath
+                        | EvidenceReadCause::DigestMismatch
+                        | EvidenceReadCause::InvalidPayload,
                     ..
                 }
+                | CompilerEvidenceFailure::FragmentMismatch { .. }
                 | CompilerEvidenceFailure::Contract
                 | CompilerEvidenceFailure::MissingRetainedCustody { .. } => {
                     FailureClass::VersionSkew

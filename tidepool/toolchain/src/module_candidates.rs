@@ -90,7 +90,7 @@ use crate::recovery_artifacts::{
 pub(crate) const RECORD_LIMIT: usize = 32 << 20;
 const MANIFEST_LIMIT: usize = 4 << 20;
 const CANDIDATE_LIMIT: usize = 128;
-const RECORD_DIR: &str = "module-candidates-v13";
+const RECORD_DIR: &str = "module-candidates-v14";
 const RECORD_MAGIC: &[u8; 8] = b"TPCRE12\n";
 const RECORD_VERSION: u32 = 12;
 const HEADER_LIMIT: usize = 64 << 10;
@@ -1372,11 +1372,11 @@ pub(crate) fn test_candidate_graph_path(producer: &[u8], digest: [u8; 32]) -> Pa
 }
 
 #[cfg(test)]
-pub(crate) fn test_candidate_fragment_paths(
+pub(crate) fn test_candidate_fragments(
     producer: &[u8],
     include: &[PathBuf],
     owner: &CachedHomeOwner,
-) -> Vec<[PathBuf; 2]> {
+) -> Vec<[crate::recovery_artifacts::FragmentFixture; 2]> {
     let records = ordinary_records(producer, include, false).unwrap();
     let matching = records
         .iter()
@@ -1385,13 +1385,10 @@ pub(crate) fn test_candidate_fragment_paths(
     let [record] = matching.as_slice() else {
         panic!("exactly one current candidate")
     };
-    record
-        .data
-        .original
-        .fragment_paths()
-        .zip(record.data.original.witness_paths())
-        .map(|(body, witness)| [record.root.join(body), record.root.join(witness)])
-        .collect()
+    record.data.original.fragment_fixtures_in(
+        &record.root,
+        crate::recovery_artifacts::MaterializationMode::Scratch,
+    )
 }
 
 /// The include paths must already be canonicalized by `context_paths`.
@@ -1989,7 +1986,7 @@ impl Record {
         validation
             .graphs
             .reserve(&self.data.original, &validation.current)?;
-        let verified = crate::recovery_artifacts::verify_materialized_ref_with_validation(
+        let verified = crate::recovery_artifacts::verify_cached_candidate(
             &self.root,
             &self.data.original,
             &mut validation.current,
@@ -3348,8 +3345,12 @@ pub(crate) mod tests {
 
     impl Record {
         pub(super) fn verified(&self) -> crate::recovery_artifacts::VerifiedRecoveryArtifact {
-            crate::recovery_artifacts::verify_materialized_ref(&self.root, &self.data.original)
-                .expect("fixture original and certificate")
+            crate::recovery_artifacts::verify_cached_candidate(
+                &self.root,
+                &self.data.original,
+                &mut PackageInterfaceValidation::default(),
+            )
+            .expect("fixture original and certificate")
         }
 
         pub(super) fn original(&self) -> CertifiedRecoveryProduct {
@@ -3446,10 +3447,11 @@ pub(crate) mod tests {
     ) -> Option<CandidateBundle> {
         let seed = candidate_fixture(root, &original.owner().module);
         let mut record = seed.with_original_at(original.clone(), &seed.root);
-        record
-            .data
-            .original
-            .replace_certificate_fixture(&record.root, certificate);
+        record.data.original.replace_certificate_fixture(
+            &record.root,
+            crate::recovery_artifacts::MaterializationMode::Scratch,
+            certificate,
+        );
         // Both the leaf and envelope digests must agree. Only the binding to
         // the actual TPMOD can distinguish the changed group metadata.
         assert_eq!(record.verified().certification_bytes(), certificate);
@@ -4603,7 +4605,7 @@ pub(crate) mod tests {
             selected.by_owner.is_empty(),
             "changed dependency invalidates its importer"
         );
-        let old_namespace = cache.path().join("module-candidates-v11");
+        let old_namespace = cache.path().join("module-candidates-v13");
         fs::rename(cache.path().join(RECORD_DIR), &old_namespace).unwrap();
         assert!(ordinary_records(b"endpoint", &full, false)
             .unwrap()
@@ -5441,8 +5443,12 @@ pub(crate) mod tests {
             .1;
         let reference: crate::recovery_artifacts::RecoveryArtifactRef =
             reference.deserialized().unwrap();
-        let verified =
-            crate::recovery_artifacts::verify_materialized_ref(&producer, &reference).unwrap();
+        let verified = crate::recovery_artifacts::verify_cached_candidate(
+            &producer,
+            &reference,
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
         assert_eq!(verified.product_bytes(), current.product.bytes());
         assert_eq!(
             verified.certification_bytes(),

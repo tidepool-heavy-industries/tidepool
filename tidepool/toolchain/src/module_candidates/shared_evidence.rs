@@ -729,9 +729,10 @@ mod tests {
         assert!(decoded.data.original.module_interface.core.is_some());
         assert!(decoded.data.original.certification_bytes > 0);
         assert!(
-            crate::recovery_artifacts::verify_materialized_ref(
+            crate::recovery_artifacts::verify_cached_candidate(
                 &decoded.root,
                 &decoded.data.original,
+                &mut Default::default(),
             )
             .is_err(),
             "a decoded graph reference alone is insufficient"

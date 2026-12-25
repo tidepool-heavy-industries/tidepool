@@ -641,9 +641,9 @@ pub(super) mod tests {
             .iter()
             .any(|entry| entry.descriptor.id == omitted_interface
                 && matches!(entry.payload, ArtifactPayload::Canonical(_))));
-        assert!(original
-            .fragment_paths()
-            .all(|path| directory.path().join(path).is_file()));
+        for [body, witness] in original.fragment_fixtures(directory.path()) {
+            assert!(body.read().is_some() && witness.read().is_some());
+        }
         // Originals name their exact canonical companion implicitly. Remove its
         // actual payload, rather than only an explicit duplicate reference, and
         // acquire afresh so held immutable custody cannot satisfy the read.

@@ -4230,6 +4230,7 @@ dependencies = [
  "multihash-codetable",
  "petgraph",
  "proptest",
+ "rusqlite",
  "rustix",
  "schemars 1.2.2",
  "serde",

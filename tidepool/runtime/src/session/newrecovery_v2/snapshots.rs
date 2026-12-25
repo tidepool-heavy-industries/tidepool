@@ -74,7 +74,9 @@ pub(crate) fn observe_context_materialization<T>(
     (value, work)
 }
 
-const DOMAIN_SNAPSHOT_VERSION: u32 = 3;
+// Version 4 requires the run's digest-keyed HOME fragment store. Refuse a
+// pre-store domain before a missing row could be reported as lost state.
+const DOMAIN_SNAPSHOT_VERSION: u32 = 4;
 const SURFACE_SNAPSHOT_VERSION: u32 = 4;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

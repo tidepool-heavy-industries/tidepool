@@ -16806,10 +16806,8 @@ pub(crate) mod tests {
         let [reference] = references.as_slice() else {
             panic!("one original recovery reference")
         };
-        let certificate_path = materialized
-            .path()
-            .join(reference.witness_paths().next().unwrap());
-        let original_witness = std::fs::read(&certificate_path).unwrap();
+        let [_, witness] = &reference.fragment_fixtures(materialized.path())[0];
+        let original_witness = witness.read().unwrap();
         crate::recovery_artifacts::verify_materialized_ref(materialized.path(), reference).unwrap();
         let mut changed = decode_home_witness(issued.certification_bytes()).unwrap();
         changed.groups[0].sites = Some(typed_site_companion_fixture(17, "Foreign.first", true));
@@ -16817,13 +16815,13 @@ pub(crate) mod tests {
         assert_ne!(changed.as_slice(), issued.certification_bytes());
         let changed =
             split_fragment_receipt(&changed, &InventoryOperation::new(Default::default())).unwrap();
-        std::fs::write(&certificate_path, &changed.groups[0]).unwrap();
+        witness.replace(&changed.groups[0]);
         assert!(
             crate::recovery_artifacts::verify_materialized_ref(materialized.path(), reference)
                 .is_err(),
             "changed companion bytes cannot authenticate under the original recovery reference"
         );
-        std::fs::write(&certificate_path, original_witness).unwrap();
+        witness.replace(&original_witness);
         crate::recovery_artifacts::verify_materialized_ref(materialized.path(), reference).unwrap();
         let recovered = recovered_witness_fixtures(&[issued.clone()]);
         let product = &recovered[0].product;
@@ -17084,8 +17082,10 @@ pub(crate) mod tests {
             .iter()
             .map(|descriptor| descriptor.id)
             .collect::<Vec<_>>();
-        // The admission owns authenticated bytes; scoped views need no file reread.
-        std::fs::remove_file(root.path().join(original.fragment_paths().next().unwrap())).unwrap();
+        // The admission owns authenticated bytes independently of later storage changes.
+        let [body, _] = &original.fragment_fixtures(root.path())[0];
+        body.remove();
+        assert!(body.read().is_none());
         let first = inventory
             .context_all_groups(&ids, vec![], &mut offer_validation)
             .unwrap();
@@ -32566,7 +32566,11 @@ pub(crate) mod tests {
         witness.groups[0].ordinal = 12;
         let bytes = encode_home_witness(&witness).unwrap();
         let mut tampered = references[1].clone();
-        tampered.replace_certificate_fixture(root.path(), &bytes);
+        tampered.replace_certificate_fixture(
+            root.path(),
+            crate::recovery_artifacts::MaterializationMode::Durable,
+            &bytes,
+        );
 
         let acquired = vec![acquire(&references[0]), acquire(&tampered)];
         let before = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
@@ -32723,42 +32727,68 @@ pub(crate) mod tests {
                 &[InheritedProductInput { artifact: &acquired }], &[],
             ).is_ok(), "retained package tokens survive selected-origin removal");
             assert_eq!(reference.package_interfaces.len(), 1);
-            let paths = [root.path().join(reference.header_path()),
-                root.path().join(&reference.interface().interface_path), root.path().join(reference.fragment_paths().next().unwrap()),
+            let paths = [
+                root.path().join(reference.header_path()),
+                root.path().join(&reference.interface().interface_path),
                 root.path().join(&reference.interface().package_imports_path),
                 root.path().join(&reference.package_interfaces[0].path),
-                root.path().join(reference.witness_paths().next().unwrap())];
-            let originals = paths.iter().map(|path| std::fs::read(path).unwrap()).collect::<Vec<_>>();
-            let controls = [(0, 1), (4, 2), (4, 0), (0, 0), (5, 1), (5, 0)];
+            ];
+            let originals = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+            let rows = &reference.fragment_fixtures(root.path())[0];
+            let issued = rows.each_ref().map(|row| row.read().unwrap());
+            proptest::prop_assert_ne!(&issued[0], &issued[1]);
+            let controls = [
+                (0, 1), (3, 2), (3, 0), (0, 0), (1, 3), (1, 4),
+                (4, 1), (4, 0), (4, 2), (4, 4), (4, 3), (4, 0),
+                (5, 1), (5, 0), (5, 2), (5, 4), (5, 3), (5, 0),
+            ];
             for (index, operation) in controls.into_iter().chain(history) {
-                let path = &paths[index];
-                if std::fs::symlink_metadata(path).is_ok() { std::fs::remove_file(path).unwrap(); }
-                match operation {
-                    0 => std::fs::write(path, &originals[index]).unwrap(),
-                    1 => { let mut changed = originals[index].clone(); changed[0] ^= 1;
-                        std::fs::write(path, changed).unwrap(); },
-                    2 => {},
-                    3 => { let target = external.path().join("redirect");
-                        std::fs::write(&target, &originals[index]).unwrap();
-                        std::os::unix::fs::symlink(target, path).unwrap(); },
-                    4 => { let replacement = path.with_extension("replacement");
-                        std::fs::write(&replacement, &originals[index]).unwrap();
-                        std::fs::rename(replacement, path).unwrap(); },
-                    _ => unreachable!(),
+                if let Some(path) = paths.get(index) {
+                    if std::fs::symlink_metadata(path).is_ok() { std::fs::remove_file(path).unwrap(); }
+                    match operation {
+                        0 => std::fs::write(path, &originals[index]).unwrap(),
+                        1 => { let mut changed = originals[index].clone(); changed[0] ^= 1;
+                            std::fs::write(path, changed).unwrap(); },
+                        2 => {},
+                        3 => { let target = external.path().join("redirect");
+                            std::fs::write(&target, &originals[index]).unwrap();
+                            std::os::unix::fs::symlink(target, path).unwrap(); },
+                        4 => { let replacement = path.with_extension("replacement");
+                            std::fs::write(&replacement, &originals[index]).unwrap();
+                            std::fs::rename(replacement, path).unwrap(); },
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let slot = index - paths.len();
+                    let row = &rows[slot];
+                    match operation {
+                        0 => row.replace(&issued[slot]),
+                        1 => {
+                            let mut changed = issued[slot].clone();
+                            changed[0] ^= 1;
+                            row.replace(&changed);
+                        }
+                        2 => row.remove(),
+                        3 => row.replace(&issued[1 - slot]),
+                        4 => {
+                            row.remove();
+                            row.replace(&issued[slot]);
+                        }
+                        _ => unreachable!(),
+                    }
                 }
-                // Exact issued bytes and physical path kinds are the oracle;
-                // it does not reuse production's digests or decoded certificate.
+                // Compare raw bytes and file kinds independently of the verifier's digests.
                 let fresh_oracle = paths.iter().zip(&originals).all(|(path, bytes)| {
                     std::fs::read(path).is_ok_and(|actual| &actual == bytes)
                         && std::fs::symlink_metadata(path)
                             .is_ok_and(|metadata| !metadata.file_type().is_symlink())
-                });
+                }) && rows.iter().zip(&issued).all(|(row, bytes)| row.read().as_ref() == Some(bytes));
                 let fresh = crate::recovery_artifacts::verify_materialized_ref(root.path(), reference);
-                proptest::prop_assert_eq!(fresh.is_ok(), fresh_oracle, "operation={} file={}", operation, index);
+                proptest::prop_assert_eq!(fresh.is_ok(), fresh_oracle, "operation={} member={}", operation, index);
                 let before = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
                 let retained = certify_inherited_products(&[InheritedProductInput { artifact: &acquired }], &[]);
                 proptest::prop_assert!(retained.is_ok(),
-                    "retained tokens survive storage mutation: operation={} file={}", operation, index);
+                    "retained tokens survive storage mutation: operation={} member={}", operation, index);
                 proptest::prop_assert_eq!(HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get), before);
                 proptest::prop_assert_eq!(acquired.certification_bytes(), original.certification_bytes());
                 if let Ok(groups) = retained {
@@ -32777,6 +32807,9 @@ pub(crate) mod tests {
             for (path, bytes) in paths.iter().zip(&originals) {
                 if std::fs::symlink_metadata(path).is_ok() { std::fs::remove_file(path).unwrap(); }
                 std::fs::write(path, bytes).unwrap();
+            }
+            for (row, bytes) in rows.iter().zip(&issued) {
+                row.replace(bytes);
             }
             let fresh = crate::recovery_artifacts::verify_materialized_ref(root.path(), reference).unwrap();
             let before = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
@@ -32941,7 +32974,11 @@ pub(crate) mod tests {
         let mut missing_graph = decode_home_witness(fixture.certification_bytes()).unwrap();
         missing_graph.execution_source_sha256 = Some([31; 32]);
         let mut wrong = reference.clone();
-        wrong.replace_certificate_fixture(root, &encode_home_witness(&missing_graph).unwrap());
+        wrong.replace_certificate_fixture(
+            root,
+            MaterializationMode::Durable,
+            &encode_home_witness(&missing_graph).unwrap(),
+        );
         assert!(candidate(&wrong).is_err());
         let mut wrong = reference.clone();
         wrong.certification_sha256[0] ^= 1;
@@ -34836,7 +34873,11 @@ pub(crate) mod tests {
         let mut witness = decode_home_witness(&seal).unwrap();
         witness.owner.skinny_iface_sha256 = [0; 32];
         let wrong_bytes = encode_home_witness(&witness).unwrap();
-        wrong_reference.replace_certificate_fixture(run.path(), &wrong_bytes);
+        wrong_reference.replace_certificate_fixture(
+            run.path(),
+            crate::recovery_artifacts::MaterializationMode::Durable,
+            &wrong_bytes,
+        );
         assert!(
             crate::recovery_artifacts::verify_materialized_ref(run.path(), &wrong_reference)
                 .is_err()
@@ -39026,9 +39067,8 @@ pub(crate) mod tests {
                         .unwrap();
                 let bundle = &candidate.by_owner[&("main".into(), "Fresh".into())];
                 assert_eq!(bundle.owner, owner);
-                let leaves = crate::module_candidates::test_candidate_fragment_paths(
-                    &producer, &include, &owner,
-                );
+                let leaves =
+                    crate::module_candidates::test_candidate_fragments(&producer, &include, &owner);
                 assert_eq!(leaves.len(), 2);
                 let reopen = || {
                     select_configured(&producer, &include, &directory.join("fragment-reopen"))
@@ -39036,8 +39076,8 @@ pub(crate) mod tests {
                         .unwrap()
                 };
                 for leaf in &leaves[1] {
-                    let bytes = std::fs::read(leaf).unwrap();
-                    std::fs::remove_file(leaf).unwrap();
+                    let bytes = leaf.read().unwrap();
+                    leaf.remove();
                     assert!(
                         reopen().by_owner.is_empty(),
                         "each fragment requires both its body and its own witness"
@@ -39047,7 +39087,7 @@ pub(crate) mod tests {
                         2,
                         "an acquired offer owns its bytes"
                     );
-                    std::fs::write(leaf, bytes).unwrap();
+                    leaf.replace(&bytes);
                     assert_eq!(
                         reopen().by_owner[&("main".into(), "Fresh".into())]
                             .product

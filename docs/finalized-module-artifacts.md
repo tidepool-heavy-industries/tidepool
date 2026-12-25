@@ -234,15 +234,30 @@ The receiving scope still checks provenance, bounds and its own allowance.
 Process file descriptors never enter durable storage.
 
 The [recovery owner](../tidepool/toolchain/src/recovery_artifacts.rs)
-stores the header (`.tphead`), group bodies (`.tpgrp`) and witnesses
-(`.tpwitness`) by digest. The manifest records coverage and ordered body
+stores the header (`.tphead`) by digest. Each artifact root has one
+[`artifacts/home-fragments-v1.sqlite`](../tidepool/toolchain/src/recovery_artifacts/fragments.rs)
+containing immutable bodies and witnesses keyed by kind and digest.
+The manifest records coverage and ordered body
 and witness digests, the canonical module reference, and product and receipt
 seals. Cold admission reconstructs and verifies the product and receipt,
 then restores the [exact context](../tidepool/toolchain/src/exact_context.rs)
 from its recorded bindings and grants.
 
+Durable publication verifies and commits the batch before returning the
+manifest, including when every row already exists. The run can publish its
+domain snapshot only after these bytes are durable. An interrupted operation
+may leave unreferenced rows, which grant no authority. Each later acquisition
+authenticates only its selected rows. Damage to a database itself can affect
+all selections in that root.
+
+Domain snapshot 4 replaces the separate fragment files used by version 3.
+Reopen older runs with their matched runtime. New compiler caches use
+`module-candidates-v14` and `artifacts/candidate-fragments-v1.sqlite`.
+Cache publication skips syncing. Neither reader falls back to the other's
+store, even if both use the same root and fragment digests.
+
 Deploy the [request writer](../tidepool/extract-cmd/src/request.rs),
-compiler and host together at `TPREQ036`. Exact context encoding is 11 and
+compiler and host together at `TPREQ036`. Exact context encoding is 12 and
 the durable candidate record version is 12. Regenerate incompatible artifacts,
 fixtures and manifests through their issuing producers. Changing an outer
 version cannot supply missing fragment evidence or scoped bindings.

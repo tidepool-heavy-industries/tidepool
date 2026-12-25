@@ -2,6 +2,12 @@
 //! verified without durability work; recovery manifests use fsynced run-owned
 //! closures independently of the regenerable compile cache.
 
+mod fragments;
+#[cfg(test)]
+pub(crate) use fragments::FragmentFixture;
+pub use fragments::FragmentKey;
+use fragments::{Batch, Reader};
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -46,8 +52,8 @@ impl RecoveryArtifactRef {
     }
 }
 
-/// The recovery block is the immutable manifest. A fragment's content digest
-/// determines its path, while the receipt seals coverage and the exact order.
+/// Placement is independent of the immutable manifest. Each key identifies an
+/// exact row while the receipt seals coverage and the order of the groups.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum RecoveryFragments {
     Complete(Vec<RecoveryFragment>),
@@ -59,16 +65,6 @@ enum RecoveryFragments {
 struct RecoveryFragment {
     body_sha256: [u8; 32],
     witness_sha256: [u8; 32],
-}
-
-impl RecoveryFragment {
-    fn witness_path(&self) -> PathBuf {
-        PathBuf::from("artifacts").join(format!("{}.tpwitness", hex(&self.witness_sha256)))
-    }
-
-    fn body_path(&self) -> PathBuf {
-        PathBuf::from("artifacts").join(format!("{}.tpgrp", hex(&self.body_sha256)))
-    }
 }
 
 fn header_path(digest: &[u8; 32]) -> PathBuf {
@@ -95,11 +91,10 @@ impl RecoveryFragments {
         }
     }
 
-    fn publish(
-        root: &Path,
-        product: &CertifiedRecoveryProduct,
-        witnesses: &[Vec<u8>],
-        mode: MaterializationMode,
+    fn prepare<'a>(
+        batch: &mut Batch<'a>,
+        product: &'a CertifiedRecoveryProduct,
+        witnesses: Vec<Vec<u8>>,
         validation: &mut PackageInterfaceValidation,
     ) -> Result<Self, RecoveryArtifactError> {
         let bodies = validation
@@ -114,27 +109,15 @@ impl RecoveryFragments {
             .inventory
             .reserve::<RecoveryFragment>(bodies.len())
             .map_err(accounting_charge_error)?;
+        batch.reserve(bodies.len(), validation)?;
         let mut fragments = Vec::with_capacity(bodies.len());
         for ((body, witness), &body_sha256) in bodies.into_iter().zip(witnesses).zip(digests) {
             crate::host_work::checkpoint()?;
             let fragment = RecoveryFragment {
                 body_sha256,
-                witness_sha256: validation.digest(witness),
+                witness_sha256: validation.digest(&witness),
             };
-            materialize_copy_with_validation(
-                &root.join(fragment.body_path()),
-                body,
-                &fragment.body_sha256,
-                mode,
-                validation,
-            )?;
-            materialize_copy_with_validation(
-                &root.join(fragment.witness_path()),
-                witness,
-                &fragment.witness_sha256,
-                mode,
-                validation,
-            )?;
+            batch.add(&fragment, body, witness);
             fragments.push(fragment);
         }
         Ok(if product.original_native().is_complete() {
@@ -151,7 +134,12 @@ impl RecoveryArtifactRef {
     }
 
     #[cfg(test)]
-    pub(crate) fn replace_certificate_fixture(&mut self, root: &Path, bytes: &[u8]) {
+    pub(crate) fn replace_certificate_fixture(
+        &mut self,
+        root: &Path,
+        mode: MaterializationMode,
+        bytes: &[u8],
+    ) {
         let parts = crate::certified_products::split_fragment_receipt(
             bytes,
             &PackageInterfaceValidation::default().inventory,
@@ -166,34 +154,41 @@ impl RecoveryArtifactRef {
         assert_eq!(rows.len(), parts.groups.len());
         for (fragment, witness) in rows.iter_mut().zip(parts.groups) {
             fragment.witness_sha256 = Sha256::digest(&witness).into();
-            fs::write(root.join(fragment.witness_path()), witness).unwrap();
+            FragmentFixture::new(root, mode, FragmentKey::Witness(fragment.witness_sha256))
+                .replace(&witness);
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn witness_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.fragments
-            .parts()
-            .1
-            .iter()
-            .map(RecoveryFragment::witness_path)
+    pub(crate) fn fragment_fixtures(&self, root: &Path) -> Vec<[FragmentFixture; 2]> {
+        self.fragment_fixtures_in(root, MaterializationMode::Durable)
     }
 
     #[cfg(test)]
-    pub(crate) fn fragment_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+    pub(crate) fn fragment_fixtures_in(
+        &self,
+        root: &Path,
+        mode: MaterializationMode,
+    ) -> Vec<[FragmentFixture; 2]> {
         self.fragments
             .parts()
             .1
             .iter()
-            .map(RecoveryFragment::body_path)
+            .map(|group| {
+                [
+                    FragmentFixture::new(root, mode, FragmentKey::Body(group.body_sha256)),
+                    FragmentFixture::new(root, mode, FragmentKey::Witness(group.witness_sha256)),
+                ]
+            })
+            .collect()
     }
 
     fn recover_certificate(
         &self,
-        root: &Path,
+        fragments: &mut Reader<'_>,
         validation: &mut PackageInterfaceValidation,
     ) -> Result<Vec<u8>, RecoveryArtifactError> {
-        let header_path = resolve_owned(root, &self.header_path())?;
+        let header_path = resolve_owned(fragments.root, &self.header_path())?;
         let mut remaining = CERTIFICATION_LIMIT.min(self.certification_bytes);
         let header = read_checked(&header_path, &self.header_sha256, remaining, validation)?;
         remaining -= header.len() as u64;
@@ -204,8 +199,11 @@ impl RecoveryArtifactRef {
             .map_err(accounting_charge_error)?;
         let mut groups = Vec::with_capacity(rows.len());
         for fragment in rows {
-            let path = resolve_owned(root, &fragment.witness_path())?;
-            let witness = read_checked(&path, &fragment.witness_sha256, remaining, validation)?;
+            let witness = fragments.read(
+                FragmentKey::Witness(fragment.witness_sha256),
+                remaining,
+                validation,
+            )?;
             remaining -= witness.len() as u64;
             groups.push(witness);
         }
@@ -232,7 +230,7 @@ impl RecoveryArtifactRef {
 
     fn recover_product(
         &self,
-        root: &Path,
+        fragments: &mut Reader<'_>,
         interface: &[u8],
         validation: &mut PackageInterfaceValidation,
     ) -> Result<Vec<u8>, RecoveryArtifactError> {
@@ -252,8 +250,11 @@ impl RecoveryArtifactRef {
             .product_bytes
             .min(operation.limits().max_module_bytes as u64);
         for fragment in rows {
-            let path = resolve_owned(root, &fragment.body_path())?;
-            let body = read_checked(&path, &fragment.body_sha256, remaining, validation)?;
+            let body = fragments.read(
+                FragmentKey::Body(fragment.body_sha256),
+                remaining,
+                validation,
+            )?;
             remaining -= body.len() as u64;
             frame.append(&body).map_err(framing_error)?;
         }
@@ -1225,6 +1226,10 @@ pub enum RecoveryArtifactError {
         expected: [u8; 32],
         actual: [u8; 32],
     },
+    #[error("missing HOME fragment {0:?}")]
+    FragmentUnavailable(FragmentKey),
+    #[error("HOME fragment does not match its manifest: {0:?}")]
+    FragmentMismatch(FragmentKey),
     #[error("recovery artifact unavailable: {0}")]
     Unavailable(PathBuf),
     #[error("recovery artifact checksum mismatch: {0}")]
@@ -1400,7 +1405,13 @@ pub fn with_recovery_artifact_verification<T, E>(
 #[derive(Clone, Debug)]
 pub struct RetainedRecoveryArtifactObservations {
     root: PathBuf,
-    files: Arc<BTreeMap<PathBuf, RecoveryFileObservation>>,
+    observed: Arc<ObservedInputs>,
+}
+
+#[derive(Debug, Default)]
+struct ObservedInputs {
+    files: BTreeMap<PathBuf, RecoveryFileObservation>,
+    fragments: BTreeMap<FragmentKey, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1416,13 +1427,13 @@ pub fn capture_recovery_artifact_observations<T, E>(
     operation: impl FnOnce(&mut RecoveryArtifactVerification<'_>) -> Result<T, E>,
 ) -> Result<(T, RetainedRecoveryArtifactObservations), E> {
     with_artifact_work(work, |validation| {
-        validation.observed = Some(BTreeMap::new());
+        validation.observed = Some(ObservedInputs::default());
         let value = operation(&mut RecoveryArtifactVerification { root, validation })?;
         Ok((
             value,
             RetainedRecoveryArtifactObservations {
                 root: root.to_path_buf(),
-                files: Arc::new(
+                observed: Arc::new(
                     validation
                         .observed
                         .take()
@@ -1436,7 +1447,8 @@ pub fn capture_recovery_artifact_observations<T, E>(
 impl RetainedRecoveryArtifactObservations {
     #[cfg(test)]
     pub(crate) fn entry_owned_paths(&self) -> std::collections::BTreeSet<PathBuf> {
-        self.files
+        self.observed
+            .files
             .iter()
             .filter(|(_, file)| file.owned)
             .filter_map(|(path, _)| path.strip_prefix(&self.root).ok().map(Path::to_owned))
@@ -1451,7 +1463,12 @@ impl RetainedRecoveryArtifactObservations {
         if fs::canonicalize(root)? != self.root {
             return Err(RecoveryArtifactError::InvalidReference);
         }
-        for (path, observed) in self.files.iter() {
+        // Raw compiler output is a file inventory. A recovery database row
+        // cannot stand in for a physical entry in that inventory.
+        if !self.observed.fragments.is_empty() {
+            return Err(RecoveryArtifactError::InvalidReference);
+        }
+        for (path, observed) in self.observed.files.iter() {
             // Physical membership and semantic witness role are independent:
             // an external package witness may still live inside this container.
             let canonical;
@@ -1486,7 +1503,12 @@ impl RetainedRecoveryArtifactObservations {
         if fs::canonicalize(root)? != self.root {
             return Err(RecoveryArtifactError::InvalidReference);
         }
-        for (path, expected) in self.files.iter() {
+        let mut fragments = Reader::new(root, MaterializationMode::Durable);
+        for (&key, &bytes) in &self.observed.fragments {
+            fragments.observe(key, bytes, work)?;
+        }
+        fragments.finish()?;
+        for (path, expected) in self.observed.files.iter() {
             crate::host_work::checkpoint()?;
             let path = if expected.owned {
                 let relative = path
@@ -1614,7 +1636,7 @@ pub(crate) struct PackageInterfaceValidation {
     pub(crate) home_witness_validations: usize,
     execution_sources:
         BTreeMap<PathBuf, Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
-    observed: Option<BTreeMap<PathBuf, RecoveryFileObservation>>,
+    observed: Option<ObservedInputs>,
 }
 
 impl Default for PackageInterfaceValidation {
@@ -1645,13 +1667,13 @@ impl PackageInterfaceValidation {
         operation: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<(T, RetainedRecoveryArtifactObservations), E> {
         let mut validation = Self::with_inventory(inventory);
-        validation.observed = Some(BTreeMap::new());
+        validation.observed = Some(ObservedInputs::default());
         let value = operation(&mut validation)?;
         Ok((
             value,
             RetainedRecoveryArtifactObservations {
                 root: root.to_path_buf(),
-                files: Arc::new(validation.observed.take().expect("entry observation scope")),
+                observed: Arc::new(validation.observed.take().expect("entry observation scope")),
             },
         ))
     }
@@ -1675,9 +1697,10 @@ impl PackageInterfaceValidation {
         bytes: u64,
         owned: bool,
     ) -> Result<(), RecoveryArtifactError> {
-        let Some(files) = &mut self.observed else {
+        let Some(observed) = &mut self.observed else {
             return Ok(());
         };
+        let files = &mut observed.files;
         if let Some(previous) = files.get_mut(path) {
             if previous.sha256 != sha256 || previous.bytes != bytes {
                 return Err(RecoveryArtifactError::DigestMismatch(path.to_path_buf()));
@@ -1697,7 +1720,11 @@ impl PackageInterfaceValidation {
     }
 
     fn admitted_digest(&mut self, path: &Path, bytes: &[u8]) -> [u8; 32] {
-        match self.observed.as_ref().and_then(|files| files.get(path)) {
+        match self
+            .observed
+            .as_ref()
+            .and_then(|observed| observed.files.get(path))
+        {
             Some(observed) => observed.sha256,
             None => self.digest(bytes),
         }
@@ -3480,6 +3507,7 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
                 validation,
             )?;
         }
+        let mut batch = Batch::default();
         let mut refs = Vec::with_capacity(self.products.len());
         for (product, interface) in self.products.iter().zip(&self.interfaces) {
             let owner = &product.owner;
@@ -3504,13 +3532,8 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
                         sha256: graph.digest(),
                         bytes: graph.bytes().len() as u64,
                     });
-            let fragments = RecoveryFragments::publish(
-                recovery_root,
-                product,
-                &parts.groups,
-                mode,
-                validation,
-            )?;
+            let fragments =
+                RecoveryFragments::prepare(&mut batch, product, parts.groups, validation)?;
             materialize_copy_with_validation(
                 &recovery_root.join(header_path(&header_sha256)),
                 &parts.header,
@@ -3537,6 +3560,7 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
                 execution_source,
             });
         }
+        batch.publish(&owned, mode, validation)?;
         if mode == MaterializationMode::Durable {
             File::open(&owned)?.sync_all()?;
         }
@@ -3601,12 +3625,41 @@ pub(crate) fn verify_materialized_ref_with_validation(
     verify_materialized_ref_with_module_interface(recovery_root, reference, &interface, validation)
 }
 
+pub(crate) fn verify_cached_candidate(
+    root: &Path,
+    reference: &RecoveryArtifactRef,
+    validation: &mut PackageInterfaceValidation,
+) -> Result<VerifiedRecoveryArtifact, RecoveryArtifactError> {
+    let interface = recover_module_interface(root, &reference.module_interface, validation)?;
+    verify_home(
+        Reader::new(root, MaterializationMode::Scratch),
+        reference,
+        &interface,
+        validation,
+    )
+}
+
 pub(crate) fn verify_materialized_ref_with_module_interface(
     recovery_root: &Path,
     reference: &RecoveryArtifactRef,
     canonical: &crate::certified_products::CertifiedModuleInterface,
     validation: &mut PackageInterfaceValidation,
 ) -> Result<VerifiedRecoveryArtifact, RecoveryArtifactError> {
+    verify_home(
+        Reader::new(recovery_root, MaterializationMode::Durable),
+        reference,
+        canonical,
+        validation,
+    )
+}
+
+fn verify_home(
+    mut reader: Reader<'_>,
+    reference: &RecoveryArtifactRef,
+    canonical: &crate::certified_products::CertifiedModuleInterface,
+    validation: &mut PackageInterfaceValidation,
+) -> Result<VerifiedRecoveryArtifact, RecoveryArtifactError> {
+    let recovery_root = reader.root;
     let anchor = reference.interface();
     let owner = ref_owner(reference);
     anchor.validate_paths()?;
@@ -3619,7 +3672,7 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
     let package_imports_path = recovery_root.join(&anchor.package_imports_path);
     let certification_path = recovery_root.join(reference.header_path());
     let certification_bytes = reference
-        .recover_certificate(recovery_root, validation)
+        .recover_certificate(&mut reader, validation)
         .map_err(classify_certification_path_error)?;
     let parsed = crate::certified_products::ParsedHomeCertification::parse(
         certification_bytes,
@@ -3689,7 +3742,8 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
         })
         .transpose()?;
     let product_bytes =
-        reference.recover_product(recovery_root, canonical.interface_bytes(), validation)?;
+        reference.recover_product(&mut reader, canonical.interface_bytes(), validation)?;
+    reader.finish()?;
     Ok(VerifiedRecoveryArtifact {
         module_interface: canonical.clone(),
         reference: reference.clone(),
@@ -3975,7 +4029,7 @@ mod tests {
             ).unwrap();
             let paths = [run.path().join(&reference.interface_path), run.path().join(&reference.package_imports_path), package];
             let originals = paths.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
-            proptest::prop_assert_eq!(observations.files.len(), 3);
+            proptest::prop_assert_eq!(observations.observed.files.len(), 3);
             let other = tempfile::tempdir().unwrap();
             proptest::prop_assert!(observations.observe(other.path(), &mut Default::default()).is_err());
             for (index, operation) in history {
@@ -4396,6 +4450,85 @@ mod tests {
     }
 
     #[test]
+    fn candidate_writes_and_recovery_acquisition_use_independent_stores() {
+        use crate::artifact_inventory::ArtifactDescriptor;
+        use crate::declaration_context::{
+            ExactDeclarationContext, RecoveredArtifactAcquisition, RecoveryInventoryError,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let publish = |mode| publish_fragment_fixture(root, &[17], mode).unwrap();
+        let cached = publish(MaterializationMode::Scratch);
+        let read_candidate = || verify_cached_candidate(root, &cached, &mut Default::default());
+        read_candidate().unwrap();
+        let db = root.join("artifacts").join(fragments::STORE);
+        assert!(matches!(
+            verify_materialized_ref(root, &cached),
+            Err(RecoveryArtifactError::CertifiedOwnersUnavailable(path)) if path == db
+        ));
+        assert!(!db.exists());
+        let retained = publish(MaterializationMode::Durable);
+        assert_eq!(
+            cached, retained,
+            "physical placement cannot change identity"
+        );
+        let refs = std::slice::from_ref(&retained);
+        let context =
+            ExactDeclarationContext::capture_recovery(root, refs, &[], &[], vec![]).unwrap();
+        let snapshot = context.snapshot();
+        let graph = snapshot.graph_selection().unwrap();
+        let acquire = || {
+            let mut stage = RecoveredArtifactAcquisition::new(root)
+                .stage_inputs(refs, &[], &[], &[])
+                .unwrap();
+            stage.capture_bound(
+                refs,
+                &[],
+                &[],
+                &[],
+                &context.artifact_view().descriptors(),
+                &graph.bindings,
+                &snapshot.binding_dependencies().unwrap(),
+            )
+        };
+        acquire().unwrap();
+        let [body, _] = &retained.fragment_fixtures(root)[0];
+        let original = body.read().unwrap();
+        body.remove();
+        assert_eq!(publish(MaterializationMode::Scratch), retained);
+        read_candidate().unwrap();
+        let id = ArtifactDescriptor::from_recovery_product(&retained).id;
+        assert!(
+            matches!(acquire(), Err(RecoveryInventoryError::Artifacts(losses))
+            if matches!(losses.as_slice(), [(owner, RecoveryArtifactError::FragmentUnavailable(key))]
+                if *owner == id && *key == body.key))
+        );
+        body.replace(&original);
+        acquire().unwrap();
+        let [_, witness] = &cached.fragment_fixtures_in(root, MaterializationMode::Scratch)[0];
+        witness.remove();
+        assert!(matches!(read_candidate(),
+            Err(RecoveryArtifactError::FragmentUnavailable(key)) if key == witness.key));
+        acquire().unwrap();
+    }
+
+    #[test]
+    fn recovery_file_count_is_independent_of_group_count() {
+        use crate::certified_products::tests::fixture_slice_product;
+        let materialize = |groups| {
+            let root = tempfile::tempdir().unwrap();
+            let producer = [7; 32];
+            let ordinals = (1..=groups).collect::<Vec<u32>>();
+            let product = fixture_slice_product("Shared", &ordinals, producer);
+            let references =
+                materialize_certified_products(root.path(), producer, &[product]).unwrap();
+            assert_eq!(references[0].fragments.parts().1.len(), groups as usize);
+            fs::read_dir(root.path().join("artifacts")).unwrap().count()
+        };
+        assert_eq!(materialize(1), materialize(128));
+    }
+
+    #[test]
     fn extending_selection_preserves_earlier_fragment_and_exact_receipts() {
         use crate::certified_products::tests::fixture_slice_product;
         let run = tempfile::tempdir().unwrap();
@@ -4411,37 +4544,41 @@ mod tests {
             .remove(0);
             (product, reference)
         };
-        let bodies = || {
-            fs::read_dir(run.path().join("artifacts"))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "tpgrp"))
-                .collect::<std::collections::BTreeSet<_>>()
-        };
         let (a, first) = issue(&[17]);
-        let before = bodies();
-        assert_eq!(before.len(), 1, "one independently stored TPGRP body");
-        let first_path = before.first().unwrap();
-        let unchanged = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
-        File::options()
-            .write(true)
-            .open(first_path)
-            .unwrap()
-            .set_modified(unchanged)
+        let (_, earlier) = capture_recovery_artifact_observations(
+            run.path(),
+            &mut Default::default(),
+            |verification| verification.verify_home(&first),
+        )
+        .unwrap();
+        assert_eq!(earlier.observed.fragments.len(), 2);
+        let db = rusqlite::Connection::open(run.path().join("artifacts").join(fragments::STORE))
             .unwrap();
-        let first_witness = run.path().join(first.witness_paths().next().unwrap());
-        File::options()
-            .write(true)
-            .open(&first_witness)
-            .unwrap()
-            .set_modified(unchanged)
-            .unwrap();
+        db.execute_batch(
+            "
+            CREATE TABLE installed AS SELECT kind, digest FROM fragments;
+            CREATE TRIGGER refuse_updates BEFORE UPDATE ON fragments
+            BEGIN SELECT RAISE(ABORT, 'immutable fragment updated'); END;
+            CREATE TRIGGER refuse_rewrites AFTER INSERT ON fragments
+            WHEN EXISTS(SELECT 1 FROM installed WHERE kind=new.kind AND digest=new.digest)
+            BEGIN SELECT RAISE(ABORT, 'immutable fragment rewritten'); END;
+        ",
+        )
+        .unwrap();
         let (ab, second) = issue(&[17, 29]);
-        assert_eq!(first.witness_paths().next(), second.witness_paths().next());
-        assert_eq!(
-            fs::metadata(first_witness).unwrap().modified().unwrap(),
-            unchanged
-        );
+        let count: usize = db
+            .query_row("SELECT count(*) FROM fragments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 4, "two bodies and their witnesses");
+        let first_pair = &first.fragment_fixtures(run.path())[0];
+        let pairs = second.fragment_fixtures(run.path());
+        assert_eq!(first_pair, &pairs[0]);
+        earlier
+            .observe(run.path(), &mut Default::default())
+            .unwrap();
+        db.execute_batch("DROP TRIGGER refuse_updates; DROP TRIGGER refuse_rewrites")
+            .unwrap();
+        drop(db);
         assert_ne!(first.header_sha256, second.header_sha256);
         assert_eq!(first.module_interface, second.module_interface);
         assert_eq!(first.interface(), second.interface());
@@ -4454,12 +4591,6 @@ mod tests {
             }));
         assert_ne!(first.product_sha256, second.product_sha256);
         assert_ne!(first.certification_sha256, second.certification_sha256);
-        let after = bodies();
-        assert_eq!(after.len(), 2);
-        assert_eq!(
-            fs::metadata(first_path).unwrap().modified().unwrap(),
-            unchanged
-        );
         for (reference, expected) in [(&first, &a), (&second, &ab)] {
             let verified = verify_materialized_ref(run.path(), reference).unwrap();
             assert_eq!(verified.product_bytes(), expected.product_bytes());
@@ -4468,22 +4599,25 @@ mod tests {
                 expected.certification_bytes()
             );
         }
-        let later_witness = run.path().join(second.witness_paths().nth(1).unwrap());
-        let witness = fs::read(&later_witness).unwrap();
+        let [later, later_witness] = &pairs[1];
+        let witness = later_witness.read().unwrap();
         let mut damaged = witness.clone();
         damaged[0] ^= 1;
-        fs::write(&later_witness, &damaged).unwrap();
+        later_witness.replace(&damaged);
         assert!(matches!(
             verify_materialized_ref(run.path(), &second),
-            Err(RecoveryArtifactError::CertifiedOwnersDigestMismatch(path)) if path == later_witness
+            Err(RecoveryArtifactError::FragmentMismatch(key)) if key == later_witness.key
         ));
-        fs::remove_file(&later_witness).unwrap();
+        later_witness.remove();
         assert!(matches!(
             verify_materialized_ref(run.path(), &second),
-            Err(RecoveryArtifactError::CertifiedOwnersUnavailable(path)) if path == later_witness
+            Err(RecoveryArtifactError::FragmentUnavailable(key)) if key == later_witness.key
         ));
+        earlier
+            .observe(run.path(), &mut Default::default())
+            .unwrap();
         assert!(verify_materialized_ref(run.path(), &first).is_ok());
-        fs::write(&later_witness, &witness).unwrap();
+        later_witness.replace(&witness);
 
         let mut swapped = second.clone();
         assert!(Arc::ptr_eq(&swapped.fragments, &second.fragments));
@@ -4495,16 +4629,32 @@ mod tests {
             verify_materialized_ref(run.path(), &swapped),
             Err(RecoveryArtifactError::CertifiedOwnersDigestMismatch(_))
         ));
-        let later = after.difference(&before).next().unwrap();
-        fs::write(later, fs::read(first_path).unwrap()).unwrap();
+        let (_, extended) = capture_recovery_artifact_observations(
+            run.path(),
+            &mut Default::default(),
+            |verification| verification.verify_home(&second),
+        )
+        .unwrap();
+        later.replace(&first_pair[0].read().unwrap());
+        assert!(
+            matches!(extended.observe(run.path(), &mut Default::default()),
+            Err(RecoveryArtifactError::FragmentMismatch(key)) if key == later.key)
+        );
         assert!(matches!(
             verify_materialized_ref(run.path(), &second),
-            Err(RecoveryArtifactError::DigestMismatch(path)) if path == *later
+            Err(RecoveryArtifactError::FragmentMismatch(key)) if key == later.key
         ));
-        fs::remove_file(later).unwrap();
+        later.remove();
+        assert!(
+            matches!(extended.observe(run.path(), &mut Default::default()),
+            Err(RecoveryArtifactError::FragmentUnavailable(key)) if key == later.key)
+        );
+        earlier
+            .observe(run.path(), &mut Default::default())
+            .unwrap();
         assert!(matches!(
             verify_materialized_ref(run.path(), &second),
-            Err(RecoveryArtifactError::Unavailable(path)) if path == *later
+            Err(RecoveryArtifactError::FragmentUnavailable(key)) if key == later.key
         ));
         assert_eq!(
             verify_materialized_ref(run.path(), &first)
@@ -4816,6 +4966,23 @@ mod tests {
             };
             let digest: [u8; 32] = Sha256::digest(b"owned").into();
             let operation = std::env::var("MATERIALIZATION_OPERATION").unwrap();
+            if operation == "fragments" {
+                let ordinals: &[u32] = match std::env::var("MATERIALIZATION_FAULT_KIND")
+                    .unwrap()
+                    .as_str()
+                {
+                    "database-fail" => &[17],
+                    "database-crash" => &[17, 29],
+                    _ => unreachable!(),
+                };
+                let result = publish_fragment_fixture(&root, ordinals, mode);
+                assert!(
+                    matches!(&result, Err(RecoveryArtifactError::Unreadable { path, .. })
+                    if path == &root.join("artifacts").join(fragments::STORE)),
+                    "{result:?}"
+                );
+                return;
+            }
             let result = if operation == "copy" {
                 materialize_copy(&root.join("value"), b"owned", &digest, mode)
                     .map_err(|error| error.to_string())
@@ -4865,21 +5032,19 @@ mod tests {
         }
     }
     #[cfg(target_os = "linux")]
-    #[test]
     #[allow(
         clippy::disallowed_methods,
-        reason = "short synchronous C fault-library compilation and child test invocation"
+        reason = "short synchronous C fault-library compilation"
     )]
-    fn materialization_modes_preserve_durable_sync() {
+    fn sync_fault_library(directory: &Path) -> PathBuf {
         use std::process::Command;
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("fault.c");
+        let source = directory.join("fault.c");
         fs::write(
             &source,
             include_str!("../tests/fixtures/materialization-fault.c"),
         )
         .unwrap();
-        let library = temporary.path().join("fault.so");
+        let library = directory.join("fault.so");
         assert!(Command::new("cc")
             .args(["-shared", "-fPIC", "-Wall", "-Werror"])
             .arg(source)
@@ -4889,6 +5054,93 @@ mod tests {
             .status()
             .unwrap()
             .success());
+        library
+    }
+
+    fn publish_fragment_fixture(
+        root: &Path,
+        ordinals: &[u32],
+        mode: MaterializationMode,
+    ) -> Result<RecoveryArtifactRef, RecoveryArtifactError> {
+        let producer = [7; 32];
+        let product =
+            crate::certified_products::tests::fixture_slice_product("Shared", ordinals, producer);
+        let mut references = materialize_certified_products_with_validation(
+            root,
+            producer,
+            &[product],
+            &mut PackageInterfaceValidation::default(),
+            mode,
+        )?;
+        Ok(references.remove(0))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "short synchronous fault-injection child"
+    )]
+    fn durable_fragment_hits_require_sync_and_interrupted_extensions_recover() {
+        let temporary = tempfile::tempdir().unwrap();
+        let library = sync_fault_library(temporary.path());
+        let root = temporary.path().canonicalize().unwrap();
+        let db = root.join("artifacts").join(fragments::STORE);
+        let child = |fault| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "recovery_artifacts::tests::process_helpers::materialization_sync_fault_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("LD_PRELOAD", &library)
+                .env("MATERIALIZATION_FAULT_ROOT", &root)
+                .env("MATERIALIZATION_FAULT_DATABASE", &db)
+                .env("MATERIALIZATION_FAULT_KIND", fault)
+                .env("MATERIALIZATION_FAULT_LOG", root.join("syncs"))
+                .env("MATERIALIZATION_FAULT_MODE", "durable")
+                .env("MATERIALIZATION_OPERATION", "fragments")
+                .output()
+                .unwrap()
+        };
+        let first = publish_fragment_fixture(&root, &[17], MaterializationMode::Durable).unwrap();
+        let refused = child("database-fail");
+        assert!(
+            refused.status.success()
+                && String::from_utf8_lossy(&refused.stdout).contains("1 passed; 0 failed"),
+            "{refused:?}"
+        );
+        let durable = publish_fragment_fixture(&root, &[17], MaterializationMode::Durable).unwrap();
+        assert_eq!(first, durable);
+        let interrupted = child("database-crash");
+        assert_eq!(interrupted.status.code(), Some(86), "{interrupted:?}");
+        assert!(db.with_extension("sqlite-journal").is_file());
+        verify_materialized_ref(&root, &durable).unwrap();
+        let count: usize =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap()
+                .query_row("SELECT count(*) FROM fragments", [], |row| row.get(0))
+                .unwrap();
+        assert_eq!(
+            count, 2,
+            "only the original fragment and its witness survived"
+        );
+        let retry =
+            publish_fragment_fixture(&root, &[17, 29], MaterializationMode::Durable).unwrap();
+        verify_materialized_ref(&root, &retry).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "short synchronous fault-injection child"
+    )]
+    fn materialization_modes_preserve_durable_sync() {
+        use std::process::Command;
+        let temporary = tempfile::tempdir().unwrap();
+        let library = sync_fault_library(temporary.path());
         for (index, (operation, mode, existing, fault, ok, file_syncs, directory_syncs)) in [
             ("copy", "scratch", false, "trace", true, 0, 0),
             ("copy", "durable", false, "trace", true, 2, 2),
@@ -5307,8 +5559,8 @@ mod tests {
             .unwrap();
         assert!(!issuing_path.exists());
         assert_eq!(package_interface_io(), before);
-        assert!(!observations.files.contains_key(&issuing_path));
-        let observed = &observations.files[&physical_path];
+        assert!(!observations.observed.files.contains_key(&issuing_path));
+        let observed = &observations.observed.files[&physical_path];
         assert_eq!(observed.sha256, expected);
         assert_eq!(observed.bytes, bytes.len() as u64);
         assert!(observed.owned);
@@ -5663,16 +5915,14 @@ mod tests {
             verify_materialized_ref(run.path(), &misplaced),
             Err(RecoveryArtifactError::CertifiedOwnersDigestMismatch(_))
         ));
-        let path = run
-            .path()
-            .join(verified.reference.fragment_paths().next().unwrap());
-        let body = fs::read(&path).unwrap();
-        fs::write(&path, b"tampered").unwrap();
+        let [row, _] = &verified.reference.fragment_fixtures(run.path())[0];
+        let body = row.read().unwrap();
+        row.replace(b"tampered");
         assert!(matches!(
             verify_materialized_ref(run.path(), &refs[0]),
-            Err(RecoveryArtifactError::DigestMismatch(_))
+            Err(RecoveryArtifactError::FragmentMismatch(key)) if key == row.key
         ));
-        fs::write(&path, &body).unwrap();
+        row.replace(&body);
         fs::write(&verified.package_imports_path, b"tampered").unwrap();
         assert!(matches!(
             verify_materialized_ref(run.path(), &refs[0]),
@@ -6049,7 +6299,7 @@ mod tests {
         )
         .unwrap();
         let mut substituted = reference.clone();
-        substituted.replace_certificate_fixture(run.path(), &wrong);
+        substituted.replace_certificate_fixture(run.path(), MaterializationMode::Durable, &wrong);
         assert!(matches!(
             verify_materialized_ref(run.path(), &substituted),
             Err(RecoveryArtifactError::InvalidCertifiedOwners(_))
@@ -6062,7 +6312,11 @@ mod tests {
             &PackageInterfaceValidation::default().inventory,
         )
         .unwrap();
-        substituted.replace_certificate_fixture(run.path(), &malformed);
+        substituted.replace_certificate_fixture(
+            run.path(),
+            MaterializationMode::Durable,
+            &malformed,
+        );
         assert!(matches!(
             verify_materialized_ref(run.path(), &substituted),
             Err(RecoveryArtifactError::InvalidCertifiedOwners(_))

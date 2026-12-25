@@ -342,9 +342,13 @@ contexts and runtime domain snapshots. Readers refuse them before child hydratio
 
 A HOME recovery receipt names one canonical interface, one ordered edge header
 and the exact sequence of TPGRP body and witness digests. Publish the immutable
-files before recording the manifest. Extending a selection produces a new
-receipt while unchanged bodies and witnesses keep their paths. Cold transport
-reassembles only those rows and checks both product and certificate commitments.
+rows in the root's fragment store before recording the manifest. Verify existing
+rows against the issued bytes and confirm durability even when every row
+is already present. Extending a selection issues a new receipt while unchanged
+rows keep their keys. Cold transport reassembles only those rows and checks
+both product and certificate commitments. Candidate-cache publication and
+acquisition use their own unsynced store. Never open a durable database in
+scratch mode or satisfy a missing row from another store.
 Key the interface and package witness separately in recovery. A compiler file
 pair uses the witness digest because the checked witness also seals the interface.
 

@@ -34,6 +34,7 @@ sha2 = "0.10"
 which = "8"
 tracing.workspace = true
 libc.workspace = true
+rusqlite.workspace = true
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
