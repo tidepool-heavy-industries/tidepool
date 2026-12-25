@@ -19,7 +19,7 @@ module Tidepool.PreparedSites
   ) where
 
 import Control.Exception (evaluate, throwIO)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (forM, forM_, guard, unless, when)
 import Control.Monad.State.Strict
 import Data.Bits ((.&.), (.|.), shiftL)
 import Data.ByteString qualified as BS
@@ -28,6 +28,8 @@ import Codec.CBOR.Encoding qualified as CBOR
 import Codec.CBOR.Write (toStrictByteString)
 import Data.Foldable (fold, toList, foldl')
 import Data.Sequence qualified as Seq
+import Data.Functor.Const (Const(..))
+import Data.Functor.Identity (Identity(..))
 import Data.List (find, nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -35,19 +37,19 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Word (Word64)
 import GHC.Core
-import GHC.Core.Subst (cloneBndrs, mkEmptySubst, substExpr, extendIdSubst)
+import GHC.Core.Subst (cloneBndrs, mkEmptySubst, substExpr, extendIdSubst, extendSubst)
 import GHC.Core.FVs (exprFreeVars)
-import GHC.Core.TyCo.FVs (tyConsOfType)
+import GHC.Core.TyCo.FVs (tyConsOfType, tyCoVarsOfType)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Types.Var.Env (mkInScopeSet)
-import GHC.Types.Var.Set (unionVarSets)
+import GHC.Types.Var.Set (elemVarSet, subVarSet, unionVarSets)
 import GHC.Core.Make (mkCoreConApps)
 import GHC.Builtin.Types (intDataCon, intTy, mkListTy, mkPromotedListTy, liftedTypeKind, manyDataConTy)
 import GHC.Core.TyCo.Rep (Type(..), Scaled(..))
 import GHC.Core.TyCo.Subst (substTyWith)
 import GHC.Core.Coercion
   ( Role(Nominal, Representational), mkSymCo, mkUnbranchedAxInstCo )
-import GHC.Core.Utils (mkCast)
+import GHC.Core.Utils (exprType, mkCast)
 import GHC.Data.FastString (LexicalFastString(..), fsLit, mkFastString, unpackFS)
 import GHC.Types.Unique.Supply (UniqSupply, initUs, mkSplitUniqSupply, takeUniqFromSupply)
 import GHC.Core.Type
@@ -65,7 +67,7 @@ import GHC.Iface.Type (ShowForAllFlag (..), ShowHowMuch (..), ShowSub (..))
 import GHC.Types.Literal (LitNumType (..), Literal (..))
 import GHC.Types.Name (Name, isSystemName, nameModule_maybe, nameOccName, nameUnique)
 import GHC.Types.Name.Occurrence (OccName, fieldOcc_maybe, mkTcOcc, mkVarOcc, occNameFS, occNameString)
-import GHC.Types.Id (Id, idName, mkSysLocal)
+import GHC.Types.Id (Id, idMult, idName, isJoinId, mkSysLocal)
 import GHC.Types.Var (varType)
 import GHC.Utils.Fingerprint (Fingerprint)
 import GHC.Utils.Outputable (SDocContext(sdocSuppressUniques), defaultSDocContext, ppr, renderWithContext)
@@ -704,6 +706,66 @@ completePreparedSites resolver (PreparedSiteAcquisition bindings pending graph f
   pure (map complete bindings, [site | (_, _, site, _) <- issued],
     [site | (_, _, _, site) <- issued], graph, failures, dependencies)
 
+-- A closed local binding can generalize even under MonoLocalBinds. Its site
+-- may be concrete at every use, while unrelated parameters (including effect
+-- rows) vary. Specialize only parameters fixed at every occurrence, before
+-- visiting the RHS. Keep one RHS and one ordinal per authored site.
+specializeLocalSite :: UniqSupply -> Id -> CoreExpr -> CoreExpr
+  -> Maybe (CoreBind, CoreExpr, UniqSupply)
+specializeLocalSite supply helper rhs body = do
+  guard (isId helper && not (isJoinId helper) && not (null parameters) && not (null surfaces))
+  first : rest <- pure (getConst (uses (\args -> Const [arguments args]) body))
+  let common = foldl' (zipWith agree) first rest
+      retained = [v | (v, Nothing) <- zip parameters common]
+      fixed = [(v, ty) | (v, Just ty) <- zip parameters common]
+  guard (not (null fixed))
+  -- A use can mention a type bound below the let. Never float such a type
+  -- out of scope, or fix a parameter whose kind depends on a varying one.
+  let kindIndependent (v, _) = not (any (`elemVarSet` tyCoVarsOfType (varType v)) retained)
+  guard (all kindIndependent fixed)
+  let substitution = foldl' (\s (v,ty) -> extendSubst s v (Type ty))
+        (mkEmptySubst (mkInScopeSet free)) fixed
+      specialized = substExpr substitution (mkLams retained template)
+      (unique, remaining) = takeUniqFromSupply supply
+      local = mkSysLocal (fsLit "localSite") unique (idMult helper) (exprType specialized)
+      apply args = mkApps (Var local)
+        ([arg | (Nothing, arg) <- zip common args] ++ drop (length parameters) args)
+      rewritten = runIdentity (uses (const (Identity apply)) body)
+  guard (not (helper `elemVarSet` exprFreeVars rewritten))
+  pure (NonRec local specialized, rewritten, remaining)
+  where
+    (parameters, template) = collectTyBinders rhs
+    IntrinsicCensus _ _ surfaces = censusPreparedIntrinsics [] [NonRec helper rhs]
+    free = exprFreeVars (Let (NonRec helper rhs) body)
+    arguments args = take (length parameters) (map supplied args ++ repeat Nothing)
+    supplied (Type ty) | tyCoVarsOfType ty `subVarSet` free = Just ty
+    supplied _ = Nothing
+    agree (Just a) (Just b) | eqType a b = Just a
+    agree _ _ = Nothing
+
+    -- Survey and rewrite exactly the same spines. Bare uses and missing type
+    -- arguments contribute no evidence. Value partial applications, evidence,
+    -- casts and nested uses stay in place.
+    uses :: Applicative f => ([CoreExpr] -> f ([CoreExpr] -> CoreExpr)) -> CoreExpr -> f CoreExpr
+    uses occurrence = visit
+      where
+        visit expression = case collectArgs expression of
+          (Var f, args) | f == helper -> occurrence args <*> traverse visit args
+          (headExpr, args) -> mkApps <$> descend headExpr <*> traverse visit args
+        scoped bound = if helper `elem` bound then pure else visit
+        descend = \case
+          Cast e coercion -> (`Cast` coercion) <$> visit e
+          Tick tick e -> Tick tick <$> visit e
+          Lam v e -> Lam v <$> scoped [v] e
+          Let binding e -> Let <$> visitBind binding <*> scoped (bindersOf binding) e
+          Case e v ty alts -> Case <$> visit e <*> pure v <*> pure ty
+            <*> traverse (\(Alt con vs alt) -> Alt con vs <$> scoped (v:vs) alt) alts
+          atom -> pure atom
+        visitBind (NonRec v e) = NonRec v <$> visit e
+        visitBind binding@(Rec pairs)
+          | helper `elem` bindersOf binding = pure binding
+          | otherwise = Rec <$> traverse (\(v,e) -> (v,) <$> visit e) pairs
+
 acquirePreparedSitesTracked :: HscEnv -> SiteAuthority -> Module -> Map String Id -> [CoreBind]
   -> IO ([CoreBind], [PendingSite], TypeGraph, [SiteRejection], Set.Set DependencyQuery)
 acquirePreparedSitesTracked env authority owner siblings bindings = do
@@ -750,7 +812,14 @@ acquirePreparedSitesTracked env authority owner siblings bindings = do
       Cast body coercion -> (`Cast` coercion) <$> rewriteExpr origin body
       Tick tick body -> Tick tick <$> rewriteExpr origin body
       Lam binder body -> Lam binder <$> rewriteExpr origin body
-      Let binding body -> Let <$> rewriteNested binding <*> rewriteExpr origin body
+      Let binding body -> do
+        supply <- gets esUniques
+        case binding of
+          NonRec helper rhs
+            | Just (binding', body', remaining) <- specializeLocalSite supply helper rhs body -> do
+                modify' (\current -> current { esUniques = remaining })
+                Let <$> rewriteNested binding' <*> rewriteExpr origin body'
+          _ -> Let <$> rewriteNested binding <*> rewriteExpr origin body
       Case scrutinee binder resultType alternatives ->
         Case <$> rewriteExpr origin scrutinee <*> pure binder <*> pure resultType
           <*> traverse rewriteAlt alternatives

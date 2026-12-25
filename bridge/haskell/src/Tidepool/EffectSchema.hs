@@ -61,6 +61,7 @@ data SiteTypePosition = SiteInput | SiteResult
 polymorphicSiteMessage :: String -> SiteTypePosition -> String -> String -> String
 polymorphicSiteMessage verb position siteDesc typeStr =
   "polymorphic " ++ what ++ " site in " ++ siteDesc ++ ": " ++ typeStr ++ "\n" ++ advice
+    ++ " If calls need different types, give each type its own helper."
   where
     (what, advice) = case position of
       SiteInput -> (verb ++ " input", "The input type is unresolved. Add a concrete type annotation to the input.")

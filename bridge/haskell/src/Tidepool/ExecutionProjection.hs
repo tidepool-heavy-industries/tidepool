@@ -1472,13 +1472,15 @@ projectGroups strategy purpose context inherited identities codeOrdinal prepared
         ExecutableTarget -> pure ()
         OriginalHomeProduct scope _ -> either (Left . NativeInventoryProjectionError) (const (Right ()))
           (eligible scope ordinal item)
-      refuseUnelaboratedIntrinsics [prepared] [onlyGroup]
       case [ srMessage rejection
            | rejection <- selectOwnedEvidence (topBinders binding)
                (evidenceRejectionsByOwner evidenceIndex)
            , not (skippedFromRecovery context (srBinder rejection)) ] of
         message : _ -> Left (RejectedTypedSite (Text.pack message))
         [] -> pure ()
+      -- A rejected site deliberately leaves the surface in Core. Report its
+      -- actionable cause before checking for otherwise unaccounted intrinsics.
+      refuseUnelaboratedIntrinsics [prepared] [onlyGroup]
       binders <- traverse (\binder -> maybe
         (Left (UnsupportedPreparedShape "prepared top has no identity")) Right
         (lookupVarEnv identities binder)) (topBinders binding)

@@ -81,7 +81,7 @@ import Tidepool.PreparedStg
   , resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent )
 import Tidepool.PreparedStg qualified as Prepared
 import Tidepool.ArtifactBytes (artifactBytes)
-import Tidepool.FinalizedCore (captureFinalizedCore, attachFinalizedCore)
+import Tidepool.FinalizedCore (captureFinalizedCore, decodeFinalizedCore, attachFinalizedCore)
 import Tidepool.Identity (nameSymbolIdentity)
 import Tidepool.ConstructorIdentity (issuedDataCon)
 import Tidepool.FinalizedModule (FinalizedModule, finalizedHomeModInfo, finalizedTidyGuts)
@@ -211,24 +211,27 @@ projectEntryWithAux result = projectModulesWithAux (pprModules result)
 projectModulesWithAux :: [PreparedModule] -> String -> String -> [String]
   -> Map.Map Schema.SymbolIdentity Word -> Either Projection.ProjectionError Schema.WireProgram
 projectModulesWithAux modules modul entry auxEntries retained =
-  Projection.projectPreparedTarget context modules
-  where
-    context = Projection.ProjectionContext
-      { Projection.projectionProfile = "ghc-9.12-prepared-stg"
-      , Projection.projectionToolchain = "ghc-9.12.2"
-      , Projection.projectionTarget =
-          Schema.TargetDescriptor Schema.X86_64 Schema.LittleEndian 64 64 "sysv64" []
-      , Projection.projectionRetainedGenerations = Map.map fromIntegral retained
-      , Projection.projectionCurrentOriginals = mempty
-      , Projection.projectionEntry = Schema.SymbolIdentity "main" (fromString modul) "value" (fromString entry) Nothing
-      , Projection.projectionAuxiliaryRoots =
-          [ Schema.SymbolIdentity "main" (fromString modul) "value" (fromString aux) Nothing
-          | aux <- auxEntries ]
-      , Projection.projectionFormattingAuthority = Nothing
-      , Projection.projectionTimeAuthority = Nothing
-      , projectionJsonAuthority = Nothing
-      , Projection.projectionTextUnit = Nothing
-      }
+  Projection.projectPreparedTarget (fixtureProjectionContext modul entry auxEntries retained) modules
+
+fixtureProjectionContext :: String -> String -> [String] -> Map.Map Schema.SymbolIdentity Word
+  -> Projection.ProjectionContext
+fixtureProjectionContext modul entry auxEntries retained =
+  Projection.ProjectionContext
+    { Projection.projectionProfile = "ghc-9.12-prepared-stg"
+    , Projection.projectionToolchain = "ghc-9.12.2"
+    , Projection.projectionTarget =
+        Schema.TargetDescriptor Schema.X86_64 Schema.LittleEndian 64 64 "sysv64" []
+    , Projection.projectionRetainedGenerations = Map.map fromIntegral retained
+    , Projection.projectionCurrentOriginals = mempty
+    , Projection.projectionEntry = Schema.SymbolIdentity "main" (fromString modul) "value" (fromString entry) Nothing
+    , Projection.projectionAuxiliaryRoots =
+        [ Schema.SymbolIdentity "main" (fromString modul) "value" (fromString aux) Nothing
+        | aux <- auxEntries ]
+    , Projection.projectionFormattingAuthority = Nothing
+    , Projection.projectionTimeAuthority = Nothing
+    , projectionJsonAuthority = Nothing
+    , Projection.projectionTextUnit = Nothing
+    }
 
 -- | A deferred typed-site failure is raised exactly when projection reaches it.
 assertSiteRejection :: String -> String -> Either Projection.ProjectionError Schema.WireProgram -> IO ()
@@ -1362,6 +1365,8 @@ tests = testGroup "prepared-stg-pipeline"
       withCaseScratch "nested-site-identity" runNestedTypeSiteIdentityCheck
   , testCase "recovered typed sites and intrinsic refusal" $
       withCaseScratch "recovered-typed-sites" verifyRecoveredTypedPreparation
+  , testCase "local helpers with concrete site applications" $
+      withCaseScratch "local-sites" verifyLocalSiteApplications
   , testCase "prepared products reuse unchanged site dependencies across cells" $
       withCaseScratch "prepared-cache-lifetime" verifyTypedPreparationCacheLifetime
   , testCase "site dependency histories refuse changed and newly available authority" $
@@ -1468,6 +1473,61 @@ prepareWithPrivateSiteScratch result = do
     (Prepared.recoveredLocation input) Map.empty finalized >>= evaluate
   pure (prepared, witness)
 
+verifyLocalSiteApplications :: FilePath -> IO ()
+verifyLocalSiteApplications dir = do
+  writeRequestSiteFixture dir
+  let name = "LocalSiteCalls"
+      target = dir </> "LocalSiteCalls.hs"
+  copyFile "test-prepared-stg/site-fixtures/TypedPreparationActor.hs"
+    (dir </> "Tidepool" </> "Actor.hs")
+  copyFile "test-prepared-stg/site-fixtures/LocalSiteCalls.hs" target
+  result <- runPipelineSelected PreparedStg target [dir]
+  let env = prHscEnv (pprPipelineResult result)
+      owner = preparedFixtureOwner name result
+      original = finalizedFixtureOwner name result
+      location = recoveredLocation (recoveredFixtureInput name result)
+      interfaces = Map.map (hm_iface . finalizedHomeModInfo) (pprFinalizedModules result)
+      context = fixtureProjectionContext name "inferred" [] mempty
+      valid = ["concrete", "inferred", "varying", "partial", "closed", "nested", "rankPartial"]
+      invalid = ["open", "mixed", "partlyOpen", "escape"]
+      expected = sort (("LocalSiteCalls.closed", 1, "Int") :
+        [("LocalSiteCalls." <> Text.pack entry, 0, "Bool") | entry <- valid])
+      issued prepared = sort [(ysOrigin site, ysOrdinal site, stType (ysAnswer site))
+        | site <- pmYieldSites prepared]
+      requireRight :: Show failure => Either failure value -> IO value
+      requireRight = either (fail . show) pure
+  captured <- captureFinalizedCore original >>= requireRight
+  decoded <- decodeFinalizedCore env (finalizedHomeModInfo original) location captured >>= requireRight
+  recovered <- Prepared.acquirePreparedModule env location Map.empty decoded >>= Prepared.runPreparedModuleTask
+  forM_ [owner, recovered] $ \prepared -> do
+    let replaced = prepared : filter ((/= pmModule prepared) . pmModule) (pprModules result)
+        project entry = projectModulesWithAux replaced name entry [] mempty
+        products = Projection.projectOriginalHomeModuleProducts
+          (pprNativeInputBasis result) env interfaces context mempty replaced
+        published = Set.fromList
+          [Schema.symbolOccurrence binder
+          | (modul, Right groups) <- Projection.preparedModuleProductOutcomes products
+          , modul == pmModule prepared, group <- groups, binder <- Schema.projectedBinders group]
+        omissions entry =
+          [Projection.omittedOriginalReason omission
+          | (modul, failures) <- Projection.preparedModuleProductOmissions products
+          , modul == pmModule prepared, omission <- failures
+          , any ((== Text.pack entry) . Schema.symbolOccurrence)
+              (Projection.omittedOriginalBinders omission)]
+    assert (issued prepared == expected) ("unexpected local sites: " ++ show (issued prepared))
+    forM_ valid $ \entry -> do
+      assertProjects entry (project entry)
+      assert (Text.pack entry `Set.member` published)
+        (entry ++ ": absent from HOME product: " ++ show (omissions entry))
+    forM_ invalid $ \entry -> do
+      assertSiteRejection entry "result type is unresolved" (project entry)
+      case omissions entry of
+        [Projection.ProjectionFailed (Projection.RejectedTypedSite message)]
+          | "result type is unresolved" `Text.isInfixOf` message -> pure ()
+        other -> fail (entry ++ ": expected the HOME site rejection, got " ++ show other)
+  assert (pmYieldSites owner == pmYieldSites recovered)
+    "source and decoded retained Core issued different local site identities or metadata"
+
 verifyRecoveredTypedPreparation :: FilePath -> IO ()
 verifyRecoveredTypedPreparation dir = do
   source <- writeTypedPreparationFixture dir
@@ -1495,21 +1555,7 @@ verifyRecoveredTypedPreparation dir = do
     (projectEntry result "TypedPreparationOwner" "unrelated" mempty)
   assertProjects "same occurrence in another original owner is ordinary code"
     (projectEntry result "TypedPreparationPlain" "receive" mempty)
-  let context = Projection.ProjectionContext
-        { Projection.projectionProfile = "ghc-9.12-prepared-stg"
-        , Projection.projectionToolchain = "ghc-9.12.2"
-        , Projection.projectionTarget =
-            Schema.TargetDescriptor Schema.X86_64 Schema.LittleEndian 64 64 "sysv64" []
-        , Projection.projectionRetainedGenerations = mempty
-        , Projection.projectionCurrentOriginals = mempty
-        , Projection.projectionEntry = Schema.SymbolIdentity "main" "TypedPreparationOwner"
-            "value" "unrelated" Nothing
-        , Projection.projectionAuxiliaryRoots = []
-        , Projection.projectionFormattingAuthority = Nothing
-        , Projection.projectionTimeAuthority = Nothing
-        , Projection.projectionJsonAuthority = Nothing
-        , Projection.projectionTextUnit = Nothing
-        }
+  let context = fixtureProjectionContext "TypedPreparationOwner" "unrelated" [] mempty
       interfaces = Map.map (hm_iface . finalizedHomeModInfo) (pprFinalizedModules result)
       products = Projection.projectOriginalHomeModuleProducts (pprNativeInputBasis result) env interfaces context mempty
         (pprModules result)
