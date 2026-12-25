@@ -233,27 +233,55 @@
         "binary": "//bridge/mcp:mcp_binary",
         "families": {
           "ordinary": {
-            "compiler": "portable",
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "effect_roster_sentinel",
+                "generated_surface_contracts",
+                "pragma_set_consistency",
+                "protocol_goldens",
+                "protocol_schema_equivalence"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_EFFECTS_SOURCE_ROOT",
+              "TIDEPOOL_GENERATED_SURFACE_FIXTURES",
+              "TIDEPOOL_GHC",
+              "TIDEPOOL_HASKELL_ACTORS_DIR",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_PROTOCOL_HASKELL_ROOT",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
+          "owned": {
+            "compiler": "owned-rooted",
             "disposition": "ordinary",
             "env": {
               "TIDEPOOL_KEEP_TEST_LOGS": "1"
             },
             "isolation": "process",
             "members": {
-              "all": true
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "repro_print_unresolved",
+                "selected_effects"
+              ]
             },
             "resource_env": [
-              "LD_LIBRARY_PATH",
-              "TIDEPOOL_COMPILER_DEPLOYMENT",
-              "TIDEPOOL_EFFECTS_SOURCE_ROOT",
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
               "TIDEPOOL_EXTRACT",
-              "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES",
               "TIDEPOOL_EXTRACT_WORKER",
-              "TIDEPOOL_GENERATED_SURFACE_FIXTURES",
-              "TIDEPOOL_GHC",
-              "TIDEPOOL_HASKELL_ACTORS_DIR",
               "TIDEPOOL_PRELUDE_DIR",
-              "TIDEPOOL_PROTOCOL_HASKELL_ROOT",
               "TIDEPOOL_TEST_SYSTEMCTL",
               "TIDEPOOL_TEST_SYSTEMD_RUN"
             ]
@@ -264,7 +292,11 @@
       "targets": {
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//bridge/mcp:mcp"
+          "target": "//bridge/mcp:mcp_ordinary_tests"
+        },
+        "owned": {
+          "disposition": "ordinary",
+          "target": "//bridge/mcp:mcp_owned_tests"
         }
       }
     },

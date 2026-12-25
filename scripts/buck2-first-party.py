@@ -840,17 +840,6 @@ def test_runtime_inputs(package_name, target_name, unit=False):
         resources.extend(["toolchains//:python", "//build/package:qualification_script"])
     if package_name == "exomonad-host" and target_name == "exomonad_action_surface":
         resource_env["TIDEPOOL_HASKELL_ACTORS_DIR"] = "$(location //bridge/haskell:facade_embedded_sources)/actors"
-    if package_name == "tidepool-mcp" and not unit and target_name == "mcp":
-        inputs.haskell_worker = True
-        resource_env.update({
-            "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location :effects_generated)",
-            "TIDEPOOL_PROTOCOL_HASKELL_ROOT": "$(location //bridge/protocol:generated)/bridge/haskell/lib",
-            "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
-            "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
-            "TIDEPOOL_GENERATED_SURFACE_FIXTURES": "$(location :generated_surface_fixtures)",
-            "TIDEPOOL_GHC": "$(exe toolchains//:ghc)",
-        })
-        resources.extend([":effects_generated", "//bridge/protocol:generated", "//bridge/haskell:facade_embedded_sources", ":generated_surface_fixtures"])
     if package_name == "exomonad-node" and unit:
         resource_env["EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY"] = "$(location :inbox_directory_fault_shared)"
         resources.append(":inbox_directory_fault_shared")
@@ -1380,6 +1369,30 @@ def homogeneous_execution_setup(package, directory, binary, target, *, execution
     if package == "exomonad-host" and target == "exomonad_workspace_check":
         compiler = CompilerOwnership.ROOTED
         inputs = rooted_runtime_inputs(inputs)
+    if package == "tidepool-mcp" and target == "mcp":
+        surface = RuntimeInputs(
+            resource_env={
+                "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location :effects_generated)",
+                "TIDEPOOL_PROTOCOL_HASKELL_ROOT": "$(location //bridge/protocol:generated)/bridge/haskell/lib",
+                "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
+                "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
+                "TIDEPOOL_GENERATED_SURFACE_FIXTURES": "$(location :generated_surface_fixtures)",
+                "TIDEPOOL_GHC": "$(exe toolchains//:ghc)",
+            },
+            resources=[":effects_generated", "//bridge/protocol:generated", "//bridge/haskell:facade_embedded_sources", ":generated_surface_fixtures"],
+        )
+        families = {
+            "ordinary": TestFamily(CompilerOwnership.NONE, surface, {"modules": [
+                "effect_roster_sentinel", "generated_surface_contracts", "pragma_set_consistency",
+                "protocol_goldens", "protocol_schema_equivalence",
+            ]}),
+            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(inputs), {
+                "modules": ["repro_print_unresolved", "selected_effects"],
+            }),
+        }
+        label = register_families(package, directory, binary, families)
+        FAMILY_BASE_TARGETS.add((label, execution_target))
+        return "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ","
     if package == "tidepool-extract-cmd" and target == "daemon_integration":
         rooted = rooted_runtime_inputs(inputs)
         families = {

@@ -1,5 +1,8 @@
 //! Compile the production Core/Authored modules and real companion consumers.
-use std::{path::PathBuf, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 struct Surface {
     scratch: tempfile::TempDir,
@@ -25,7 +28,7 @@ impl Surface {
             fixtures: required("TIDEPOOL_GENERATED_SURFACE_FIXTURES"),
         }
     }
-    fn compile(&self, fixture: &str, link: bool) -> std::process::Output {
+    fn compile(&self, fixture: impl AsRef<Path>, link: bool) -> std::process::Output {
         let mut command = Command::new(
             std::env::var_os("TIDEPOOL_GHC")
                 .expect("TIDEPOOL_GHC must name the declared pinned compiler"),
@@ -211,7 +214,7 @@ fn synchronous_reload_profile_and_async_source_inspection_compile() {
     );
     assert!(
         String::from_utf8_lossy(&refused.stderr)
-            .contains("Reload cannot be used by an asynchronous"),
+            .contains("Reload cannot be used by a concurrent tool"),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -244,7 +247,8 @@ fn indexed_model_witnesses_reject_wrong_family_and_coercion() {
 #[test]
 fn command_composition_documentation_compiles_against_authored_exports() {
     let surface = Surface::new();
-    let fixture = std::fs::read_to_string(surface.fixtures.join("CommandComposition.hs")).unwrap();
+    let mut fixture =
+        std::fs::read_to_string(surface.fixtures.join("CommandComposition.hs")).unwrap();
     let docs = tidepool_mcp::effect_documentation(&tidepool_mcp::commands_decl());
     assert!(!docs.operations.is_empty());
     assert!(docs
@@ -256,12 +260,11 @@ fn command_composition_documentation_compiles_against_authored_exports() {
             .signature
             .strip_prefix("Cmd.")
             .expect("companion documentation uses the Cmd import");
-        assert!(
-            fixture.lines().any(|line| line == signature),
-            "{} signature differs from compiled fixture: {}",
-            operation.name,
-            signature
-        );
+        // Let GHC check each published type against the actual export.
+        fixture.push_str(&format!(
+            "\n{signature}\n{name} = Cmd.{name}\n",
+            name = operation.name
+        ));
         for example in &operation.examples {
             assert!(
                 fixture.contains(example),
@@ -270,7 +273,9 @@ fn command_composition_documentation_compiles_against_authored_exports() {
             );
         }
     }
-    let compiled = surface.compile("CommandComposition.hs", false);
+    let source = surface.scratch.path().join("CommandComposition.hs");
+    std::fs::write(&source, fixture).unwrap();
+    let compiled = surface.compile(source, false);
     assert!(
         compiled.status.success(),
         "{}",

@@ -37,8 +37,8 @@ repositoryChoice = (Event.<|>)
 modelSpec :: AgentSpec NoTools effects
 modelSpec = defaultSpec
 
-modelTurn :: Model.ModelTurn NoTools effects Text
-modelTurn = Model.textTurn modelSpec "compiled model contract"
+modelTurn :: Model.Model modelFamily -> Model.ModelTurn modelFamily NoTools effects Text
+modelTurn model = Model.textTurn model modelSpec "compiled model contract"
 
 scopeBody :: Member Core.ResourceScopes effects => Eff effects (Scope.ScopeOutcome (Int -> Int))
 scopeBody = Scope.withScope $ \_ -> pure (+ 1)
@@ -47,9 +47,11 @@ scopeLifetime :: Scope.Scope -> Core.WorkerLifetime
 scopeLifetime = Core.InScope
 
 -- The child's declared effects are independent of the helper's executed row.
-idleChild :: Member Core.AgentLaunch effects => Eff effects (Either Spawn.SpawnError AgentRef)
-idleChild = Spawn.spawnSubagent (Spawn.FreshCtx "Review the supplied value") Spawn.SameDir
-  (Spawn.defaultSpawnOptions (defaultSpec :: AgentSpec NoTools '[]))
+idleChild
+  :: (Model.KnownFamily modelFamily, Member (Model.SpawnAgent modelFamily) effects, Member Core.AgentLaunch effects)
+  => Model.Model modelFamily -> Eff effects (Either Spawn.SpawnError AgentRef)
+idleChild model = Spawn.spawnSubagent (Spawn.FreshCtx "Review the supplied value") Spawn.SameDir
+  (Spawn.defaultSpawnOptions model (defaultSpec :: AgentSpec NoTools '[]))
 
 rawRequest :: Member Replies effects => AgentRef -> Eff effects (Either RequestError (Request Text))
 rawRequest agent = Agent.request @Text agent ("question" :: Text) defaultRequestOptions
@@ -87,7 +89,13 @@ reflectRuntimeIdentity :: Authored.ConversationTurn -> Text
 reflectRuntimeIdentity = Authored.turnIdentity
 
 configuredModels :: [Core.Model]
-configuredModels = [Core.Luna, Core.Sol, Core.Astra, Core.CustomAlias "local", Core.ProviderModel "provider-id"]
+configuredModels =
+  [ Core.OpenAIModel Core.Gpt61Sol, Core.DeepSeekFlash, Core.DeepSeekPro
+  , Core.GeminiArgon, Core.CustomModel Core.DeepSeek "local"
+  ]
+
+forkContext :: Spawn.ContextCheckpoint modelFamily -> Spawn.SpawnContext Spawn.Captured modelFamily
+forkContext = Spawn.ForkCtx
 
 faithfulWebText :: Member Core.Web effects => Text -> Eff effects (Either Core.WebError Core.WebText)
 faithfulWebText = Core.webFetchTextRaw

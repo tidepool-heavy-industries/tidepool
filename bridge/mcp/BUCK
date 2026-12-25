@@ -357,29 +357,6 @@ tidepool_rust_isolated_test(
         "bridge/mcp/tests/suites/mcp.rs",
     ],
     execution_contract = ":mcp_binary_execution_contract",
-    execution_family = "ordinary",
-    resources = [
-        "//bridge/haskell:facade_embedded_sources",
-        "//bridge/protocol:generated",
-        "//build/package:compiler_deployment",
-        "//build/package:tidepool_extract_runtime_libraries",
-        ":effects_generated",
-        ":generated_surface_fixtures",
-    ],
-    resource_env = {
-        "LD_LIBRARY_PATH": "$(location //build/package:tidepool_extract_runtime_libraries)",
-        "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_deployment)",
-        "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location :effects_generated)",
-        "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
-        "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES": "$(location //build/package:tidepool_extract_runtime_libraries)",
-        "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
-        "TIDEPOOL_GENERATED_SURFACE_FIXTURES": "$(location :generated_surface_fixtures)",
-        "TIDEPOOL_GHC": "$(exe toolchains//:ghc)",
-        "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
-        "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
-        "TIDEPOOL_PROTOCOL_HASKELL_ROOT": "$(location //bridge/protocol:generated)/bridge/haskell/lib",
-    },
-    haskell_worker = True,
     visibility = ["PUBLIC"],
 )
 
@@ -391,7 +368,55 @@ filegroup(
 
 test_execution_contract(
     name = "mcp_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//bridge/mcp:mcp_binary\", \"families\": {\"ordinary\": {\"compiler\": \"portable\", \"disposition\": \"ordinary\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"LD_LIBRARY_PATH\", \"TIDEPOOL_COMPILER_DEPLOYMENT\", \"TIDEPOOL_EFFECTS_SOURCE_ROOT\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_GENERATED_SURFACE_FIXTURES\", \"TIDEPOOL_GHC\", \"TIDEPOOL_HASKELL_ACTORS_DIR\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_PROTOCOL_HASKELL_ROOT\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//bridge/mcp:mcp_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"effect_roster_sentinel\", \"generated_surface_contracts\", \"pragma_set_consistency\", \"protocol_goldens\", \"protocol_schema_equivalence\"]}, \"resource_env\": [\"TIDEPOOL_EFFECTS_SOURCE_ROOT\", \"TIDEPOOL_GENERATED_SURFACE_FIXTURES\", \"TIDEPOOL_GHC\", \"TIDEPOOL_HASKELL_ACTORS_DIR\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_PROTOCOL_HASKELL_ROOT\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"owned\": {\"compiler\": \"owned-rooted\", \"disposition\": \"ordinary\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"repro_print_unresolved\", \"selected_effects\"]}, \"resource_env\": [\"TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT\", \"TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "mcp_ordinary_tests",
+    binary = ":mcp_binary",
+    execution_contract = ":mcp_binary_execution_contract",
+    execution_family = "ordinary",
+    resources = [
+        "//bridge/haskell:facade_embedded_sources",
+        "//bridge/protocol:generated",
+        ":effects_generated",
+        ":generated_surface_fixtures",
+    ],
+    resource_env = {
+        "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location :effects_generated)",
+        "TIDEPOOL_GENERATED_SURFACE_FIXTURES": "$(location :generated_surface_fixtures)",
+        "TIDEPOOL_GHC": "$(exe toolchains//:ghc)",
+        "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
+        "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
+        "TIDEPOOL_PROTOCOL_HASKELL_ROOT": "$(location //bridge/protocol:generated)/bridge/haskell/lib",
+    },
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "mcp_owned_tests",
+    binary = ":mcp_binary",
+    execution_contract = ":mcp_binary_execution_contract",
+    execution_family = "owned",
+    resources = [
+        "//bridge/haskell:facade_embedded_sources",
+        "//build/package:compiler_service_deployment",
+    ],
+    resource_env = {
+        "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT": "$(location //build/package:compiler_service_deployment)/compiler-deployment.json",
+        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin",
+        "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
+        "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
+        "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
+    },
+    haskell_worker = True,
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
     visibility = ["PUBLIC"],
 )
 
