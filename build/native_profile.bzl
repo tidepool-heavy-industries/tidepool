@@ -7,7 +7,7 @@ _HOT_RUST_PACKAGES = ["tidepool-codegen", "tidepool-repr", "tidepool-heap", "tid
 
 # Incremental actions retain mutable local compiler state. Limit that cost to
 # the resident development loop, including the matching libtest harnesses.
-_INCREMENTAL_RUST_PACKAGES = [
+_INCREMENTAL_RUST_LIBRARIES = [
     "exomonad-actor",
     "exomonad-host",
     "exomonad-run-map",
@@ -36,17 +36,15 @@ def haskell_optimization_flags():
     return ["-O2"] if selected_native_profile() == "production" else []
 
 def rust_incremental_enabled(package_name, target_name, is_library = False, is_test = False):
-    if selected_native_profile() != "fast-dev" or package_name not in _INCREMENTAL_RUST_PACKAGES:
+    if selected_native_profile() != "fast-dev":
         return False
-    if is_library:
-        return True
+    if package_name == "exomonad-cli":
+        return not is_library and target_name == ("exomonad_unit_tests" if is_test else "exomonad")
+    if package_name not in _INCREMENTAL_RUST_LIBRARIES:
+        return False
     # Both shared and isolated harnesses pass the generated unit target name
     # before any private executable suffix is added.
-    if is_test:
-        return target_name == package_name.replace("-", "_") + "_unit_tests" or (
-            package_name == "exomonad-host" and target_name == "exomonad_unit_tests"
-        )
-    return package_name == "exomonad-host" and target_name == "exomonad"
+    return is_library or (is_test and target_name == package_name.replace("-", "_") + "_unit_tests")
 
 def rust_optimization_flags(level, flags):
     for flag in flags:

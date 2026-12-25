@@ -243,7 +243,7 @@ class BuckProfileConfiguration(unittest.TestCase):
                  and isinstance(statement.value.func, ast.Name)
                  and statement.value.func.id in ("tidepool_rust_library", "tidepool_rust_binary",
                                                  "tidepool_rust_isolated_test")]
-        expected = {"exomonad_host", "exomonad", "exomonad_host_unit_tests", "exomonad_unit_tests_binary"}
+        expected = {"exomonad_host", "exomonad_host_unit_tests"}
         for profile in ("fast-dev", "debug", "production"):
             with self.subTest(profile=profile):
                 namespace, calls = resolve(profile)
@@ -255,6 +255,23 @@ class BuckProfileConfiguration(unittest.TestCase):
                 self.assertEqual(enabled, expected if profile == "fast-dev" else set())
                 for args in compiled:
                     self.assertNotIn("RUSTC_BOOTSTRAP", args["env"])
+
+    def test_cli_and_its_isolated_unit_binary_follow_the_fast_dev_profile(self):
+        for profile in ("fast-dev", "debug", "production"):
+            with self.subTest(profile=profile):
+                namespace, calls = resolve(profile)
+                args = dict(package_name="exomonad-cli", package_dir="exomonad/cli", version="0.1.0")
+                namespace["tidepool_rust_binary"](name="exomonad", **args)
+                namespace["tidepool_rust_isolated_test"](
+                    name="exomonad_unit_tests", execution_contract=":contract", **args,
+                )
+                namespace["tidepool_rust_isolated_test"](
+                    name="exomonad_workspace_check", execution_contract=":integration_contract", **args,
+                )
+                enabled = {args["name"] for kind, args in calls
+                           if kind == "binary" and args["incremental_enabled"]}
+                expected = {"exomonad", "exomonad_unit_tests_binary"}
+                self.assertEqual(enabled, expected if profile == "fast-dev" else set())
 
     def test_incremental_libraries_and_unit_tests_follow_package_and_profile(self):
         for profile in ("fast-dev", "debug", "production"):
