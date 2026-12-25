@@ -39,9 +39,10 @@ impl DispatchEffect for Capture {
             }
             RecipeCheckReq::RecipeTurn(actor, source) => {
                 self.cells.push((actor, source));
-                // An input to the outer recipe's receipt parser, with no
-                // publication certificate or acceptance into an actor runtime.
-                cx.respond("{\"status\":\"committed\",\"items\":[]}".to_owned())?
+                // Capture the outer recipe without running the actor.
+                cx.respond(tidepool_bridge_effects::RecipeTurnResult::RecipeCommitted(
+                    serde_json::json!({"status":"committed","items":[]}),
+                ))?
             }
             RecipeCheckReq::RecipeAssert(label, observed) => {
                 self.assertions.push((label, observed));

@@ -166,18 +166,29 @@ declarations and canonical types when the notebook admits `Introspection`.
 Standalone `exomonad check` is optional for diagnosis; `reload` performs
 authoritative candidate validation before publication.
 
-## `exomonad check`: typecheck the workspace without starting anything
+## Typecheck a workspace with `exomonad check`
 
 ```bash
 swarm-build just --set native_profile production exomonad-run \
   check --workspace /path/to/your/project
 ```
 
-This resolves the pinned sources and typechecks every module the config names.
-It launches no agents and makes no model calls. `--recipes` also runs the
-workspace's own model-free recipe checks, if it declares any. Each configured
-check must execute at least one counted assertion through `check`, `assertCell`
-or `awaitCell`; a successful generic `assertThat` does not count.
+This resolves the pinned sources and typechecks the configured modules without
+starting actors. Add `--recipes` to run the workspace's checks in isolated
+actor sessions. They can delegate to workers and use real tools. They make no
+model calls.
+
+Each configured check needs at least one counted assertion. Use `check` in
+the recipe, `assertCell`, `awaitCell` or `awaitCellBy` for a predicate in an
+actor's notebook, or `refuseCell` for an expected compiler rejection. The actor must
+expose the notebook tool as `haskell`. A worker's terminal reply can finish
+an ordinary `turn`, but it cannot confirm that a predicate returned. A bare
+`assertThat` does not count toward coverage.
+
+`Tidepool.Check.restart` closes the recipe's swarm and starts a fresh one
+from the edited workspace. The repository and assertion count survive.
+Acquire new actor handles after restarting. Resuming a real run uses that
+run's captured sources.
 
 ## `exomonad init`: start a run
 

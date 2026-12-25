@@ -16,9 +16,9 @@ import Prelude hiding (readFile, writeFile)
 import Control.Monad.Freer (Eff, Member, send)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Tidepool.Aeson (Value (..), eitherDecode)
+import Tidepool.Aeson (Value (..))
 import qualified Tidepool.Aeson.KeyMap as KeyMap
-import Tidepool.Effects.Core (RecipeCheck (..))
+import Tidepool.Effects.Core (RecipeCheck (..), RecipeTurnResult (..))
 
 -- The driver checks the swarm namespace as well as exact actor incarnation.
 newtype CheckActor = CheckActor (Text, Int, Int) deriving (Show, Eq)
@@ -33,25 +33,32 @@ data Activation = Activation
 root :: Member RecipeCheck effects => Eff effects CheckActor
 root = CheckActor <$> send RecipeRoot
 
+submit :: Member RecipeCheck effects => CheckActor -> Text -> Eff effects RecipeTurnResult
+submit (CheckActor actor) source = send (RecipeTurn actor source)
+
+-- The resident machine can be latched after failure. Route the original
+-- receipt through the host before attempting to raise a local exception.
+failedTurn :: Member RecipeCheck effects => Text -> Eff effects a
+failedTurn detail = do
+  check ("Resident check turn failed: " <> detail) False
+  error "RecipeAssert returned after a failed assertion"
+
 turn :: Member RecipeCheck effects => CheckActor -> Text -> Eff effects Value
-turn (CheckActor actor) source = do
-  encoded <- send (RecipeTurn actor source)
-  case eitherDecode encoded of
-    Right value@(Object fields) | KeyMap.lookup "status" fields `elem` [Just (String "committed"), Just (String "replied")] -> pure value
-    _ -> do
-      -- The recipe machine may be latched after a failed cell. Report through
-      -- the host assertion effect so its retained receipt is not lost while
-      -- trying to recover a Haskell exception from that machine.
-      check ("Resident check turn failed: " <> encoded) False
-      error "RecipeAssert returned after a failed assertion"
+turn actor source = do
+  result <- submit actor source
+  case result of
+    RecipeCommitted value -> pure value
+    RecipeReplied value -> pure value
+    RecipeRejected detail -> failedTurn detail
+    RecipeIncomplete detail -> failedTurn detail
 
 -- | Confirm a resident compiler refusal without treating it as a failed recipe.
 refuseCell :: Member RecipeCheck effects => CheckActor -> Text -> Text -> Eff effects ()
-refuseCell (CheckActor actor) label source = do
-  encoded <- send (RecipeTurn actor source)
-  check (label <> ": " <> encoded) (case eitherDecode encoded of
-    Right (Object fields) -> KeyMap.lookup "status" fields == Just (String "rejected")
-    _ -> False)
+refuseCell actor label source = do
+  result <- submit actor source
+  case result of
+    RecipeRejected _ -> check label True
+    _ -> check (label <> ": expected a rejection, got " <> Text.pack (show result)) False
 
 activation :: Member RecipeCheck effects => Eff effects Activation
 activation = do
@@ -127,8 +134,13 @@ awaitCellBy actor name predicate source =
 checkExpression :: Member RecipeCheck effects => CheckActor -> Text -> Text -> [Text] -> Eff effects ()
 checkExpression actor name helper arguments = do
   let argument term = " (\n" <> Text.unlines (map ("  " <>) (Text.lines term)) <> "  )"
-  _ <- turn actor ("Tidepool.Check." <> helper <> " " <> literal name <> foldMap argument arguments <> "\n")
-  check name True
+  result <- submit actor ("Tidepool.Check." <> helper <> " " <> literal name <> foldMap argument arguments <> "\n")
+  -- A terminal reply can bypass the predicate's continuation.
+  case result of
+    RecipeCommitted _ -> check name True
+    RecipeReplied _ -> check (name <> ": actor replied before the assertion returned") False
+    RecipeRejected detail -> failedTurn detail
+    RecipeIncomplete detail -> failedTurn detail
 
 -- Intentionally closes this model-free swarm, then captures the edited package.
 -- Earlier CheckActor values cannot address the new swarm even if IDs repeat.

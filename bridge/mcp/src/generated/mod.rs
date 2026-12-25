@@ -195,6 +195,11 @@ pub(crate) const AUTHORED_HIDDEN_BY_EFFECT: &[(&str, &[&str])] = &[
     (
         "RecipeCheck",
         &[
+            "RecipeTurnResult",
+            "RecipeCommitted",
+            "RecipeReplied",
+            "RecipeRejected",
+            "RecipeIncomplete",
             "RecipeRoot",
             "RecipeTurn",
             "RecipeActivation",
@@ -904,6 +909,7 @@ pub(crate) const AUTHORED_HIDING_IMPORTS: &[&str] = &[
     "formRejectRaw",
     "formCommitRaw",
     "formCloseRaw",
+    "RecipeTurnResult(..)",
     "RecipeRoot",
     "RecipeTurn",
     "RecipeActivation",

@@ -170,6 +170,7 @@ protocol_generated(
         "tidepool/bridge-effects/src/generated/ask_user.rs",
         "bridge/mcp/src/generated/read_state.rs",
         "bridge/mcp/src/generated/recipe_check.rs",
+        "tidepool/bridge-effects/src/generated/recipe_check.rs",
         "bridge/mcp/src/generated/green.rs",
         "bridge/mcp/src/generated/resource_scopes.rs",
         "tidepool/bridge-effects/src/generated/resource_scopes.rs",

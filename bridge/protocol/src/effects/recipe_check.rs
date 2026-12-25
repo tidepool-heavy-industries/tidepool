@@ -1,7 +1,10 @@
 //! Model-free checks of authored Exomonad recipes. Installed only by `exomonad check`.
 
 use crate::hs::HsType;
-use crate::schema::{Arg, Effect, HandlingClass, Polymorphism, RustBinding, Verb};
+use crate::schema::{
+    Arg, Effect, HandlingClass, JsonInstance, Polymorphism, RustBinding, SumVariant, TypeDef,
+    TypeShape, Verb, WireDerive, WireDerives,
+};
 
 fn actor() -> HsType {
     HsType::Tuple(vec![HsType::Text, HsType::Int, HsType::Int])
@@ -50,7 +53,40 @@ pub fn recipe_check() -> Effect {
         type_params: &[],
         default_row_args: &[],
         extra_imports: &[],
-        type_defs: vec![],
+        type_defs: vec![TypeDef {
+            name: "RecipeTurnResult",
+            wire_rust: Some("RecipeTurnResult"),
+            haskell_module: None,
+            structural_display: false,
+            shape: TypeShape::Sum {
+                variants: vec![
+                    SumVariant {
+                        ctor: "RecipeCommitted",
+                        fields: positional_fields![HsType::Value],
+                        doc: &["The notebook action returned normally."],
+                    },
+                    SumVariant {
+                        ctor: "RecipeReplied",
+                        fields: positional_fields![HsType::Value],
+                        doc: &["A terminal reply ended the action before it returned."],
+                    },
+                    SumVariant {
+                        ctor: "RecipeRejected",
+                        fields: positional_fields![HsType::Text],
+                        doc: &["The notebook rejected the submitted cell."],
+                    },
+                    SumVariant {
+                        ctor: "RecipeIncomplete",
+                        fields: positional_fields![HsType::Text],
+                        doc: &["No commitment, reply, or rejection was established."],
+                    },
+                ],
+            },
+            json: JsonInstance::None,
+            derives: WireDerives(&[WireDerive::ToHaskell, WireDerive::Clone, WireDerive::Debug]),
+            domain: None,
+            doc: &["The checked actor's outcome, classified before rendering its receipt."],
+        }],
         external_types: &[],
         errors: None,
         verbs: vec![
@@ -59,7 +95,7 @@ pub fn recipe_check() -> Effect {
                 "RecipeTurn",
                 "turn",
                 vec![("actor", actor()), ("source", HsType::Text)],
-                HsType::Text,
+                HsType::Named("RecipeTurnResult"),
             ),
             verb(
                 "RecipeActivation",

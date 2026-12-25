@@ -98,6 +98,7 @@ rust_filegroup(
         "src/actor_host/fixtures/harness_usecase_publish.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_publish.hs",
         "src/actor_host/fixtures/recipe_assertion_coverage.hs": "exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs",
         "src/actor_host/fixtures/recipe_fresh_original_epoch.hs": "exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
+        "src/actor_host/fixtures/recipe_non_notebook_spec.hs": "exomonad/host/src/actor_host/fixtures/recipe_non_notebook_spec.hs",
         "src/actor_host/fixtures/recipe_unbound_restart.hs": "exomonad/host/src/actor_host/fixtures/recipe_unbound_restart.hs",
         "src/actor_host/fixtures/scripted_three_actor_capture.hs": "exomonad/host/src/actor_host/fixtures/scripted_three_actor_capture.hs",
         "src/actor_host/fixtures/scripted_three_actor_cleanup.hs": "exomonad/host/src/actor_host/fixtures/scripted_three_actor_cleanup.hs",
@@ -255,6 +256,7 @@ rust_filegroup(
         "src/actor_host/fixtures/harness_usecase_publish.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_publish.hs",
         "src/actor_host/fixtures/recipe_assertion_coverage.hs": "exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs",
         "src/actor_host/fixtures/recipe_fresh_original_epoch.hs": "exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
+        "src/actor_host/fixtures/recipe_non_notebook_spec.hs": "exomonad/host/src/actor_host/fixtures/recipe_non_notebook_spec.hs",
         "src/actor_host/fixtures/recipe_unbound_restart.hs": "exomonad/host/src/actor_host/fixtures/recipe_unbound_restart.hs",
         "src/actor_host/fixtures/scripted_three_actor_capture.hs": "exomonad/host/src/actor_host/fixtures/scripted_three_actor_capture.hs",
         "src/actor_host/fixtures/scripted_three_actor_cleanup.hs": "exomonad/host/src/actor_host/fixtures/scripted_three_actor_cleanup.hs",
@@ -415,6 +417,7 @@ rust_filegroup(
         "src/actor_host/fixtures/harness_usecase_publish.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_publish.hs",
         "src/actor_host/fixtures/recipe_assertion_coverage.hs": "exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs",
         "src/actor_host/fixtures/recipe_fresh_original_epoch.hs": "exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
+        "src/actor_host/fixtures/recipe_non_notebook_spec.hs": "exomonad/host/src/actor_host/fixtures/recipe_non_notebook_spec.hs",
         "src/actor_host/fixtures/recipe_unbound_restart.hs": "exomonad/host/src/actor_host/fixtures/recipe_unbound_restart.hs",
         "src/actor_host/fixtures/scripted_three_actor_capture.hs": "exomonad/host/src/actor_host/fixtures/scripted_three_actor_capture.hs",
         "src/actor_host/fixtures/scripted_three_actor_cleanup.hs": "exomonad/host/src/actor_host/fixtures/scripted_three_actor_cleanup.hs",
@@ -594,6 +597,7 @@ rust_filegroup(
         "src/actor_host/fixtures/provider_handle_helper_request.hs": "exomonad/host/src/actor_host/fixtures/provider_handle_helper_request.hs",
         "src/actor_host/fixtures/recipe_assertion_coverage.hs": "exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs",
         "src/actor_host/fixtures/recipe_fresh_original_epoch.hs": "exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
+        "src/actor_host/fixtures/recipe_non_notebook_spec.hs": "exomonad/host/src/actor_host/fixtures/recipe_non_notebook_spec.hs",
         "src/actor_host/fixtures/recipe_unbound_restart.hs": "exomonad/host/src/actor_host/fixtures/recipe_unbound_restart.hs",
         "src/actor_host/fixtures/review_fresh_consumer.hs": "exomonad/host/src/actor_host/fixtures/review_fresh_consumer.hs",
         "src/actor_host/fixtures/review_fresh_consumer_reply.hs": "exomonad/host/src/actor_host/fixtures/review_fresh_consumer_reply.hs",
@@ -919,6 +923,7 @@ rust_filegroup(
         "src/actor_host/fixtures/recipe_assertion_coverage.hs": "exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs",
         "src/actor_host/fixtures/recipe_decision_consumer_stale_question.hs": "exomonad/host/src/actor_host/fixtures/recipe_decision_consumer_stale_question.hs",
         "src/actor_host/fixtures/recipe_fresh_original_epoch.hs": "exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
+        "src/actor_host/fixtures/recipe_non_notebook_spec.hs": "exomonad/host/src/actor_host/fixtures/recipe_non_notebook_spec.hs",
         "src/actor_host/fixtures/recipe_unbound_restart.hs": "exomonad/host/src/actor_host/fixtures/recipe_unbound_restart.hs",
         "src/actor_host/fixtures/record_model_denied.hs": "exomonad/host/src/actor_host/fixtures/record_model_denied.hs",
         "src/actor_host/fixtures/record_model_first.hs": "exomonad/host/src/actor_host/fixtures/record_model_first.hs",
@@ -4611,6 +4616,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs": "src/actor_host/fixtures/recipe_assertion_coverage.hs",
         "exomonad/host/src/actor_host/fixtures/recipe_decision_consumer_stale_question.hs": "src/actor_host/fixtures/recipe_decision_consumer_stale_question.hs",
         "exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs": "src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
+        "exomonad/host/src/actor_host/fixtures/recipe_non_notebook_spec.hs": "src/actor_host/fixtures/recipe_non_notebook_spec.hs",
         "exomonad/host/src/actor_host/fixtures/recipe_unbound_restart.hs": "src/actor_host/fixtures/recipe_unbound_restart.hs",
         "exomonad/host/src/actor_host/fixtures/record_model_denied.hs": "src/actor_host/fixtures/record_model_denied.hs",
         "exomonad/host/src/actor_host/fixtures/record_model_first.hs": "src/actor_host/fixtures/record_model_first.hs",
@@ -6068,6 +6074,13 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7265636970655f66726573685f6f726967696e616c5f65706f63682e6873",
     src = "src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
     out = "recipe_fresh_original_epoch.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7265636970655f6e6f6e5f6e6f7465626f6f6b5f737065632e6873",
+    src = "src/actor_host/fixtures/recipe_non_notebook_spec.hs",
+    out = "recipe_non_notebook_spec.hs",
     visibility = ["PUBLIC"],
 )
 

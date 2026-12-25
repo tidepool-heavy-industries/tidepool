@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use tidepool_bridge::FromHaskell;
 use tidepool_bridge::HaskellValue;
+use tidepool_bridge_effects::RecipeTurnResult;
 use tidepool_effect::dispatch::{DispatchEffect, EffectContext, EffectDispatch, Response};
 use tidepool_effect::error::EffectError;
 
@@ -102,7 +103,7 @@ impl std::fmt::Display for CheckFailure {
         match self {
             Self::NoAssertions { entry } => write!(
                 formatter,
-                "recipe {entry} completed without counted assertions; use check, assertCell or awaitCell"
+                "recipe {entry} completed without counted assertions. Use Tidepool.Check.check or a cell assertion such as assertCell"
             ),
             Self::Execution(error) => error.fmt(formatter),
         }
@@ -200,6 +201,38 @@ impl std::error::Error for RecipeCompilationFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
     }
+}
+
+fn classify_turn(
+    receipt: tidepool_runtime::session::WorkbenchResponse,
+) -> Result<RecipeTurnResult> {
+    use tidepool_runtime::session::{
+        WorkbenchFailureLayer, WorkbenchItemStatus, WorkbenchRunStatus,
+    };
+    Ok(match receipt.status {
+        WorkbenchRunStatus::Committed => {
+            RecipeTurnResult::RecipeCommitted(serde_json::to_value(receipt)?)
+        }
+        WorkbenchRunStatus::Replied => {
+            RecipeTurnResult::RecipeReplied(serde_json::to_value(receipt)?)
+        }
+        // A reload can commit and still reject the publication of a
+        // private write. Only an actual compiler refusal proves refuseCell.
+        WorkbenchRunStatus::Rejected
+            if receipt.items.iter().any(|item| {
+                item.status == WorkbenchItemStatus::Rejected
+                    && item.failure_layer == Some(WorkbenchFailureLayer::Compile)
+            }) =>
+        {
+            RecipeTurnResult::RecipeRejected(serde_json::to_string(&receipt)?)
+        }
+        WorkbenchRunStatus::Rejected
+        | WorkbenchRunStatus::Backgrounded
+        | WorkbenchRunStatus::RequestCancelled
+        | WorkbenchRunStatus::Completed => {
+            RecipeTurnResult::RecipeIncomplete(serde_json::to_string(&receipt)?)
+        }
+    })
 }
 
 #[derive(Debug)]
@@ -635,10 +668,39 @@ impl RecipeSession {
             .map_err(|error| runtime_error(format!("recipe file operation: {error:?}")))
     }
 
-    async fn turn(&mut self, key: CheckActor, source: String) -> Result<String> {
+    async fn turn(&mut self, key: CheckActor, source: String) -> Result<RecipeTurnResult> {
+        use exomonad_actor::{ResidentToolError, ResidentToolResponse, HASKELL_TOOL};
+        use exomonad_tool::{HostedTool, ToolImplementation};
         let installation = self.installation(key)?;
-        let endpoint = installation.policy.clone();
         let actor = installation.actor.clone();
+        let failure = |boundary: &str, error| {
+            Box::new(RecipeTurnFailure::new(
+                boundary,
+                &source,
+                error,
+                retained_actor_evidence(&actor),
+            )) as Box<dyn std::error::Error>
+        };
+        // A raw handler can also be called 'haskell'. Use the same installed
+        // snapshot for checking its implementation, dispatch and completion.
+        let endpoint = installation
+            .policy
+            .snapshot_for_request()
+            .map_err(|error| failure("turn", error))?;
+        let mut named = endpoint
+            .tools()
+            .iter()
+            .filter(|tool| tool.name() == HASKELL_TOOL);
+        if !matches!((named.next(), named.next()), (Some(HostedTool::Text(tool)), None)
+            if tool.implementation == ToolImplementation::HaskellCell)
+        {
+            return Err(failure(
+                "turn",
+                ResidentToolError::InvalidInvocation(
+                    "recipe turns require a Haskell notebook tool named 'haskell'".into(),
+                ),
+            ));
+        }
         let call_id = uuid::Uuid::new_v4().simple().to_string();
         let operation = OriginalOperation {
             origin: ConversationOrigin::External {
@@ -650,7 +712,7 @@ impl RecipeSession {
         let result = self
             .pump(endpoint.dispatch_boxed(ToolInvocation {
                 context: Some(ToolInvocationContext::original(operation.clone())),
-                name: exomonad_actor::HASKELL_TOOL.into(),
+                name: HASKELL_TOOL.into(),
                 arguments: ToolArguments::Raw(source.clone()),
             }))
             .await?;
@@ -661,23 +723,17 @@ impl RecipeSession {
                     .complete_boxed(exomonad_actor::ContextCheckpointBoundary::Hosted(operation)),
             )
             .await?;
-        let result = result.map_err(|error| {
-            Box::new(RecipeTurnFailure::new(
+        let response = result.map_err(|error| failure("turn", error))?;
+        completion.map_err(|error| failure("turn completion", error))?;
+        let ResidentToolResponse::Workbench(receipt) = response else {
+            return Err(failure(
                 "turn",
-                &source,
-                error,
-                retained_actor_evidence(&actor),
-            )) as Box<dyn std::error::Error>
-        })?;
-        completion.map_err(|error| {
-            Box::new(RecipeTurnFailure::new(
-                "turn completion",
-                &source,
-                error,
-                retained_actor_evidence(&actor),
-            )) as Box<dyn std::error::Error>
-        })?;
-        Ok(serde_json::to_string(&result)?)
+                ResidentToolError::InvalidInvocation(
+                    "recipe turn did not produce a notebook receipt".into(),
+                ),
+            ));
+        };
+        classify_turn(receipt)
     }
 
     async fn next<T>(&mut self, take: impl Fn(&mut Pending) -> Option<T>) -> Result<T> {
@@ -1230,10 +1286,8 @@ mod tests {
         assert!(!prepared.artifacts.artifacts().warnings.has_io);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn recipe_fresh_worker_publishes_installed_originals_before_typed_request() {
+    async fn run_epoch_recipe(entry: &str) -> super::Result<()> {
         use super::*;
-
         let workspace = tempfile::tempdir().unwrap();
         crate::actor_host::test_campaign::scaffold_workspace(workspace.path());
         let authored = workspace.path().join(".exomonad");
@@ -1245,19 +1299,111 @@ mod tests {
         .unwrap();
         crate::exomonad::edit_fixture_project_config(&authored, |project| {
             project.haskell.modules.clear();
-            project.haskell.checks =
-                vec!["Project.EpochStartupChecks.installedOriginalEpoch".into()];
+            project.haskell.checks = vec![entry.into()];
         });
         let selection = tempfile::tempdir().unwrap();
         let selected =
             FrozenWorkspace::capture_for_check(workspace.path(), selection.path()).unwrap();
-        run(
-            workspace.path(),
-            &selected,
-            Some("Project.EpochStartupChecks.installedOriginalEpoch"),
+        run(workspace.path(), &selected, Some(entry)).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recipe_fresh_worker_publishes_installed_originals_before_typed_request() {
+        run_epoch_recipe("Project.EpochStartupChecks.installedOriginalEpoch")
+            .await
+            .expect(
+                "the real fresh worker must publish its installed source before request execution",
+            );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recipe_terminal_reply_cannot_certify_an_interrupted_predicate() {
+        let failure = run_epoch_recipe("Project.EpochStartupChecks.interruptedPredicate")
+            .await
+            .unwrap_err()
+            .downcast::<super::ConfiguredCheckFailure>()
+            .unwrap();
+        assert!(failure.cleanup.is_none(), "{failure}");
+        assert!(
+            matches!(failure.primary, Some(super::CheckFailure::Execution(_))),
+            "{failure}"
+        );
+        assert!(
+            failure
+                .to_string()
+                .contains("actor replied before the assertion returned"),
+            "{failure}"
+        );
+    }
+
+    #[test]
+    fn recipe_publication_refusal_does_not_establish_a_compiler_refusal() {
+        use tidepool_runtime::session::{
+            WorkbenchPublicationOutcome, WorkbenchResponse, WorkbenchRunStatus,
+        };
+        let receipt = WorkbenchResponse {
+            status: WorkbenchRunStatus::Rejected,
+            summary: None,
+            items: Vec::new(),
+            next_index: 0,
+            total: 1,
+            publication: Some(WorkbenchPublicationOutcome::Rejected {
+                detail: "generation retired".into(),
+            }),
+        };
+        assert!(matches!(
+            super::classify_turn(receipt).unwrap(),
+            super::RecipeTurnResult::RecipeIncomplete(_)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recipe_turn_refuses_a_raw_handler_named_haskell() {
+        use super::*;
+        let workspace = tempfile::tempdir().unwrap();
+        crate::actor_host::test_campaign::scaffold_workspace(workspace.path());
+        let authored = workspace.path().join(".exomonad");
+        std::fs::write(
+            authored.join("AgentSpec.hs"),
+            include_str!("fixtures/recipe_non_notebook_spec.hs"),
         )
-        .await
-        .expect("the real fresh worker must publish its installed source before request execution");
+        .unwrap();
+        crate::exomonad::edit_fixture_project_config(&authored, |project| {
+            project.haskell.modules.clear();
+        });
+        let selection = tempfile::tempdir().unwrap();
+        let selected =
+            FrozenWorkspace::capture_for_check(workspace.path(), selection.path()).unwrap();
+        let mut driver = Driver::start(workspace.path(), selected).await.unwrap();
+        let live = driver.active().unwrap();
+        let key = live.actor_key(live.session.actor.identity()).unwrap();
+        let implementations: Vec<_> = live
+            .installation(key.clone())
+            .unwrap()
+            .policy
+            .snapshot_for_request()
+            .unwrap()
+            .tools()
+            .iter()
+            .filter(|tool| tool.name() == exomonad_actor::HASKELL_TOOL)
+            .map(exomonad_tool::HostedTool::implementation)
+            .collect();
+        let result = live
+            .turn(key, "Tidepool.Check.assertThat \"never run\" False".into())
+            .await;
+        driver.finish().await.cleanup.unwrap();
+        assert_eq!(
+            implementations,
+            [exomonad_tool::ToolImplementation::ResidentHandler]
+        );
+        let failure = result.unwrap_err().downcast::<RecipeTurnFailure>().unwrap();
+        assert!(
+            matches!(
+                &failure.error,
+                exomonad_actor::ResidentToolError::InvalidInvocation(_)
+            ),
+            "{failure}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1359,8 +1505,10 @@ mod tests {
                     .turn(key.clone(), "pure (1 :: Bool)".into())
                     .await
                     .unwrap();
-                let refusal: serde_json::Value = serde_json::from_str(&refusal).unwrap();
-                assert_eq!(refusal["status"], "rejected", "{refusal}");
+                assert!(
+                    matches!(refusal, RecipeTurnResult::RecipeRejected(_)),
+                    "{refusal:?}"
+                );
                 let retained = retained_actor_evidence(&actor);
                 assert!(
                     retained.contains("retained terminal: not yet published"),
@@ -1372,8 +1520,10 @@ mod tests {
                 );
                 assert!(actor.terminal().get().is_none());
                 let continued = live.turn(key.clone(), "pure ()".into()).await.unwrap();
-                let continued: serde_json::Value = serde_json::from_str(&continued).unwrap();
-                assert_eq!(continued["status"], "committed", "{continued}");
+                assert!(
+                    matches!(continued, RecipeTurnResult::RecipeCommitted(_)),
+                    "{continued:?}"
+                );
                 let terminal = exomonad_actor::ActorTerminal::new(
                     exomonad_actor::ActorExitKind::Cancelled,
                     "exact recipe diagnostic retirement",

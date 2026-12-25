@@ -13,7 +13,8 @@ import System.Directory (createDirectoryIfMissing)
 import System.Exit (ExitCode (..))
 import System.Process (readProcessWithExitCode)
 import qualified Tidepool.Check as Check
-import Tidepool.Effects.Core (RecipeCheck (..))
+import Tidepool.Aeson (Value (Null))
+import Tidepool.Effects.Core (RecipeCheck (..), RecipeTurnResult (..))
 import Tidepool.Test.Runner
 
 require :: String -> Bool -> IO ()
@@ -66,7 +67,7 @@ runCell support scratch source = do
         ExitSuccess -> CellAccepted
         ExitFailure _ -> CellFailed
 
-host :: IORef [Text] -> (Text -> IO Text) -> Eff '[RecipeCheck, IO] a -> IO a
+host :: IORef [Text] -> (Text -> IO RecipeTurnResult) -> Eff '[RecipeCheck, IO] a -> IO a
 host successes execute = runM . interpret handler
   where
     handler :: RecipeCheck a -> Eff '[IO] a
@@ -87,17 +88,6 @@ boundedObservations = do
     sendM (modifyIORef' observations (+ 1) >> pure False)
   count <- readIORef observations
   pure (result, count)
-
-nativeDecoder :: IO (Either ErrorCall Int, [Text])
-nativeDecoder = do
-  successes <- newIORef []
-  result <- try @ErrorCall $
-    host successes (const (pure "{\"status\":\"failed\",\"items\":[{\"output\":\"True\"}]}")) $ do
-      actor <- Check.root
-      Check.assertCell actor "failed turn" "True"
-      pure (42 :: Int)
-  counted <- readIORef successes
-  pure (result, counted)
 
 cellCheck :: String -> Bool -> Text -> CellOutcome -> IO [Text]
 cellCheck label awaited source expected = do
@@ -192,12 +182,37 @@ tests = testGroup "native helper contract"
       cellCheck "wrong-action" True "pure scopedValue" CellRejected >> pure ()
   , testCase "cell boundary never counts success before accepting turn status" $
       cellCheck "uncounted-boundary" False "scopedValue == 42" CellAccepted >>= require "no premature success" . null
-  , testCase "native turn decoder rejects before continuation" $ do
-      (result, _) <- nativeDecoder
-      require "decoder refused" (case result of Left _ -> True; Right _ -> False)
-  , testCase "native decoder rejection records zero successes" $ do
-      (_, successes) <- nativeDecoder
-      require "no successes" (null successes)
+  , testCase "terminal replies finish ordinary turns but cannot certify an observation" $ do
+      successes <- newIORef []
+      let reply = host successes (const (pure (RecipeReplied Null)))
+      reply $ do
+        actor <- Check.root
+        _ <- Check.turn actor "respond ()"
+        pure ()
+      throws "the observation must return" $ reply $ do
+        actor <- Check.root
+        Check.awaitCell actor "did not return" "respond () >> pure False"
+      readIORef successes >>= require "no successful assertions" . null
+  , testCase "only a commitment counts a normal assertion" $ do
+      successes <- newIORef []
+      let attempt result = host successes (const (pure result)) $ do
+            actor <- Check.root
+            Check.assertCell actor "predicate" "True"
+      throws "rejected" (attempt (RecipeRejected "bad source"))
+      throws "incomplete" (attempt (RecipeIncomplete "cancelled"))
+      throws "replied" (attempt (RecipeReplied Null))
+      attempt (RecipeCommitted Null)
+      readIORef successes >>= require "one commitment" . (== ["predicate"])
+  , testCase "refusal requires a rejection" $ do
+      successes <- newIORef []
+      let attempt result = host successes (const (pure result)) $ do
+            actor <- Check.root
+            Check.refuseCell actor "bad type" "pure (1 :: Bool)"
+      throws "cancelled" (attempt (RecipeIncomplete "cancelled"))
+      throws "returned" (attempt (RecipeCommitted Null))
+      throws "replied" (attempt (RecipeReplied Null))
+      attempt (RecipeRejected "bad type")
+      readIORef successes >>= require "one rejection" . (== ["bad type"])
   ]
 
 main :: IO ()

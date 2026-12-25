@@ -1,7 +1,7 @@
-//! Exercises the compiled helper receipt parser and host assertion boundary.
-//! Receipt strings are parser inputs; actor publication is not exercised here.
+//! Exercise the prepared helper and assertion boundary with typed actor outcomes.
 use std::path::PathBuf;
 use tidepool_bridge::FromHaskell;
+use tidepool_bridge_effects::RecipeTurnResult;
 use tidepool_codegen::host_fns::RuntimeError as HaskellError;
 use tidepool_codegen::prepared_program::ExecutionError;
 use tidepool_effect::dispatch::{DispatchEffect, EffectContext, EffectDispatch};
@@ -12,7 +12,7 @@ use tidepool_runtime::HaskellValue;
 use crate::generated::recipe_check::RecipeCheckReq;
 
 struct Host {
-    receipt: String,
+    receipt: RecipeTurnResult,
     helper: String,
     successes: Vec<String>,
     cells: Vec<String>,
@@ -121,39 +121,56 @@ fn run() {
         )
     })
     .unwrap();
+    use RecipeTurnResult::{RecipeCommitted, RecipeIncomplete, RecipeRejected, RecipeReplied};
+    let displayed = serde_json::json!({"items":[{"output":"False"}]});
     let cases = [
         (
             "committed",
             "cell",
-            "{\"status\":\"committed\",\"items\":[{\"output\":\"False\"}]}",
+            RecipeCommitted(displayed.clone()),
             true,
         ),
-        (
-            "replied",
-            "cell",
-            "{\"status\":\"replied\",\"items\":[{\"output\":\"False\"}]}",
-            true,
-        ),
+        ("replied", "cell", RecipeReplied(displayed.clone()), false),
         (
             "await-committed",
             "await",
-            "{\"status\":\"committed\"}",
+            RecipeCommitted(displayed.clone()),
             true,
         ),
-        ("await-replied", "await", "{\"status\":\"replied\"}", true),
         (
-            "failed",
-            "cell",
-            "{\"status\":\"failed\",\"items\":[{\"output\":\"True\"}]}",
+            "await-replied",
+            "await",
+            RecipeReplied(displayed.clone()),
             false,
         ),
-        ("rejected", "await", "{\"status\":\"rejected\"}", false),
-        ("malformed", "cell", "invalid-json", false),
-        ("discarded-false", "false", "", false),
+        (
+            "cancelled",
+            "cell",
+            RecipeIncomplete("cancelled".into()),
+            false,
+        ),
+        (
+            "rejected",
+            "await",
+            RecipeRejected("type error".into()),
+            false,
+        ),
+        (
+            "ordinary-reply",
+            "turn",
+            RecipeReplied(displayed.clone()),
+            true,
+        ),
+        (
+            "discarded-false",
+            "false",
+            RecipeCommitted(displayed),
+            false,
+        ),
     ];
     for (label, helper, receipt, succeeds) in cases {
         let mut host = Host {
-            receipt: receipt.to_owned(),
+            receipt,
             helper: helper.to_owned(),
             successes: vec![],
             cells: vec![],

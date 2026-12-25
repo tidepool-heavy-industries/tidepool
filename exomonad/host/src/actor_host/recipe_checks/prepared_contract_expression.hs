@@ -5,5 +5,9 @@ do
     then Check.assertThat "discarded false" False
     else if helper == "await"
       then Check.awaitCell actor "host assertion" "pure True"
-      else Check.assertCell actor "host assertion" "True"
+      else if helper == "turn"
+        then do
+          _ <- Check.turn actor "respond ()"
+          Check.check "host assertion" True
+        else Check.assertCell actor "host assertion" "True"
   pure (42 :: Int)

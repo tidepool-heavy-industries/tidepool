@@ -10,7 +10,7 @@ pub fn recipe_check_decl() -> crate::EffectDecl {
         prompt_card: None,
         constructors: &[
             "RecipeRoot :: RecipeCheck (Text, Int, Int)",
-            "RecipeTurn :: (Text, Int, Int) -> Text -> RecipeCheck Text",
+            "RecipeTurn :: (Text, Int, Int) -> Text -> RecipeCheck RecipeTurnResult",
             "RecipeActivation :: RecipeCheck ((Text, Int, Int), (Text, Text, Maybe Text))",
             "RecipeGit :: (Text, Int, Int) -> [Text] -> RecipeCheck Text",
             "RecipeWrite :: (Text, Int, Int) -> Text -> Text -> RecipeCheck ()",
@@ -21,7 +21,9 @@ pub fn recipe_check_decl() -> crate::EffectDecl {
             "RecipeAssert :: Text -> Bool -> RecipeCheck ()",
             "RecipeRestart :: RecipeCheck Text",
         ],
-        type_defs: &[],
+        type_defs: &[
+            "data RecipeTurnResult = RecipeCommitted Value | RecipeReplied Value | RecipeRejected Text | RecipeIncomplete Text deriving (Show, Eq)",
+        ],
         extra_imports: &[],
         helpers: &[],
         type_params: &[],
