@@ -42,6 +42,7 @@
 //! is the correct outcome, not a limitation to work around.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::create::{DirtyPolicy, EXOMONAD_SNAPSHOT_REF_PREFIX};
@@ -162,18 +163,27 @@ pub(crate) fn write_snapshot(
             detail: "temp index path is not valid UTF-8".to_string(),
         }
     })?;
-    let temp_git = commit.temporary_index(temp_index_path_utf8, |path| {
+    let temp_git = commit.temporary_index(temp_index_path_utf8, &[], |path| {
         captured_paths
             .binary_search_by(|entry| entry.as_str().cmp(path))
             .is_ok()
     })?;
-    if !captured_paths.is_empty() {
+    // The temporary index already records removed gitlinks. Only add their
+    // replacements, which status reports separately as ordinary files.
+    let mut additions = captured_paths
+        .iter()
+        .filter(|path| {
+            !matches!(commit.index_only.get(*path), Some(IndexGitlink::Removed))
+                || pre_status.untracked.binary_search(path).is_ok()
+        })
+        .peekable();
+    if additions.peek().is_some() {
         let mut add_args: Vec<String> = vec![
             "--literal-pathspecs".to_string(),
             "add".to_string(),
             "--".to_string(),
         ];
-        add_args.extend(captured_paths.iter().cloned());
+        add_args.extend(additions.cloned());
         temp_git.try_run(source, &add_args)?;
     }
     let tree = temp_git
@@ -228,26 +238,50 @@ pub(crate) struct SourceCommit<'a> {
     git: &'a GitCli,
     source: &'a Path,
     _guard: GitWriteGuard,
-    index_only: BTreeMap<String, GitOid>,
+    index_only: BTreeMap<String, IndexGitlink>,
+}
+
+enum IndexGitlink {
+    Pin(GitOid),
+    Removed,
 }
 
 impl SourceCommit<'_> {
-    /// A deinitialized submodule has no checkout to supply a pin to git add.
-    /// Seed selected pins from the admitted index first. Git can then apply
-    /// ordinary working-tree changes, including an unstaged directory deletion.
+    /// Git add preserves a gitlink over an empty directory and hides ordinary
+    /// files beneath it. Apply selected index-only changes first, so ordinary
+    /// working-tree additions and deletions see the right kind of path.
     pub(crate) fn temporary_index(
         &self,
         index: &camino::Utf8Path,
-        selected: impl Fn(&str) -> bool,
+        excluded: &[OsString],
+        select_pin: impl Fn(&str) -> bool,
     ) -> Result<GitCli, WorktreeError> {
         let git = self.git.with_env("GIT_INDEX_FILE", index.as_str());
         git.try_run(self.source, &["read-tree", "HEAD"])?;
         let mut overrides = Vec::new();
-        for (path, pin) in &self.index_only {
-            if selected(path) {
-                overrides.push("--cacheinfo".to_owned());
-                overrides.push(format!("160000,{pin},{path}"));
+        let mut removals = Vec::new();
+        for (path, change) in &self.index_only {
+            match change {
+                IndexGitlink::Removed => {
+                    removals.push(OsString::from(format!(":(top,literal){path}")))
+                }
+                IndexGitlink::Pin(pin) if select_pin(path) => {
+                    overrides.push("--cacheinfo".to_owned());
+                    overrides.push(format!("160000,{pin},{path}"));
+                }
+                IndexGitlink::Pin(_) => {}
             }
+        }
+        if !removals.is_empty() {
+            let mut args: Vec<OsString> = vec![
+                "rm".into(),
+                "--cached".into(),
+                "--ignore-unmatch".into(),
+                "--".into(),
+            ];
+            args.extend(removals);
+            args.extend(GitCli::exclusion_pathspecs(excluded));
+            git.try_run(self.source, &args)?;
         }
         if !overrides.is_empty() {
             let mut args = vec!["update-index".to_owned(), "--add".to_owned()];
@@ -393,7 +427,7 @@ fn source_write_scope<'a>(
         for (path, module) in checkout.modules {
             match module {
                 Submodule::Uninitialized(indexed) => {
-                    index_only.insert(path, indexed);
+                    index_only.insert(path, IndexGitlink::Pin(indexed));
                 }
                 Submodule::Unmerged => {
                     changes.insert(path, GitlinkChange::Uncommitted);
@@ -410,8 +444,12 @@ fn source_write_scope<'a>(
     // A retained repository is neither a staged deletion we can simply
     // commit nor an ordinary untracked directory. Git add would silently
     // reintroduce a gitlink without capturing the files inside it.
-    for path in inspect::retained_deleted_gitlinks(git, source)? {
-        changes.insert(path, GitlinkChange::RetainedDeletion);
+    for path in inspect::deleted_gitlinks(git, source)? {
+        if git.try_exists(&source.join(&path).join(".git"))? {
+            changes.insert(path, GitlinkChange::RetainedDeletion);
+        } else {
+            index_only.insert(path, IndexGitlink::Removed);
+        }
     }
     Ok(SourceWriteScope {
         commit: SourceCommit {

@@ -1093,7 +1093,7 @@ struct Deinitialized {
     staged: exomonad_worktree::GitOid,
 }
 
-fn staged_deinitialized_module() -> Deinitialized {
+fn deinitialized_module() -> Deinitialized {
     let upstream = TestRepo::init().unwrap();
     let committed = upstream.writer().commit_file("file", "A", "first").unwrap();
     let source = TestRepo::init().unwrap();
@@ -1111,22 +1111,96 @@ fn staged_deinitialized_module() -> Deinitialized {
     git.try_run(cwd, &["submodule", "deinit", "--", DEP])
         .unwrap();
     assert!(cwd.join(DEP).read_dir().unwrap().next().is_none());
-    git.try_run(
-        cwd,
-        &[
-            "update-index",
-            "--cacheinfo",
-            "160000",
-            staged.as_str(),
-            DEP,
-        ],
-    )
-    .unwrap();
     Deinitialized {
         source,
         _upstream: upstream,
         committed,
         staged,
+    }
+}
+
+fn staged_deinitialized_module() -> Deinitialized {
+    let fixture = deinitialized_module();
+    fixture
+        .source
+        .git()
+        .try_run(
+            fixture.source.path(),
+            &[
+                "update-index",
+                "--cacheinfo",
+                "160000",
+                fixture.staged.as_str(),
+                DEP,
+            ],
+        )
+        .unwrap();
+    fixture
+}
+
+#[test]
+fn source_commits_apply_deinitialized_removal_before_ordinary_replacements() {
+    use exomonad_worktree::WorktreeSpec;
+    for replacement in [false, true] {
+        let fixture = deinitialized_module();
+        let repo = &fixture.source;
+        let (git, cwd) = (repo.git(), repo.path());
+        git.try_run(cwd, &["rm", "--cached", "--", DEP]).unwrap();
+        let file = format!("{DEP}/ordinary\tfile");
+        if replacement {
+            repo.writer().write_file(&file, "replacement").unwrap();
+        }
+        repo.writer().write_file("tracked", "first edit").unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let manager = local_module_manager(repo, scratch.path());
+        let spec = WorktreeSpec::from_current_repository("removed");
+        let before = crate::checkout_state(git, cwd);
+        let snapshot = manager.create(&spec.allow_dirty_snapshot()).unwrap();
+        assert_eq!(crate::checkout_state(git, cwd), before);
+        assert!(snapshot.receipt().snapshot_ref.is_some());
+        if replacement {
+            assert_eq!(
+                std::fs::read_to_string(snapshot.cwd().join(&file)).unwrap(),
+                "replacement"
+            );
+        } else {
+            assert!(!snapshot.cwd().join(DEP).exists());
+        }
+
+        let excluded = git.checkpoint_source(cwd, &[DEP.into()]).unwrap();
+        assert_eq!(
+            git.try_read(cwd, &["rev-parse", &format!("{excluded}:{DEP}")])
+                .unwrap()
+                .trimmed(),
+            fixture.committed.as_str()
+        );
+        assert!(git
+            .stdout_bytes(cwd, &["ls-files", "-z", "--", DEP])
+            .unwrap()
+            .is_empty());
+        repo.writer().write_file("tracked", "second edit").unwrap();
+        let checkpoint = git.checkpoint_source(cwd, &[]).unwrap();
+        assert_eq!(
+            git.try_read(cwd, &["show", "HEAD:tracked"]).unwrap().stdout,
+            "second edit"
+        );
+        if replacement {
+            assert_eq!(
+                git.try_read(cwd, &["show", &format!("{checkpoint}:{file}")])
+                    .unwrap()
+                    .stdout,
+                "replacement"
+            );
+        } else {
+            assert!(git
+                .stdout_bytes(cwd, &["ls-tree", "-z", checkpoint.as_str(), "--", DEP])
+                .unwrap()
+                .is_empty());
+        }
+        assert!(git
+            .stdout_bytes(cwd, &["status", "--porcelain=v1", "-z"])
+            .unwrap()
+            .is_empty());
     }
 }
 

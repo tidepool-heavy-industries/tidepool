@@ -1277,6 +1277,18 @@ impl GitCli {
             .map_err(|error| crate::storage::storage_failure(&error.path, error.source))
     }
 
+    /// Git selects paths relative to the repository root, with literal names
+    /// even when an excluded runtime directory contains pathspec syntax.
+    pub(crate) fn exclusion_pathspecs(
+        excluded: &[OsString],
+    ) -> impl Iterator<Item = OsString> + '_ {
+        excluded.iter().map(|name| {
+            let mut path = OsString::from(":(top,exclude,literal)");
+            path.push(name);
+            path
+        })
+    }
+
     /// Commit all eligible source working-tree changes before a fork. The
     /// temporary index starts at HEAD, so a pre-staged excluded path cannot
     /// enter the commit or be unstaged by the post-commit real-index update.
@@ -1295,15 +1307,8 @@ impl GitCli {
                 .to_owned(),
         );
 
-        // Paths are repository-relative; callers may exclude a root entry or
-        // nested runtime directory. Literal pathspecs prevent Git metacharacters
-        // from changing the exclusion's meaning.
         let mut paths = vec![OsString::from(":(top)")];
-        for name in excluded {
-            let mut path = OsString::from(":(top,exclude,literal)");
-            path.push(name);
-            paths.push(path);
-        }
+        paths.extend(Self::exclusion_pathspecs(excluded));
         let common = inspect::git_common_dir(&self.on_host(), repo)?;
         let temporary = tempfile::Builder::new()
             .prefix("exomonad-checkpoint-")
@@ -1347,34 +1352,33 @@ impl GitCli {
         ];
         deleted_args.extend(paths.iter().cloned());
         let deleted = split(self.stdout_bytes(repo, &deleted_args)?);
-        let temp_git = commit.temporary_index(index, |path| {
+        let temp_git = commit.temporary_index(index, excluded, |path| {
             staged.contains(path.as_bytes()) && !deleted.contains(path.as_bytes())
         })?;
         let mut eligible = split(temp_git.stdout_bytes(repo, &list)?);
         eligible.extend(staged.into_iter().filter(|path| !deleted.contains(path)));
-        if eligible.is_empty() {
-            return Ok(head);
+        // A removed gitlink can be the only selected change.
+        if !eligible.is_empty() {
+            let pathspec_file = temporary.path().join("paths");
+            let mut pathspecs = Vec::new();
+            for path in eligible {
+                pathspecs.extend_from_slice(b":(top,literal)");
+                pathspecs.extend_from_slice(&path);
+                pathspecs.push(0);
+            }
+            std::fs::write(&pathspec_file, pathspecs)
+                .map_err(|error| crate::storage::storage_failure(&pathspec_file, error))?;
+            let mut add = vec![
+                OsString::from("add"),
+                OsString::from("-A"),
+                OsString::from("-f"),
+                OsString::from("--pathspec-file-nul"),
+            ];
+            let mut file_arg = OsString::from("--pathspec-from-file=");
+            file_arg.push(&pathspec_file);
+            add.push(file_arg);
+            temp_git.try_run(repo, &add)?;
         }
-
-        let pathspec_file = temporary.path().join("paths");
-        let mut pathspecs = Vec::new();
-        for path in eligible {
-            pathspecs.extend_from_slice(b":(top,literal)");
-            pathspecs.extend_from_slice(&path);
-            pathspecs.push(0);
-        }
-        std::fs::write(&pathspec_file, pathspecs)
-            .map_err(|error| crate::storage::storage_failure(&pathspec_file, error))?;
-        let mut add = vec![
-            OsString::from("add"),
-            OsString::from("-A"),
-            OsString::from("-f"),
-            OsString::from("--pathspec-file-nul"),
-        ];
-        let mut file_arg = OsString::from("--pathspec-from-file=");
-        file_arg.push(&pathspec_file);
-        add.push(file_arg);
-        temp_git.try_run(repo, &add)?;
 
         let changed = match temp_git.run(
             repo,
@@ -1491,7 +1495,7 @@ pub mod inspect {
 
     /// A staged removal is absent from ls-files. Read HEAD's mode directly
     /// from the staged diff so regular-file deletions remain byte-transparent.
-    pub(crate) fn retained_deleted_gitlinks(
+    pub(crate) fn deleted_gitlinks(
         git: &GitCli,
         source: &Path,
     ) -> Result<Vec<String>, WorktreeError> {
@@ -1510,7 +1514,7 @@ pub mod inspect {
         )?;
         // Disabling renames makes every deletion exactly a header and a path.
         let mut fields = nul_terminated_fields(&bytes).map_err(|e| storage_failure(source, e))?;
-        let mut retained = Vec::new();
+        let mut deleted = Vec::new();
         while let Some(header) = fields.next() {
             let path = fields
                 .next()
@@ -1521,12 +1525,10 @@ pub mod inspect {
             }
             if header.starts_with(b":160000 ") {
                 let path = path_text(path).map_err(|e| storage_failure(source, e))?;
-                if git.try_exists(&source.join(path).join(".git"))? {
-                    retained.push(path.to_owned());
-                }
+                deleted.push(path.to_owned());
             }
         }
-        Ok(retained)
+        Ok(deleted)
     }
 
     // Each admitted checkout reports its own files and pin changes. Avoid
