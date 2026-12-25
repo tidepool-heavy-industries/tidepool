@@ -11,7 +11,7 @@ data Topic = Coverage | Repetition | Survey deriving (Eq, Show, Enum, Bounded)
 
 gate :: Topic -> (Text, Text)
 gate Coverage =
-  ("review_coverage", "Is the agent currently examining existing tests or examples to decide what behavior is covered, missing, or worth adding? Include inspecting assertions or test tables. Exclude merely reading test instructions.")
+  ("review_coverage", "Is the agent examining what a test or example covers, or changing how an existing test observes a result? Include inspecting assertions or test tables. Exclude merely reading test instructions.")
 gate Repetition =
   ("review_repetition", "Does the latest attempt retry a specific unresolved obstacle visible in an earlier turn? Look for a repeated diagnostic, failed search or guess. Exclude surveying different callers, checking an edit, or simply staying on task.")
 
@@ -31,6 +31,7 @@ questions Coverage =
   , ("coverage_specific", "Do the visible assertions already check the precise failure cause or exact result being investigated, including any relevant payload?")
   , ("coverage_contradiction", "Does the agent explicitly claim a test input is missing while a visible test already contains that exact input? A test with a weaker assertion can still contain the input. Require both the claim and matching input.")
   , ("coverage_distinguished", "Does the agent explicitly distinguish a missing input from an existing input with an insufficient assertion?")
+  , ("coverage_bypass", "Does the current edit replace a test of an observable result with a direct call to an internal helper, so the test could pass if the public operation stopped delivering the result? Require evidence of both routes. Exclude additional helper tests that preserve the original check.")
   ]
 questions Repetition =
   [ ("repeat_same_obstacle", "Did the latest attempt run into the same concrete obstacle as an earlier attempt? Require visible results from both attempts.")

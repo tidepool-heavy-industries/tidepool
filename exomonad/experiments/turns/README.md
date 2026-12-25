@@ -235,6 +235,15 @@ Map `job` over the assignments. Check for repeated paths and missing work
 before you call `forkTasks`. The task already conveys the path and source to
 each worker. Keeping the lead's survey short also keeps every capture small.
 
+For an implementation and an independent test, agree on the public entry
+point and observable behavior before forking. Leave the examples, oracle
+and algorithm to the respective writers. Keep their drafts separate until
+both commits arrive. Worktrees share Git refs, so this takes cooperation.
+Run the test commit against the starting point and the proposed fix. If
+integration changes a test, compare its assertions with the submitted tree.
+The `coverage_bypass` question flags a switch from observing a result to
+calling an internal helper directly.
+
 After committing, a worker can use `candidateHere` to get the commit from
 its own bound checkout. Pass the checks it actually ran and the checks
 still owed. Each worker must settle its request with `respond`. Ending a
