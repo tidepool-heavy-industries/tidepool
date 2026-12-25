@@ -321,12 +321,8 @@ fn prepare_recipe(entry: &str, selected: &FrozenWorkspace) -> Result<PreparedRec
         },
         |_, _, _| {},
     );
-    if !outcome.cleanup.observation().is_confirmed() {
-        return Err(Box::new(super::PreparationCleanupUnconfirmed { outcome }));
-    }
-    let artifacts = outcome
-        .action?
-        .map_err(|error| -> Box<dyn std::error::Error> {
+    let artifacts =
+        super::finish_preparation(outcome)?.map_err(|error| -> Box<dyn std::error::Error> {
             Box::new(render_recipe_compile_error(error, &source, entry))
         })?;
     Ok(PreparedRecipe {
@@ -1181,10 +1177,11 @@ mod tests {
 
     #[test]
     fn preparation_refusal_and_unconfirmed_cancellation_never_authorize_execution() {
+        type Action = Result<i32, Box<dyn std::error::Error>>;
         for refuses in [false, true] {
             for confirmed in [false, true] {
                 let mut executed = false;
-                let result = super::super::run_compiler_preparation(|settlement| {
+                let result = super::super::run_compiler_preparation(|settlement| -> Action {
                     settlement(if confirmed {
                         tidepool_runtime::CompilerTransactionClose::Clean
                     } else {
@@ -1210,9 +1207,12 @@ mod tests {
                 assert_eq!(executed, confirmed && !refuses);
                 assert_eq!(result.is_ok(), confirmed && !refuses);
                 if !confirmed {
-                    assert!(result
+                    let withheld = result
                         .unwrap_err()
-                        .is::<super::super::PreparationCleanupUnconfirmed<i32>>());
+                        .downcast::<super::super::PreparationCleanupUnconfirmed<Action>>()
+                        .expect("cleanup takes precedence over the action");
+                    assert!(!withheld.outcome.cleanup.observation().is_confirmed());
+                    assert_eq!(withheld.outcome.action.unwrap().is_err(), refuses);
                 }
             }
         }

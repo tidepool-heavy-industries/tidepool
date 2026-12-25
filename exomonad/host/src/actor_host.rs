@@ -3031,10 +3031,6 @@ fn runtime_namespace(run_root: &Path) -> String {
         .to_owned()
 }
 
-/// Builds the exact producer identity `input_control` and the host-input
-/// queue key rows against. The only owner of this format; a reader matching
-/// queue rows (`run_map`'s review) must call this rather than re-deriving it.
-
 struct CompiledExomonadDriver {
     preamble: String,
     include: Vec<PathBuf>,
@@ -3049,16 +3045,26 @@ pub(crate) fn run_compiler_preparation<T: 'static>(
         &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
     ) -> Result<T, Box<dyn std::error::Error>>,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    let mut owner = exomonad_actor::CompilerPreparationOwner::new();
-    let outcome = owner.run(action);
+    finish_preparation(exomonad_actor::CompilerPreparationOwner::new().run(action))?
+}
+
+type PreparationOutcome<T> = exomonad_actor::CompilerPreparationOutcome<
+    Result<T, exomonad_actor::ResidentActorWorkbenchError>,
+>;
+
+/// Keep the entire admission and action result with its owner until close is
+/// confirmed. Even an action refusal must not hide an unconfirmed close.
+fn finish_preparation<T: 'static>(
+    outcome: PreparationOutcome<T>,
+) -> Result<T, Box<dyn std::error::Error>> {
     if !outcome.cleanup.observation().is_confirmed() {
         return Err(Box::new(PreparationCleanupUnconfirmed { outcome }));
     }
-    outcome.action?
+    Ok(outcome.action?)
 }
 
 struct PreparationCleanupUnconfirmed<T> {
-    outcome: exomonad_actor::CompilerPreparationOutcome<T>,
+    outcome: PreparationOutcome<T>,
 }
 impl<T> fmt::Debug for PreparationCleanupUnconfirmed<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
