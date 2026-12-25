@@ -92,7 +92,7 @@ fn activation_compile_failure_keeps_stage_typed_diagnostics_and_bounded_text() {
             diagnostic.cause,
             Some(tidepool_toolchain::failclass::CompileFailureCause::SourceDiagnostics,)
         );
-        assert!(diagnostic.message.len() <= ACTIVATION_COMPILE_DIAGNOSTIC_BYTES);
+        assert!(diagnostic.message.len() <= WORKBENCH_COMPILE_DIAGNOSTIC_BYTES);
         assert!(diagnostic.message.contains("CellCheck.hs:46:3"));
         assert!(diagnostic.message.contains("original compiler detail"));
         assert!(diagnostic.message.contains("last compiler detail"));
@@ -605,4 +605,51 @@ fn nested_failure_history_retains_delivery_and_publication_envelope() {
     assert_eq!(facts.delivery, FailureResponseDelivery::Consumed);
     assert!(facts.requires_recovery);
     assert_eq!(facts.fallback, FailureFallback::Forbidden);
+}
+
+#[test]
+fn worker_failure_reaches_the_actor_with_both_messages_and_its_original_class() {
+    use tidepool_toolchain::diag::{DiagnosticSeverity, ExtractDiag};
+    use tidepool_toolchain::failclass::CompileFailureCause;
+    let failure = || {
+        CompileError::WorkerFailure(
+            [
+                "missing original definition".into(),
+                format!("{}last compiler detail", "λ".repeat(10_000)),
+            ]
+            .into_iter()
+            .map(|message| ExtractDiag {
+                span: None,
+                severity: DiagnosticSeverity::Error,
+                message,
+            })
+            .collect(),
+        )
+    };
+    for source in [
+        ResidentActorWorkbenchError::CellCheck(failure().into()),
+        ResidentActorWorkbenchError::Compile(failure()),
+    ] {
+        let observed = source.into_kernel_behavior_error();
+        assert!(
+            observed.detail.contains("missing original definition"),
+            "{}",
+            observed.detail
+        );
+        assert!(observed.detail.contains("last compiler detail"));
+        assert!(
+            observed.detail.split_once('\n').unwrap().1.len() <= WORKBENCH_COMPILE_DIAGNOSTIC_BYTES
+        );
+        let retained = observed.diagnostic.unwrap();
+        assert_eq!(retained.class, FailureClass::Infra);
+        assert_eq!(retained.cause, Some(CompileFailureCause::WorkerFailure));
+        assert_eq!(
+            retained.phase,
+            tidepool_toolchain::failclass::Phase::Compile
+        );
+        // Terminal records and model-visible text have different budgets.
+        assert!(retained.message.contains("missing original definition"));
+        assert!(retained.message.contains("last compiler detail"));
+        assert!(retained.message.len() < 20_000);
+    }
 }

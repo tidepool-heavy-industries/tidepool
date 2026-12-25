@@ -82,7 +82,7 @@ fn compile_facts(
         tidepool_runtime::failclass::compile_failure_facts(error),
         cause,
     );
-    facts.diagnostic = Some(activation_compile_diagnostic(error));
+    facts.diagnostic = Some(workbench_compile_diagnostic(error));
     facts
 }
 

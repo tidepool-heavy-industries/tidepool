@@ -8776,19 +8776,44 @@ impl std::fmt::Display for ActivationCompileStage {
     }
 }
 
-const ACTIVATION_COMPILE_DIAGNOSTIC_BYTES: usize = 8192;
+const WORKBENCH_COMPILE_DIAGNOSTIC_BYTES: usize = 8192;
 
-fn activation_compile_diagnostic(
+fn workbench_compile_diagnostic(
     error: &CompileError,
 ) -> tidepool_toolchain::failclass::FailureEnvelope {
     let mut diagnostic = classify_compile(error);
-    // Preserve original diagnostic coordinates without inventing an authored
-    // excerpt or a wrapper-to-cell offset.
+    // Only source diagnostics need coordinate-aware rendering. Other failures
+    // already carry their full message in the typed compiler envelope.
+    if matches!(error, CompileError::Diagnostics(_)) {
+        diagnostic.message = tidepool_runtime::session::render_cell_compile_error(error, "");
+    }
     diagnostic.message = crate::workbench_display::bounded_output(
-        &tidepool_runtime::session::render_cell_compile_error(error, ""),
-        ACTIVATION_COMPILE_DIAGNOSTIC_BYTES,
+        &diagnostic.message,
+        WORKBENCH_COMPILE_DIAGNOSTIC_BYTES,
     );
     diagnostic
+}
+
+// These compiler errors render just a count. Keep that context alongside the
+// diagnostic in the actor detail used by callers without a structured receipt.
+fn compile_detail(error: &CompileError) -> String {
+    match error {
+        CompileError::WorkerFailure(ds)
+        | CompileError::InputRejected(ds)
+        | CompileError::Diagnostics(ds)
+            if !ds.is_empty() =>
+        {
+            format!("{error}\n{}", workbench_compile_diagnostic(error).message)
+        }
+        _ => error.to_string(),
+    }
+}
+
+fn cell_check_detail(failure: &tidepool_runtime::session::CellCheckFailure) -> String {
+    match &failure.cause {
+        tidepool_runtime::session::CellCheckCause::Compiler(error) => compile_detail(error),
+        _ => failure.to_string(),
+    }
 }
 
 fn admit_explicit_effects(
@@ -8906,11 +8931,11 @@ pub enum ResidentActorWorkbenchError {
     CompileView(#[from] ActorCompileViewError),
     #[error("resident machine checkout failed: {0}")]
     Checkout(CheckoutError<String>),
-    #[error("resident workbench compiler failed: {0}")]
+    #[error("resident workbench compiler failed: {}", compile_detail(.0))]
     Compile(CompileError),
     #[error(transparent)]
     WorldInspection(tidepool_runtime::session::WorldInspectionError),
-    #[error("resident cell check failed: {0}")]
+    #[error("resident cell check failed: {}", cell_check_detail(.0))]
     CellCheck(tidepool_runtime::session::CellCheckFailure),
     #[error("resident workbench compiler infrastructure failed:\n{0}")]
     CompileInfrastructure(tidepool_toolchain::failclass::FailureEnvelope),
@@ -8957,7 +8982,7 @@ pub enum ResidentActorWorkbenchError {
     MachineLost,
     #[error("resident workbench task panicked or was cancelled: {0}")]
     Join(tokio::task::JoinError),
-    #[error("could not compile the typed completion input during {stage}:\n{}", activation_compile_diagnostic(.error).message)]
+    #[error("could not compile the typed completion input during {stage}:\n{}", workbench_compile_diagnostic(.error).message)]
     InputCompilation {
         stage: ActivationCompileStage,
         #[source]
