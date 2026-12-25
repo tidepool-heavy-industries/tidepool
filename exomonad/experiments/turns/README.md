@@ -190,7 +190,7 @@ Use the [host setup](../../docs/getting-started.md) and a bounded systemd
 user slice. The host needs Jev configured and an existing DeepSeek credential
 file. `EXO` is the absolute path to the matched Exomonad executable or a
 wrapper preserving stdout and forwarding arguments. Source builds use the
-repository's admitted `just --set native_profile production exomonad-run`
+repository's admitted `just exomonad-run`
 entry point. After a successful init, the runner uses the run’s retained
 executable for the probe, operator input, cleanup and evidence. An interrupted
 init still uses the launcher to stop the session by its recorded run ID.

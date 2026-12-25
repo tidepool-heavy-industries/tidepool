@@ -38,23 +38,24 @@ git clone --recurse-submodules https://github.com/tidepool-heavy-industries/tide
 cd tidepool
 # After provisioning this checkout's buck-out mount:
 swarm-build bash scripts/buck2-configure.sh
-swarm-build just --set native_profile production exomonad-build
+swarm-build just exomonad-build
 ```
 
 `just exomonad-build` builds `//build/package:local_runtime` without starting
-a run. The local entrypoint selects the host, compiler, stdlib sources and
+a run. Keep the default `fast-dev` profile across builds, tests and interactive
+sessions to reuse compilation work. The local entrypoint selects the host, compiler, stdlib sources and
 browser assets from those declared build products. Configure materializes and
 roots its selected Nix outputs before publishing `.buckconfig.local`.
 
 From the Tidepool checkout, run the current local products directly:
 
 ```bash
-swarm-build just --set native_profile production exomonad-run new /path/to/your/project
-swarm-build just --set native_profile production exomonad-init \
+swarm-build just exomonad-run new /path/to/your/project
+swarm-build just exomonad-init \
   --workspace /path/to/your/project --no-attach
 ```
 
-Use `swarm-build just --set native_profile production exomonad-run COMMAND ...`
+Use `swarm-build just exomonad-run COMMAND ...`
 for the other operations below. The runtime entrypoint supplies its matching
 inputs through `EXOMONAD_RUNTIME_INPUTS`. See [the package guide](../../build/package/README.md)
 for the local input contract. Compilation alone does not establish that a live
@@ -72,7 +73,7 @@ deployment artifacts.
 From the Tidepool checkout:
 
 ```bash
-swarm-build just --set native_profile production exomonad-run \
+swarm-build just exomonad-run \
   new /path/to/your/project
 ```
 
@@ -169,7 +170,7 @@ authoritative candidate validation before publication.
 ## Typecheck a workspace with `exomonad check`
 
 ```bash
-swarm-build just --set native_profile production exomonad-run \
+swarm-build just exomonad-run \
   check --workspace /path/to/your/project
 ```
 
@@ -263,7 +264,7 @@ For an OpenAI run, select an explicit OpenAI model and reasoning pair instead.
 For native ChatGPT plan authentication, sign in with a separate Exomonad record:
 
 ```bash
-swarm-build just --set native_profile production exomonad-run \
+swarm-build just exomonad-run \
   auth login --credential-file /absolute/private/path/chatgpt.json
 ```
 
@@ -344,7 +345,7 @@ its zero value does not establish free inference. No price or missing token coun
 is inferred. Live cache effectiveness and cost require actual provider evidence.
 
 ```bash
-swarm-build just --set native_profile production exomonad-init \
+swarm-build just exomonad-init \
   --workspace /path/to/your/project
 ```
 

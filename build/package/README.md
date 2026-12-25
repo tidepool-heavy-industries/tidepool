@@ -13,8 +13,8 @@ normal configure entrypoint. `--tests` selects test tools when running controls;
 
 ```sh
 swarm-build bash scripts/buck2-configure.sh --tests
-swarm-build just --set native_profile production exomonad-build
-swarm-build just --set native_profile production exomonad-init \
+swarm-build just exomonad-build
+swarm-build just exomonad-init \
   --workspace /absolute/persona-workspace --session persona --no-attach
 ```
 
@@ -105,12 +105,14 @@ supported. Local deployment does not weaken those distinctions.
 
 ## Profiles and verification
 
-Production selects O3 first-party Rust and O2 GHC. Fast-dev leaves host/libtest
-at O0 while optimizing selected hot libraries; its poll-stack behavior differs.
-Use production for the live DeepSeek-primary handoff with ordinary CLI thread
-policy. A hosted test's explicit larger stack does not prove default CLI safety.
-Profile changes have independent action keys; warm fast-dev products do not
-establish production build time or disk requirements.
+Use the default `fast-dev` for local coding sessions and tests. It keeps
+the host at O0, optimizes the hot engine libraries and reuses local rustc
+state for selected targets. Test stack policy can differ from the CLI.
+Check startup, worktree forks, replies and reload using the ordinary CLI.
+
+For an optimized comparison, use `just --set native_profile production` for
+both build and launch. Production selects O3 first-party Rust and O2 GHC.
+Each profile has separate action keys and needs its own warm-up.
 
 Run the smallest affected controls through the declared targets:
 
@@ -131,6 +133,6 @@ CLI help. It detects action-publication path mismatches; it is not live-provider
 or actor-startup acceptance.
 
 A built action, validated record or model-free test does not establish a live
-coding trial. Retain the actual production source/profile, DeepSeek configuration
+coding trial. Retain the actual source and profile, DeepSeek configuration
 without credentials, file effects, typed helper replies, executed checks, diff,
 continued interaction and truthful shutdown/restart evidence.

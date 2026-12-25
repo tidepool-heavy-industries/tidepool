@@ -659,7 +659,7 @@ populates the host's NativeLink action cache:
 
 ```sh
 swarm-build bash -lc 'TIDEPOOL_BUCK_CACHE=true bash scripts/buck2-configure.sh --tests'
-swarm-build bash scripts/buck2-run.sh build -j8 //tidepool/repr:tidepool_repr
+swarm-build just build //bridge/atomic-write:tidepool_atomic_write
 ```
 
 Every action still runs on this host. The execution platform enables
@@ -675,10 +675,13 @@ default-isolation daemon after writing the file, so the next invocation starts
 with the new client. Without that restart, builds still succeed but every
 upload fails with `No engine address` and the cache never fills.
 
-Do not pass `--local-only` or `-c remote.enabled=false` in cache mode: both
-select the local-only platform and bypass the cache. Configuration stays per
-checkout, but the cache is shared, so a checkout of the same source and
-toolchain resolves its graph from CAS. Measured on 2026-10-19 at `7b4d4111a0`:
+Use the ordinary Just commands in a configured checkout. In cache mode
+`scripts/buck2-run.sh` removes the local-only Buck overrides while preserving
+program arguments after `--`. Local incremental actions keep their state in
+that checkout. Qualify cache sharing for the intended targets by comparing
+action digests and execution counts in two checkouts, including a source edit
+and restore. Report configure time separately. The following measurements
+cover one target at `7b4d4111a0` on 2026-10-19.
 
 | Case | Executed | Cache hits | Wall |
 |---|---|---|---|
