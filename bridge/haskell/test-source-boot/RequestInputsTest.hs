@@ -5085,7 +5085,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             [(driver,1),(shared,1),(direct,1),(inMemory,1)] $
             issueCanonicalRecipe (PhysicalCanonical 2 Nothing) compiler identity reference (rootB </> "slice-resident") 154
               imports recipe [(0,PlannedBind 154)] $ \directory -> do
-                TList (TString "TPCWPRIVATE1":_) <- readCodecTerm (directory </> "item-0" </> "world-item.cbor")
+                TList (TString "TPCWPRIVATE2":_) <- readCodecTerm (directory </> "item-0" </> "world-item.cbor")
                 -- This callback is after preparation and before publication.
                 -- Commit the wider demand from a second lane, then let this
                 -- older narrow result finish last against the same owner.
@@ -6375,6 +6375,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
       evidence = BS8.unlines
         ["{-# LANGUAGE FlexibleInstances, TypeFamilies #-}","{-# OPTIONS_GHC -Wno-orphans #-}"
         ,"module SelectionEvidence where","import Prelude"
+        ,"class SelectionClass a","instance SelectionClass Bool"
         ,"instance Eq (Bool -> Bool) where f == g = f False == g False && f True == g True"
         ,"type family SelectionFamily a","type instance SelectionFamily Bool = Bool"]
       template extra package = unlines
@@ -6761,10 +6762,12 @@ privateWorldDrivers facts directory packet expected =
               fail ("private driver escaped into finalized or native support: " ++ show owners)
             [binding,_] <- forM [0,1] $ \ordinal -> do
               let child = output </> ("item-" ++ show ordinal)
-              TList [TString "TPCWPRIVATE1",_,_,_,TInt i,slot,_,_,_,TList [_,TString owner,_,_,_]
-                ,TList [TBytes checked,TBytes program,TList orphans,TList families],_,TList files] <-
+              TList [TString "TPCWPRIVATE2",_,_,_,TInt i,slot,_,_,_,TList [_,TString owner,_,_,_]
+                ,TList [TBytes checked,TBytes program,TList orphans,TList families,TList instances],_,TList files] <-
                   readCodecTerm (child </> "world-item.cbor")
               let evidence = TList [TString "main",TString "SelectionEvidence"]
+              unless ([() | TList [ownerKey,TList [_,_],TList [_]] <- instances, ownerKey == evidence] == [()]) $
+                fail "private entry lost visible HOME dictionary or family identities"
               unless (evidence `elem` orphans && evidence `elem` families) $
                 fail "private entry lost transitive orphan or family-instance owners"
               issuedFiles <- forM files $ \entry -> do

@@ -1,5 +1,12 @@
 //! Real parked inputs through thin original-type issuance and affine mounting.
 
+fn only_execution(input: &AuthenticatedInputContext) -> &Arc<OriginalExecutionContext> {
+    let OriginalExecutionContexts::Unique(owner) = &input.execution else {
+        panic!("a freshly instantiated site has one original execution");
+    };
+    owner
+}
+
 #[test]
 fn retired_observer_panic_preserves_resuspended_frame_for_explicit_abort() {
     #[derive(Debug)]
@@ -1862,6 +1869,13 @@ fn try_check_fixture_cell(
 ) -> Result<CheckedFixtureCell, turn::CellCheckFailure> {
     let _ = declaration_count;
     let admission = plan_fixture_cell(resident, recipe, source, execution);
+    finish_fixture_cell(resident, admission)
+}
+
+fn finish_fixture_cell(
+    resident: &mut TestSession,
+    admission: crate::session::CellAdmissionWork,
+) -> Result<CheckedFixtureCell, turn::CellCheckFailure> {
     let original = resident.public_source.original_source().clone();
     let prepared = original
         .with_source_compiler_transaction(
@@ -2671,20 +2685,14 @@ fn resident_parcel_preserves_original_authenticated_request_across_sessions() {
     assert_ne!(producer, [0; 32]);
     assert_eq!(retained_context.toolchain_identity_sha256(), producer);
     assert_eq!(
-        original.authenticated_inputs[&site]
-            .execution
-            .require_unique(site)
-            .unwrap()
+        only_execution(&original.authenticated_inputs[&site])
             .evidence
             .context()
             .toolchain_identity_sha256(),
         producer
     );
     assert!(
-        !original.authenticated_inputs[&site]
-            .execution
-            .require_unique(site)
-            .unwrap()
+        !only_execution(&original.authenticated_inputs[&site])
             .evidence
             .context()
             .artifact_view()
@@ -2810,14 +2818,7 @@ fn resident_parcel_preserves_original_authenticated_request_across_sessions() {
     assert_eq!(destination.outstanding_custody(), 0);
 }
 
-/// The compiler issues one stable imported request site into two original
-/// outputs. Their unused overlap may compose; executing that site must not
-/// guess which output's original instance environment should render its input.
-#[test]
-fn shared_request_site_composes_but_demands_unique_original_preview_context() {
-    use proptest::prelude::*;
-    use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
-
+fn shared_request_recipe() -> (tempfile::TempDir, Arc<InputRecipe>) {
     let (root, base) = InputFixture::source_recipe(false);
     let home = root.path().join("home");
     std::fs::create_dir(&home).unwrap();
@@ -2836,6 +2837,234 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
         base.row.clone(),
         include,
     ));
+    (root, recipe)
+}
+
+// Resident cells issue private drivers. A custom template would produce
+// ordinary module evidence and miss the shared private-driver case.
+fn compile_request_cell(
+    source: &mut TestSession,
+    recipe: &InputRecipe,
+    execution: &Arc<crate::session::PrivateExecutionAdmission>,
+    text: &str,
+) -> (Vec<BoundBinder>, CompiledTurn) {
+    source
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..source.public_context()
+        })
+        .unwrap();
+    let specification = tidepool_extract_cmd::WorldCellRecipe {
+        source: text.to_owned(),
+        environment: tidepool_extract_cmd::WorldCellEnvironment::Resident {
+            preamble: crate::session::resident_world_cell_environment(&recipe.preamble, ""),
+            effect_row: recipe.row.clone(),
+        },
+    };
+    let admission = super::world_cell_test_support::plan_fixture_specification_for(
+        &mut source.resident,
+        Arc::new(specification),
+        execution.clone(),
+    )
+    .unwrap();
+    let cell = finish_fixture_cell(source, admission).unwrap();
+    let last = cell.checked.items.len() - 1;
+    // A prologue can precede one or more declarations before the statement.
+    for index in 0..last {
+        let item = cell.checked.checked_item(index).unwrap();
+        assert!(item.planned_declaration().is_some());
+        source_action(source, |source, _| {
+            let reservation = source
+                .admit_checked_item(cell.prefix.clone(), item)
+                .unwrap();
+            source.adopt_checked_declaration(reservation).unwrap();
+        });
+    }
+    let (bound, compiled, _) = cell.compile_binding(source, last);
+    (bound, compiled)
+}
+
+#[test]
+fn checked_request_reuses_the_same_site_after_importing_a_previous_value() {
+    let (root, recipe) = shared_request_recipe();
+    let session = SessionId(1816);
+    let mut source = InputFixture::fresh_in(session, &root, &recipe);
+    let previous = begin_fixture_execution(&mut source);
+    let (bound, producer) = compile_request_cell(
+        &mut source,
+        &recipe,
+        &previous,
+        r#"import qualified Data.Text as Question
+firstQuestion = Question.pack "first question"
+saved <- do
+  answer <- Shared.emit firstQuestion
+  pure ("second question" :: Text, answer)"#,
+    );
+    let reservation = suspended(
+        source_action(&mut source, |source, _| {
+            source.run_checked_fixture(producer.code(), &bound)
+        })
+        .unwrap(),
+    );
+    let fixture = InputFixture {
+        root,
+        session,
+        recipe: recipe.clone(),
+        producer,
+    };
+    let (submission, activation) = fixture.deliver(&mut source, reservation, 1);
+    let first_site = parked_site(&mut source, &activation);
+    let realm = source.parked_realm(&activation).unwrap();
+    let input = source
+        .capture_activation_input(&activation, realm, first_site)
+        .unwrap();
+    assert_eq!(
+        preview_in_receiver(&mut source, input, &recipe),
+        serde_json::json!(["first question", false]),
+    );
+    assert!(matches!(
+        fixture.resume_activation(&mut source, activation),
+        ResidentOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        settle_request_submission(&mut source, submission),
+        ResidentOutcome::Completed { .. }
+    ));
+    publish_checked_fixture(&mut source, &previous, 1);
+    source.set_run_context(source.public_context()).unwrap();
+    source.retire_scope(previous.private_scope());
+
+    let execution = begin_fixture_execution(&mut source);
+    let (bound, producer) = compile_request_cell(
+        &mut source,
+        &recipe,
+        &execution,
+        "let askAgain :: Int -> Eff '[Replies] ()\n    askAgain _ = Shared.emit (fst saved)",
+    );
+    assert!(matches!(
+        source_action(&mut source, |source, _| source
+            .run_checked_fixture(producer.code(), &bound))
+        .unwrap(),
+        ResidentOutcome::Completed { .. }
+    ));
+    let action = source
+        .retain_visible_binding_custody("askAgain")
+        .unwrap()
+        .unwrap();
+    let reservation = suspended(
+        source_action(&mut source, |source, _| {
+            source.run_rooted_entry("askAgain", action, 1, RealmId::ROOT, None)
+        })
+        .unwrap(),
+    );
+    let fixture = InputFixture {
+        producer,
+        ..fixture
+    };
+    let (submission, activation) = fixture.deliver(&mut source, reservation, 2);
+    let site = parked_site(&mut source, &activation);
+    assert_eq!(site, first_site);
+    let realm = source.parked_realm(&activation).unwrap();
+    let provenance = source.parked_program_provenance(&activation).unwrap();
+    let contexts = provenance.authenticated_inputs[&site]
+        .execution
+        .contexts()
+        .collect::<Vec<_>>();
+    assert!(
+        contexts.len() >= 2,
+        "the previous value retained the same callable site"
+    );
+    let input = source
+        .capture_activation_input(&activation, realm, site)
+        .unwrap();
+    assert_eq!(input.display.agreeing.len() + 1, contexts.len());
+    let mut reverse = OriginalExecutionContexts::Unique(Arc::clone(contexts.last().unwrap()));
+    for context in contexts.iter().rev() {
+        reverse.merge(&OriginalExecutionContexts::Unique(Arc::clone(context)));
+    }
+    let repeated = reverse.capture_display(site, &input.prototype).unwrap();
+    assert_eq!(
+        repeated.execution_digest(),
+        input.display.execution_digest()
+    );
+    assert!(Arc::ptr_eq(&repeated.renderer, &input.display.renderer));
+    source.set_run_context(source.public_context()).unwrap();
+    assert_eq!(
+        preview_in_receiver(&mut source, input, &fixture.recipe),
+        serde_json::json!(["second question", false]),
+    );
+    assert!(matches!(
+        fixture.resume_activation(&mut source, activation),
+        ResidentOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        settle_request_submission(&mut source, submission),
+        ResidentOutcome::Completed { .. }
+    ));
+}
+
+#[test]
+fn checked_request_refuses_changed_private_instances() {
+    let (root, recipe) = shared_request_recipe();
+    let session = SessionId(1817);
+    let mut source = InputFixture::fresh_in(session, &root, &recipe);
+    // Keep the source generation, input and helper identical. In particular,
+    // the locally defined class contributes a non-orphan instance.
+    let mut inputs = Vec::new();
+    for (index, declaration) in [
+        "neutralMarker = (0 :: Int)",
+        "class Marker a\ninstance Marker Int",
+        "{-# LANGUAGE TypeFamilies #-}\ntype family Marker a\ntype instance Marker Int = Bool",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let execution = begin_fixture_execution(&mut source);
+        let (bound, producer) = compile_request_cell(
+            &mut source,
+            &recipe,
+            &execution,
+            &format!("{declaration}\n_ <- Shared.emit \"same\""),
+        );
+        assert!(bound.is_empty());
+        let fixture = InputFixture {
+            root: tempfile::tempdir().unwrap(),
+            session,
+            recipe: recipe.clone(),
+            producer,
+        };
+        let reservation = fixture.start(&mut source);
+        let (submission, activation) = fixture.deliver(&mut source, reservation, index as i64 + 1);
+        let site = parked_site(&mut source, &activation);
+        let realm = source.parked_realm(&activation).unwrap();
+        inputs.push(
+            source
+                .capture_activation_input(&activation, realm, site)
+                .unwrap(),
+        );
+        assert!(matches!(
+            fixture.resume_activation(&mut source, activation),
+            ResidentOutcome::Completed { .. }
+        ));
+        assert!(matches!(
+            settle_request_submission(&mut source, submission),
+            ResidentOutcome::Completed { .. }
+        ));
+        source.set_run_context(source.public_context()).unwrap();
+    }
+    for changed in &inputs[1..] {
+        assert_eq!(inputs[0].site, changed.site);
+        assert_conflicting_displays(&inputs[0], changed);
+    }
+}
+
+#[test]
+fn shared_request_site_composes_but_demands_unique_original_preview_context() {
+    // Two independent values carry the same imported site into the request.
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
+
+    let (root, recipe) = shared_request_recipe();
     let session = SessionId(1791);
     let mut source = InputFixture::fresh_in(session, &root, &recipe);
     let actual_source = source.public_source.original_source().clone();
@@ -3316,18 +3545,11 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
             retained.same_selected_acquisitions(&recomputed),
             "retained plan agrees with fresh selected-fact recomputation"
         );
-        for input in retained.authenticated_inputs.values() {
-            let owner = input.execution.require_unique(0).unwrap();
-            let independent = recomputed
-                .authenticated_inputs
-                .values()
-                .find(|other| other.types.same_authenticated_types(&input.types))
-                .unwrap()
-                .execution
-                .require_unique(0)
-                .unwrap();
+        for (site, input) in &retained.authenticated_inputs {
+            let owner = only_execution(input);
+            let independent = only_execution(&recomputed.authenticated_inputs[site]);
             assert!(
-                !Arc::ptr_eq(&owner, &independent),
+                !Arc::ptr_eq(owner, independent),
                 "runtime execution owners remain fresh"
             );
         }
@@ -3335,7 +3557,7 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
             .authenticated_inputs
             .values()
             .next()
-            .map(|input| Arc::downgrade(&input.execution.require_unique(0).unwrap()));
+            .map(|input| Arc::downgrade(only_execution(input)));
         drop(recomputed);
         if let Some(weak) = weak {
             assert!(
@@ -3720,11 +3942,8 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
         .capture_activation_input(&activation, RealmId::ROOT, site)
         .unwrap();
     assert_eq!(
-        input.original_execution.identity(),
-        original.authenticated_inputs[&site]
-            .execution
-            .require_unique(site)
-            .unwrap()
+        input.display.representative.identity(),
+        only_execution(&original.authenticated_inputs[&site])
             .evidence
             .identity()
     );
@@ -4967,7 +5186,8 @@ fn activation_preview_executes_original_ordinary_home_custom_display_after_reade
     let mounted = mount_original(&mut resident, owner, interface);
     let binding = mounted.binding();
     let original_context = mounted
-        .renderer_owner
+        .display
+        .renderer
         .display
         .as_ref()
         .unwrap()
@@ -5004,7 +5224,7 @@ fn activation_preview_executes_original_ordinary_home_custom_display_after_reade
         .public_visibility_snapshot_in(resident.public_scope())
         .unwrap();
     let template = turn::assemble_activation_preview_module(512);
-    let retained_owner = admission.mounted.renderer_owner.clone();
+    let retained_owner = admission.mounted.display.renderer.clone();
     let compiled = match compile_activation_preview(admission, &template, 512, &includes)
         .expect("prepare a pure display from the original ordinary compiler evidence")
     {
@@ -5431,8 +5651,8 @@ fn display_owner_shares_specialization_across_two_child_machines_after_parent_fa
     let owners = parent.display_owners.clone();
     let (mut children, last_submission) = display_children(&fixture, &mut parent);
     assert!(Arc::ptr_eq(
-        &children[0].admission.mounted.renderer_owner,
-        &children[1].admission.mounted.renderer_owner
+        &children[0].admission.mounted.display.renderer,
+        &children[1].admission.mounted.display.renderer
     ));
     let template = turn::assemble_activation_preview_module(512);
     let before = tidepool_extract_cmd::extract_spawn_count();
@@ -5921,7 +6141,7 @@ fn display_owner_preserves_checked_segment_capture_demand_across_value_prefix() 
                 result.to_json(),
                 serde_json::json!([format!("{}", index / 2 + 41), false])
             );
-            let owner = admission.mounted.renderer_owner.clone();
+            let owner = admission.mounted.display.renderer.clone();
             assert_eq!(
                 admission.original_execution_digest(),
                 owner
@@ -6113,6 +6333,27 @@ fn preview_in_receiver(
     })
 }
 
+fn assert_conflicting_displays(earlier: &RuntimeActivationInput, later: &RuntimeActivationInput) {
+    let site = later.site;
+    let earlier_identity = earlier.display.representative.identity();
+    let later_identity = later.display.representative.identity();
+    assert_ne!(earlier_identity, later_identity);
+    let mut distinct = OriginalExecutionContexts::Unique(OriginalExecutionContext::capture(
+        Arc::clone(&earlier.display.representative),
+    ));
+    distinct.merge(&OriginalExecutionContexts::Unique(
+        OriginalExecutionContext::capture(Arc::clone(&later.display.representative)),
+    ));
+    let expected_contexts = std::collections::BTreeSet::from([earlier_identity, later_identity])
+        .into_iter()
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        distinct.capture_display(site, &earlier.prototype),
+        Err(ResidentError::AmbiguousActivationInputOriginalContext { site: rejected, contexts })
+            if rejected == site && contexts == expected_contexts
+    ));
+}
+
 #[test]
 fn activation_preview_earlier_output_ignores_later_display_instance() {
     let DisplayHistory {
@@ -6134,37 +6375,21 @@ fn activation_preview_earlier_output_ignores_later_display_instance() {
         },
         include_str!("fixtures/activation-input-later-display.hs"),
     );
-    let site = later.site;
     assert!(earlier
-        .original_execution
+        .display
+        .representative
         .context()
         .recovery_products()
         .iter()
         .all(|product| product.owner().module != display_owner));
     assert!(later
-        .original_execution
+        .display.representative
         .context()
         .recovery_products()
         .iter()
         .any(|product| product.owner().module == display_owner),
         "the original instance environment retains its defining native declaration, even when the request did not call Display");
-    let earlier_identity = earlier.original_execution.identity();
-    let later_identity = later.original_execution.identity();
-    assert_ne!(earlier_identity, later_identity);
-    let mut distinct = OriginalExecutionContexts::Unique(OriginalExecutionContext::capture(
-        Arc::clone(&earlier.original_execution),
-    ));
-    distinct.merge(&OriginalExecutionContexts::Unique(
-        OriginalExecutionContext::capture(Arc::clone(&later.original_execution)),
-    ));
-    let expected_contexts = std::collections::BTreeSet::from([earlier_identity, later_identity])
-        .into_iter()
-        .collect::<Vec<_>>();
-    assert!(matches!(
-        distinct.require_unique(site),
-        Err(ResidentError::AmbiguousActivationInputOriginalContext { site: rejected, contexts })
-            if rejected == site && contexts == expected_contexts
-    ));
+    assert_conflicting_displays(&earlier, &later);
     assert_eq!(
         preview_in_receiver(&mut resident, earlier, &fixture.recipe),
         serde_json::json!(["<opaque>", false]),
@@ -6252,19 +6477,25 @@ fn display_owner_preserves_later_family_evidence_without_a_new_display_dictionar
         later.input_type_witness.original_bytes()
     );
     assert!(earlier
-        .original_execution
+        .display
+        .representative
         .context()
         .recovery_products()
         .iter()
         .all(|product| product.owner().module != family_owner));
     assert!(later
-        .original_execution
+        .display
+        .representative
         .context()
         .recovery_products()
         .iter()
         .any(|product| product.owner().module == family_owner));
-    assert_ne!(earlier.renderer_owner.identity, later.renderer_owner.identity, "a new family environment changes the complete display observation even without another Display dictionary");
-    assert!(!Arc::ptr_eq(&earlier.renderer_owner, &later.renderer_owner));
+    assert_ne!(earlier.display.renderer.identity, later.display.renderer.identity, "a new family environment changes the complete display observation even without another Display dictionary");
+    assert!(!Arc::ptr_eq(
+        &earlier.display.renderer,
+        &later.display.renderer
+    ));
+    assert_conflicting_displays(&earlier, &later);
     for input in [earlier, later] {
         assert_eq!(
             preview_in_receiver(&mut resident, input, &fixture.recipe),
@@ -6314,7 +6545,8 @@ fn activation_preview_selected_original_dictionary_without_native_body_is_unavai
     let mounted = mount_original(&mut resident, owner, interface);
     let binding = mounted.binding();
     let dictionary_owner = mounted
-        .original_execution
+        .display
+        .representative
         .context()
         .artifact_view()
         .descriptors()
@@ -6418,7 +6650,8 @@ fn activation_preview_keeps_completed_output_separate_from_type_only_input() {
     assert_eq!(
         type_only.toolchain_identity_sha256(),
         mounted
-            .original_execution
+            .display
+            .representative
             .context()
             .toolchain_identity_sha256()
     );
@@ -6429,12 +6662,12 @@ fn activation_preview_keeps_completed_output_separate_from_type_only_input() {
         .unwrap();
     let selected = OriginalDisplayContext::issue(
         mounted.interface().prototype(),
-        mounted.original_execution.completed().unwrap(),
+        mounted.display.representative.completed().unwrap(),
     )
     .expect("the actual output owns complete original evidence separately from TYPE input");
     assert!(Arc::ptr_eq(
         selected.execution_evidence(),
-        &mounted.original_execution
+        &mounted.display.representative
     ));
     assert_eq!(
         tidepool_extract_cmd::extract_spawn_count(),

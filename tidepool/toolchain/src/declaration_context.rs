@@ -6103,23 +6103,13 @@ impl NativeCompilerTransport {
         // An ordinary compiler retains its own permissions for future requests.
         let operation =
             tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
-        let availability = if preview {
-            held.for_compiler_roots(
-                compiler.compiler_source_support().compiler_roles(),
-                compiler.artifacts(),
-                &roots,
-                NativeDemandBudget(Some(&operation)),
-                &mut Default::default(),
-            )?
+        let (availability, census) = if preview {
+            Self::preview_census(compiler, &roots, &operation)?
         } else {
-            held.clone()
+            let census =
+                NativeCensus::issue(held, compiler.compiler_source_support(), &roots, &operation)?;
+            (held.clone(), census)
         };
-        let census = NativeCensus::issue(
-            &availability,
-            compiler.compiler_source_support(),
-            &roots,
-            &operation,
-        )?;
         // A selected group can require its exact carrier without exposing
         // that carrier as a direct Original in the compiler namespace.
         let purpose = match purpose {
@@ -6155,6 +6145,23 @@ impl NativeCompilerTransport {
             }),
             metadata,
         })
+    }
+
+    fn preview_census(
+        compiler: &RequestCompilerInputs,
+        roots: &BTreeSet<ArtifactId>,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<(RequestNativeAvailability, NativeCensus), CompileError> {
+        let source = compiler.compiler_source_support();
+        let availability = compiler.native_selection.availability.for_compiler_roots(
+            source.compiler_roles(),
+            compiler.artifacts(),
+            roots,
+            NativeDemandBudget(Some(operation)),
+            &mut Default::default(),
+        )?;
+        let census = NativeCensus::issue(&availability, source, roots, operation)?;
+        Ok((availability, census))
     }
 
     fn preview_originals(
@@ -7051,6 +7058,20 @@ impl ExactCompileContext {
         )
     }
 
+    fn specialized_inputs(
+        &self,
+        private: Option<OriginalCompilerInputs>,
+    ) -> Result<Arc<ExactRequestInputs>, CompileError> {
+        let compiler = self
+            .protected_scaffold
+            .compiler_inputs(&self.declarations, private.as_ref())?;
+        Ok(ExactRequestInputs::issue(
+            Arc::clone(&self.declarations),
+            self.protected_scaffold.clone(),
+            compiler,
+        ))
+    }
+
     fn prepare_specialized(
         &self,
         root: &Path,
@@ -7059,14 +7080,7 @@ impl ExactCompileContext {
         private: Option<OriginalCompilerInputs>,
         purpose: FiniteCompilerPurpose,
     ) -> Result<ExactCompilationPlan, CompileError> {
-        let compiler = self
-            .protected_scaffold
-            .compiler_inputs(&self.declarations, private.as_ref())?;
-        let inputs = ExactRequestInputs::issue(
-            Arc::clone(&self.declarations),
-            self.protected_scaffold.clone(),
-            compiler,
-        );
+        let inputs = self.specialized_inputs(private)?;
         NativeCompilerTransport::for_purpose(inputs, purpose)?
             .prepare(
                 root,
@@ -10605,6 +10619,179 @@ impl OriginalDisplayProjection {
 
     pub(crate) fn interfaces(&self) -> &BTreeMap<ExactModuleIdentity, TemplateInterfaceNode> {
         &self.interfaces
+    }
+
+    /// Private drivers can import different setup modules. Follow the
+    /// compiler-issued instance owners, input type and retained template
+    /// through their selected interfaces and historical native edges.
+    pub(crate) fn same_preview_environment(
+        &self,
+        other: &Self,
+        input: &SelectedTypeInterfaces,
+        instances: &BTreeSet<ExactModuleIdentity>,
+    ) -> Result<bool, CompileError> {
+        let left = &self.declarations.owner.facts;
+        let right = &other.declarations.owner.facts;
+        if left.template_imports != right.template_imports {
+            return Ok(false);
+        }
+        let mut roots = instances.clone();
+        roots.extend(
+            input
+                .compiler_source_support()
+                .compiler_roles()
+                .keys()
+                .cloned(),
+        );
+        if let Some(template) = &left.template_imports {
+            roots.extend(template.graph.keys().cloned());
+        }
+        Self::same_preview_support(&self.declarations, &other.declarations, &roots)
+    }
+
+    fn same_preview_support(
+        left: &Arc<ExactDeclarationContext>,
+        right: &Arc<ExactDeclarationContext>,
+        roots: &BTreeSet<ExactModuleIdentity>,
+    ) -> Result<bool, CompileError> {
+        let a = left.compiler_source_support();
+        let b = right.compiler_source_support();
+        if !a.same_preview_interfaces(b, roots)? {
+            return Ok(false);
+        }
+        let (left_roots, left_rows) = Self::preview_rows(left, roots)?;
+        let (right_roots, right_rows) = Self::preview_rows(right, roots)?;
+        if left_roots != right_roots || left_rows.0.keys().ne(right_rows.0.keys()) {
+            return Ok(false);
+        }
+
+        // A single occurrence of a group is identified by its artifact and
+        // ordinal. Multiple historical issuers require exact scoped edges
+        // throughout the graph to distinguish their incoming references.
+        let ambiguous = |census: &NativeCensus| {
+            census
+                .0
+                .values()
+                .flat_map(|row| row.groups.values())
+                .any(|group| group.issuers().nth(1).is_some())
+        };
+        let scoped = ambiguous(&left_rows) || ambiguous(&right_rows);
+        for (row, other) in left_rows.0.values().zip(right_rows.0.values()) {
+            if row.input.canonical != other.input.canonical
+                || row.input.mode != other.input.mode
+                || row.groups.keys().ne(other.groups.keys())
+            {
+                return Ok(false);
+            }
+            for (group, peer) in row.groups.values().zip(other.groups.values()) {
+                for (lhs, rhs) in [
+                    (group.direct.issuers(), peer.direct.issuers()),
+                    (&group.dependencies[..], &peer.dependencies[..]),
+                ] {
+                    if lhs.len() != rhs.len() {
+                        return Ok(false);
+                    }
+                    for issued in lhs {
+                        crate::host_work::checkpoint()?;
+                        let Some(matching) = rhs
+                            .iter()
+                            .find(|item| !scoped || item.binding == issued.binding)
+                        else {
+                            return Ok(false);
+                        };
+                        if !Self::same_preview_product(
+                            issued.issued_group()?,
+                            matching.issued_group()?,
+                            scoped,
+                        ) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn preview_rows(
+        context: &Arc<ExactDeclarationContext>,
+        roots: &BTreeSet<ExactModuleIdentity>,
+    ) -> Result<(BTreeSet<ArtifactId>, NativeCensus), CompileError> {
+        let private = OriginalCompilerInputs::reuse_selected_authored(context)?;
+        let inputs = ExactCompileContext::new(Arc::clone(context)).specialized_inputs(private)?;
+        let advertised = NativeCompilerTransport::preview_originals(&inputs)?;
+        let compiler = inputs.compiler();
+        let metadata = NativeCompilerTransport::metadata_for(compiler, &advertised);
+        let direct = metadata
+            .entries
+            .iter()
+            .filter_map(|(owner, entry)| {
+                (roots.contains(owner) && matches!(entry.payload, ArtifactPayload::Original(_)))
+                    .then_some(entry.descriptor.id)
+            })
+            .collect::<BTreeSet<_>>();
+        let operation =
+            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+        let (_, census) = NativeCompilerTransport::preview_census(compiler, &direct, &operation)?;
+        Ok((direct, census))
+    }
+
+    /// The finite preview issues package contracts for its reached direct
+    /// and historical groups. Compare the selected inputs in physical order.
+    /// The linker still checks any prior linked occurrences on the chosen
+    /// execution, whose grants cannot be transferred by this comparison.
+    fn same_preview_product(
+        left: &IssuedSelectedNativeGroup,
+        right: &IssuedSelectedNativeGroup,
+        scoped: bool,
+    ) -> bool {
+        use crate::certified_products::{ReceiptImportOwner, SelectedNativeImport};
+        if !left.product().same_immutable_product(right.product()) {
+            return false;
+        }
+        if scoped {
+            let imports = left.compare_imports(right);
+            return imports.selected_imports_equal && imports.original_imports_equal;
+        }
+        fn originals(
+            row: &IssuedSelectedNativeGroup,
+        ) -> impl Iterator<Item = (usize, ArtifactId, ArtifactId)> + '_ {
+            row.original_census_resolutions()
+                .map(|(index, receipt, _)| {
+                    let ReceiptImportOwner::OriginalBinding {
+                        interface,
+                        original,
+                        ..
+                    } = receipt
+                    else {
+                        unreachable!()
+                    };
+                    (index, interface.artifact, original.artifact)
+                })
+        }
+        originals(left).eq(originals(right))
+            && left.imports().len() == right.imports().len()
+            && left
+                .imports()
+                .iter()
+                .zip(right.imports())
+                .all(|(a, b)| match (a, b) {
+                    (
+                        SelectedNativeImport::Source {
+                            binding: l,
+                            value: x,
+                        },
+                        SelectedNativeImport::Source {
+                            binding: r,
+                            value: y,
+                        },
+                    ) => {
+                        l.binding.artifact() == r.binding.artifact()
+                            && l.original_ordinal == r.original_ordinal
+                            && x == y
+                    }
+                    _ => a == b,
+                })
     }
 
     pub(crate) fn interface_evidence(&self) -> Value {
@@ -27160,13 +27347,37 @@ mod tests {
         partial: bool,
         packages: &BTreeMap<(String, String), crate::certified_products::PackageInterfaceWitness>,
     ) -> Arc<RequestCompilerInputs> {
+        demand_fixture_variant(
+            unrelated,
+            demand,
+            partial,
+            packages,
+            DemandVariant::Original,
+        )
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum DemandVariant {
+        Original,
+        ChangedInterface,
+        ChangedImport,
+        ChangedBody,
+    }
+
+    fn demand_fixture_variant(
+        unrelated: usize,
+        demand: crate::artifact_inventory::NativeArtifactDemand,
+        partial: bool,
+        packages: &BTreeMap<(String, String), crate::certified_products::PackageInterfaceWitness>,
+        variant: DemandVariant,
+    ) -> Arc<RequestCompilerInputs> {
         let offer_operation = std::sync::Arc::new(
             tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
         );
         let mut offer_validation =
             crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
         use crate::certified_products::tests::{
-            original_groups_fixture_with_interface, recovered_witness_fixtures,
+            original_groups_fixture_in_unit_with_sites, recovered_witness_fixtures,
         };
         let producer = program_test_producer_sha256();
         let product = |module: &str,
@@ -27191,20 +27402,39 @@ mod tests {
                 }
             }
             crate::certified_products::fixture_finalized_product(
-                original_groups_fixture_with_interface(
+                original_groups_fixture_in_unit_with_sites(
+                    "fixture",
                     module,
                     groups,
                     1,
                     packages,
-                    module.as_bytes().to_vec(),
+                    if module == "DemandParent"
+                        && matches!(variant, DemandVariant::ChangedInterface)
+                    {
+                        b"changed interface".to_vec()
+                    } else {
+                        module.as_bytes().to_vec()
+                    },
+                    &BTreeMap::new(),
+                    if module == "DemandChild" && matches!(variant, DemandVariant::ChangedBody) {
+                        b"changed body"
+                    } else {
+                        &[]
+                    },
                 ),
                 producer,
             )
         };
         let child = product("DemandChild", vec![(9, vec![]), (9001, vec![])]);
         let finalized = child.clone();
+        let imported = if matches!(variant, DemandVariant::ChangedImport) {
+            9001
+        } else {
+            9
+        };
         let definitions =
-            crate::certified_products::original_native_group_definitions(&finalized, 9).unwrap();
+            crate::certified_products::original_native_group_definitions(&finalized, imported)
+                .unwrap();
         let binder = match &definitions.bindings()[0] {
             tidepool_repr::execution_schema::Group::NonRecursive(binding) => {
                 binding.identity.clone()
@@ -27219,7 +27449,7 @@ mod tests {
                 7,
                 vec![crate::certified_products::PendingImportOwner::Source {
                     owner: finalized.owner().clone(),
-                    original_ordinal: 9,
+                    original_ordinal: imported,
                     binder,
                 }],
             )],
@@ -27307,28 +27537,80 @@ mod tests {
     fn demand_fixture_request(
         support: crate::artifact_inventory::CompilerSourceSupport,
     ) -> Arc<RequestCompilerInputs> {
-        let context = ExactDeclarationContext::retained_execution_support_fixture(
-            program_test_producer_sha256(),
-            support,
-            vec![
-                ExactLexicalNode {
-                    owner: identity("fixture", "DemandParent"),
-                    imports: vec![identity("fixture", "DemandChild")],
-                },
-                ExactLexicalNode {
-                    owner: identity("fixture", "DemandChild"),
-                    imports: vec![],
-                },
-            ],
-            identity("fixture", "DemandParent"),
-            &[],
-        )
-        .unwrap();
+        let context = demand_fixture_context(support);
         Arc::new(
             ProtectedScaffoldRequirements::default()
                 .compiler_inputs(&context, None)
                 .unwrap(),
         )
+    }
+
+    fn demand_fixture_context(
+        support: crate::artifact_inventory::CompilerSourceSupport,
+    ) -> Arc<ExactDeclarationContext> {
+        Arc::new(
+            ExactDeclarationContext::retained_execution_support_fixture(
+                program_test_producer_sha256(),
+                support,
+                vec![
+                    ExactLexicalNode {
+                        owner: identity("fixture", "DemandParent"),
+                        imports: vec![identity("fixture", "DemandChild")],
+                    },
+                    ExactLexicalNode {
+                        owner: identity("fixture", "DemandChild"),
+                        imports: vec![],
+                    },
+                ],
+                identity("fixture", "DemandParent"),
+                &[],
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn preview_support_ignores_setup_but_binds_the_instance_acquisition() {
+        use crate::artifact_inventory::NativeArtifactDemand;
+        let fixture = |unrelated, partial| {
+            let request =
+                demanded_native_fixture(unrelated, NativeArtifactDemand::AllGroups, partial);
+            demand_fixture_context(request.compiler_source_support().clone())
+        };
+        let all = fixture(1, false);
+        let parent = identity("fixture", "DemandParent");
+        let child = identity("fixture", "DemandChild");
+        // Exercise narrowing both within one issuance and across independent
+        // cohorts whose reached interface and native edges agree.
+        let selected = demand_fixture_context(
+            all.compiler_source_support()
+                .source_support(&BTreeSet::from([parent.clone(), child]))
+                .unwrap(),
+        );
+        let roots = BTreeSet::from([parent]);
+        let same = OriginalDisplayProjection::same_preview_support;
+        assert!(same(&all, &selected, &roots).unwrap());
+        assert!(same(&selected, &all, &roots).unwrap());
+        let unrelated = BTreeSet::from([identity("fixture", "UnrelatedNative0")]);
+        assert!(!same(&all, &selected, &unrelated).unwrap());
+        assert!(!same(&selected, &selected, &unrelated).unwrap());
+        assert!(same(&all, &fixture(0, false), &roots).unwrap());
+        assert!(!same(&all, &fixture(1, true), &roots).unwrap());
+        for variant in [
+            DemandVariant::ChangedInterface,
+            DemandVariant::ChangedImport,
+            DemandVariant::ChangedBody,
+        ] {
+            let request = demand_fixture_variant(
+                1,
+                NativeArtifactDemand::AllGroups,
+                false,
+                &BTreeMap::new(),
+                variant,
+            );
+            let changed = demand_fixture_context(request.compiler_source_support().clone());
+            assert!(!same(&all, &changed, &roots).unwrap(), "{variant:?}");
+        }
     }
 
     #[test]

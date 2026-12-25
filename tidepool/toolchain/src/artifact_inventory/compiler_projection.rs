@@ -2058,6 +2058,32 @@ impl CompilerSourceSupport {
             })
     }
 
+    /// Scope identifiers cover the whole issuing cohort. Each graph must
+    /// validate its own exact child bindings before comparing reached entries
+    /// and their requirements across independently issued cohorts.
+    pub(crate) fn same_preview_interfaces(
+        &self,
+        other: &Self,
+        roots: &BTreeSet<ExactModuleIdentity>,
+    ) -> Result<bool, CompileError> {
+        let checked = |support: &Self| {
+            let bindings = roots
+                .iter()
+                .map(|owner| support.selected.get(owner).map(|row| row.interface().0))
+                .collect::<Option<Vec<_>>>();
+            bindings
+                .map(|bindings| support.selected_interfaces()?.checked_type_rows(bindings))
+                .transpose()
+        };
+        let (Some(left), Some(right)) = (checked(self)?, checked(other)?) else {
+            return Ok(false);
+        };
+        // checked_type_rows requires a unique selected binding per artifact.
+        // ArtifactBinding orders by artifact first. Entry equality checks its
+        // owner, artifact ID, requirements, interface seals and payload facts.
+        Ok(left.values().eq(right.values()))
+    }
+
     pub(crate) fn same_recorded_facts(&self, other: &Self) -> bool {
         // Offers are the exact identity/mode/proof/custody set persisted by the
         // existing typed map. Live insertion order is not part of that contract.

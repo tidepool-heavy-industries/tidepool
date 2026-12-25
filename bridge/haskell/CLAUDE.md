@@ -248,8 +248,10 @@ Those roots include all published instance dictionaries, class defaults and
 pattern implementations; an unpublished unused helper creates no runtime value
 obligation. Earlier captures retain their original scope, seal and stage
 witness. `TPCWPREP12` reports typed plans, per-item proofs and an ordered
-stage table. Resident expressions use `TPCWPRIVATE1` for executable entries
-and `TPCWDISCARD2` for checked pure observations. Custom templates retain
+stage table. Resident expressions use `TPCWPRIVATE2` for executable entries
+and `TPCWDISCARD2` for checked pure observations. Each private executable retains
+the defining dictionary and family axiom names visible through the target’s
+HOME projection, including partial views through declaration joins. Custom templates retain
 `TPCWITEM3` and `TPCWDISCARD1`. Declarations use `TPCWORIGINAL1`. The
 environment determines the allowed entry kind before linking. The enclosing
 manifest binds each item by digest.

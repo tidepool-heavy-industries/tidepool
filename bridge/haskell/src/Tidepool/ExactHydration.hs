@@ -22,7 +22,7 @@ module Tidepool.ExactHydration
   , installCompletedInterfaceInputsForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs
   , advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase
   , HydratedExactInterfaces, hydrateInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
-  , exactHomeInstancesFor, withExactHomeInstances
+  , exactHomeInstancesFor, withExactHomeInstances, HomeInstanceInventory, homeInstanceInventory
   , CheckedValueImportAuthority
   , checkedValueOwner, noCheckedValueImports
   , checkedValueImportAuthorityFromCaptures, unionCheckedValueImports, admitsCheckedValueImport
@@ -125,7 +125,7 @@ import GHC.Types.SourceText (sl_fs)
 import GHC.Types.PkgQual (PkgQual(..), RawPkgQual(..))
 import GHC.Types.SrcLoc (Located, unLoc, getLoc, SrcSpan(..), srcSpanStartLine, mkRealSrcLoc, getBufSpan, bufSpanStart, bufSpanEnd, bufPos)
 import GHC.Types.Avail (availNames)
-import GHC.Types.Name (nameModule_maybe, nameOccName)
+import GHC.Types.Name (Name, nameModule, nameModule_maybe, nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
 import Tidepool.DependencyEvidence (sourceEvidenceWithFingerprint, dependencySourceSha256)
 import qualified Data.Text as Text
@@ -2714,18 +2714,40 @@ hydrateOriginalInterfacesWithReuse env loaded = do
 exactHomeInstancesFor :: ModSummary -> HscEnv -> HscEnv
 exactHomeInstancesFor summary env = hscUpdateHPT_lazy install env
   where
+    (_, projected) = projectHomeInstances summary env
+    install table = foldr (\hmi hpt -> addToHpt hpt (moduleName (mi_module (hm_iface hmi))) hmi) table projected
+
+-- Re-exports may expose only some instances of an original module. Retain
+-- the defining names, grouped by module, from the same selection GHC sees.
+type HomeInstanceInventory = [(Module, [String], [String])]
+
+homeInstanceInventory :: ModSummary -> HscEnv -> HomeInstanceInventory
+homeInstanceInventory summary env =
+  [(owner, Set.toAscList dfuns, Set.toAscList axioms)
+  | (_, (owner,dfuns,axioms)) <- Map.toAscList grouped]
+  where
+    ((classes, families), _) = projectHomeInstances summary env
+    grouped = Map.fromListWith combine
+      [((unitString (moduleUnit owner), moduleNameString (moduleName owner)),
+        (owner,if isClass then member else Set.empty,if isClass then Set.empty else member))
+      | (isClass,names) <- [(True,classes),(False,families)], name <- Set.toList names
+      , let owner = nameModule name
+      , let member = Set.singleton (occNameString (nameOccName name))]
+    combine (owner,a,b) (_,c,d) = (owner, Set.union a c, Set.union b d)
+
+projectHomeInstances :: ModSummary -> HscEnv -> ((Set.Set Name, Set.Set Name), [HomeModInfo])
+projectHomeInstances summary env = mapAccumL project (Set.empty, Set.empty) active
+  where
     reachable = hptSomeThingsBelowUs (\hmi -> [hmi]) True env
       (homeUnitId (hsc_home_unit env))
       (GWIB (moduleName (ms_mod summary)) (if ms_hsc_src summary == HsBootFile then IsBoot else NotBoot))
     active = filter ((== homeUnitAsUnit (hsc_home_unit env)) . moduleUnit . mi_module . hm_iface) reachable
-    (_, projected) = mapAccumL project (Set.empty, Set.empty) active
     project (classes, families) hmi =
       let details = hm_details hmi
           (classes', instances) = unique is_dfun_name classes (instEnvElts (md_insts details))
           (families', equations) = unique (coAxiomName . fi_axiom) families (md_fam_insts details)
        in ((classes', families'), hmi { hm_details = details
             { md_insts = mkInstEnv instances, md_fam_insts = equations } })
-    install table = foldr (\hmi hpt -> addToHpt hpt (moduleName (mi_module (hm_iface hmi))) hmi) table projected
     unique key seen values =
       let step retained value
             | key value `Set.member` retained = (retained, Nothing)

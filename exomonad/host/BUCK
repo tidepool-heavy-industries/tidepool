@@ -5981,6 +5981,20 @@ export_file(
 )
 
 export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f706572736f6e615f63617074757265645f666f6c6c6f7775702e6873",
+    src = "src/actor_host/fixtures/persona_captured_followup.hs",
+    out = "persona_captured_followup.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f706572736f6e615f63617074757265645f7175657374696f6e2e6873",
+    src = "src/actor_host/fixtures/persona_captured_question.hs",
+    out = "persona_captured_question.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f706572736f6e615f66696c655f746f6f6c735f7265706c795f6279706173732e6873",
     src = "src/actor_host/fixtures/persona_file_tools_reply_bypass.hs",
     out = "persona_file_tools_reply_bypass.hs",
@@ -5998,6 +6012,13 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f706572736f6e615f66696c655f746f6f6c735f737061776e2e6873",
     src = "src/actor_host/fixtures/persona_file_tools_spawn.hs",
     out = "persona_file_tools_spawn.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f706572736f6e615f7175657374696f6e732e6873",
+    src = "src/actor_host/fixtures/persona_questions.hs",
+    out = "persona_questions.hs",
     visibility = ["PUBLIC"],
 )
 

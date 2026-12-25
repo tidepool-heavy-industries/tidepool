@@ -230,6 +230,112 @@ async fn installed_file_tools_repair_a_draft_after_notebook_refusal_without_comp
 }
 
 #[tokio::test]
+async fn captured_companion_followup_reuses_actor_from_settled_pair() {
+    let files = tempfile::tempdir().unwrap();
+    let settings = hosted_test_settings(&files, 2);
+    let (provider, mut requests) = hosted_script_provider();
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |project| {
+        configure(project);
+        std::fs::write(
+            project.workspace.join(".exomonad/Persona/Questions.hs"),
+            tidepool_testing::fixture_source(
+                "exomonad/host/src/actor_host/fixtures/persona_questions.hs",
+            ),
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    host.run_scenario(|host| {
+        Box::pin(async move {
+            let root = host.context.conversation_identity().unwrap().actor;
+            let origin =
+                actor_output_origin(host.runtime.run_identity(), host.context.actor.identity());
+            let mut pending = VecDeque::new();
+            host.input("Ask the same companion two questions.")
+                .await
+                .unwrap();
+            let mut lead = next_hosted_script_round(&mut requests, &mut pending, &root).await;
+            let mut companion = None;
+            for (call, fixture, question, answer) in [
+                (
+                    "question",
+                    tidepool_testing::fixture_source(
+                        "exomonad/host/src/actor_host/fixtures/persona_captured_question.hs",
+                    ),
+                    "Which planet is closest to the Sun?",
+                    "Mercury",
+                ),
+                (
+                    "followup",
+                    tidepool_testing::fixture_source(
+                        "exomonad/host/src/actor_host/fixtures/persona_captured_followup.hs",
+                    ),
+                    "Which planet is next?",
+                    "Venus",
+                ),
+            ] {
+                let operation = lead.operation(call);
+                lead.call(call, &fixture);
+                let child = host
+                    .while_operation_succeeds(
+                        &operation,
+                        select_hosted_script_round(
+                            &mut requests,
+                            &mut pending,
+                            HostedScriptSelection::Any,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                let identity = child.host_identity();
+                if identity.actor == root {
+                    panic!(
+                        "parent settled before child inference: {}",
+                        child.settled_output(call)
+                    );
+                }
+                if let Some(expected) = &companion {
+                    assert_eq!(&identity, expected);
+                } else {
+                    companion = Some(identity);
+                }
+                // Captured history may include the source of the previous call.
+                // Only the current assignment proves the preview was readable.
+                let assignment = child
+                    .request
+                    .input
+                    .iter()
+                    .rev()
+                    .find(|item| item.0["role"] == "user")
+                    .and_then(|item| item.0["content"].as_str())
+                    .expect("the child received an assignment");
+                assert!(
+                    assignment.lines().any(|line| line == question),
+                    "{assignment}"
+                );
+                child.function(&format!("reply-{call}"), "reply", json!({"result":answer}));
+                lead = host
+                    .while_operation_succeeds(
+                        &operation,
+                        select_hosted_script_round(
+                            &mut requests,
+                            &mut pending,
+                            HostedScriptSelection::Any,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(lead.host_identity().actor, root);
+                lead.assert_authored_value(&host.runtime.store(), &origin, call, answer);
+            }
+            lead.finish();
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn notebook_layout_error_reaches_the_next_request_and_can_be_repaired() {
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 3);

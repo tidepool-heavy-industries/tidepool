@@ -306,7 +306,7 @@ impl OriginalExecutionEvidence {
                 ]),
             };
             let facts = Value::Array(vec![
-                text("TPEXACTEXECUTION3"),
+                text("TPEXACTEXECUTION4"),
                 Value::Bytes(self.context.authenticated_observation_identity().to_vec()),
                 self.preview_source_domain(),
                 Value::Array(
@@ -321,6 +321,22 @@ impl OriginalExecutionEvidence {
                     Some(root) => Value::Array(vec![
                         self.preview_root(),
                         Value::Bytes(root.receipt.target.to_vec()),
+                        Value::Array(
+                            root.receipt
+                                .instances
+                                .iter()
+                                .map(|row| {
+                                    let names = |xs: &[String]| {
+                                        Value::Array(xs.iter().map(|name| text(name)).collect())
+                                    };
+                                    Value::Array(vec![
+                                        module_value(&row.owner),
+                                        names(&row.classes),
+                                        names(&row.families),
+                                    ])
+                                })
+                                .collect(),
+                        ),
                     ]),
                 },
                 census,
@@ -347,6 +363,53 @@ impl OriginalExecutionEvidence {
                 && self.preview_sources == other.preview_sources
                 && self.census == other.census
                 && self.context.same_authenticated_context(&other.context))
+    }
+
+    /// Every origin authenticates its own driver before contributing its
+    /// instance environment. This comparison never issues a new execution.
+    pub fn agrees_on_private_preview<'a>(
+        &self,
+        others: impl Iterator<Item = &'a Self>,
+        input: &SelectedTypeInterfaces,
+    ) -> Result<bool, CompileError> {
+        let Some((domain, root)) = self.complete_private_root() else {
+            return Ok(false);
+        };
+        let baseline = self.context.display_projection_for_target(input, self)?;
+        let instances = root
+            .receipt
+            .instances
+            .iter()
+            .map(|row| row.owner.clone())
+            .collect::<BTreeSet<_>>();
+        for other in others {
+            let Some((other_domain, other_root)) = other.complete_private_root() else {
+                return Ok(false);
+            };
+            if domain != other_domain
+                || root.receipt.orphans != other_root.receipt.orphans
+                || root.receipt.families != other_root.receipt.families
+                || root.receipt.instances != other_root.receipt.instances
+                || self.context.owner.facts.producer != other.context.owner.facts.producer
+                || self.preview_sources != other.preview_sources
+            {
+                return Ok(false);
+            }
+            let candidate = other.context.display_projection_for_target(input, other)?;
+            if !baseline.same_preview_environment(&candidate, input, &instances)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn complete_private_root(&self) -> Option<([u8; 32], &PrivateExecutionRoot)> {
+        match (&self.census, &self.origin) {
+            (OriginalInstanceCensus::Complete, OriginalExecutionOrigin::World(world)) => {
+                Some((world.domain, world.private.as_ref()?))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn issue_ordinary_output(

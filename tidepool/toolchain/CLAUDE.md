@@ -178,12 +178,13 @@ target imports and stage witnesses. Do not pass it as another compiler-interface
 selector: importing a value interface does not select its executable value.
 
 Use the requested World environment to check every item in an executable
-stage. Resident execution requires `TPCWPRIVATE1`. The checked entry belongs
+stage. Resident execution requires `TPCWPRIVATE2`. The checked entry belongs
 to the actual prepared target. The stage certifies its support modules and
 keeps the generated driver out of HOME custody. Check private retained slots
 against the target's exact global index and selected interface, then require
 the live checked row before execution. Preview borrows the same execution's
-source seal, direct imports and instance witnesses. Carry the checked
+source seal, direct imports and instance witnesses. Its `TPCWPRIVATE1` target
+recipe is independent of the executable receipt version. Carry the checked
 interface graph from display issuance through authorization and linking.
 Require the physical preview seal before decoding a mixed `TPFRAGARCH`
 archive, then match the generated driver and retained support to the exact

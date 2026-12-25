@@ -7230,6 +7230,13 @@ impl DecodedWorldCellStage {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PrivateInstanceInventory {
+    pub(crate) owner: crate::declaration_join::ExactModuleIdentity,
+    pub(crate) classes: Vec<String>,
+    pub(crate) families: Vec<String>,
+}
+
 /// A private executable is issued by the checked stage itself. It exports no
 /// driver-owned definitions; its prepared target owns every external slot.
 #[derive(Debug, PartialEq, Eq)]
@@ -7238,6 +7245,7 @@ pub(crate) struct PrivateWorldEntry {
     pub(crate) target: [u8; 32],
     pub(crate) orphans: Vec<crate::declaration_join::ExactModuleIdentity>,
     pub(crate) families: Vec<crate::declaration_join::ExactModuleIdentity>,
+    pub(crate) instances: Vec<PrivateInstanceInventory>,
 }
 
 #[derive(Debug)]
@@ -7260,10 +7268,28 @@ impl WorldEntryOwner {
             ));
         }
         let mismatch = || world_response_error(CompilerResponseRejection::ProvenanceMismatch);
-        let fields = answer_array(field, 4)?;
-        if tag != "TPCWPRIVATE1" || answer_hash(&fields[1])? != *prepared {
+        let fields = answer_array(field, 5)?;
+        if tag != "TPCWPRIVATE2" || answer_hash(&fields[1])? != *prepared {
             return Err(mismatch());
         }
+        let module_identity = |row: &ciborium::value::Value| {
+            crate::host_work::checkpoint()?;
+            let parts = answer_array(row, 2)?;
+            let unit = answer_text(&parts[0])?;
+            let module = answer_text(&parts[1])?;
+            if unit.is_empty()
+                || module.is_empty()
+                || unit.contains('\0')
+                || module.contains('\0')
+                || (unit == symbol.unit && module == symbol.module)
+            {
+                return Err(mismatch());
+            }
+            Ok(ExactModuleIdentity {
+                unit: unit.into(),
+                module: module.into(),
+            })
+        };
         let modules = |rows: &ciborium::value::Value| {
             let mut seen = BTreeSet::new();
             let rows = rows.as_array().ok_or_else(mismatch)?;
@@ -7273,31 +7299,53 @@ impl WorldEntryOwner {
             }
             rows.iter()
                 .map(|row| {
-                    crate::host_work::checkpoint()?;
-                    let parts = answer_array(row, 2)?;
-                    let unit = answer_text(&parts[0])?;
-                    let module = answer_text(&parts[1])?;
-                    if unit.is_empty()
-                        || module.is_empty()
-                        || unit.contains('\0')
-                        || module.contains('\0')
-                        || (unit == symbol.unit && module == symbol.module)
-                        || !seen.insert((unit, module))
-                    {
+                    let owner = module_identity(row)?;
+                    if !seen.insert(owner.clone()) {
                         return Err(mismatch());
                     }
-                    Ok(ExactModuleIdentity {
-                        unit: unit.into(),
-                        module: module.into(),
-                    })
+                    Ok(owner)
                 })
                 .collect::<Result<Vec<_>, _>>()
         };
+        let names = |row: &ciborium::value::Value| {
+            let mut members = Vec::<String>::new();
+            for item in row.as_array().ok_or_else(mismatch)? {
+                crate::host_work::checkpoint()?;
+                let name = answer_text(item)?;
+                if name.is_empty()
+                    || name.contains('\0')
+                    || members.last().is_some_and(|last| last.as_str() >= name)
+                {
+                    return Err(mismatch());
+                }
+                members.push(name.to_owned());
+            }
+            Ok(members)
+        };
+        let mut instances = Vec::<PrivateInstanceInventory>::new();
+        for row in fields[4].as_array().ok_or_else(mismatch)? {
+            let parts = answer_array(row, 3)?;
+            let owner = module_identity(&parts[0])?;
+            let classes = names(&parts[1])?;
+            let families = names(&parts[2])?;
+            if owner.unit != symbol.unit
+                || (classes.is_empty() && families.is_empty())
+                || instances.last().is_some_and(|last| last.owner >= owner)
+            {
+                return Err(mismatch());
+            }
+            instances.push(PrivateInstanceInventory {
+                owner,
+                classes,
+                families,
+            });
+        }
         Ok(Self::Private(Arc::new(PrivateWorldEntry {
             source: answer_hash(&fields[0])?,
             target: *prepared,
             orphans: modules(&fields[2])?,
             families: modules(&fields[3])?,
+            instances,
         })))
     }
 }
@@ -8162,7 +8210,7 @@ fn world_cell_output_certificate(
         match &item.owner {
             WorldEntryOwner::Original(ordinal) => frame(&ordinal.to_le_bytes()),
             WorldEntryOwner::Private(proof) => {
-                frame(b"TPCWPRIVATE1");
+                frame(b"TPCWPRIVATE2");
                 frame(&proof.source);
                 frame(&proof.target);
                 for owners in [&proof.orphans, &proof.families] {
@@ -8170,6 +8218,17 @@ fn world_cell_output_certificate(
                     for owner in owners {
                         frame(owner.unit.as_bytes());
                         frame(owner.module.as_bytes());
+                    }
+                }
+                frame(&(proof.instances.len() as u64).to_le_bytes());
+                for inventory in &proof.instances {
+                    frame(inventory.owner.unit.as_bytes());
+                    frame(inventory.owner.module.as_bytes());
+                    for names in [&inventory.classes, &inventory.families] {
+                        frame(&(names.len() as u64).to_le_bytes());
+                        for name in names {
+                            frame(name.as_bytes());
+                        }
                     }
                 }
             }
@@ -10561,15 +10620,20 @@ mod answer_tests {
         let row = |module: &str| {
             Value::Array(vec![Value::Text("main".into()), Value::Text(module.into())])
         };
-        let private = |imports| {
+        let inventory =
+            |owner, classes| Value::Array(vec![owner, Value::Array(classes), Value::Array(vec![])]);
+        let dfun = Value::Text("$fExample".into());
+        let private = |imports, rows| {
             Value::Array(vec![
                 Value::Bytes(vec![3; 32]),
                 Value::Bytes(vec![4; 32]),
                 Value::Array(imports),
                 Value::Array(vec![]),
+                Value::Array(rows),
             ])
         };
-        let issued = private(vec![row("Imported")]);
+        let valid = inventory(row("Imported"), vec![dfun.clone()]);
+        let issued = private(vec![row("Imported")], vec![valid.clone()]);
         let ordinal = Value::Integer(2.into());
         let decode =
             |tag, field: &Value, digest| WorldEntryOwner::decode(tag, field, &entry, &[digest; 32]);
@@ -10578,14 +10642,28 @@ mod answer_tests {
             Ok(WorldEntryOwner::Original(2))
         ));
         assert!(matches!(
-            decode("TPCWPRIVATE1", &issued, 4),
-            Ok(WorldEntryOwner::Private(_))
+            decode("TPCWPRIVATE2", &issued, 4),
+            Ok(WorldEntryOwner::Private(entry)) if entry.instances.len() == 1 && entry.instances[0].classes == ["$fExample"]
         ));
+        assert!(decode("TPCWPRIVATE1", &issued, 4).is_err());
+        for malformed in [
+            vec![valid.clone(), valid],
+            vec![inventory(row("Driver"), vec![dfun.clone()])],
+            vec![inventory(row("Empty"), vec![])],
+            vec![inventory(row("A"), vec![dfun.clone(), dfun])],
+        ] {
+            assert!(decode("TPCWPRIVATE2", &private(vec![], malformed), 4).is_err());
+        }
         assert!(decode("TPCWITEM3", &issued, 4).is_err());
-        assert!(decode("TPCWPRIVATE1", &ordinal, 4).is_err());
-        assert!(decode("TPCWPRIVATE1", &issued, 5).is_err());
-        assert!(decode("TPCWPRIVATE1", &private(vec![row("Driver")]), 4).is_err());
-        assert!(decode("TPCWPRIVATE1", &private(vec![row("A"), row("A")]), 4).is_err());
+        assert!(decode("TPCWPRIVATE2", &ordinal, 4).is_err());
+        assert!(decode("TPCWPRIVATE2", &issued, 5).is_err());
+        assert!(decode("TPCWPRIVATE2", &private(vec![row("Driver")], vec![]), 4).is_err());
+        assert!(decode(
+            "TPCWPRIVATE2",
+            &private(vec![row("A"), row("A")], vec![]),
+            4
+        )
+        .is_err());
     }
     #[test]
     fn private_entry_mode_refuses_whole_stage_fallback_and_mixed_discards() {

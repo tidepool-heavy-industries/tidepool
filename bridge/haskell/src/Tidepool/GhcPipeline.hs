@@ -366,7 +366,7 @@ import Tidepool.DependencyEvidence
   , dependencyEvidenceCharge )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
-  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, packageInterfaceWays, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), phaseHomeMetadata, CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
+  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, packageInterfaceWays, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), phaseHomeMetadata, CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor, HomeInstanceInventory, homeInstanceInventory
   , ExactInterfaceOperations, exactInterfaceOperations
   , RequestIfaceDecoder, newRequestIfaceDecoder
   , readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaces, selectVerifiedValueInterfaces
@@ -904,7 +904,7 @@ data PipelineResult = PipelineResult
   -- uses this exact scope rather than reconstructing visibility from source.
   , ownedPrTargetRdrEnv :: GlobalRdrEnv
   , ownedPrTargetTcGblEnv :: TcGblEnv
-  , ownedPrPrivateDriverInstanceOwners :: !(Maybe ([Module], [Module]))
+  , ownedPrPrivateDriverInstanceOwners :: !(Maybe ([Module], [Module], HomeInstanceInventory))
   }
 
 -- Read accessors expose issued facts without record-update labels.
@@ -947,7 +947,7 @@ prTargetRdrEnv = ownedPrTargetRdrEnv
 prTargetTcGblEnv :: PipelineResult -> TcGblEnv
 prTargetTcGblEnv = ownedPrTargetTcGblEnv
 
-prPrivateDriverInstanceOwners :: PipelineResult -> Maybe ([Module], [Module])
+prPrivateDriverInstanceOwners :: PipelineResult -> Maybe ([Module], [Module], HomeInstanceInventory)
 prPrivateDriverInstanceOwners = ownedPrPrivateDriverInstanceOwners
 
 
@@ -6821,7 +6821,7 @@ data ModuleOutput = ModuleOutput
 
 -- A private driver contributes the same source and binding facts as a HOME
 -- module, but cannot enter a FinalizedModule, import roster or reusable memo.
-data PrivateCompletion = PrivateCompletion !ModSummary !ModuleFacts !ModuleOutput !PrivateDriver
+data PrivateCompletion = PrivateCompletion !ModSummary !ModuleFacts !ModuleOutput !PrivateDriver !HomeInstanceInventory
 
 -- Target captures belong to this compile attempt, never a reusable dependency.
 -- Preserve their laziness and the exact frontend that issued their types.
@@ -9210,7 +9210,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   modifyIORef' loweringMsRef (+ tidyMs)
                   modifyIORef' moduleMsRef (Map.insertWith (+) name tidyMs)
                   facts <- frontFacts front
-                  pure (PrivateCompletion (mfSummary front) facts output driver)
+                  inventory <- evaluate (force (homeInstanceInventory (mfSummary front) (mfHscEnv front)))
+                  pure (PrivateCompletion (mfSummary front) facts output driver inventory)
               acquireFinalized siteEnvironment loaded = do
                 current <- getSession
                 known <- liftIO (readIORef preparedSiblingsRef)
@@ -9305,7 +9306,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   | identifier <- identifiers, Just reference <- [referenceForIdentifier identifier]])
                 writeIORef preparedSiblingsRef (Map.unions (map resolvePreparedSiblings
                   ([cg_binds (finalizedTidyGuts product) | product <- finalized]
-                  ++ [cg_binds (privateDriverGuts driver) | Just (PrivateCompletion _ _ _ driver) <- [private]])))
+                  ++ [cg_binds (privateDriverGuts driver) | Just (PrivateCompletion _ _ _ driver _) <- [private]])))
               acquirePreparationEnvironment observations private = do
                 env <- getSession
                 freezeSiblings env observations private
@@ -9678,7 +9679,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                         liftIO (modifyIORef' preparedCountRef (+ 1))
                         task <- acquireFinalized siteEnvironment (payloadLoaded summary (gmePayload entry))
                         pure (Just (name, PendingPreparedModule task))
-              privateTasks <- forM (maybe [] pure private) $ \(PrivateCompletion summary _ _ driver) -> do
+              privateTasks <- forM (maybe [] pure private) $ \(PrivateCompletion summary _ _ driver _) -> do
                 unless (ms_mod_name summary `Set.member` reachableMods) (liftIO (throwIO WorldCellCorrupt))
                 current <- getSession
                 known <- liftIO (readIORef preparedSiblingsRef)
@@ -9789,7 +9790,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     HydratedObservation _ _ _ -> do
                       recordExecutableValidity modSum True
                       pure []
-              privateResults <- forM (maybe [] pure private) $ \(PrivateCompletion summary _ output _) -> do
+              privateResults <- forM (maybe [] pure private) $ \(PrivateCompletion summary _ output _ _) -> do
                 prepared <- maybe (liftIO (throwIO WorldCellCorrupt)) pure
                   (Map.lookup (ms_mod_name summary) preparedByName)
                 pure (output,Just prepared)
@@ -9861,9 +9862,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               requireTargetCapture (moduleOutputModule targetOutput) targetCaptureRef
             supportFacts <- liftIO (mapM observationFacts observations)
             let summaryFacts = zip (map observationSummary observations) supportFacts
-                  ++ [(summary,facts) | Just (PrivateCompletion summary facts _ _) <- [private]]
-            instanceOwners <- liftIO $ forM private $ \(PrivateCompletion _ _ _ driver) ->
-              evaluate (privateDriverInstanceOwners driver)
+                  ++ [(summary,facts) | Just (PrivateCompletion summary facts _ _ _) <- [private]]
+            instanceOwners <- liftIO $ forM private $ \(PrivateCompletion _ _ _ driver inventory) -> do
+              let (orphans,families) = privateDriverInstanceOwners driver
+              pure (orphans,families,inventory)
             hscFinal0 <- getSession
             hscFinal <- liftIO (includeTypedSession hscFinal0)
             setSession hscFinal

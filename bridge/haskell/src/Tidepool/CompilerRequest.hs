@@ -69,7 +69,7 @@ import Tidepool.StageNativeInventory (TargetOutputRoots(..), TargetProjectionSco
   , inventoryOriginalBindings, inventoryOriginalBinders, NativeInventoryError(..)
   , OriginalDemandSeed(..), originalExternalPackageGlobals, emptyOriginalExternalDemand)
 import Tidepool.DiagJson (Diag, InputRejection(..), SourceRejection(..))
-import Tidepool.ExactHydration (ExactIfaceArtifact(..), ExactInterfaceOperations, OriginalInterfaceArtifacts)
+import Tidepool.ExactHydration (ExactIfaceArtifact(..), ExactInterfaceOperations, OriginalInterfaceArtifacts, HomeInstanceInventory)
 import Tidepool.ImportAdmission (compilationScope)
 import Tidepool.ExactScope
 import Tidepool.ExecutionSchema
@@ -876,7 +876,7 @@ projectionBasis projectionTiming prepared prior retainedGenerations firstTarget 
 -- instance closure selected at checking time, including package orphans.
 data TargetOwnership
   = PublishedTarget
-  | PrivateTarget !BS.ByteString ![Module] ![Module]
+  | PrivateTarget !BS.ByteString ![Module] ![Module] !HomeInstanceInventory
 
 segmentTargetOwnership :: PreparedCompilation -> IO TargetOwnership
 segmentTargetOwnership completion = do
@@ -884,15 +884,23 @@ segmentTargetOwnership completion = do
   let result = pprPipelineResult (compilationResult completion)
   case (worldCellResidentSource inputs, prPrivateDriverInstanceOwners result) of
     (Nothing, Nothing) -> pure PublishedTarget
-    (Just body, Just (orphans,families)) ->
-      pure (PrivateTarget (artifactDigestBytes body) orphans families)
+    (Just body, Just (orphans,families,inventory)) ->
+      pure (PrivateTarget (artifactDigestBytes body) orphans families inventory)
     _ -> throwIO WorldCellCorrupt
 
 encodeInstanceOwners :: [Module] -> Encoding
-encodeInstanceOwners owners = encodeListLen (fromIntegral (length owners)) <> foldMap encode owners
-  where
-    encode owner = encodeListLen 2 <> encodeString (T.pack (unitString (moduleUnit owner)))
+encodeInstanceOwners owners = encodeListLen (fromIntegral (length owners)) <> foldMap encodeInstanceOwner owners
+
+encodeInstanceOwner :: Module -> Encoding
+encodeInstanceOwner owner = encodeListLen 2 <> encodeString (T.pack (unitString (moduleUnit owner)))
       <> encodeString (T.pack (moduleNameString (moduleName owner)))
+
+encodeHomeInstances :: HomeInstanceInventory -> Encoding
+encodeHomeInstances rows = encodeListLen (fromIntegral (length rows)) <> foldMap encode rows
+  where
+    encode (owner,classes,families) = encodeListLen 3 <> encodeInstanceOwner owner
+      <> names classes <> names families
+    names values = encodeListLen (fromIntegral (length values)) <> foldMap (encodeString . T.pack) values
 
 prepareArtifactsWithProjectionIntent
   :: TargetOwnership -> Maybe WorldStageInputs -> (forall a. Either ProjectionError a -> IO a)
@@ -1599,12 +1607,12 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
                 PublishedTarget -> do
                   ordinalIndex <- stagedOriginalEntryOrdinal staged root
                   pure ("TPCWITEM3",encodeWord64 (fromIntegral ordinalIndex))
-                PrivateTarget sourceDigest orphans families -> do
+                PrivateTarget sourceDigest orphans families inventory -> do
                   programDigest <- maybe (throwIO WorldCellCorrupt) pure
                     (lookup (paTarget output ++ ".prepared.cbor") files)
-                  pure ("TPCWPRIVATE1",encodeListLen 4 <> encodeBytes sourceDigest
+                  pure ("TPCWPRIVATE2",encodeListLen 5 <> encodeBytes sourceDigest
                     <> encodeBytes programDigest <> encodeInstanceOwners orphans
-                    <> encodeInstanceOwners families)
+                    <> encodeInstanceOwners families <> encodeHomeInstances inventory)
               let receipt = toStrictByteString (header 13 tag <> encodeSymbol root
                     <> ownerProof
                     <> encodeListLen 2

@@ -675,13 +675,12 @@ impl AuthenticatedInputContext {
     }
 }
 
-/// Compatible typed sites can travel through more than one original invocation.
-/// Composition retains those scopes; only a consumer of original instance
-/// visibility may demand a unique one.
+/// Composition retains every invocation. Only a consumer of the actual
+/// request needs to establish whether its input has one rendering.
 #[derive(Clone, Debug)]
 enum OriginalExecutionContexts {
     Unique(Arc<OriginalExecutionContext>),
-    Ambiguous(BTreeMap<[u8; 32], Vec<Arc<OriginalExecutionContext>>>),
+    Multiple(BTreeMap<[u8; 32], Vec<Arc<OriginalExecutionContext>>>),
     Incomplete(BTreeMap<[u8; 32], Vec<Arc<OriginalExecutionContext>>>),
 }
 
@@ -696,6 +695,31 @@ struct OriginalExecutionContext {
 struct OriginalDisplayCapture {
     prototype: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
     owner: Arc<OriginalDisplayOwner>,
+}
+
+/// One display choice can be justified by several exact executions of a
+/// shared helper. Keep the receipts together through capture and mounting.
+#[derive(Debug)]
+struct CapturedActivationDisplay {
+    representative: Arc<tidepool_toolchain::declaration_join::OriginalExecutionEvidence>,
+    agreeing: Vec<Arc<tidepool_toolchain::declaration_join::OriginalExecutionEvidence>>,
+    renderer: Arc<OriginalDisplayOwner>,
+}
+
+impl CapturedActivationDisplay {
+    fn execution_digest(&self) -> [u8; 32] {
+        if self.agreeing.is_empty() {
+            return self.representative.identity();
+        }
+        // OriginalExecutionContexts traverses the set in digest order.
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"TidepoolActivationExecutions1");
+        hash.update(&self.representative.identity());
+        for execution in &self.agreeing {
+            hash.update(&execution.identity());
+        }
+        *hash.finalize().as_bytes()
+    }
 }
 
 /// One run's weak index of compiler-issued display owners. Provenance and
@@ -848,7 +872,7 @@ impl OriginalExecutionContexts {
     fn contexts(&self) -> impl Iterator<Item = &Arc<OriginalExecutionContext>> {
         let (unique, ambiguous) = match self {
             Self::Unique(context) => (Some(context), None),
-            Self::Ambiguous(contexts) | Self::Incomplete(contexts) => (None, Some(contexts)),
+            Self::Multiple(contexts) | Self::Incomplete(contexts) => (None, Some(contexts)),
         };
         unique.into_iter().chain(
             ambiguous
@@ -866,7 +890,7 @@ impl OriginalExecutionContexts {
             Self::Unique(context) => {
                 BTreeMap::from([(context.evidence.identity(), vec![context.clone()])])
             }
-            Self::Ambiguous(contexts) => std::mem::take(contexts),
+            Self::Multiple(contexts) => std::mem::take(contexts),
             Self::Incomplete(_) => return,
         };
         *self = Self::Incomplete(contexts);
@@ -897,9 +921,9 @@ impl OriginalExecutionContexts {
                         .entry(context.evidence.identity())
                         .or_default()
                         .push(context.clone());
-                    *self = Self::Ambiguous(contexts);
+                    *self = Self::Multiple(contexts);
                 }
-                Self::Ambiguous(contexts) | Self::Incomplete(contexts) => {
+                Self::Multiple(contexts) | Self::Incomplete(contexts) => {
                     let bucket = contexts.entry(context.evidence.identity()).or_default();
                     if !bucket
                         .iter()
@@ -912,23 +936,41 @@ impl OriginalExecutionContexts {
         }
     }
 
-    fn require_unique(&self, site: u64) -> Result<Arc<OriginalExecutionContext>, ResidentError> {
-        match self {
-            Self::Unique(context) => Ok(Arc::clone(context)),
-            Self::Incomplete(_) => {
-                Err(ResidentError::UnauthenticatedActivationInputWitness { site })
-            }
-            Self::Ambiguous(contexts) => {
-                Err(ResidentError::AmbiguousActivationInputOriginalContext {
-                    site,
-                    contexts: contexts
-                        .values()
-                        .flatten()
-                        .map(|context| context.evidence.identity())
-                        .collect(),
-                })
-            }
+    fn capture_display(
+        &self,
+        site: u64,
+        prototype: &Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
+    ) -> Result<CapturedActivationDisplay, ResidentError> {
+        self.require_complete(site)?;
+        let mut contexts = self.contexts();
+        let first = contexts.next().expect("authenticated site has an origin");
+        let agreeing: Vec<_> = contexts
+            .map(|context| Arc::clone(&context.evidence))
+            .collect();
+        if !agreeing.is_empty()
+            && !first
+                .evidence
+                .agrees_on_private_preview(
+                    agreeing.iter().map(Arc::as_ref),
+                    prototype.type_interfaces(),
+                )
+                .map_err(SessionError::Compile)?
+        {
+            return Err(ResidentError::AmbiguousActivationInputOriginalContext {
+                site,
+                contexts: self
+                    .contexts()
+                    .map(|context| context.evidence.identity())
+                    .collect(),
+            });
         }
+        Ok(CapturedActivationDisplay {
+            representative: Arc::clone(&first.evidence),
+            agreeing,
+            renderer: first
+                .display_owner(prototype)
+                .map_err(SessionError::Compile)?,
+        })
     }
 }
 
@@ -1803,8 +1845,7 @@ pub struct RuntimeActivationInput {
     type_evidence: Arc<super::prepared::AuthenticatedSiteTypes>,
     input_type_witness: Arc<tidepool_toolchain::checked_cell::CanonicalInputTypeWitness>,
     prototype: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
-    original_execution: Arc<tidepool_toolchain::declaration_join::OriginalExecutionEvidence>,
-    renderer_owner: Arc<OriginalDisplayOwner>,
+    display: CapturedActivationDisplay,
     progress_type_witness: Option<Arc<tidepool_toolchain::checked_cell::CanonicalInputTypeWitness>>,
     // Retain machine custody through source and renderer release.
     custody: RootCustody,
@@ -1922,8 +1963,7 @@ static_assertions::assert_not_impl_any!(RuntimeActivationInputAdmission: Clone, 
 pub struct MountedActivationInput {
     original_source: Arc<super::RuntimeOriginalSource>,
     interface: Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>,
-    original_execution: Arc<tidepool_toolchain::declaration_join::OriginalExecutionEvidence>,
-    renderer_owner: Arc<OriginalDisplayOwner>,
+    display: CapturedActivationDisplay,
     binding: SessionVarId,
     scope: ScopeId,
     handle: PreparedHandle,
@@ -2425,7 +2465,7 @@ impl RuntimeActivationPreviewAdmission {
             recipe: *blake3::hash(template_source.as_bytes()).as_bytes(),
             budget,
         };
-        let mut renderers = self.mounted.renderer_owner.renderers.lock();
+        let mut renderers = self.mounted.display.renderer.renderers.lock();
         if renderers.len() >= 4096 && !renderers.contains_key(&key) {
             return Err(ResidentError::ActivationPreviewRefused {
                 binding: self.mounted.binding,
@@ -2440,17 +2480,17 @@ impl RuntimeActivationPreviewAdmission {
     }
 
     pub fn original_context_digest(&self) -> [u8; 32] {
-        self.mounted.renderer_owner.identity
+        self.mounted.display.renderer.identity
     }
 
     pub fn original_execution_digest(&self) -> [u8; 32] {
-        self.mounted.original_execution.identity()
+        self.mounted.display.execution_digest()
     }
 
     pub fn original_display_context(
         &self,
     ) -> Option<&Arc<tidepool_toolchain::activation_preview::OriginalDisplayContext>> {
-        self.mounted.renderer_owner.display.as_ref()
+        self.mounted.display.renderer.display.as_ref()
     }
 
     pub fn matches_original_display(
@@ -2458,7 +2498,8 @@ impl RuntimeActivationPreviewAdmission {
         proof: &tidepool_toolchain::activation_preview::ExactCompiledActivationPreview,
     ) -> bool {
         self.mounted
-            .renderer_owner
+            .display
+            .renderer
             .display
             .as_ref()
             .is_some_and(|display| {
@@ -6533,8 +6574,6 @@ where
         let request = parked.request_types()?;
         let progress_type_witness = layout.progress().map(|witness| Arc::new(witness.clone()));
         let interfaces = parked.interfaces;
-        let execution_owner = interfaces.execution.require_unique(site)?;
-        let original_execution = execution_owner.evidence.clone();
         let type_evidence = self
             .state
             .prepared()
@@ -6546,9 +6585,7 @@ where
                 request.interfaces().clone(),
             )
             .map_err(SessionError::Compile)?;
-        let renderer_owner = execution_owner
-            .display_owner(&prototype)
-            .map_err(SessionError::Compile)?;
+        let display = interfaces.execution.capture_display(site, &prototype)?;
         let custody = self
             .live_payload_handle_owned_by(hole.cont_id(), realm)?
             .ok_or_else(|| invalid(ActivationInputRefusal::MissingLivePayload))?;
@@ -6559,8 +6596,7 @@ where
             type_evidence,
             input_type_witness: Arc::new(input_type_witness),
             prototype,
-            original_execution,
-            renderer_owner,
+            display,
             progress_type_witness,
             custody,
         })
@@ -7064,8 +7100,7 @@ where
         Ok(MountedActivationInput {
             original_source: owner.input.original_source,
             interface,
-            original_execution: owner.input.original_execution,
-            renderer_owner: owner.input.renderer_owner,
+            display: owner.input.display,
             binding,
             scope,
             handle,
@@ -8373,7 +8408,7 @@ where
         hash.update(&generation.0.to_le_bytes());
         hash.update(&mounted.binding.raw().to_le_bytes());
         hash.update(&mounted.interface.admission_digest());
-        hash.update(&mounted.original_execution.identity());
+        hash.update(&mounted.display.execution_digest());
         hash.update(&mounted.run_context.principal.identity.to_le_bytes());
         hash.update(&mounted.run_context.principal.incarnation.to_le_bytes());
         hash.update(&mounted.run_context.resource_scope.0.to_le_bytes());
@@ -8436,7 +8471,7 @@ where
         if !Arc::ptr_eq(&admission.owner, self.state.admission_owner())
             || admission.owner_epoch != self.state.admission_owner().epoch()
             || self.state.compile_view_digest_in(mounted.scope) != Some(admission.view_digest)
-            || renderer.proof.original_context_digest() != mounted.renderer_owner.identity
+            || renderer.proof.original_context_digest() != mounted.display.renderer.identity
             || !admission.matches_original_display(&renderer.proof)
             || !renderer.proof.matches_input(&mounted.interface)
             || !renderer.proof.matches_target(&renderer.compiled.prepared())
