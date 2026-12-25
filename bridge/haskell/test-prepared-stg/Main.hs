@@ -12,7 +12,7 @@ import Data.Either (isLeft)
 import Data.Foldable (toList)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.List (find, isInfixOf, nub, sort, foldl')
+import Data.List (find, isInfixOf, nub, sort, sortOn, foldl')
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Maybe (isJust, isNothing)
 import Data.String (fromString)
@@ -1515,10 +1515,25 @@ verifyLocalSiteApplications dir = do
           , any ((== Text.pack entry) . Schema.symbolOccurrence)
               (Projection.omittedOriginalBinders omission)]
     assert (issued prepared == expected) ("unexpected local sites: " ++ show (issued prepared))
+    homeSites <- requireRight (Projection.preparedModuleProductYieldSites products)
+    assert (sortOn ysSite homeSites == sortOn ysSite (pmYieldSites prepared))
+      ("HOME product changed the issued local sites: " ++ show homeSites)
     forM_ valid $ \entry -> do
-      assertProjects entry (project entry)
       assert (Text.pack entry `Set.member` published)
         (entry ++ ": absent from HOME product: " ++ show (omissions entry))
+      program <- requireRight (project entry)
+      -- Each entry calls only its own sites. Compare lists to catch duplication
+      -- as well as loss, and resolve wire types in the projected graph.
+      let intended = sort
+            [(ysSite site, ysOrigin site, ysOrdinal site, Schema.LiveReentry, Just (stType (ysAnswer site)), [])
+            | site <- homeSites, ysOrigin site == "LocalSiteCalls." <> Text.pack entry]
+          actual = sort
+            [(Schema.siteId row, Schema.siteOrigin row, Schema.siteOrdinal row, Schema.siteDelivery row,
+              Schema.symbolOccurrence <$> nominalSiteIdentity (Schema.programTypes program) (Schema.siteWire row),
+              Schema.siteInputs row)
+            | row <- Schema.programSites program]
+      assert (actual == intended)
+        (entry ++ ": projected sites " ++ show actual ++ ", expected " ++ show intended)
     forM_ invalid $ \entry -> do
       assertSiteRejection entry "result type is unresolved" (project entry)
       case omissions entry of
