@@ -1,10 +1,21 @@
-load("@prelude//:rules.bzl", "filegroup")
+load("@prelude//:rules.bzl", "constraint_setting", "constraint_value", "filegroup")
+load("//build:native_profile.bzl", "selected_native_profile")
 load(":defs.bzl", "tidepool_execution_platforms")
+
+# Keep the original host configuration for the default fast-dev profile.
+_profile = selected_native_profile()
+
+constraint_setting(name = "native_profile")
+
+constraint_value(name = "production", constraint_setting = ":native_profile")
+
+constraint_value(name = "debug", constraint_setting = ":native_profile")
 
 _remote = read_root_config("remote", "enabled", "false") == "true"
 
 tidepool_execution_platforms(
     name = "platforms",
+    profile = None if _profile == "fast-dev" else ":" + _profile,
     host_platform = "prelude//platforms:default",
     cache = read_root_config("remote", "cache", "false") == "true",
     local = read_root_config("remote", "local", "false" if _remote else "true") == "true",

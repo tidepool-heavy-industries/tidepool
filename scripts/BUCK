@@ -106,6 +106,7 @@ native_source_snapshot(
         (":script_test_sources", ""),
         ("//web:projection_test_sources", ""),
         ("//:native_profile_test_sources", ""),
+        ("//platforms:qualification_inputs", ""),
         ("//:native_report_test_sources", ""),
         ("toolchains//:qualification_inputs", ""),
         ("//:operator_test_sources", ""),

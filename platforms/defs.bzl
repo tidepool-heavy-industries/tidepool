@@ -10,6 +10,11 @@ def _tidepool_execution_platforms(ctx):
     if remote:
         properties["toolchain"] = ctx.attrs.toolchain
     configuration = ctx.attrs.host_platform[PlatformInfo].configuration
+    if ctx.attrs.profile:
+        profile = ctx.attrs.profile[ConstraintValueInfo]
+        constraints = dict(configuration.constraints)
+        constraints[profile.setting.label] = profile
+        configuration = ConfigurationInfo(constraints = constraints, values = configuration.values)
     platform = ExecutionPlatformInfo(
         label = ctx.label.raw_target(),
         configuration = configuration,
@@ -33,6 +38,7 @@ def _tidepool_execution_platforms(ctx):
 tidepool_execution_platforms = rule(
     impl = _tidepool_execution_platforms,
     attrs = {
+        "profile": attrs.option(attrs.dep(providers = [ConstraintValueInfo]), default = None),
         "host_platform": attrs.dep(providers = [PlatformInfo]),
         "cache": attrs.bool(),
         "local": attrs.bool(),

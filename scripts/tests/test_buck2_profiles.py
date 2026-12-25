@@ -44,10 +44,12 @@ def resolve(profile):
     return namespace, calls
 
 
+class Attrs:
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: None
+
+
 def rust_toolchain():
-    class Attrs:
-        def __getattr__(self, name):
-            return lambda *args, **kwargs: None
     namespace = {
         "attrs": Attrs(), "rule": lambda **kwargs: None,
         "DefaultInfo": lambda: None, "RunInfo": lambda **kwargs: kwargs,
@@ -78,6 +80,42 @@ class BuckProfileConfiguration(unittest.TestCase):
             refused["rust_optimization_level"]("tidepool", True)
         with self.assertRaises(ValueError):
             refused["haskell_optimization_flags"]()
+
+    def test_profile_separates_target_and_execution_platforms(self):
+        configurations = []
+        for profile in ("fast-dev", "production", "debug"):
+            ns, _ = resolve(profile)
+            # Evaluate the selected platform and its providers. A compiler flag
+            # alone changes action keys but leaves materialized outputs shared.
+            ns.update(attrs=Attrs(), rule=lambda **kwargs: None,
+                      PlatformInfo=SimpleNamespace, ConfigurationInfo=SimpleNamespace,
+                      ConstraintValueInfo=object(), CommandExecutorConfig=SimpleNamespace,
+                      ExecutionPlatformInfo=SimpleNamespace, DefaultInfo=SimpleNamespace,
+                      ExecutionPlatformRegistrationInfo=SimpleNamespace)
+            load_definitions(ROOT / "platforms/defs.bzl", ns)
+            values = {}
+            calls = []
+
+            def constraint(name, constraint_setting):
+                value = SimpleNamespace(label=name, setting=SimpleNamespace(label=constraint_setting))
+                values[":" + name] = {ns["ConstraintValueInfo"]: value}
+
+            ns.update(constraint_setting=lambda **kw: None, constraint_value=constraint,
+                      glob=lambda patterns: [], filegroup=lambda **kw: None,
+                      tidepool_execution_platforms=lambda **kw: calls.append(SimpleNamespace(**kw)),
+                      read_root_config=lambda section, key, default: profile if key == "profile" else default)
+            load_definitions(ROOT / "platforms/BUCK", ns)
+            attrs, = calls
+            host = SimpleNamespace(constraints={"os": "linux"}, values={})
+            attrs.host_platform = {SimpleNamespace: SimpleNamespace(configuration=host)}
+            if attrs.profile:
+                attrs.profile = values[attrs.profile]
+            context = SimpleNamespace(attrs=attrs, label=SimpleNamespace(raw_target=lambda: "platforms"))
+            _, execution, target, _ = ns["_tidepool_execution_platforms"](context)
+            self.assertEqual(target.configuration, execution.configuration)
+            self.assertEqual(target.configuration.constraints["os"], "linux")
+            self.assertNotIn(target.configuration, configurations)
+            configurations.append(target.configuration)
 
     def test_resolved_rule_argv_keeps_hot_libraries_and_harness_policy_distinct(self):
         for profile in ("fast-dev", "debug", "production"):

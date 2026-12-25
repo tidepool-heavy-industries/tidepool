@@ -103,11 +103,14 @@ substitute for it. Reconfigure after this input changes.
 
 Measure first profile materialization, cached compilation, and counted
 execution separately. A cold fast-dev graph cannot establish steady-state
-edit latency. Preserve production cache entries and frozen executables when
-comparing profiles: a later build can replace a materialized executable at a
-shared output path. Compiler-free focused cohorts should declare only their
-actual runtime resources; full configure still materializes its wider selected
-toolchain and is a separate setup cost.
+edit latency. Native profiles select separate target and execution platform
+configurations in the same Buck daemon. Switching profiles preserves the
+other profile's materialized outputs, including compiler workers and build
+scripts. Budget for a cold build and separate disk use for each profile.
+Rebuilding within one profile can still replace its executables. Keep the
+checkout output lease through their use. Compiler-free focused cohorts should
+declare only their actual runtime resources. Full configure still materializes
+its wider selected toolchain and is a separate setup cost.
 
 ### Worker builds and parallel acceptance
 
