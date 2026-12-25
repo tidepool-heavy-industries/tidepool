@@ -1,10 +1,34 @@
-use super::CommandResourceStatus;
+use super::{CommandResourceStatus, OomCleanup};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tidepool_atomic_write::DirectoryAnchor;
 use tidepool_repr::jsonl::{SyncPolicy, TailPolicy};
 
 const VERSION: u32 = 2;
+
+/// Version 2 terminal rows certify removal. A live observation (including
+/// an early OOM) cannot be written as a terminal disposition.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum TerminalDisposition {
+    Completed,
+    ResourceExhausted {},
+    CancelledBeforeStart,
+    Cancelled,
+}
+
+impl From<TerminalDisposition> for CommandResourceStatus {
+    fn from(disposition: TerminalDisposition) -> Self {
+        match disposition {
+            TerminalDisposition::Completed => Self::Completed,
+            TerminalDisposition::ResourceExhausted {} => Self::ResourceExhausted {
+                cleanup: OomCleanup::Released,
+            },
+            TerminalDisposition::CancelledBeforeStart => Self::CancelledBeforeStart,
+            TerminalDisposition::Cancelled => Self::Cancelled,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
@@ -57,7 +81,7 @@ pub(super) enum EventKind {
         producer: String,
         actor: String,
         command: String,
-        disposition: CommandResourceStatus,
+        disposition: TerminalDisposition,
     },
     ProducerSealed {
         producer: String,

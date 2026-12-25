@@ -531,6 +531,39 @@ pub enum StartupLease {
 mod tests {
     use super::*;
     #[test]
+    fn v2_live_oom_preserves_missing_and_explicit_release_evidence() {
+        use serde_json::{from_value, json, to_value};
+
+        let legacy = json!({"result":"status","value":{"state":"resource_exhausted"}});
+        assert!(matches!(
+            from_value::<Response>(legacy).unwrap(),
+            Response::Status(CommandResourceStatus::ResourceExhausted {
+                cleanup: OomCleanup::Unreported
+            })
+        ));
+
+        // Older clients treat every resource_exhausted as clean. Only the
+        // released variant can retain that tag.
+        #[derive(Deserialize)]
+        #[serde(tag = "state", rename_all = "snake_case")]
+        enum PreviousStatus {
+            ResourceExhausted,
+        }
+        let released = CommandResourceStatus::ResourceExhausted {
+            cleanup: OomCleanup::Released,
+        };
+        for status in [CommandResourceStatus::DrainingAfterOom, released.clone()] {
+            let encoded = to_value(Response::Status(status.clone())).unwrap();
+            assert_eq!(
+                from_value::<PreviousStatus>(encoded["value"].clone()).is_ok(),
+                status == released
+            );
+            assert!(matches!(from_value::<Response>(encoded).unwrap(),
+                Response::Status(observed) if observed == status));
+        }
+    }
+
+    #[test]
     fn protocol_requires_version_and_exact_identity_fields() {
         assert!(
             serde_json::from_value::<RequestFrame>(serde_json::json!({"operation":"policy"}))

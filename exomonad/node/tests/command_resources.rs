@@ -7,7 +7,7 @@
 )]
 use exomonad_node::command_resources::{
     CommandActorIdentity, CommandResourceClient, CommandResourcePolicy, CommandResourceStatus,
-    CommandResources, CommandRunIdentity,
+    CommandResources, CommandRunIdentity, OomCleanup,
 };
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::process::{Child, Command};
@@ -74,16 +74,26 @@ async fn command_oom_and_queue_preserve_the_control_process() {
         .await
         .unwrap();
     assert!(!child.wait().await.unwrap().success());
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(matches!(
         owner
             .status(&CommandActorIdentity::new(0, 1), "oom")
             .await
             .unwrap(),
-        CommandResourceStatus::ResourceExhausted
+        CommandResourceStatus::DrainingAfterOom | CommandResourceStatus::ResourceExhausted { .. }
     ));
     assert!(sibling.try_wait().unwrap().is_none());
+    // The sibling still holds half of the pool. The third allocation can
+    // only be admitted once the second one has actually been released.
     let third = admitted(&owner, "third").await;
+    assert_eq!(
+        owner
+            .status(&CommandActorIdentity::new(0, 1), "oom")
+            .await
+            .unwrap(),
+        CommandResourceStatus::ResourceExhausted {
+            cleanup: OomCleanup::Released
+        }
+    );
     let mut command = spawn_in(&third, "import time; time.sleep(30)");
     owner
         .started(&CommandActorIdentity::new(0, 1), "third")

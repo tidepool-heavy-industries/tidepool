@@ -1,7 +1,9 @@
 //! Join logical command jobs to a provider or the bounded host process owner.
 use exomonad_actor::command_jobs::{CommandBackend, CommandControl};
 
-use exomonad_node::command_resources::{CommandResourceClient, CommandResourceStatus as Resource};
+use exomonad_node::command_resources::{
+    CommandResourceClient, CommandResourceStatus as Resource, OomCleanup,
+};
 use exomonad_node::host_command::{
     HostCommand, HostCommandSpec, HostExit, HostPage, HostStdin, HostStream,
 };
@@ -153,18 +155,9 @@ impl HostCommandBackend {
                 Err(error) => return Ok(self.retire_failed_start(id, CommandOutcome::CommandFailed(format!("command resource admission failed: {error}"))).await),
             },
         };
-        if matches!(
-            resource,
-            Resource::CancelledBeforeStart | Resource::Cancelled
-        ) {
+        if let Some(outcome) = resource_outcome(&resource, spec.memory) {
             return Ok(CommandResult {
-                outcome: CommandOutcome::CommandCancelled,
-                cleanup: CommandCleanup::CommandClean,
-            });
-        }
-        if matches!(resource, Resource::ResourceExhausted) {
-            return Ok(CommandResult {
-                outcome: CommandOutcome::CommandOutOfMemory(memory_mib(spec.memory)),
+                outcome,
                 cleanup: resource_cleanup(Ok(resource)),
             });
         }
@@ -262,18 +255,22 @@ impl HostCommandBackend {
             .status(&self.actor, id)
             .await
             .map_err(detail)?;
-        let cleanup = resource_cleanup(Ok(resource.clone()));
-        let outcome = if matches!(resource, Resource::ResourceExhausted) {
-            CommandOutcome::CommandOutOfMemory(memory_mib(spec.memory))
-        } else if stop_sent || matches!(resource, Resource::Cancelled) {
-            CommandOutcome::CommandCancelled
-        } else {
-            match exit {
-                HostExit::Exited(code) => CommandOutcome::CommandExited(i64::from(code)),
-                HostExit::Signalled(signal) => CommandOutcome::CommandSignalled(i64::from(signal)),
+        let outcome = resource_outcome(&resource, spec.memory).unwrap_or_else(|| {
+            if stop_sent {
+                CommandOutcome::CommandCancelled
+            } else {
+                match exit {
+                    HostExit::Exited(code) => CommandOutcome::CommandExited(i64::from(code)),
+                    HostExit::Signalled(signal) => {
+                        CommandOutcome::CommandSignalled(i64::from(signal))
+                    }
+                }
             }
-        };
-        Ok(CommandResult { outcome, cleanup })
+        });
+        Ok(CommandResult {
+            outcome,
+            cleanup: resource_cleanup(Ok(resource)),
+        })
     }
 }
 
@@ -419,18 +416,45 @@ impl CommandBackend for HostCommandBackend {
     }
 }
 
+// The owner can know why execution ended before it knows that the last
+// process has left. Report the outcome independently of cleanup.
+fn resource_outcome(status: &Resource, memory: i64) -> Option<CommandOutcome> {
+    match status {
+        Resource::DrainingAfterOom | Resource::ResourceExhausted { .. } => {
+            Some(CommandOutcome::CommandOutOfMemory(memory_mib(memory)))
+        }
+        Resource::CancelledBeforeStart | Resource::Cancelled => {
+            Some(CommandOutcome::CommandCancelled)
+        }
+        _ => None,
+    }
+}
+
 fn resource_cleanup(status: std::io::Result<Resource>) -> CommandCleanup {
     match status {
         Ok(
             Resource::Completed
-            | Resource::ResourceExhausted
+            | Resource::ResourceExhausted {
+                cleanup: OomCleanup::Released,
+            }
             | Resource::CancelledBeforeStart
             | Resource::Cancelled,
         ) => CommandCleanup::CommandClean,
         Ok(Resource::CleanupUnconfirmed { detail }) => {
             CommandCleanup::CommandCleanupUnknown(detail)
         }
-        Ok(_) => CommandCleanup::CommandRetained,
+        Ok(Resource::ResourceExhausted {
+            cleanup: OomCleanup::Unreported,
+        }) => CommandCleanup::CommandCleanupUnknown(
+            "resource owner reported OOM without allocation release evidence".into(),
+        ),
+        Ok(
+            Resource::Queued
+            | Resource::Admitted { .. }
+            | Resource::Running
+            | Resource::Retired
+            | Resource::DrainingAfterOom,
+        ) => CommandCleanup::CommandRetained,
         Err(error) => CommandCleanup::CommandCleanupUnknown(error.to_string()),
     }
 }
@@ -746,7 +770,9 @@ mod readiness_tests {
                 Resource::CancelledBeforeStart
                     | Resource::Cancelled
                     | Resource::Completed
-                    | Resource::ResourceExhausted
+                    | Resource::ResourceExhausted {
+                        cleanup: OomCleanup::Released
+                    }
             ),
             "{terminal:?}"
         );
@@ -769,6 +795,33 @@ mod readiness_tests {
     }
 
     #[test]
+    fn oom_outcome_does_not_confirm_allocation_release() {
+        let observation = |resource| {
+            assert_eq!(
+                resource_outcome(&resource, 64 * 1024 * 1024),
+                Some(CommandOutcome::CommandOutOfMemory(64))
+            );
+            resource_cleanup(Ok(resource))
+        };
+        assert_eq!(
+            observation(Resource::DrainingAfterOom),
+            CommandCleanup::CommandRetained
+        );
+        assert_eq!(
+            observation(Resource::ResourceExhausted {
+                cleanup: OomCleanup::Released
+            }),
+            CommandCleanup::CommandClean
+        );
+        assert!(matches!(
+            observation(Resource::ResourceExhausted {
+                cleanup: OomCleanup::Unreported
+            }),
+            CommandCleanup::CommandCleanupUnknown(_)
+        ));
+    }
+
+    #[test]
     fn cleanup_requires_owner_confirmation_for_active_retired_and_unknown_resources() {
         for status in [
             Resource::Queued,
@@ -787,7 +840,9 @@ mod readiness_tests {
             Resource::CancelledBeforeStart,
             Resource::Cancelled,
             Resource::Completed,
-            Resource::ResourceExhausted,
+            Resource::ResourceExhausted {
+                cleanup: OomCleanup::Released,
+            },
         ] {
             assert_eq!(resource_cleanup(Ok(status)), CommandCleanup::CommandClean);
         }

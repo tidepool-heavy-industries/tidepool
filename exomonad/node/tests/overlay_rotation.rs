@@ -277,7 +277,7 @@ mod delegated_tests {
     async fn command_oom_releases_writers_for_cow_publication() {
         use exomonad_node::command_resources::{
             CommandActorIdentity, CommandResourceClient, CommandResourcePolicy,
-            CommandResourceStatus, CommandResources, CommandRunIdentity,
+            CommandResourceStatus, CommandResources, CommandRunIdentity, OomCleanup,
         };
         let owner = CommandResources::delegated(CommandResourcePolicy {
             general_bytes: 512 * 1024 * 1024,
@@ -308,10 +308,22 @@ mod delegated_tests {
             worker.exchange(&format!("oom {}", cgroup.display())),
             "command-failed"
         );
-        assert!(matches!(
-            client.status(&actor, "oom").await.unwrap(),
-            CommandResourceStatus::ResourceExhausted
-        ));
+        use std::time::Duration;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match client.status(&actor, "oom").await.unwrap() {
+                    CommandResourceStatus::ResourceExhausted {
+                        cleanup: OomCleanup::Released,
+                    } => break,
+                    CommandResourceStatus::DrainingAfterOom => {
+                        tokio::time::sleep(Duration::from_millis(20)).await
+                    }
+                    status => panic!("expected OOM, observed {status:?}"),
+                }
+            }
+        })
+        .await
+        .expect("OOM allocation must drain before rotation");
         let view = root.join("project/target");
         let rotation = OverlayRotation::prepare(
             &view,

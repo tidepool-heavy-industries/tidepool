@@ -4,7 +4,7 @@ mod queue;
 pub mod service;
 pub use service::CommandResourceClient;
 
-use journal::{EventKind as JournalEvent, Journal};
+use journal::{EventKind as JournalEvent, Journal, TerminalDisposition};
 use parking_lot::Mutex;
 use queue::{CommandRequest, Queue};
 use serde::{Deserialize, Serialize};
@@ -181,6 +181,17 @@ fn actor_start_decision(
     }
 }
 
+/// A kill is visible before the last process leaves the command allocation.
+/// Older v2 services report only the kill, so absence of this field cannot
+/// confirm release. A durable terminal row has its own proof of release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OomCleanup {
+    #[default]
+    Unreported,
+    Released,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum CommandResourceStatus {
@@ -190,7 +201,13 @@ pub enum CommandResourceStatus {
     },
     Running,
     Completed,
-    ResourceExhausted,
+    /// A distinct tag keeps older clients from accepting a still populated
+    /// allocation as a clean terminal OOM.
+    DrainingAfterOom,
+    ResourceExhausted {
+        #[serde(default)]
+        cleanup: OomCleanup,
+    },
     CancelledBeforeStart,
     Cancelled,
     CleanupUnconfirmed {
@@ -943,25 +960,13 @@ impl CommandResources {
                     if producer != actor {
                         return Err(io_error("unsupported recovered producer identity"));
                     }
-                    if matches!(
-                        disposition,
-                        CommandResourceStatus::Queued
-                            | CommandResourceStatus::Admitted { .. }
-                            | CommandResourceStatus::Running
-                            | CommandResourceStatus::CleanupUnconfirmed { .. }
-                            | CommandResourceStatus::Retired
-                    ) {
-                        return Err(io_error(
-                            "journal terminal event has non-terminal disposition",
-                        ));
-                    }
                     let key = validate_key(&actor, &command)?;
                     if !state.entries.contains_key(&key) {
                         return Err(io_error("terminal disposition without admission"));
                     }
                     state.update_entry(&key, |entry| {
                         entry.allocation = None;
-                        entry.status.send_replace(disposition);
+                        entry.status.send_replace(disposition.into());
                     });
                     state.release_active(&key);
                 }
@@ -1138,17 +1143,17 @@ impl CommandResources {
         for (key, directory) in unpublished {
             match std::fs::remove_dir(&directory) {
                 Ok(()) => {
-                    let disposition = CommandResourceStatus::CancelledBeforeStart;
+                    let disposition = TerminalDisposition::CancelledBeforeStart;
                     self.journal.lock().append(JournalEvent::Terminal {
                         producer: key.producer.clone(),
                         actor: key.producer.clone(),
                         command: key.command.clone(),
-                        disposition: disposition.clone(),
+                        disposition,
                     })?;
                     if state.entries.contains_key(&key) {
                         state.update_entry(&key, |entry| {
                             entry.allocation = None;
-                            entry.status.send_replace(disposition);
+                            entry.status.send_replace(disposition.into());
                         });
                     }
                     state.release_active(&key);
@@ -1174,14 +1179,14 @@ impl CommandResources {
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         for key in unfinished {
-            let disposition = CommandResourceStatus::CancelledBeforeStart;
+            let disposition = TerminalDisposition::CancelledBeforeStart;
             self.journal.lock().append(JournalEvent::Terminal {
                 producer: key.producer.clone(),
                 actor: key.producer.clone(),
                 command: key.command.clone(),
-                disposition: disposition.clone(),
+                disposition,
             })?;
-            state.set_status(&key, disposition);
+            state.set_status(&key, disposition.into());
             state.release_active(&key);
         }
         self.cleanup_unissued(&mut state);
@@ -1629,7 +1634,7 @@ impl CommandResources {
                         producer: key.producer.clone(),
                         actor: key.producer.clone(),
                         command: key.command.clone(),
-                        disposition: CommandResourceStatus::CancelledBeforeStart,
+                        disposition: TerminalDisposition::CancelledBeforeStart,
                     });
                     state.set_status(
                         &key,
@@ -1680,7 +1685,7 @@ impl CommandResources {
                     producer: key.producer.clone(),
                     actor: key.producer.clone(),
                     command: key.command.clone(),
-                    disposition: CommandResourceStatus::CancelledBeforeStart,
+                    disposition: TerminalDisposition::CancelledBeforeStart,
                 })
             });
             match result {
@@ -1822,7 +1827,8 @@ impl CommandResources {
         let mut directory_removed = false;
         let mut resource_exhausted = matches!(
             state.entries[&key].current(),
-            CommandResourceStatus::ResourceExhausted
+            CommandResourceStatus::DrainingAfterOom
+                | CommandResourceStatus::ResourceExhausted { .. }
         );
         if let Some(directory) = directory {
             let cleanup = (|| -> std::io::Result<bool> {
@@ -1857,23 +1863,23 @@ impl CommandResources {
         }
         if released {
             let disposition = if resource_exhausted {
-                CommandResourceStatus::ResourceExhausted
+                TerminalDisposition::ResourceExhausted {}
             } else if started {
-                CommandResourceStatus::Cancelled
+                TerminalDisposition::Cancelled
             } else {
-                CommandResourceStatus::CancelledBeforeStart
+                TerminalDisposition::CancelledBeforeStart
             };
             self.journal.lock().append(JournalEvent::Terminal {
                 producer: actor.to_owned(),
                 actor: actor.to_owned(),
                 command: id.to_owned(),
-                disposition: disposition.clone(),
+                disposition,
             })?;
             state.update_entry(&key, |entry| {
                 if directory_removed {
                     entry.allocation = None;
                 }
-                entry.status.send_replace(disposition);
+                entry.status.send_replace(disposition.into());
             });
             state.release_active(&key);
             self.admit_waiters(&mut state);
@@ -1956,27 +1962,16 @@ impl CommandResources {
                 let populated = read_counter(&dir.join("cgroup.events"), "populated")?;
                 let oom = read_counter(&dir.join("memory.events"), "oom_kill")?;
                 if populated > 0 {
-                    // `memory.oom.group=1` means the kernel has already decided
-                    // to kill every process in this cgroup once `oom_kill` is
-                    // nonzero; it does not wait for them to be reaped. A
-                    // grandchild that lags the process a caller is waiting on
-                    // (a build's own process tree, say) can leave the cgroup
-                    // populated for a few more milliseconds, so a caller
-                    // polling `status` right after that process exits must not
-                    // see `Running` and fall back to its raw exit status.
-                    // Surface the disposition now; directory cleanup still
-                    // waits for the cgroup to actually drain, below.
+                    // A group kill can precede reaping. Report it immediately
+                    // without issuing terminal evidence while descendants remain.
                     state.update_entry(key, |entry| {
                         entry.started = true;
                         if oom > 0
-                            && !matches!(
-                                *entry.status.borrow(),
-                                CommandResourceStatus::ResourceExhausted
-                            )
+                            && *entry.status.borrow() != CommandResourceStatus::DrainingAfterOom
                         {
                             entry
                                 .status
-                                .send_replace(CommandResourceStatus::ResourceExhausted);
+                                .send_replace(CommandResourceStatus::DrainingAfterOom);
                         }
                     });
                     return Ok(false);
@@ -1987,19 +1982,19 @@ impl CommandResources {
                 // Removal invalidates retained join descriptors, fencing a late spawn.
                 std::fs::remove_dir(dir)?;
                 let disposition = if oom > 0 {
-                    CommandResourceStatus::ResourceExhausted
+                    TerminalDisposition::ResourceExhausted {}
                 } else if cancellation_requested {
-                    CommandResourceStatus::Cancelled
+                    TerminalDisposition::Cancelled
                 } else {
-                    CommandResourceStatus::Completed
+                    TerminalDisposition::Completed
                 };
                 self.journal.lock().append(JournalEvent::Terminal {
                     producer: key.producer.clone(),
                     actor: key.producer.clone(),
                     command: key.command.clone(),
-                    disposition: disposition.clone(),
+                    disposition,
                 })?;
-                state.set_status(key, disposition);
+                state.set_status(key, disposition.into());
                 Ok(true)
             })();
             match result {
@@ -2482,12 +2477,9 @@ mod tests {
 
         assert_eq!(
             owner.status("actor-1", "command-1").unwrap(),
-            CommandResourceStatus::ResourceExhausted,
+            CommandResourceStatus::DrainingAfterOom,
             "an oom_kill already recorded must be surfaced even while the cgroup is still populated"
         );
-        // Still active: cleanup (directory removal) waits for the real
-        // cgroup to drain, same as before this fix — only the disposition
-        // a caller observes moves earlier.
         assert_eq!(owner.observation().active, 1);
     }
 
@@ -2611,24 +2603,63 @@ mod tests {
     }
 
     #[test]
+    fn v2_terminal_certifies_release_and_excludes_live_status() {
+        use serde_json::{from_value, json, to_value};
+
+        let original = json!({"event":"terminal", "producer":"actor-1", "actor":"actor-1",
+                              "command":"command-1", "disposition":{"state":"resource_exhausted"}});
+        let event = from_value::<JournalEvent>(original.clone()).unwrap();
+        assert_eq!(to_value(&event).unwrap(), original);
+        let JournalEvent::Terminal { disposition, .. } = event else {
+            panic!("expected terminal row")
+        };
+        assert_eq!(
+            CommandResourceStatus::from(disposition),
+            CommandResourceStatus::ResourceExhausted {
+                cleanup: OomCleanup::Released
+            }
+        );
+        for status in [
+            CommandResourceStatus::Running,
+            CommandResourceStatus::DrainingAfterOom,
+            CommandResourceStatus::ResourceExhausted {
+                cleanup: OomCleanup::Unreported,
+            },
+            CommandResourceStatus::CleanupUnconfirmed {
+                detail: "pending".into(),
+            },
+        ] {
+            let mut invalid = original.clone();
+            invalid["disposition"] = to_value(status).unwrap();
+            assert!(from_value::<JournalEvent>(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn cancelling_a_drained_oom_allocation_preserves_observed_resource_exhaustion() {
         let root = tempfile::tempdir().unwrap();
         fake_allocation_with_oom(root.path(), "actor-1", "command-1", 1, 1);
         let owner = owner(root.path());
         owner.reconcile(allocated_events(true)).unwrap();
-        assert_eq!(
-            owner.status("actor-1", "command-1").unwrap(),
-            CommandResourceStatus::ResourceExhausted
-        );
+        let draining = owner.status("actor-1", "command-1").unwrap();
+        assert_eq!(owner.observation().retained_allocations, 1);
         let directory = root.path().join("actor-1/command-1");
         // Simulate the kernel-confirmed removal after the observed OOM drains.
         for entry in std::fs::read_dir(&directory).unwrap() {
             std::fs::remove_file(entry.unwrap().path()).unwrap();
         }
         std::fs::remove_dir(&directory).unwrap();
+        let drained = owner.cancel("actor-1", "command-1").unwrap();
+        assert_eq!(draining, CommandResourceStatus::DrainingAfterOom);
         assert_eq!(
-            owner.cancel("actor-1", "command-1").unwrap(),
-            CommandResourceStatus::ResourceExhausted
+            drained,
+            CommandResourceStatus::ResourceExhausted {
+                cleanup: OomCleanup::Released
+            }
+        );
+        assert_ne!(
+            draining, drained,
+            "the status must distinguish an OOM from its cleanup"
         );
         assert_eq!(owner.observation().retained_allocations, 0);
     }
