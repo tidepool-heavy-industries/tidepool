@@ -16,10 +16,21 @@ in order with context edits. Use the same tool to try a pure predicate,
 fork work, or revise the next model context. Independent actors can still
 work in parallel.
 
-Imports resolve against the installed sources in `.exomonad`. If you're
-editing the example in `exomonad/experiments/turns`, use the notebook to
-reproduce the starting behavior and try a small alternative side by side.
-Install the reviewed change in a fresh workspace to check the edited modules.
+For one assignment, `run.py` starts and stops the trial. For several rounds,
+run `exomonad init --no-attach` once in the prepared workspace. Send each
+assignment to the same lead with
+[operator input](../../docs/operator-http.md#local-model-input). Have the lead
+review and merge the workers' commits, then fork the next batch from the new
+HEAD. Ordinary project merges need no reload. Finish the session with
+`exomonad stop --run-id RUN`.
+
+`prepare.py` copies the trial modules into `.exomonad`. To try a change to
+`exomonad/experiments/turns/Browse.hs`, for example, copy the reviewed file
+to `.exomonad/Browse.hs` and ask the lead to call its synchronous `reload`.
+Active dependent work or a changed tool surface can block reload by default.
+Inspect the receipt before retrying. A changed source selection preserves
+the conversation but starts a fresh notebook. Have the lead import the
+module again and check the new behavior in its own notebook.
 
 ## Read source in slots
 
