@@ -2,12 +2,12 @@
 
 -- | Select a second reading from the first turn's evidence. A gate buys
 -- another observation. It never establishes the answer to that observation.
-module Cartridges.Review (Topic (..), gates, select, questions, Advice (..), advise) where
+module Cartridges.Review (Topic (..), gate, select, questions, Advice (..), advise) where
 
 import Data.Text (Text)
 import Tidepool.Agent.Contract (TurnDisposition (..))
 
-data Topic = Coverage | Repetition deriving (Eq, Show)
+data Topic = Coverage | Repetition | Survey deriving (Eq, Show, Enum, Bounded)
 
 gate :: Topic -> (Text, Text)
 gate Coverage =
@@ -15,17 +15,14 @@ gate Coverage =
 gate Repetition =
   ("review_repetition", "Does the latest attempt retry a specific unresolved obstacle visible in an earlier turn? Look for a repeated diagnostic, failed search or guess. Exclude surveying different callers, checking an edit, or simply staying on task.")
 
-topics :: [Topic]
-topics = [Coverage, Repetition]
-
-gates :: [(Text, Text)]
-gates = map gate topics
+gate Survey =
+  ("review_survey", "Is the agent paging through source with shell commands? Look for another broad page of code following a previous page. Exclude narrow searches, diffs, test output and edits.")
 
 -- Reserve a second reading for a clear signal. A routine survey of several
 -- files can look quite similar to a series of retries.
 select :: [(Text, Double)] -> [Topic]
 select scores =
-  [ t | t <- topics, Just p <- [lookup (fst (gate t)) scores], p >= 0.8 ]
+  [ t | t <- [minBound .. maxBound], Just p <- [lookup (fst (gate t)) scores], p >= 0.8 ]
 
 questions :: Topic -> [(Text, Text)]
 questions Coverage =
@@ -43,10 +40,16 @@ questions Repetition =
   , ("repeat_first_recurrence", "Is this the first recurrence of this specific obstacle in view? Require two attempts with this outcome. Exclude longer runs and any visible reminder about this obstacle.")
   , ("repeat_needs_decision", "Has a concrete design choice or missing instruction been identified that the agent cannot resolve from the available task and evidence?")
   ]
+questions Survey =
+  [ ("survey_moving", "Do the current and an earlier shell result show successive broad pages of source as the agent moves through code? Require visible code in both results and a change of range or file.")
+  , ("survey_first_pair", "Is this the first pair of such pages in view? Exclude longer runs and any visible suggestion to use browse.")
+  , ("survey_comparison", "Is the agent keeping both pages in view for a specific comparison, such as a contract beside its caller?")
+  , ("survey_slots", "Has the agent already used browse or recall_page in this survey, or explained why a shell read is needed?")
+  ]
 
 -- A second look can also clear the agent. Require explicit answers for
 -- the counterevidence, including when a query failed or a topic was absent.
-data Advice = CheckDefinition | SeekDecision deriving (Eq, Show)
+data Advice = CheckDefinition | SeekDecision | TrySlots deriving (Eq, Show)
 
 advise :: TurnDisposition -> [(Text, Double)] -> Maybe Advice
 advise Finishing _ = Nothing
@@ -56,6 +59,8 @@ advise Continuing scores
       if strong "repeat_needs_decision" then Just SeekDecision
       else if strong "repeat_guess" then Just CheckDefinition
       else Nothing
+  | strong "survey_moving", strong "survey_first_pair"
+  , weak "survey_comparison", weak "survey_slots" = Just TrySlots
   | otherwise = Nothing
   where
     strong key = maybe False (>= 0.8) (lookup key scores)

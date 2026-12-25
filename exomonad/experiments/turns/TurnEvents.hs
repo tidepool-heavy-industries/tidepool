@@ -35,7 +35,7 @@ type Scores = [(Text, Double)]
 type Plan = ([Text], J.Query Scores)
 
 plan :: Value -> Plan
-plan input = batch input (Review.gates ++ questions input)
+plan input = batch input (questions input)
 
 reviewPlan :: [Review.Topic] -> Value -> Plan
 reviewPlan topics input = batch input (concatMap Review.questions topics)
@@ -78,6 +78,8 @@ annotate turn = do
           case advice of
             Review.CheckDefinition -> remind
               "Before guessing another variant, check the definition or diagnostic. What would distinguish the next attempt from the last two?"
+            Review.TrySlots -> remind
+              "If you're paging through source, try browse with one named slot per moving view. Reusing a slot puts away the old page. recall_page can retrieve that exact result. Use separate slots for a comparison."
             Review.SeekDecision -> do
               parent <- parentAgent
               case parent of

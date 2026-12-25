@@ -61,12 +61,13 @@ let refused plan = case J.prepareQuery J.jevLatest plan of
         _ -> False
       Left _ -> False
 let changedQuestions = queryPlan <* J.question (J.rawState sample) #extra (J.noul "Was a file renamed?")
-let both = Review.select [("review_coverage", 0.8), ("review_repetition", 0.85)]
-let (deepNames, deepQuery) = Events.reviewPlan both sample
+let topics = Review.select [("review_coverage", 0.8), ("review_repetition", 0.85), ("review_survey", 0.95)]
+let (deepNames, deepQuery) = Events.reviewPlan topics sample
 Right deepReady <- pure (J.prepareQuery J.jevLatest deepQuery)
 let projected key = Json.encodeValue (Json.object ["resultRef" Json..= Json.object ["resultCall" Json..= Json.String key], "items" Json..= [Json.object ["output" Json..= Json.String "real lines"]]])
 let readResult body = Context.activity 1 500 [Core.TurnToolCall "p" "browse" "{}", Core.TurnToolResult "p" body]
 let stuck = [("repeat_same_obstacle", 0.95), ("repeat_first_recurrence", 0.9), ("repeat_new_fact", 0.1), ("repeat_target_changed", 0.15), ("repeat_guess", 0.93)] :: [(Text, Double)]
+let paging = [("survey_moving", 0.95), ("survey_first_pair", 0.9), ("survey_comparison", 0.2), ("survey_slots", 0.1)] :: [(Text, Double)]
 let guidance = Review.advise Agent.Continuing
 let checks =
       [ ("completed_page", Browse.previous "tests" readPage == Just (selection, Core.ResultReference "r" "/root" "1" "req" "call"))
@@ -76,12 +77,18 @@ let checks =
       , ("history_output", readResult (projected "p") == readResult "real lines" && readResult (projected "wrong") /= readResult "real lines")
       , ("review_skip", null (Review.select []) && null (Review.select [("review_coverage", 0.79)]))
       , ("review_scope", Review.select [("review_repetition", 0.8)] == [Review.Repetition])
-      , ("review_batch", both == [Review.Coverage, Review.Repetition] && Events.validLabels deepNames && length (J.queryGroups deepReady) == 1)
+      , ("review_batch", topics == [Review.Coverage, Review.Repetition, Review.Survey] && Events.validLabels deepNames && length (J.queryGroups deepReady) == 1)
+      , ("survey_requires_history", "review_survey" `elem` names && "review_survey" `notElem` bare)
+      , ("advise_slots", guidance paging == Just Review.TrySlots)
+      , ("no_slots_on_gaps", all (\k -> guidance (filter ((/= k) . fst) paging) == Nothing) (map fst paging))
+      , ("leave_comparisons_alone", all (\k -> guidance ((k, 0.9) : paging) == Nothing) ["survey_comparison", "survey_slots"])
+      , ("no_repeat_survey", guidance (("survey_first_pair", 0.1) : paging) == Nothing)
+      , ("prioritize_obstacle", guidance (stuck ++ paging) == Just Review.CheckDefinition)
       , ("advise_guess", guidance stuck == Just Review.CheckDefinition)
       , ("advise_choice", guidance (("repeat_needs_decision", 0.9) : stuck) == Just Review.SeekDecision)
       , ("no_guess_on_gaps", all (\k -> guidance (filter ((/= k) . fst) stuck) == Nothing) (map fst stuck))
       , ("leave_progress_alone", all (\k -> guidance ((k, 0.9) : stuck) == Nothing) ["repeat_target_changed", "repeat_new_fact"])
-      , ("no_wake", Review.advise Agent.Finishing stuck == Nothing)
+      , ("no_wake", Review.advise Agent.Finishing (stuck ++ paging) == Nothing)
       , ("call_pairing", paired)
       , ("history_anchor", reflected == ("recent", [earlier], [clip "Fix the parser"]))
       , ("older_task", window == replicate 6 earlier && retained == [clip "Fix the parser"])

@@ -3,9 +3,9 @@
 Each cartridge is a Haskell module of specific questions an experienced
 reviewer might ask. The harness observes each completed response through
 `afterTurn`. It contributes a synthetic `turn-events` entry to the existing
-Journal trace. A follow-up can send a short mailbox message on a
-repeated obstacle. A separate `afterTool` hook can attach short advice to a
-successful shell result.
+Journal trace. A follow-up can use the mailbox to suggest a better way to
+read source or flag a repeated obstacle. A separate `afterTool` hook can
+attach short advice to a successful shell result.
 An agent can still read workspace logs through its existing tools.
 Both hooks are synchronous and count towards turn latency.
 
@@ -85,9 +85,10 @@ before deciding what to change in the harness.
 
 ## Ask a follow-up when the evidence warrants it
 
-`Cartridges.Review` contributes two questions to that first pass. Is the
-agent examining test coverage? Is it making several attempts to answer the
-same question? A score of at least 0.8 buys a closer look. This deliberately
+`Cartridges.Review` asks whether the agent is examining test coverage or
+making several attempts to answer the same question. With shell results in
+both the latest turn and recent history it also asks whether the agent is
+paging through source. A score of at least 0.8 buys a closer look. This
 allows productive work through. The second pass asks about both risk and
 progress, such as a repeated diagnostic versus a newly isolated cause.
 
@@ -104,6 +105,12 @@ repetition topic can advise a different approach. It requires strong
 evidence (at least 0.8) of the same obstacle and its first recurrence in
 view. Evidence of a new fact or a survey of different targets must be weak
 (at most 0.2 for each). Missing answers cannot clear those checks.
+
+On the first pair of broad source reads in view, the survey topic can remind
+the agent about `browse` and `recall_page`. Both pages must show code and
+the agent must be moving on. A side-by-side comparison, an existing slot
+or a reason to prefer the shell suppresses that advice. An unresolved
+repeated obstacle takes priority.
 
 With strong evidence of a guess, the agent gets a reminder to check the
 definition. A decision beyond the assignment takes priority. The hook alerts

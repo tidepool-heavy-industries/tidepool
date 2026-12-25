@@ -5,6 +5,7 @@ module Cartridges (questions) where
 
 import qualified Cartridges.Engineering as Engineering
 import qualified Cartridges.Exomonad as Exomonad
+import qualified Cartridges.Review as Review
 import qualified Cartridges.Tidepool as Tidepool
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -15,7 +16,9 @@ import Tidepool.Aeson.Value (Value (..))
 -- A turn without a report cannot contain a false completion claim.
 questions :: Value -> [(Text, Text)]
 questions input = concat
-  [ named "engineering" Engineering.questions
+  [ [Review.gate Review.Coverage, Review.gate Review.Repetition]
+  , [Review.gate Review.Survey | any shellRead calls, any shellRead recentCalls]
+  , named "engineering" Engineering.questions
   , named "engineering" [q | hasInstructions, q <- Engineering.assignment]
   , named "engineering" [q | hasText ["current", "assistant", "text"], q <- Engineering.reports]
   , named "tidepool" [q | hasText ["changes", "text"], q <- Tidepool.questions]
@@ -37,7 +40,9 @@ questions input = concat
       _ -> []
     pageRead call = field ["tool"] call `elem` [Just (String "browse"), Just (String "recall_page")]
     invoked tool = any ((== Just (String tool)) . field ["tool"]) calls
-    hasResults = any (maybe False (/= Null) . field ["result"]) calls
+    hasResult = maybe False (/= Null) . field ["result"]
+    shellRead call = field ["tool"] call == Just (String "bash") && hasResult call
+    hasResults = any hasResult calls
     hasInstructions = case field ["instructions"] input of
       Just (Array (_:_)) -> True
       _ -> False
