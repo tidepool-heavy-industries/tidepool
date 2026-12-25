@@ -107,6 +107,11 @@ copiedSource stream = progressSourceSited (error "unavailable carrier") stream P
 openObserver :: Progress progress -> Eff '[Replies] (ProgressState progress)
 openObserver = pollProgress
 
+-- The concrete caller still needs the site in the polymorphic definition.
+{-# OPAQUE openAlias #-}
+openAlias :: Progress Int -> Eff '[Replies] (ProgressState Int)
+openAlias = openObserver
+
 {-# OPAQUE castedRaw #-}
 castedRaw :: RequestSite '[ProgressNote] (Either ReplyError ()) -> Int -> Int -> Replies (Either ReplyError ())
 castedRaw = coerce

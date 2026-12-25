@@ -21,7 +21,7 @@ module Tidepool.ExecutionProjection
   , ProjectedPackageGroup, projectPreparedPackageGroups
   , projectedPackageModule, projectedPackageDefiningVersion, projectedPackageInterfaceSha256, projectedPackageInterfaceBody, projectedPackageEncoding
   , packageTargetYieldSites
-  , PreparedModuleProducts, OriginalGroupOmission(..), OriginalGroupOmissionReason(..)
+  , PreparedModuleProducts, OriginalGroupOmission(..), OriginalGroupOmissionReason(..), omittedSiteRejection
   , projectPreparedModuleProducts, projectOriginalHomeModuleProducts
   , projectOriginalHomeModuleProductDemand, projectSelectedOriginalHomeGroups
   , ProjectedGroupEvidence, projectedGroupWire
@@ -1280,6 +1280,25 @@ preparedModuleProductOmissions :: PreparedModuleProducts
 preparedModuleProductOmissions (PreparedModuleProducts outcomes) =
   [(owner, omissions) | (owner, _, omissions, _) <- outcomes]
 
+-- A missing target can be an alias of a rejected group. Follow only the
+-- edges settlement actually withdrew, never other failures in the module.
+-- Build the index on the failure path, outside successful publication.
+omittedSiteRejection :: PreparedModuleProducts -> SymbolIdentity -> Maybe ProjectionError
+omittedSiteRejection products root = search Set.empty [root]
+  where
+    reasons = Map.fromList
+      [(binder, omittedOriginalReason omission)
+      | (_, omissions) <- preparedModuleProductOmissions products
+      , omission <- omissions, binder <- omittedOriginalBinders omission]
+    search _ [] = Nothing
+    search seen (binder:rest)
+      | Set.member binder seen = search seen rest
+      | otherwise = case Map.lookup binder reasons of
+          Just (ProjectionFailed refusal@RejectedTypedSite{}) -> Just refusal
+          Just (DependsOnUnavailable dependencies) -> next (dependencies ++ rest)
+          _ -> next rest
+      where next = search (Set.insert binder seen)
+
 -- | Successful published groups retain the compiler constructors from their
 -- own lowering. Mismatched compiler evidence is an admission failure, including
 -- on a warm original-projection hit. Unavailable groups contribute no metadata.
@@ -1472,12 +1491,9 @@ projectGroups strategy purpose context inherited identities codeOrdinal prepared
         ExecutableTarget -> pure ()
         OriginalHomeProduct scope _ -> either (Left . NativeInventoryProjectionError) (const (Right ()))
           (eligible scope ordinal item)
-      case [ srMessage rejection
-           | rejection <- selectOwnedEvidence (topBinders binding)
-               (evidenceRejectionsByOwner evidenceIndex)
-           , not (skippedFromRecovery context (srBinder rejection)) ] of
-        message : _ -> Left (RejectedTypedSite (Text.pack message))
-        [] -> pure ()
+      checkSiteRejections context
+        [(prepared, rejection) | rejection <- selectOwnedEvidence (topBinders binding)
+          (evidenceRejectionsByOwner evidenceIndex)]
       -- A rejected site deliberately leaves the surface in Core. Report its
       -- actionable cause before checking for otherwise unaccounted intrinsics.
       refuseUnelaboratedIntrinsics [prepared] [onlyGroup]
@@ -2343,18 +2359,31 @@ prepareComponentProjectionWithReachability context home components reach
       (home ++ concatMap preparedComponentModules components) reach
   where owners = map (fatOriginalOwner . preparedComponentVersion) components
 
+-- A rejected call leaves the intrinsic reachable. Its own placeholder may
+-- have a refusal too, even when the author only needs a type annotation.
+-- Prefer the authored cause independently of module order.
+checkSiteRejections :: ProjectionContext -> [(PreparedModule, SiteRejection)]
+  -> Either ProjectionError ()
+checkSiteRejections context sites =
+  case authored ++ intrinsics of
+    [] -> pure ()
+    (_, rejection) : _ -> Left (RejectedTypedSite (Text.pack (srMessage rejection)))
+  where
+    (intrinsics, authored) = partition
+      (\(prepared, rejection) -> preparedRejectsIntrinsic prepared (srBinder rejection))
+      (filter (not . skippedFromRecovery context . srBinder . snd) sites)
+
 finishProjection :: ProjectionContext -> [PreparedModule] -> VarEnv SymbolIdentity
   -> [PreparedModule] -> Either ProjectionError PreparedProjection
 finishProjection context modules identities selected =
   let bindingCount = sum [length (pmBindings prepared) | prepared <- selected]
       reachable = mkUniqSet [ varUnique binder | prepared <- selected
         , (binding, _) <- pmBindings prepared, binder <- topBinders binding ]
-  in bindingCount `seq` identities `seq` case [ srMessage rejection | prepared <- modules
-            , rejection <- pmSiteRejections prepared
-            , elementOfUniqSet (varUnique (srBinder rejection)) reachable
-            , not (skippedFromRecovery context (srBinder rejection)) ] of
-       message : _ -> Left (RejectedTypedSite (Text.pack message))
-       [] -> Right (PreparedProjection context selected identities)
+  in bindingCount `seq` identities `seq` do
+       checkSiteRejections context
+         [(prepared, rejection) | prepared <- modules, rejection <- pmSiteRejections prepared
+           , elementOfUniqSet (varUnique (srBinder rejection)) reachable]
+       pure (PreparedProjection context selected identities)
 
 projectSelected :: PreparedProjection -> Either ProjectionError (WireProgram, [IssuedConstructor])
 projectSelected = projectSelectedWithHostBindings []

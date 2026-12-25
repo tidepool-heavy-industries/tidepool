@@ -65,7 +65,7 @@ import Tidepool.CompilerProducts
   , CurrentOriginalInventory, preparedCurrentOriginalInventory, preparedProductInventory, currentOriginalBinders
   , currentNativeInventory, currentOriginalHomeIndex
   , currentOriginalGroupMetadata, lookupStageGroupMetadata )
-import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, requiredAdmittedOriginalPackageDemand
+import Tidepool.StageNativeInventory (TargetOutputRoots(..), TargetProjectionScope, targetProjectionScope, requiredAdmittedOriginalPackageDemand
   , inventoryOriginalBindings, inventoryOriginalBinders, NativeInventoryError(..)
   , OriginalDemandSeed(..), originalExternalPackageGlobals, emptyOriginalExternalDemand)
 import Tidepool.DiagJson (Diag, InputRejection(..), SourceRejection(..))
@@ -79,7 +79,7 @@ import Tidepool.ExecutionEncode (encodeWireProgram, moduleProductInput)
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), prepareComponentProjectionWithReachability
   , PreparedCandidate, PreparedPackageProjection, projectSelectedCandidateWithHostBindings, candidateGlobals
-  , finalizePreparedCandidate, preparedTopIdentities, preparedModuleProductOutcomes
+  , finalizePreparedCandidate, preparedTopIdentities, preparedModuleProductOutcomes, omittedSiteRejection
   , preparedRootIdentity, PreparedPackageTarget, prepareHomeIndex, prepareHomeSelection, prepareTargetHomeSelection
   , homeSelectionContext, packageTargetDefinitions, packageTargetInterfaces, packageTargetImportedOwners
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
@@ -592,11 +592,20 @@ bindPreparedWorldInputs completion prior = withPreparedCompilation completion $ 
     pure inputs
   _ -> throwIO CheckedPurposeMismatch
 
+-- Project the target against the same current inventory that issued the
+-- products. A withdrawn root can still need a diagnostic preview.
+data CompilationOriginals = CompilationOriginals
+  { compilationProducts :: PreparedProductContext
+  , compilationInventory :: CurrentOriginalInventory
+  , compilationBinders :: Set.Set SymbolIdentity
+  , compilationRootScope :: Either NativeInventoryError TargetProjectionScope
+  }
+
 -- Projection inputs may legitimately change entry/generation/host authority.
 -- The actual compiler environment, cache references and worklist cannot change.
 admitCompilationOriginals :: CompilerTiming -> PreparedCompilation -> Maybe WorldStageInputs
   -> OriginalInterfaceArtifacts -> FilePath -> ProjectionContext -> TargetOutputRoots
-  -> IO (PreparedProductContext,CurrentOriginalInventory,Set.Set SymbolIdentity)
+  -> IO CompilationOriginals
 admitCompilationOriginals projectionTiming completion prior interfaces directory context roots =
   withPreparationInputs completion prior $ \prepared recovery executor worklist -> do
     unless (preparedCompilationOutputIntent completion == NativeOriginals) (throwIO CheckedPurposeMismatch)
@@ -615,7 +624,20 @@ admitCompilationOriginals projectionTiming completion prior interfaces directory
       admitCurrentOriginalProducts interfaces directory prepared (withWorldStageInputs prior raw)
     inventory <- maybe (fail "current original admission did not issue its inventory") pure
       (preparedCurrentOriginalInventory products)
-    pure (products,inventory,Set.union external (currentOriginalBinders inventory))
+    -- The inventory contains the surviving groups. Resolve rejected required
+    -- roots while we still have their matching settlement, before preview
+    -- recovery or declaration fallback can obscure the source diagnostic.
+    let scope = targetProjectionScope (currentNativeInventory inventory) roots
+    case scope of
+      Left (TargetRootWithoutCurrentGroup identity)
+        | Just refusal <- omittedSiteRejection (preparedProductInventory products) identity ->
+            requireProjection (Left refusal)
+      _ -> pure CompilationOriginals
+        { compilationProducts = products
+        , compilationInventory = inventory
+        , compilationBinders = Set.union external (currentOriginalBinders inventory)
+        , compilationRootScope = scope
+        }
 
 prepareOriginals :: PreparedPipelineResult -> RecoveryWorkspace -> CompilerExecutor
   -> Maybe OriginalProductWorklist -> Maybe WorldStageInputs -> ProjectionContext -> TargetOutputRoots -> Set.Set SymbolIdentity
@@ -909,12 +931,15 @@ prepareArtifactsWithProjectionIntent ownership prior project originalInterfaces 
               PrivateTarget{} -> PrivateExecutableOutputRoots
             outputRoots = executable (projectionEntry firstContext)
               (map entryFor (tail targets)) (projectionAuxiliaryRoots firstContext)
-        (productContext,inventory,admittedOriginalBinders) <- admitCompilationOriginals
+        originals <- admitCompilationOriginals
           projectionTiming completion prior originalInterfaces outDir firstContext outputRoots
-        let stage = currentNativeInventory inventory
+        let inventory = compilationInventory originals
+            productContext = compilationProducts originals
+            admittedOriginalBinders = compilationBinders originals
+            stage = currentNativeInventory inventory
             roots = map entryFor targets
             index = currentOriginalHomeIndex inventory
-        (selection, rootAdmission) <- case targetProjectionScope stage outputRoots of
+        (selection, rootAdmission) <- case compilationRootScope originals of
           Right scope -> do
             selected <- prepareTargetHomeSelection timing scope firstContext index
             pure (selected, Right ())
@@ -1506,11 +1531,11 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             -- A stage still certifies its checked source and selected compiler
             -- inputs even when it has no executable target or runtime roots.
             (_,basis) <- projectionBasis projectionTiming prepared (Just inputs) generations scaffoldTargetName [] []
-            (products,_,_) <- admitCompilationOriginals projectionTiming completion (Just inputs)
+            originals <- admitCompilationOriginals projectionTiming completion (Just inputs)
               originalInterfaces stageDirectory basis (case ownership of
                 PublishedTarget -> CheckedOnlyOutputRoots
                 PrivateTarget{} -> PrivateCheckedOnlyOutputRoots)
-            pure ([],Just products)
+            pure ([],Just (compilationProducts originals))
           _ -> prepareArtifactsWithProjectionIntent ownership (Just inputs) requireProjection
             originalInterfaces stageDirectory completion targets (standardAuxiliaryRoots bindingFacts)
             generations (typedSegmentSessionBindingRepresentations batch)
@@ -1637,13 +1662,13 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
           withCompilerTiming WorldProjection $ \projectionTiming -> do
             (_,context) <- projectionBasis projectionTiming prepared (Just inputs) generations scaffoldTargetName [] []
             let roots = DeclarationOutputRoots (Set.toAscList (declarationPublicationBinders publicationRoots))
-            (products,current,_) <- admitCompilationOriginals projectionTiming completion (Just inputs)
+            originals <- admitCompilationOriginals projectionTiming completion (Just inputs)
               interfaces stageDirectory context roots
-            case targetProjectionScope (currentNativeInventory current) roots of
+            case compilationRootScope originals of
               Left reason -> do
                 emitWorldAcquisitionRejection "world declaration native publication" stageDirectory (show reason)
                 throwIO WorldCellUnsupported
-              Right _ -> pure products
+              Right _ -> pure (compilationProducts originals)
         pendingProducts <- measureCompilerTimingPhase stageTiming StageOriginalProducts $
           stageWorldProducts (worldCellPrepareRowOffer question) offeredFiles interfaces stageDirectory inputs products
         let staged = pendingWorldNative pendingProducts

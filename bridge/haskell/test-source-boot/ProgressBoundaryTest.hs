@@ -107,17 +107,28 @@ progressBoundaryChecks effects = bracket scratch removeDirectoryRecursive $ \wor
     fail "safe original sibling changed its ordinal or lost native custody"
   unless (any (any ((== "publish") . symbolOccurrence) . projectedBinders) groups) $
     fail "compiler-issued concrete progress publisher lost its original native group"
-  forM_ ["rawAlias", "rawAliasChain"] $ \occurrence -> unless
+  forM_ ["rawAlias", "rawAliasChain", "openAlias"] $ \occurrence -> unless
     (any (\refusal -> any ((== T.pack occurrence) . symbolOccurrence) (omittedOriginalBinders refusal)
       && case omittedOriginalReason refusal of DependsOnUnavailable _ -> True; _ -> False) originalRefusals) $
     fail ("original product retained a dependent of an omitted raw group: " ++ occurrence)
   unless (all (\group -> all ((`Set.notMember` omitted) . globalIdentity)
       (projectedGlobals (projectedBody group))) groups) $
     fail "original product's safe subset requires an omitted native group"
-  forM_ (protected ++ ["rawAlias", "rawAliasChain", "openObserver"]) $ \occurrence ->
-    case prepareProjection (context { projectionEntry = SymbolIdentity
-        "main" "ProgressBoundary" "value" (T.pack occurrence) Nothing }) (pprModules result) of
-      Left RejectedTypedSite{} -> pure ()
+  let entryFor occurrence = SymbolIdentity "main" "ProgressBoundary" "value" (T.pack occurrence) Nothing
+  forM_ [entryFor "safeSibling", entryFor "missing", (entryFor "rawPublish") { symbolModule = "Other" }] $
+    \entry -> unless (omittedSiteRejection products entry == Nothing) $
+      fail ("unrelated original inherited a sibling's rejection: " ++ show entry)
+  forM_ (protected ++ ["rawAlias", "rawAliasChain", "openObserver", "openAlias"]) $ \occurrence -> do
+    let entry = entryFor occurrence
+    case prepareProjection (context { projectionEntry = entry }) (pprModules result) of
+      Left refusal@(RejectedTypedSite message) -> do
+        let settled = omittedSiteRejection products entry
+        unless (occurrence `notElem` ["openObserver", "openAlias"]
+            || ("openObserver", T.unpack message) `elem` rejections) $
+          fail ("lost the authored polymorphic call in " ++ occurrence ++ ": " ++ show refusal)
+        unless (settled == Just refusal) $
+          fail ("site refusal for " ++ occurrence ++ ": executable " ++ show refusal
+            ++ ", settled " ++ show settled)
       Left other -> fail ("authored raw projection changed refusal: " ++ show other)
       Right _ -> fail ("authored raw projection acquired execution: " ++ occurrence)
   -- Approved library implementations forward the hidden site; they must not be
