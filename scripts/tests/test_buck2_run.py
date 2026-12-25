@@ -113,6 +113,7 @@ sys.exit(int(os.environ.get('BUCK_EXIT', '0')))
         self.write_config(f"buck2 = {self.buck}\ngit = {self.action_tools}/git\naction_path = {self.action_tools}\n")
         self.env = dict(os.environ)
         self.env.pop("TIDEPOOL_BUCK_SHELL", None)
+        self.env.pop("TIDEPOOL_BUCK_CONFIG_FILE", None)
         self.env.update(
             PATH=str(self.tools) + os.pathsep + str(self.bootstrap_tools), MOUNT_EXIT="0",
             DEV_SHELL_LOG=str(self.shell_log), BUCK_LOG=str(self.buck_log),
@@ -325,6 +326,12 @@ root = Path.cwd()
 binary = root / 'buck-out/libtest'
 resource = root / 'buck-out/resource'
 if sys.argv[1] == 'build':
+    gate = os.environ.get('BUILD_GATE')
+    if gate:
+        (root / gate).touch()
+        while not (root / (gate + '-release')).exists():
+            time.sleep(0.01)
+        sys.exit(0)
     binary.unlink(missing_ok=True)
     resource.write_text('replaced')
     (root / 'mutated').touch()
@@ -354,9 +361,9 @@ os.execv(sys.executable, [sys.executable, str(root / 'isolated-libtest.py'),
     '--expected-count', '2', '--jobs', '1', '--timeout', '10'])
 ''')
 
-    def start_custody_command(self, command, **environment):
+    def start_custody_command(self, *args, **environment):
         process = subprocess.Popen(
-            ["bash", str(self.root / "scripts/buck2-run.sh"), command],
+            ["bash", str(self.root / "scripts/buck2-run.sh"), *args],
             env=dict(self.env, **environment), cwd=self.root,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True,
@@ -389,11 +396,37 @@ os.execv(sys.executable, [sys.executable, str(root / 'isolated-libtest.py'),
         self.assertIsNone(process.poll())
         self.assertFalse((self.root / "mutated").exists())
 
+    def test_compile_only_builds_overlap_while_consumers_wait(self):
+        self.custody_fixture()
+        build = ("build", "--local-only", "-c", "remote.enabled=false", "-c", "tidepool.profile=fast-dev")
+        first = self.start_custody_command(*build, "//pkg:a", "//pkg:b", BUILD_GATE="first")
+        self.wait_path(self.root / "first", first)
+        second = self.start_custody_command(
+            "build", "-c", "tidepool.profile=production", "//build/package:local_runtime", BUILD_GATE="second")
+        self.wait_path(self.root / "second", second)
+        self.assertIsNone(first.poll())
+        run = self.start_custody_command("run")
+        self.assert_waiting(run)
+        (self.root / "first-release").touch()
+        first.communicate(timeout=5)
+        self.assertEqual(first.returncode, 0)
+        output = self.start_custody_command(*build, "--show-full-simple-output", "//pkg:a")
+        self.assert_waiting(output)
+        self.assertFalse((self.root / "entered").exists())
+        (self.root / "second-release").touch()
+        second.communicate(timeout=5)
+        self.assertEqual(second.returncode, 0)
+        self.wait_path(self.root / "entered", run)
+        (self.root / "release").touch()
+        for process in (run, output):
+            _, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, stderr)
+
     def test_build_waits_through_counted_cases_and_successor_exec(self):
         self.custody_fixture()
         test = self.start_custody_command("run")
         self.wait_path(self.root / "entered", test)
-        build = self.start_custody_command("build")
+        build = self.start_custody_command("build", "-c", "tidepool.profile=fast-dev", "//pkg:a")
         self.assert_waiting(build)
         (self.root / "release").touch()
         stdout, stderr = test.communicate(timeout=10)

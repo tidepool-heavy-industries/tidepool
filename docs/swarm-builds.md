@@ -34,15 +34,20 @@ Do not claim remote qualification from local results.
 
 ### Checkout output custody
 
-`scripts/buck2-run.sh` holds an exclusive per-checkout output lease from
-configuration validation through the complete synchronous Buck command.
-`buck2 run` and `buck2 test` retain it through native runner execution, including
-later cases, successor executable launches and declared resource use. A build,
-check or configuration preparation in that checkout waits until the command
-settles. `scripts/buck2-configure.sh` takes the same lease after entering its
-pinned shell and before preparing or publishing a generation. Source cleanliness
-is independent of this custody rule. Other checkouts have independent leases
-and may build or test concurrently within their resource admission budgets.
+`scripts/buck2-run.sh` holds a checkout lease from configuration validation
+through command exit. Ordinary `just build //pkg:target`, `just check` and
+`just exomonad-build` return only a status and share the lease. Buck schedules
+these builds and their dependencies. It can still queue conflicting commands.
+Use matching profiles, stable inputs and separate resource admission for each
+invocation. Additional flags such as `--out` or `--show-full-simple-output`,
+custom configuration files and other command forms take the exclusive lease.
+
+`buck2 run` and `buck2 test` require exclusive access through the last case,
+successor executable launch and cleanup. Their runners can reopen paths a
+later build would replace. `scripts/buck2-configure.sh` also takes the exclusive
+lease after entering its pinned shell and before preparing or publishing a
+generation. Use independent provisioned checkouts to overlap such commands.
+Source cleanliness remains independent of output custody.
 
 The short-lived Python supervisor owns the `fcntl.flock` descriptor; its children
 and Buck daemon do not inherit it. INT/TERM forwards to the command and the lease

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep one checkout's Buck outputs stable through its synchronous command."""
+"""Protect synchronous consumers while Buck schedules compile-only builds."""
 
 import fcntl
 import os
@@ -17,9 +17,25 @@ class WaitingCancelled(Exception):
     pass
 
 
+def lease_mode(argv):
+    # Plain builds return only a status. Buck owns all action dependencies
+    # and materialization. Run/test consumers can reopen output paths after
+    # compilation, so exclude every other command until they settle.
+    if argv[:2] != ["buck", "build"] or os.environ.get("TIDEPOOL_BUCK_CONFIG_FILE"):
+        return fcntl.LOCK_EX
+    args = argv[2:]
+    if args[:3] == ["--local-only", "-c", "remote.enabled=false"]:
+        args = args[3:]
+    if (len(args) >= 3 and args[0] == "-c" and args[1].startswith("tidepool.profile=")
+            and all(label.startswith("//") for label in args[2:])):
+        return fcntl.LOCK_SH
+    return fcntl.LOCK_EX
+
+
 def main(argv):
     if not argv or argv[0] not in ENTRYPOINTS:
         raise ValueError("expected buck or configure entrypoint")
+    mode = lease_mode(argv)
     directory = ROOT / ".buck2-toolchains"
     directory.mkdir(exist_ok=True)
     child = None
@@ -51,11 +67,11 @@ def main(argv):
             try:
                 waiting = True
                 try:
-                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lease, mode | fcntl.LOCK_NB)
                 except BlockingIOError:
                     print(f"Waiting for checkout Buck output lease: {ROOT}",
                           file=sys.stderr, flush=True)
-                    fcntl.flock(lease, fcntl.LOCK_EX)
+                    fcntl.flock(lease, mode)
             except WaitingCancelled:
                 return 128 + interrupted
             finally:

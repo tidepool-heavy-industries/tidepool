@@ -144,7 +144,7 @@ else:
         directory.mkdir()
         holder = subprocess.Popen(
             [sys.executable, "-c", "import fcntl, sys; "
-             "lease = open(sys.argv[1], 'a'); fcntl.flock(lease, fcntl.LOCK_EX); "
+             "lease = open(sys.argv[1], 'a'); fcntl.flock(lease, fcntl.LOCK_SH); "
              "print('locked', flush=True); sys.stdin.readline()",
              str(directory / "output.lock")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
