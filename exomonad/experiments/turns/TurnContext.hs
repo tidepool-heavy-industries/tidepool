@@ -25,9 +25,12 @@ excerpt limit body = object ["text" .= portion, "truncated" .= clipped]
     portion | clipped = T.take half body <> "\n…\n" <> T.takeEnd half body
             | otherwise = body
 
+newtype CallId = CallId { callIdText :: Text }
+  deriving (Eq)
+
 -- Native receipts can spend most of the excerpt on operation metadata.
 -- Prefer the already presented output, falling back to ordinary tool text.
-presented :: Text -> Text -> Text
+presented :: CallId -> Text -> Text
 presented key body = case eitherDecodeValue body of
   Right (Object fields)
     | Just (Object result) <- receipt fields
@@ -42,7 +45,7 @@ presented key body = case eitherDecodeValue body of
       | Just (Object native) <- Map.lookup "nativeResult" fields =
           Map.lookup "body" native
       | Just (Object ref) <- Map.lookup "resultRef" fields
-      , Map.lookup "resultCall" ref == Just (String key) = Just (Object fields)
+      , Map.lookup "resultCall" ref == Just (String (callIdText key)) = Just (Object fields)
       | otherwise = Nothing
 
 -- Responses list all calls before their results. Pair before clipping, within
@@ -55,13 +58,13 @@ activity count size items = object
   ]
   where
     calls = [object
-      [ "call" .= (if T.length key <= 160 then Just key else Nothing)
+      [ "call" .= (if T.length (callIdText key) <= 160 then Just (callIdText key) else Nothing)
       , "tool" .= T.take 120 name
       , "arguments" .= excerpt size args
-      , "result" .= case [out | TurnToolResult k out <- items, k == key] of
+      , "result" .= case [out | TurnToolResult k out <- items, CallId k == key] of
           [out] -> Just (excerpt size (presented key out))
           _ -> Nothing
-      ] | TurnToolCall key name args <- items]
+      ] | TurnToolCall rawKey name args <- items, let key = CallId rawKey]
 
 -- Only the prefix preceding the issued id is prior context. A shifted head
 -- without that anchor cannot establish which observations came first.

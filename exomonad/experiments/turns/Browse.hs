@@ -25,6 +25,12 @@ instance FromJSON Input
 instance ToJSON Input
 instance JsonSchema Input
 
+newtype SlotName = SlotName Text
+  deriving (Eq)
+
+slotName :: Input -> SlotName
+slotName = SlotName . slot
+
 number :: Int -> Text
 number = T.pack . show
 
@@ -43,10 +49,13 @@ instance JsonSchema Page
 -- Inspect the canonical workbench item, never the rendered source text.
 -- A failed read is also a committed call but its semantic result is Left.
 previous :: Text -> Text -> Maybe (Input, ResultReference)
-previous name raw = do
+previous name = previousSlot (SlotName name)
+
+previousSlot :: SlotName -> Text -> Maybe (Input, ResultReference)
+previousSlot name raw = do
   value <- either (const Nothing) Just (eitherDecodeValue raw)
   (Page p _, ref) <- receipt value
-  if slot p == name then Just (p, ref) else Nothing
+  if slotName p == name then Just (p, ref) else Nothing
 
 recallPage :: Member Reflect effects => ResultReference -> Eff effects (Either Text Text)
 recallPage ref = do
@@ -82,11 +91,11 @@ receipt (Object envelope) = do
 receipt _ = Nothing
 
 putAway :: Member ContextReadWrite effects
-        => Text -> C.ContextTextTarget -> Eff effects [C.ContextChange]
+        => SlotName -> C.ContextTextTarget -> Eff effects [C.ContextChange]
 putAway name target
   | C.targetSelector target == C.ToolResultText
   , let body = C.targetText target
-  , Just (p, ref) <- previous name body = do
+  , Just (p, ref) <- previousSlot name body = do
       original <- C.inspectOriginalText (C.targetReference target) C.ToolResultText
       pure $ case original of
         C.OriginalTextAvailable raw | raw == body ->
@@ -108,7 +117,7 @@ readPage p
           let page = location p <> " [" <> slot p <> "]\n" <>
                 T.unlines (zipWith (\i line -> number i <> " " <> line) [firstLine p ..] (T.lines body))
           context <- C.getContext
-          changes <- fmap concat (mapM (putAway (slot p)) (C.textTargets context))
+          changes <- fmap concat (mapM (putAway (slotName p)) (C.textTargets context))
           case changes of
             [] -> pure page
             _ -> do

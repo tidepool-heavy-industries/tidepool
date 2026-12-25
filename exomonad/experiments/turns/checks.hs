@@ -20,6 +20,10 @@ let pageReceipt entries = Json.encodeValue (Json.object ["nativeResult" Json..= 
 let successItem = pageItem (Right (Browse.Page selection "page"))
 let readPage = pageReceipt [successItem]
 let rejected = [pageReceipt [successItem, successItem], pageReceipt [pageItem (Left "read failed")], "malformed", "a tool printed " <> readPage]
+let spacedSelection = Browse.Input " tests " "checks.hs" 1 10
+let spacedPage = pageReceipt [pageItem (Right (Browse.Page spacedSelection "page"))]
+let otherPathSelection = Browse.Input "tests" "Browse.hs" 20 30
+let otherPathPage = pageReceipt [pageItem (Right (Browse.Page otherPathSelection "other page"))]
 let items = [Core.TurnToolCall "a" "bash" "check", Core.TurnToolCall "b" "bash" "other", Core.TurnToolResult "b" "OK", Core.TurnToolResult "a" "failed"]
 let past = turn "prior" items
 let issued = turn "now" [Core.TurnMessage Core.RoleUser "Fix the parser"]
@@ -79,6 +83,14 @@ let (deepNames, deepQuery) = Events.reviewPlan topics sample
 Right deepReady <- pure (J.prepareQuery J.jevLatest deepQuery)
 let projected key = Json.encodeValue (Json.object ["resultRef" Json..= Json.object ["resultCall" Json..= Json.String key], "items" Json..= [Json.object ["output" Json..= Json.String "real lines"]]])
 let readResult body = Context.activity 1 500 [Core.TurnToolCall "p" "browse" "{}", Core.TurnToolResult "p" body]
+let singleCall key name args result = Json.object
+      [ "assistant" Json..= clip ""
+      , "calls" Json..= [Json.object ["call" Json..= Json.String key, "tool" Json..= Json.String name, "arguments" Json..= clip args, "result" Json..= result]]
+      , "more_calls" Json..= False
+      ]
+let missingResult = Context.activity 1 100 [Core.TurnToolCall "a" "bash" "check"]
+let duplicateResult = Context.activity 1 100 [Core.TurnToolCall "a" "bash" "check", Core.TurnToolResult "a" "one", Core.TurnToolResult "a" "two"]
+let mismatchedReceipt = Context.activity 1 500 [Core.TurnToolCall "p" "browse" "{}", Core.TurnToolResult "p" (projected "q")]
 let stuck = [("repeat_same_obstacle", 0.95), ("repeat_first_recurrence", 0.9), ("repeat_new_fact", 0.1), ("repeat_target_changed", 0.15), ("repeat_guess", 0.93)] :: [(Text, Double)]
 let paging = [("survey_moving", 0.95), ("survey_first_pair", 0.9), ("survey_comparison", 0.2), ("survey_slots", 0.1)] :: [(Text, Double)]
 let guidance = Review.advise Agent.Continuing
@@ -86,6 +98,13 @@ let checks =
       [ ("completed_page", Browse.previous "tests" readPage == Just (selection, Core.ResultReference "r" "/root" "1" "req" "call"))
       , ("other_slot", Browse.previous "code" readPage == Nothing)
       , ("unmatched_pages", all (\body -> Browse.previous "tests" body == Nothing) rejected)
+      , ("exact_slot_whitespace",
+          Browse.previous "tests" spacedPage == Nothing
+          && Browse.previous "tests " readPage == Nothing
+          && Browse.previous " tests " spacedPage == Just (spacedSelection, Core.ResultReference "r" "/root" "1" "req" "call"))
+      , ("slot_identity_across_paths",
+          Browse.previous "tests" otherPathPage == Just (otherPathSelection, Core.ResultReference "r" "/root" "1" "req" "call")
+          && Browse.previous "Browse.hs" otherPathPage == Nothing)
       , ("page_questions", pageGroups)
       , ("history_output", readResult (projected "p") == readResult "real lines" && readResult (projected "wrong") /= readResult "real lines")
       , ("review_skip", null (Review.select []) && null (Review.select [("review_coverage", 0.79)]))
@@ -103,6 +122,9 @@ let checks =
       , ("leave_progress_alone", all (\k -> guidance ((k, 0.9) : stuck) == Nothing) ["repeat_target_changed", "repeat_new_fact"])
       , ("no_wake", Review.advise Agent.Finishing (stuck ++ paging) == Nothing)
       , ("call_pairing", paired)
+      , ("missing_result", missingResult == singleCall "a" "bash" "check" Json.Null)
+      , ("duplicate_results", duplicateResult == singleCall "a" "bash" "check" Json.Null)
+      , ("mismatched_receipt_call_id", mismatchedReceipt == singleCall "p" "browse" "{}" (clip (projected "q")))
       , ("history_anchor", reflected == ("recent", [earlier], [clip "Fix the parser"]))
       , ("older_task", window == replicate 6 earlier && retained == [clip "Fix the parser"])
       , ("gating", all (`elem` names) gated && all (`notElem` bare) gated && Events.validLabels bare)
