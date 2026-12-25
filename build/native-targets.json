@@ -961,13 +961,18 @@
           "ordinary": {
             "compiler": "none",
             "disposition": "ordinary",
-            "env": {},
+            "env": {
+              "EXOMONAD_NIX_OFFLINE": "1"
+            },
             "isolation": "process",
             "members": {
               "all": true
             },
             "resource_env": [
+              "EXOMONAD_NIX_BIN",
               "EXOMONAD_WORKSPACE_GITLINK",
+              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
+              "PATH",
               "TIDEPOOL_TEST_FIXTURE_ROOT",
               "TIDEPOOL_TEST_SYSTEMCTL",
               "TIDEPOOL_TEST_SYSTEMD_RUN"
@@ -991,13 +996,18 @@
           "ordinary": {
             "compiler": "none",
             "disposition": "ordinary",
-            "env": {},
+            "env": {
+              "EXOMONAD_NIX_OFFLINE": "1"
+            },
             "isolation": "process",
             "members": {
               "all": true
             },
             "resource_env": [
+              "EXOMONAD_NIX_BIN",
               "EXOMONAD_WORKSPACE_GITLINK",
+              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
+              "PATH",
               "TIDEPOOL_TEST_FIXTURE_ROOT",
               "TIDEPOOL_TEST_SYSTEMCTL",
               "TIDEPOOL_TEST_SYSTEMD_RUN"
@@ -1022,6 +1032,7 @@
             "compiler": "rooted",
             "disposition": "ordinary",
             "env": {
+              "EXOMONAD_NIX_OFFLINE": "1",
               "TIDEPOOL_KEEP_TEST_LOGS": "1"
             },
             "isolation": "process",
@@ -1029,7 +1040,10 @@
               "all": true
             },
             "resource_env": [
+              "EXOMONAD_NIX_BIN",
               "EXOMONAD_WORKSPACE_GITLINK",
+              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
+              "PATH",
               "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
               "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
               "TIDEPOOL_EXTRACT",

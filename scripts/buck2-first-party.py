@@ -863,7 +863,7 @@ def test_runtime_inputs(package_name, target_name, unit=False):
     if package_name in {"exomonad-assets", "exomonad-cli", "exomonad-host"}:
         resource_env["EXOMONAD_WORKSPACE_GITLINK"] = "$(location //build/rust:workspace_gitlink)"
         resources.append("//build/rust:workspace_gitlink")
-    if package_name == "exomonad-host":
+    if package_name in {"exomonad-host", "exomonad-cli"}:
         resource_env["EXOMONAD_WORKSPACE_GIT_BUNDLE"] = "$(location //build/rust:workspace_git_bundle)"
         resource_env["PATH"] = "$(location toolchains//:exomonad_runtime_tools)/bin"
         resource_env["EXOMONAD_NIX_BIN"] = "$(location toolchains//:exomonad_runtime_tools)/bin/nix"

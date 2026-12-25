@@ -79,10 +79,15 @@ tidepool_rust_isolated_test(
     execution_family = "ordinary",
     resources = [
         "//bridge/testing:haskell_test_fixtures",
+        "//build/rust:workspace_git_bundle",
         "//build/rust:workspace_gitlink",
+        "toolchains//:exomonad_runtime_tools",
     ],
     resource_env = {
+        "EXOMONAD_NIX_BIN": "$(location toolchains//:exomonad_runtime_tools)/bin/nix",
         "EXOMONAD_WORKSPACE_GITLINK": "$(location //build/rust:workspace_gitlink)",
+        "EXOMONAD_WORKSPACE_GIT_BUNDLE": "$(location //build/rust:workspace_git_bundle)",
+        "PATH": "$(location toolchains//:exomonad_runtime_tools)/bin",
         "TIDEPOOL_TEST_FIXTURE_ROOT": "$(location //bridge/testing:haskell_test_fixtures)",
     },
     visibility = ["PUBLIC"],
@@ -129,10 +134,15 @@ tidepool_rust_isolated_test(
     execution_family = "ordinary",
     resources = [
         "//bridge/testing:haskell_test_fixtures",
+        "//build/rust:workspace_git_bundle",
         "//build/rust:workspace_gitlink",
+        "toolchains//:exomonad_runtime_tools",
     ],
     resource_env = {
+        "EXOMONAD_NIX_BIN": "$(location toolchains//:exomonad_runtime_tools)/bin/nix",
         "EXOMONAD_WORKSPACE_GITLINK": "$(location //build/rust:workspace_gitlink)",
+        "EXOMONAD_WORKSPACE_GIT_BUNDLE": "$(location //build/rust:workspace_git_bundle)",
+        "PATH": "$(location toolchains//:exomonad_runtime_tools)/bin",
         "TIDEPOOL_TEST_FIXTURE_ROOT": "$(location //bridge/testing:haskell_test_fixtures)",
     },
     compile_env = {"CARGO_BIN_EXE_exomonad": "$(location //exomonad/cli:exomonad)"},
@@ -181,10 +191,15 @@ tidepool_rust_isolated_test(
         "//bridge/haskell:facade_embedded_sources",
         "//bridge/testing:haskell_test_fixtures",
         "//build/package:compiler_service_deployment",
+        "//build/rust:workspace_git_bundle",
         "//build/rust:workspace_gitlink",
+        "toolchains//:exomonad_runtime_tools",
     ],
     resource_env = {
+        "EXOMONAD_NIX_BIN": "$(location toolchains//:exomonad_runtime_tools)/bin/nix",
         "EXOMONAD_WORKSPACE_GITLINK": "$(location //build/rust:workspace_gitlink)",
+        "EXOMONAD_WORKSPACE_GIT_BUNDLE": "$(location //build/rust:workspace_git_bundle)",
+        "PATH": "$(location toolchains//:exomonad_runtime_tools)/bin",
         "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT": "$(location //build/package:compiler_service_deployment)/compiler-deployment.json",
         "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin",
         "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
@@ -199,19 +214,19 @@ tidepool_rust_isolated_test(
 
 test_execution_contract(
     name = "exomonad_namespace_entry_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//exomonad/cli:exomonad_namespace_entry_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_WORKSPACE_GITLINK\", \"TIDEPOOL_TEST_FIXTURE_ROOT\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//exomonad/cli:exomonad_namespace_entry_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {\"EXOMONAD_NIX_OFFLINE\": \"1\"}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_NIX_BIN\", \"EXOMONAD_WORKSPACE_GITLINK\", \"EXOMONAD_WORKSPACE_GIT_BUNDLE\", \"PATH\", \"TIDEPOOL_TEST_FIXTURE_ROOT\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
     visibility = ["PUBLIC"],
 )
 
 test_execution_contract(
     name = "exomonad_unit_tests_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//exomonad/cli:exomonad_unit_tests_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_WORKSPACE_GITLINK\", \"TIDEPOOL_TEST_FIXTURE_ROOT\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//exomonad/cli:exomonad_unit_tests_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {\"EXOMONAD_NIX_OFFLINE\": \"1\"}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_NIX_BIN\", \"EXOMONAD_WORKSPACE_GITLINK\", \"EXOMONAD_WORKSPACE_GIT_BUNDLE\", \"PATH\", \"TIDEPOOL_TEST_FIXTURE_ROOT\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
     visibility = ["PUBLIC"],
 )
 
 test_execution_contract(
     name = "exomonad_workspace_check_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//exomonad/cli:exomonad_workspace_check_binary\", \"families\": {\"ordinary\": {\"compiler\": \"rooted\", \"disposition\": \"ordinary\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_WORKSPACE_GITLINK\", \"TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT\", \"TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_TEST_FIXTURE_ROOT\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//exomonad/cli:exomonad_workspace_check_binary\", \"families\": {\"ordinary\": {\"compiler\": \"rooted\", \"disposition\": \"ordinary\", \"env\": {\"EXOMONAD_NIX_OFFLINE\": \"1\", \"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_NIX_BIN\", \"EXOMONAD_WORKSPACE_GITLINK\", \"EXOMONAD_WORKSPACE_GIT_BUNDLE\", \"PATH\", \"TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT\", \"TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_TEST_FIXTURE_ROOT\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
     visibility = ["PUBLIC"],
 )
 
