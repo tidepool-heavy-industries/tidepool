@@ -1092,7 +1092,7 @@ impl GitCli {
         repo: &Path,
         excluded: &[OsString],
     ) -> Result<GitOid, WorktreeError> {
-        let _admission = self.write_scope(repo)?;
+        let _admission = crate::snapshot::source_write_scope(self, repo)?;
         inspect::work_tree(self, repo)?;
         if let Some(kind) = inspect::in_progress(self, repo)? {
             return Err(WorktreeError::SourceOperationInProgress(kind));

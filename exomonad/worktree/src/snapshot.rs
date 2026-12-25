@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 
 use crate::create::EXOMONAD_SNAPSHOT_REF_PREFIX;
 use crate::error::{DirtySummary, WorktreeError};
-use crate::git::{inspect, GitCli};
+use crate::git::{inspect, GitCli, GitWriteGuard};
 use crate::id::{GitOid, GitRef, WorktreeId};
 
 /// What a snapshot captured, recorded alongside the worktree receipt.
@@ -72,16 +72,7 @@ pub fn snapshot_source(
     worktree_id: &WorktreeId,
     temp_index_dir: &Path,
 ) -> Result<SnapshotReceipt, WorktreeError> {
-    let submodules = initialized_submodules(git, source)?;
-    let mut paths = vec![source];
-    paths.extend(submodules.iter().map(PathBuf::as_path));
-    let _write = git.write_scope_many(&paths)?;
-    if initialized_submodules(git, source)? != submodules {
-        return Err(crate::storage::storage_failure(
-            source,
-            "source submodule set changed while acquiring Git admission",
-        ));
-    }
+    let _write = source_write_scope(git, source)?;
     // Refuse first — before a single write happens. A refusal that happens
     // after a partial write is not a refusal.
     if let Some(kind) = inspect::in_progress(git, source)? {
@@ -181,6 +172,25 @@ pub fn snapshot_source(
         captured_paths,
         pre_status,
     })
+}
+
+/// A source commit observes each initialized submodule. Admit them together
+/// so no nested status check has to acquire a lower-ordered Git backing.
+pub(crate) fn source_write_scope(
+    git: &GitCli,
+    source: &Path,
+) -> Result<GitWriteGuard, WorktreeError> {
+    let submodules = initialized_submodules(git, source)?;
+    let mut paths = vec![source];
+    paths.extend(submodules.iter().map(PathBuf::as_path));
+    let write = git.write_scope_many(&paths)?;
+    if initialized_submodules(git, source)? != submodules {
+        return Err(crate::storage::storage_failure(
+            source,
+            "source submodule set changed while acquiring Git admission",
+        ));
+    }
+    Ok(write)
 }
 
 fn initialized_submodules(git: &GitCli, source: &Path) -> Result<Vec<PathBuf>, WorktreeError> {

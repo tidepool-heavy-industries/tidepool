@@ -207,7 +207,7 @@ pub struct WorktreeManager {
     source_repository: PathBuf,
 }
 
-/// Independent child Git state awaiting its inherited working-file view.
+/// Independent child Git state awaiting initialization or a working-file view.
 /// Its durable receipt remains provisional; it is not a launchable worktree.
 #[derive(Debug)]
 pub struct PreparedSourceWorktree {
@@ -831,7 +831,6 @@ impl WorktreeManager {
                 git_repository: repository.clone(),
                 source_repository: repository,
             },
-            None,
         )
     }
 
@@ -912,15 +911,14 @@ impl WorktreeManager {
             git_repository: source.clone(),
             source_repository: source.clone(),
         };
-        let handle = self.materialize(self.registry.mint_id()?, resolved, Some(&index))?;
+        let prepared = self.allocate_checkout(self.registry.mint_id()?, resolved, Some(&index))?;
         // The inherited overlay deliberately omits .exomonad. Materialize
         // authored files from the exact checkpoint into this child's durable
         // host checkout before its private .exomonad mount is prepared.
-        Self::restore_private_exomonad(&self.git.on_host(), handle.cwd(), &seed)?;
-        Self::initialize_submodules(&self.git.on_host(), handle.cwd(), source)?;
-        Ok(PreparedSourceWorktree {
-            receipt: handle.receipt,
-        })
+        let cwd = &prepared.receipt.cwd;
+        Self::restore_private_exomonad(&self.git.on_host(), cwd, &seed)?;
+        Self::initialize_submodules(&self.git.on_host(), cwd, source)?;
+        Ok(prepared)
     }
 
     fn restore_private_exomonad(
@@ -954,11 +952,11 @@ impl WorktreeManager {
     /// Only this provisional receipt authorizes replacing its private index.
     pub fn finish_committed_source(
         &self,
-        prepared: PreparedSourceWorktree,
+        mut prepared: PreparedSourceWorktree,
     ) -> Result<WorktreeHandle, WorktreeError> {
-        let mut receipt = prepared.receipt;
+        let receipt = &mut prepared.receipt;
         if receipt.status != WorktreeRecordStatus::Provisional
-            || self.registry.get(&receipt.worktree_id)?.as_ref() != Some(&receipt)
+            || self.registry.get(&receipt.worktree_id)?.as_ref() != Some(receipt)
         {
             return Err(WorktreeError::WorktreeAuthorityDenied(
                 "committed fallback requires its original provisional checkout".into(),
@@ -976,6 +974,14 @@ impl WorktreeManager {
             &receipt.cwd,
             &["reset", "--hard", receipt.source_head.as_str()],
         )?;
+        self.publish_committed_checkout(prepared)
+    }
+
+    fn publish_committed_checkout(
+        &self,
+        prepared: PreparedSourceWorktree,
+    ) -> Result<WorktreeHandle, WorktreeError> {
+        let mut receipt = prepared.receipt;
         Self::initialize_submodules(
             &self.git.on_host(),
             &receipt.cwd,
@@ -1285,15 +1291,27 @@ impl WorktreeManager {
         let id = self.registry.mint_id()?;
         let resolved = self.resolve_source(spec, &id)?;
 
-        self.materialize(id, resolved, None)
+        self.materialize(id, resolved)
     }
 
     fn materialize(
         &self,
         id: WorktreeId,
         resolved: ResolvedSeed,
-        inherited_index: Option<&Path>,
     ) -> Result<WorktreeHandle, WorktreeError> {
+        let prepared = self.allocate_checkout(id, resolved, None)?;
+        self.publish_committed_checkout(prepared)
+    }
+
+    // Only the linked checkout and index share the superproject's backing.
+    // Release its permit before opening independently ordered submodules.
+    // The provisional receipt keeps the checkout unavailable until publication.
+    fn allocate_checkout(
+        &self,
+        id: WorktreeId,
+        resolved: ResolvedSeed,
+        inherited_index: Option<&Path>,
+    ) -> Result<PreparedSourceWorktree, WorktreeError> {
         let host_git = self.git.on_host();
         let canonical_root = validate_external_root(&host_git, &self.worktree_root)?;
         let common = inspect::git_common_dir(&self.git, &resolved.git_repository)?;
@@ -1332,29 +1350,18 @@ impl WorktreeManager {
             OsString::from(resolved.seed.as_str()),
         ]);
         host_git.try_run(&common, &args)?;
-        // The new checkout shares the common lock, but its working tree and
-        // private Git directory have distinct identities. Admit that view
-        // explicitly before operating on its index or initializing it.
-        let _new_worktree = host_git.write_scope(&cwd)?;
 
         if let Some(index) = inherited_index {
+            // A linked checkout has its own worktree and private Git directory.
+            let _new_worktree = host_git.write_scope(&cwd)?;
             let directory = inspect::git_dir(&host_git, &cwd)?;
             fs::copy(index, directory.join("index"))
                 .map_err(|error| crate::storage::storage_failure(&directory, error))?;
-            // Working files are not installed yet. Keep the durable receipt
-            // provisional until the source-view owner completes that step.
-            return Ok(WorktreeHandle::from_receipt(provisional));
         }
 
-        Self::initialize_submodules(&host_git, &cwd, &resolved.source_repository)?;
-
-        let finalized = WorktreeReceipt {
-            status: WorktreeRecordStatus::Finalized,
-            ..provisional
-        };
-        self.registry.put(&finalized)?;
-
-        Ok(WorktreeHandle::from_receipt(finalized))
+        Ok(PreparedSourceWorktree {
+            receipt: provisional,
+        })
     }
 
     fn prepare_worktree_root(&self) -> Result<(), WorktreeError> {
@@ -1637,14 +1644,54 @@ mod submodule_gitfile_tests {
         check_linked_workspace(None);
     }
 
-    fn check_linked_workspace(configured_url: Option<&str>) {
-        let child = TestRepo::init().unwrap();
-        child
+    #[test]
+    fn checkpoint_admits_a_workspace_ordered_before_its_parent() {
+        let (parent, _workspace, _) = seed_workspace(None);
+        let head = parent.writer().head().unwrap();
+        assert_eq!(
+            parent.git().checkpoint_source(parent.path(), &[]).unwrap(),
+            head
+        );
+    }
+
+    fn seed_workspace(configured_url: Option<&str>) -> (TestRepo, TestRepo, GitOid) {
+        use crate::admission::GitCandidate;
+
+        let mut repos = [TestRepo::init().unwrap(), TestRepo::init().unwrap()];
+        repos.sort_by_key(|repo| {
+            let common = fs::File::open(repo.path().join(".git")).unwrap();
+            GitCandidate::open(&common).unwrap().backing
+        });
+        let [child, parent] = repos;
+        let pin = child
             .writer()
             .commit_file("README", "child\n", "child seed")
             .unwrap();
 
-        let parent = TestRepo::init().unwrap();
+        let source = parent.path().join(".exomonad/workspace");
+        if configured_url.is_none() {
+            // Use a linked source so its backing sorts before the parent by
+            // construction. Looking up its origin under the parent lock fails.
+            child
+                .git()
+                .try_run(
+                    child.path(),
+                    &[
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://example.invalid/upstream.git",
+                    ],
+                )
+                .unwrap();
+            child
+                .git()
+                .try_run(
+                    child.path(),
+                    &["worktree", "add", "--detach", source.to_str().unwrap()],
+                )
+                .unwrap();
+        }
         parent
             .git()
             .try_run(
@@ -1683,6 +1730,14 @@ mod submodule_gitfile_tests {
             None => git.try_run(parent.path(), &["config", "--local", "--unset", key]),
         }
         .unwrap();
+        (parent, child, pin)
+    }
+
+    fn check_linked_workspace(configured_url: Option<&str>) {
+        use tidepool_atomic_write::DirectoryAnchor;
+
+        let (parent, _child, pin) = seed_workspace(configured_url);
+        let git = parent.git();
         let source = parent.path().join(".exomonad/workspace");
         let origin = |path: &Path| {
             git.try_read(path, &["config", "--local", "--get", "remote.origin.url"])
@@ -1698,30 +1753,25 @@ mod submodule_gitfile_tests {
         let original_config = config();
 
         let target_root = tempfile::tempdir().unwrap();
-        let target = target_root.path().join("target");
-        parent
-            .git()
-            .try_run(
-                parent.path(),
-                &[
-                    "worktree",
-                    "add",
-                    "-q",
-                    "-b",
-                    "test/submodule-target",
-                    target.to_str().unwrap(),
-                    "HEAD",
-                ],
-            )
-            .unwrap();
+        let anchor = DirectoryAnchor::open_existing(target_root.path()).unwrap();
+        let manager = WorktreeManager::new(
+            git.clone(),
+            WorktreeRegistry::open(&anchor, "registry").unwrap(),
+            target_root.path().join("worktrees"),
+            parent.path(),
+        );
         let before = parent
             .git()
             .try_run(parent.path(), &["remote", "get-url", "origin"])
             .unwrap();
 
-        WorktreeManager::initialize_submodules(parent.git(), &target, parent.path()).unwrap();
+        let fork = manager
+            .create_committed_fork(&WorktreeSource::CurrentRepository)
+            .unwrap();
+        let target = fork.cwd();
 
         let workspace = target.join(".exomonad/workspace");
+        assert_eq!(parent.writer_at(&workspace).head().unwrap(), pin);
         assert_eq!(origin(&workspace), configured_url.unwrap_or(&source_origin));
         assert_eq!(origin(&source), source_origin);
         assert_eq!(config(), original_config);
@@ -1729,7 +1779,7 @@ mod submodule_gitfile_tests {
             fs::canonicalize(inspect::work_tree(parent.git(), &workspace).unwrap()).unwrap(),
             fs::canonicalize(&workspace).unwrap()
         );
-        let expected_common = inspect::git_dir(parent.git(), &target)
+        let expected_common = inspect::git_dir(parent.git(), target)
             .unwrap()
             .join("modules/.exomonad/workspace");
         assert_eq!(
