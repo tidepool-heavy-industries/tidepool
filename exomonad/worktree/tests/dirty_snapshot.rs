@@ -54,19 +54,7 @@ fn build_messy_repo() -> TestRepo {
     w.commit_file("exec.txt", "#!/bin/sh\necho hi\n", "add exec.txt")
         .expect("commit exec.txt");
 
-    repo.git()
-        .try_run(
-            repo.path(),
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "add",
-                inner.path().to_str().expect("inner path is utf8"),
-                "sub",
-            ],
-        )
-        .expect("submodule add");
+    add_submodule(&repo, &inner, "sub", "sub");
     repo.git()
         .try_run(repo.path(), &["commit", "-q", "-m", "add submodule"])
         .expect("commit submodule addition");
@@ -791,4 +779,164 @@ fn snapshot_grouped_untracked_directory_preserves_non_utf8_descendants() {
         std::fs::read(repo.path().join(".git/index")).unwrap(),
         before_index
     );
+}
+
+fn add_submodule(repo: &TestRepo, inner: &TestRepo, name: &str, path: &str) {
+    repo.git()
+        .try_run(
+            repo.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--name",
+                name,
+                inner.path().to_str().unwrap(),
+                path,
+            ],
+        )
+        .unwrap();
+}
+
+#[test]
+fn source_commits_observe_the_exact_gitlink_beside_a_clean_prefix() {
+    let inner = TestRepo::init().unwrap();
+    let original = inner.writer().commit_file("file", "old", "seed").unwrap();
+    let repo = TestRepo::init().unwrap();
+    let git = repo.git();
+    let cwd = repo.path();
+    add_submodule(&repo, &inner, "decoy", "lib");
+    add_submodule(&repo, &inner, "space", "lib real");
+    add_submodule(&repo, &inner, "tab", "lib\ttab");
+    git.try_run(cwd, &["commit", "-qm", "record modules"])
+        .unwrap();
+
+    let scratch = tempfile::tempdir().unwrap();
+    for (index, path) in ["lib real", "lib\ttab"].into_iter().enumerate() {
+        let writer = repo.writer_at(cwd.join(path));
+        writer.write_file("file", "new").unwrap();
+        for error in source_commit_refusals(&repo) {
+            assert_eq!(error, WorktreeError::DirtySubmoduleUnsupported(path.into()));
+        }
+
+        let advanced = writer.commit_file("file", "new", "advance module").unwrap();
+        let id = WorktreeId::from_raw(format!("exact-gitlink-{index}"));
+        let receipt = snapshot_source(git, cwd, &id, scratch.path()).unwrap();
+        assert_eq!(receipt.captured_paths, [path]);
+        let checkpoint = git.checkpoint_source(cwd, &[]).unwrap();
+        for commit in [receipt.snapshot_commit, checkpoint] {
+            for (name, expected) in [(path, &advanced), ("lib", &original)] {
+                let spec = format!("{commit}:{name}");
+                assert_eq!(
+                    git.try_read(cwd, &["rev-parse", &spec]).unwrap().trimmed(),
+                    expected.as_str()
+                );
+            }
+        }
+    }
+}
+
+fn source_commit_refusals(repo: &TestRepo) -> [WorktreeError; 2] {
+    let git = repo.git();
+    let cwd = repo.path();
+    let scratch = tempfile::tempdir().unwrap();
+    let refs = || git.stdout_bytes(cwd, &["for-each-ref"]).unwrap();
+    let before = (crate::git_state(git, cwd), refs());
+    let errors = [
+        snapshot_source(git, cwd, &WorktreeId::from_raw("refused"), scratch.path()).unwrap_err(),
+        git.checkpoint_source(cwd, &[]).unwrap_err(),
+    ];
+    assert_eq!((crate::git_state(git, cwd), refs()), before);
+    errors
+}
+
+#[test]
+fn source_commits_refuse_unmerged_gitlinks_outside_a_merge() {
+    let inner = TestRepo::init().unwrap();
+    inner.writer().commit_file("file", "old", "seed").unwrap();
+    let repo = TestRepo::init().unwrap();
+    let git = repo.git();
+    let cwd = repo.path();
+    let path = "lib real\ttab";
+    add_submodule(&repo, &inner, "real", path);
+    git.try_run(cwd, &["commit", "-qm", "record module"])
+        .unwrap();
+    for change in ["one", "two"] {
+        repo.writer_at(cwd.join(path))
+            .commit_file("file", change, change)
+            .unwrap();
+        repo.writer().stage(path).unwrap();
+        git.try_run(cwd, &["commit", "-qm", change]).unwrap();
+    }
+    // A three-way read-tree installs real conflict stages without MERGE_HEAD.
+    git.try_run(cwd, &["read-tree", "-m", "HEAD~2", "HEAD", "HEAD~1"])
+        .unwrap();
+    assert_eq!(
+        git.try_read(cwd, &["ls-files", "-u", "-z"])
+            .unwrap()
+            .nul_fields()
+            .len(),
+        3
+    );
+    for error in source_commit_refusals(&repo) {
+        assert_eq!(error, WorktreeError::DirtySubmoduleUnsupported(path.into()));
+    }
+}
+
+#[test]
+fn source_commits_distinguish_deinitialized_from_unmapped_gitlinks() {
+    let inner = TestRepo::init().unwrap();
+    inner.writer().commit_file("file", "old", "seed").unwrap();
+    let repo = TestRepo::init().unwrap();
+    let git = repo.git();
+    let cwd = repo.path();
+    let path = "lib real";
+    add_submodule(&repo, &inner, "real", path);
+    git.try_run(cwd, &["commit", "-qm", "record module"])
+        .unwrap();
+    git.try_run(cwd, &["submodule", "deinit", "--", path])
+        .unwrap();
+    assert!(!cwd.join(path).join(".git").exists());
+    let head = repo.writer().head().unwrap();
+    assert_eq!(git.checkpoint_source(cwd, &[]).unwrap(), head);
+    repo.writer()
+        .commit_file(".gitmodules", "", "remove mapping")
+        .unwrap();
+    for error in source_commit_refusals(&repo) {
+        let WorktreeError::GitFailure(failure) = error else {
+            panic!("expected Git's submodule failure, got {error:?}");
+        };
+        assert!(failure.args.iter().any(|arg| arg == "submodule"));
+    }
+}
+
+#[test]
+fn source_commits_refuse_non_utf8_gitlinks_without_aliasing() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = TestRepo::init().unwrap();
+    let pin = repo
+        .writer()
+        .commit_file("bad-\u{fffd}", "decoy", "seed")
+        .unwrap();
+    repo.git()
+        .try_run(
+            repo.path(),
+            &[
+                OsStr::new("update-index"),
+                OsStr::new("--add"),
+                OsStr::new("--cacheinfo"),
+                OsStr::new("160000"),
+                OsStr::new(pin.as_str()),
+                OsStr::from_bytes(b"bad-\xff"),
+            ],
+        )
+        .unwrap();
+    for error in source_commit_refusals(&repo) {
+        assert!(
+            matches!(error, WorktreeError::StorageFailure { detail, .. } if detail.contains("not valid UTF-8"))
+        );
+    }
 }

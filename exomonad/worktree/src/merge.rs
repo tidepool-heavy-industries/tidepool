@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::{InProgressKind, WorktreeError};
-use crate::git::{inspect, GitCli};
+use crate::git::{inspect, GitCli, IndexEntry, IndexQuery, IndexRecord, IndexStage};
 use crate::id::{BranchName, GitOid};
 
 const WORKSPACE_PATH: &str = ".exomonad/workspace";
@@ -198,7 +198,7 @@ pub fn try_merge(
 
     // The index supplies both the paths and competing gitlink commits.
     // Abort destroys that evidence. Defer even a failed read until restoration.
-    let unmerged = git.nul_records(target_cwd, &["ls-files", "-u", "-z"]);
+    let unmerged = IndexQuery::Unmerged.read(git, target_cwd);
     git.try_run(target_cwd, &["merge", "--abort"])?;
     if head(git, target_cwd)? != target || inspect::in_progress(git, target_cwd)?.is_some() {
         return Err(WorktreeError::GitFailure(receipt));
@@ -325,46 +325,28 @@ fn tree_gitlink_oid(
     Ok(oid.map(str::to_string))
 }
 
-enum IndexEntry<'a> {
-    Gitlink(&'a str),
-    File,
-}
-
 #[derive(Default)]
 struct Conflict<'a> {
-    base: Option<IndexEntry<'a>>,
-    target: Option<IndexEntry<'a>>,
-    source: Option<IndexEntry<'a>>,
+    base: Option<&'a IndexEntry>,
+    target: Option<&'a IndexEntry>,
+    source: Option<&'a IndexEntry>,
 }
 
-// Each ls-files -u -z record is mode SP oid SP stage TAB path NUL.
-// Only the first tab separates fields. The rest belong to the path.
-fn unmerged_entries(records: &[String]) -> Option<BTreeMap<&str, Conflict<'_>>> {
+fn unmerged_entries(records: &[IndexRecord]) -> Option<BTreeMap<&str, Conflict<'_>>> {
     let mut entries = BTreeMap::new();
     for record in records {
-        let (metadata, path) = record.split_once('\t')?;
-        let mut fields = metadata.split_ascii_whitespace();
-        let mode = fields.next()?;
-        let oid = fields.next()?;
-        let stage = fields.next()?;
-        if path.is_empty() || fields.next().is_some() {
-            return None;
-        }
-        let conflict = entries.entry(path).or_insert_with(Conflict::default);
-        let slot = match stage {
-            "1" => &mut conflict.base,
-            "2" => &mut conflict.target,
-            "3" => &mut conflict.source,
-            _ => return None,
+        let conflict = entries
+            .entry(record.path.as_str())
+            .or_insert_with(Conflict::default);
+        let slot = match record.stage {
+            IndexStage::Base => &mut conflict.base,
+            IndexStage::Ours => &mut conflict.target,
+            IndexStage::Theirs => &mut conflict.source,
+            IndexStage::Merged => return None,
         };
-        if slot.is_some() {
+        if slot.replace(&record.entry).is_some() {
             return None;
         }
-        *slot = Some(match mode {
-            "160000" => IndexEntry::Gitlink(oid),
-            "100644" | "100755" | "120000" => IndexEntry::File,
-            _ => return None,
-        });
     }
     Some(entries)
 }
@@ -466,8 +448,15 @@ fn is_ancestor(
 mod tests {
     use super::{gitlink_conflict_report, unmerged_entries};
 
+    fn decode(records: &[String]) -> Vec<super::IndexRecord> {
+        let bytes = format!("{}\0", records.join("\0"));
+        super::IndexQuery::Unmerged
+            .decode(std::path::Path::new("."), bytes.as_bytes())
+            .unwrap()
+    }
+
     fn report(records: &[String]) -> Option<String> {
-        gitlink_conflict_report(&unmerged_entries(records).expect("valid stages"))
+        gitlink_conflict_report(&unmerged_entries(&decode(records)).expect("valid stages"))
     }
 
     #[test]
@@ -480,7 +469,7 @@ mod tests {
         assert_eq!(report(&records), None);
         records.push(records[0].clone());
         assert!(
-            unmerged_entries(&records).is_none(),
+            unmerged_entries(&decode(&records)).is_none(),
             "duplicate target stage"
         );
     }

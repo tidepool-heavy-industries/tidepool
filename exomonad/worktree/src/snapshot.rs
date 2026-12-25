@@ -41,11 +41,12 @@
 //! half-merged tree is a reproducible base for the wrong program, so refusing
 //! is the correct outcome, not a limitation to work around.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::create::EXOMONAD_SNAPSHOT_REF_PREFIX;
 use crate::error::{DirtySummary, WorktreeError};
-use crate::git::{inspect, GitCli, GitWriteGuard};
+use crate::git::{inspect, GitCli, GitWriteGuard, IndexEntry, IndexQuery, IndexStage};
 use crate::id::{GitOid, GitRef, WorktreeId};
 
 /// What a snapshot captured, recorded alongside the worktree receipt.
@@ -72,14 +73,7 @@ pub fn snapshot_source(
     worktree_id: &WorktreeId,
     temp_index_dir: &Path,
 ) -> Result<SnapshotReceipt, WorktreeError> {
-    let _write = source_write_scope(git, source)?;
-    // Refuse first — before a single write happens. A refusal that happens
-    // after a partial write is not a refusal.
-    if let Some(kind) = inspect::in_progress(git, source)? {
-        return Err(WorktreeError::SourceOperationInProgress(kind));
-    }
-    let changed_clean_submodules = refuse_dirty_submodules(git, source)?;
-
+    let scope = source_write_scope(git, source)?;
     let pre_status = inspect::dirty_summary(git, source)?;
     let source_head = GitOid::from_raw(
         git.try_run(source, &["rev-parse", "HEAD"])?
@@ -93,7 +87,7 @@ pub fn snapshot_source(
         .cloned()
         .chain(pre_status.unstaged.iter().cloned())
         .chain(pre_status.untracked.iter().cloned())
-        .chain(changed_clean_submodules)
+        .chain(scope.changed_gitlinks)
         .collect();
     captured_paths.sort();
     captured_paths.dedup();
@@ -174,101 +168,90 @@ pub fn snapshot_source(
     })
 }
 
-/// A source commit observes each initialized submodule. Admit them together
-/// so no nested status check has to acquire a lower-ordered Git backing.
+/// The guard keeps the exact observed source and its checked-out submodules
+/// admitted until the caller has committed the working tree.
+pub(crate) struct SourceWriteScope {
+    _guard: GitWriteGuard,
+    changed_gitlinks: Vec<String>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Submodule {
+    Unmerged,
+    Uninitialized,
+    Checkout { root: PathBuf, indexed: GitOid },
+}
+
+fn submodules(git: &GitCli, source: &Path) -> Result<BTreeMap<String, Submodule>, WorktreeError> {
+    let mut modules = BTreeMap::new();
+    for record in IndexQuery::Gitlinks.read(git, source)? {
+        let IndexEntry::Gitlink(indexed) = record.entry else {
+            continue;
+        };
+        let root = source.join(&record.path);
+        let state = if record.stage != IndexStage::Merged {
+            Submodule::Unmerged
+        } else if git.try_exists(&root.join(".git"))? {
+            Submodule::Checkout { root, indexed }
+        } else {
+            Submodule::Uninitialized
+        };
+        modules.insert(record.path, state);
+    }
+    Ok(modules)
+}
+
+/// Discover the backing set before admission, then verify it under the sorted
+/// permits. The same inventory drives the dirtiness check and gitlink capture.
 pub(crate) fn source_write_scope(
     git: &GitCli,
     source: &Path,
-) -> Result<GitWriteGuard, WorktreeError> {
-    let submodules = initialized_submodules(git, source)?;
+) -> Result<SourceWriteScope, WorktreeError> {
+    let modules = submodules(git, source)?;
     let mut paths = vec![source];
-    paths.extend(submodules.iter().map(PathBuf::as_path));
-    let write = git.write_scope_many(&paths)?;
-    if initialized_submodules(git, source)? != submodules {
+    paths.extend(modules.values().filter_map(|module| match module {
+        Submodule::Checkout { root, .. } => Some(root.as_path()),
+        _ => None,
+    }));
+    let guard = git.write_scope_many(&paths)?;
+    if submodules(git, source)? != modules {
         return Err(crate::storage::storage_failure(
             source,
             "source submodule set changed while acquiring Git admission",
         ));
     }
-    Ok(write)
-}
-
-fn initialized_submodules(git: &GitCli, source: &Path) -> Result<Vec<PathBuf>, WorktreeError> {
-    let output = git.try_read(source, &["submodule", "status"])?;
-    let mut roots = Vec::new();
-    for line in output.lines() {
-        if line.starts_with('-') {
-            continue;
-        }
-        if let Some(path) = line.split_whitespace().nth(1) {
-            let root = source.join(path);
-            if git.try_exists(&root.join(".git"))? {
-                roots.push(root);
-            }
-        }
+    if let Some(kind) = inspect::in_progress(git, source)? {
+        return Err(WorktreeError::SourceOperationInProgress(kind));
     }
-    roots.sort();
-    roots.dedup();
-    Ok(roots)
-}
-
-/// Refuse if any submodule has uncommitted changes of its own (staged,
-/// unstaged, or a merge conflict inside it) — a synthetic commit would then
-/// point at a gitlink whose content the snapshot never captured. Returns the
-/// paths of CLEAN submodules whose checked-out commit differs from the one
-/// recorded in `source`'s HEAD, so the caller can capture the gitlink bump
-/// explicitly (this is a legitimate tracked change, not dirtiness).
-///
-/// `git submodule status` exits 0 with empty output when there are no
-/// submodules at all, so this is a no-op on the common case.
-pub(crate) fn refuse_dirty_submodules(
-    git: &GitCli,
-    source: &Path,
-) -> Result<Vec<String>, WorktreeError> {
-    // A FAILED `git submodule status` is never the no-submodules case (that
-    // exits 0 with empty output, per above) — swallowing it here would let a
-    // snapshot proceed past the very check that guards it. Fail loud.
-    let out = git.try_run(source, &["submodule", "status"])?;
-
-    let mut changed_clean = Vec::new();
-    for line in out.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let mut chars = line.chars();
-        let status = chars.next().unwrap_or(' ');
-        let rest = &line[status.len_utf8()..];
-        let path = match rest.split_whitespace().nth(1) {
-            Some(p) => p.to_string(),
-            None => continue,
+    if !modules.is_empty() {
+        // Keep Git's validation of the .gitmodules mapping. Its human-readable
+        // output is never a path source.
+        git.try_read(source, &["submodule", "status", "--cached"])?;
+    }
+    let mut changed_gitlinks = Vec::new();
+    for (path, module) in modules {
+        let (root, indexed) = match module {
+            Submodule::Uninitialized => continue,
+            Submodule::Unmerged => {
+                return Err(WorktreeError::DirtySubmoduleUnsupported(path.into()))
+            }
+            Submodule::Checkout { root, indexed } => (root, indexed),
         };
-
-        match status {
-            // Not initialized: no working tree to be dirty, and no gitlink
-            // change to capture either.
-            '-' => continue,
-            // Merge conflict inside the submodule itself.
-            'U' => {
-                return Err(WorktreeError::DirtySubmoduleUnsupported(PathBuf::from(
-                    path,
-                )));
-            }
-            '+' | ' ' => {
-                let sub_path = source.join(&path);
-                let sub_status = git
-                    .run(&sub_path, &["status", "--porcelain"])
-                    .map_err(WorktreeError::GitFailure)?;
-                if !sub_status.stdout.trim().is_empty() {
-                    return Err(WorktreeError::DirtySubmoduleUnsupported(PathBuf::from(
-                        path,
-                    )));
-                }
-                if status == '+' {
-                    changed_clean.push(path);
-                }
-            }
-            _ => {}
+        // A superproject commit records only a nested HEAD. Reject uncommitted
+        // data before any mutation, but capture a clean checkout's new pin.
+        if !git
+            .stdout_bytes(&root, &["status", "--porcelain=v1", "-z"])?
+            .is_empty()
+        {
+            return Err(WorktreeError::DirtySubmoduleUnsupported(path.into()));
+        }
+        let head = git.try_read(&root, &["rev-parse", "--verify", "HEAD"])?;
+        if head.trimmed() != indexed.as_str() {
+            changed_gitlinks.push(path);
         }
     }
-    Ok(changed_clean)
+    Ok(SourceWriteScope {
+        _guard: guard,
+        changed_gitlinks,
+    })
 }

@@ -182,6 +182,97 @@ fn parse_nul_records(bytes: &[u8]) -> Result<Vec<String>, GitPathError> {
         .collect()
 }
 
+/// Both queries use Git's stage protocol, including when the index is unmerged.
+#[derive(Clone, Copy)]
+pub(crate) enum IndexQuery {
+    Gitlinks,
+    Unmerged,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IndexStage {
+    Merged,
+    Base,
+    Ours,
+    Theirs,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IndexEntry {
+    Gitlink(GitOid),
+    File,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct IndexRecord {
+    pub path: String,
+    pub stage: IndexStage,
+    pub entry: IndexEntry,
+}
+
+impl IndexQuery {
+    pub(crate) fn read(self, git: &GitCli, cwd: &Path) -> Result<Vec<IndexRecord>, WorktreeError> {
+        let flag = match self {
+            Self::Gitlinks => "--stage",
+            Self::Unmerged => "--unmerged",
+        };
+        let bytes = git.stdout_bytes(cwd, &["ls-files", flag, "-z"])?;
+        self.decode(cwd, &bytes)
+    }
+
+    // Each record is mode SP oid SP stage TAB path NUL. Only the first tab
+    // separates fields. Unrelated regular files can have non-UTF-8 names in a
+    // checkout whose checkpoint pathspecs are passed directly to Git as bytes.
+    pub(crate) fn decode(
+        self,
+        cwd: &Path,
+        bytes: &[u8],
+    ) -> Result<Vec<IndexRecord>, WorktreeError> {
+        use crate::storage::storage_failure;
+        let malformed = || storage_failure(cwd, "malformed Git index record");
+        let mut records = Vec::new();
+        for raw in nul_terminated_fields(bytes).map_err(|error| storage_failure(cwd, error))? {
+            let tab = raw
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .ok_or_else(malformed)?;
+            let header = std::str::from_utf8(&raw[..tab]).map_err(|_| malformed())?;
+            let mut fields = header.split(' ');
+            let mode = fields.next().ok_or_else(malformed)?;
+            let oid = fields.next().ok_or_else(malformed)?;
+            let stage = match fields.next() {
+                Some("0") if matches!(self, Self::Gitlinks) => IndexStage::Merged,
+                Some("1") => IndexStage::Base,
+                Some("2") => IndexStage::Ours,
+                Some("3") => IndexStage::Theirs,
+                _ => return Err(malformed()),
+            };
+            if fields.next().is_some()
+                || tab + 1 == raw.len()
+                || !matches!(oid.len(), 40 | 64)
+                || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(malformed());
+            }
+            let entry = match mode {
+                "160000" => IndexEntry::Gitlink(GitOid::from_raw(oid)),
+                "100644" | "100755" | "120000" => match self {
+                    Self::Gitlinks => continue,
+                    Self::Unmerged => IndexEntry::File,
+                },
+                _ => return Err(malformed()),
+            };
+            let path = path_text(&raw[tab + 1..]).map_err(|error| storage_failure(cwd, error))?;
+            records.push(IndexRecord {
+                path: path.to_owned(),
+                stage,
+                entry,
+            });
+        }
+        Ok(records)
+    }
+}
+
 std::thread_local! {
     static ACTIVE_BACKINGS: std::cell::RefCell<Vec<ScopeBacking>> = const { std::cell::RefCell::new(Vec::new()) };
     static SCOPED_IDENTITIES: std::cell::RefCell<Vec<ScopedIdentity>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1094,12 +1185,6 @@ impl GitCli {
     ) -> Result<GitOid, WorktreeError> {
         let _admission = crate::snapshot::source_write_scope(self, repo)?;
         inspect::work_tree(self, repo)?;
-        if let Some(kind) = inspect::in_progress(self, repo)? {
-            return Err(WorktreeError::SourceOperationInProgress(kind));
-        }
-        // A superproject commit can record only a submodule's HEAD. Refuse
-        // uncommitted nested working files before any checkpoint mutation.
-        crate::snapshot::refuse_dirty_submodules(self, repo)?;
         self.try_run(repo, &["symbolic-ref", "HEAD"])?;
         let head = GitOid::from_raw(
             self.try_run(repo, &["rev-parse", "--verify", "HEAD^{commit}"])?
@@ -1964,6 +2049,38 @@ mod status_tests {
             parse_nul_records(b"a\0\xff\0"),
             Err(GitPathError::NonUtf8Path(_))
         ));
+    }
+
+    #[test]
+    fn stage_protocol_retains_gitlink_paths_and_rejects_bad_metadata() {
+        use super::{IndexEntry, IndexQuery, IndexRecord, IndexStage};
+        let cwd = std::path::Path::new(".");
+        let oid = "a".repeat(64);
+        let mut bytes = format!("100644 {oid} 0\tunrelated-").into_bytes();
+        bytes.extend_from_slice(b"\xff\0");
+        bytes.extend_from_slice(format!("160000 {oid} 0\t a\tb\n\0").as_bytes());
+        assert_eq!(
+            IndexQuery::Gitlinks.decode(cwd, &bytes).unwrap(),
+            [IndexRecord {
+                path: " a\tb\n".to_owned(),
+                stage: IndexStage::Merged,
+                entry: IndexEntry::Gitlink(super::GitOid::from_raw(&oid)),
+            }]
+        );
+        for malformed in [
+            format!("160000 {oid} 0\tpath"),
+            format!("160000 {oid} 4\tpath\0"),
+            format!("160000 {oid} 1\t\0"),
+            format!("160000 {oid} 1 extra\tpath\0"),
+            format!("999999 {oid} 1\tpath\0"),
+            "160000 bad 1\tpath\0".to_owned(),
+        ] {
+            assert!(IndexQuery::Gitlinks
+                .decode(cwd, malformed.as_bytes())
+                .is_err());
+        }
+        let merged = format!("160000 {oid} 0\tpath\0");
+        assert!(IndexQuery::Unmerged.decode(cwd, merged.as_bytes()).is_err());
     }
 
     #[test]
