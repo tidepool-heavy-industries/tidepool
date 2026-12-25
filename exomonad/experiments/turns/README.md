@@ -250,6 +250,18 @@ still owed. Each worker must settle its request with `respond`. Ending a
 turn with prose leaves that request open. The worker's claim and the
 checkout observed at submission are separate evidence.
 
+After `import Project.Forks`, collect the batch without dropping a refusal.
+
+```haskell
+observed <- awaitCandidates (candidateAdmissions batch)
+let proposals = submittedCandidates observed
+```
+
+`Just` pairs each task with a candidate whose commit differs from the
+task's source and matches the clean checkout at submission. Check the
+task order against your assignments, then review the commits. On `Nothing`,
+inspect `observed` for individual replies, blockers and failed admissions.
+
 Exercise both outcomes without inference.
 
 ```sh
@@ -258,7 +270,7 @@ Exercise both outcomes without inference.
 ```
 
 `mixed` keeps the submitted commit visible alongside a missing commit, a
-stopped worker and a typed blocker. The shared `collect` step uses `traverse`
+stopped worker and a typed blocker. `submittedCandidates` uses `traverse`
 so any incomplete row prevents a proposal for the whole batch. `joined`
 records the finalized worktrees before the first reply, then receives six
 submissions in reverse order. It checks that every response came from a

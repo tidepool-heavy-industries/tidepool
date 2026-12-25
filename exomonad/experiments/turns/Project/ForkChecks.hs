@@ -8,19 +8,10 @@ import Control.Monad.Freer (Eff, Member)
 import qualified Data.Text as T
 import Tidepool.Check
 
--- A submission is a proposal to review. Traverse all settlements so that a
--- blocker or a stale checkout cannot silently disappear from a batch.
 collect :: Member RecipeCheck effects => CheckActor -> Eff effects ()
 collect lead = void $ turn lead $ T.unlines
   [ "observed <- awaitCandidates (candidateAdmissions batch)"
-  , "let submitted row = case row of"
-  , "      CandidateResponseReceived t _ r | Produced c <- responseValue r"
-  , "        , candidateCommit c /= taskSource t"
-  , "        , Right checked <- reviewCandidateAtSubmission c (responseWorktree r) -> Just (t, checked)"
-  , "      _ -> Nothing"
-  , "let proposals = case observed of"
-  , "      CandidateObservationReady rows -> traverse submitted rows"
-  , "      CandidateObservationFailed _ -> Nothing"
+  , "let proposals = submittedCandidates observed"
   ]
 
 -- Use the same import and split across notebook items as an interactive lead.
