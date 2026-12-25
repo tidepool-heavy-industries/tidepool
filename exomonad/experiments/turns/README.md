@@ -295,6 +295,17 @@ time, `stream` is the approximate half-open interval
 during that interval. Look up those rows for the actors, incarnations and
 bounds. These intervals describe observed streaming. GPU time is unknown.
 
+The `streams` field on stderr counts requests with usable intervals
+(`measured`) and without them (`unmeasured`). `peak` counts simultaneous
+requests, even when several have identical intervals. `union_ms` counts
+wall time covered by at least one stream, `overlap_ms` counts time covered
+by at least two, and `total_ms` adds up individual durations. With no
+measurements only `unmeasured` can be nonzero.
+
+For example, two streams from 0 to 100 ms and a third from 50 to 150 ms
+give `peak=3`, `union_ms=150`, `overlap_ms=100` and `total_ms=300`. The
+50 ms shared by all three count once toward overlap.
+
 `response.usage` reports input, cached, output and reasoning tokens from
 Harness usage events. Reasoning is part of output. An unreported total can
 still have individual counters. Zero is a measurement and null is unknown.

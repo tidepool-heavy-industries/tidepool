@@ -378,6 +378,37 @@ def responses(db, run, turns):
     return views
 
 
+def stream_summary(intervals, turns):
+    """Summarize measured half-open [start, end) provider stream intervals."""
+    measured = len(intervals)
+    if not measured:
+        return dict(measured=0, unmeasured=turns, peak=0,
+                    union_ms=0, overlap_ms=0, total_ms=0)
+    events = []
+    total_ms = 0
+    for start, end in intervals:
+        events.append((start, 1))
+        events.append((end, -1))
+        total_ms += end - start
+    # At a shared boundary, close (-1) before opening (+1).
+    events.sort()
+    active = peak = union_ms = overlap_ms = 0
+    previous = events[0][0]
+    for time, delta in events:
+        if time > previous:
+            span = time - previous
+            if active >= 1:
+                union_ms += span
+            if active >= 2:
+                overlap_ms += span
+        active += delta
+        if active > peak:
+            peak = active
+        previous = time
+    return dict(measured=measured, unmeasured=turns - measured, peak=peak,
+                union_ms=union_ms, overlap_ms=overlap_ms, total_ms=total_ms)
+
+
 def provider_output(db, row, preview):
     request = row["request"]
     origin = dict(
@@ -486,15 +517,21 @@ def main():
     args = parser.parse_args()
     report = {}
     coverage, hooks, reviews = Counter(), Counter(), Counter()
+    streams = []
     try:
         for row in rows(args.run_root, args.trace, args.preview, report):
             coverage[row["coverage"]] += 1
             reviews[row["review"]["coverage"]] += 1
             hooks[row["hook"] or "absent"] += 1
+            transport = row["response"]["transport"]
+            if transport["stream_status"] == "measured":
+                streams.append(transport["stream"])
             print(json.dumps(row, separators=(",", ":")))
     except (OSError, ValueError, sqlite3.Error) as error:
         parser.error(str(error))
-    report.update(turns=sum(coverage.values()), coverage=coverage, hooks=hooks, reviews=reviews)
+    turns = sum(coverage.values())
+    report.update(turns=turns, coverage=coverage, hooks=hooks, reviews=reviews,
+                  streams=stream_summary(streams, turns))
     print(json.dumps(report), file=sys.stderr)
 
 

@@ -1,5 +1,7 @@
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -544,6 +546,62 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(a["response"]["overlaps"], ["d"])
         self.assertEqual(d["response"]["overlaps"], ["a"])
         self.assertEqual(b["response"]["overlaps"], [])
+
+    def stream_report(self):
+        rows = self.read()
+        command = [sys.executable, "-B", timeline.__file__, self.run_root, self.trace]
+        result = subprocess.run(command, check=True, capture_output=True, text=True)
+        self.assertEqual([json.loads(line) for line in result.stdout.splitlines()], rows)
+        report = json.loads(result.stderr)
+        self.assertEqual(report["turns"], len(rows))
+        self.assertIn("streams", report)
+        summary = report["streams"]
+        self.assertTrue(all(type(value) is int for value in summary.values()))
+        return summary
+
+    def test_stream_report_counts_wall_time_once_across_workers(self):
+        cases = {
+            "no measurements": [],
+            "touching": [(0, 100), (100, 200), (200, 300)],
+            "spanning": [(1000, 2000), (1100, 1200), (1300, 1400)],
+            "coincident and triple": [(0, 100), (0, 100), (50, 150)],
+            "idle gaps, out of order": [(225, 300), (0, 100), (150, 180)],
+        }
+        for label, intervals in cases.items():
+            with self.subTest(case=label):
+                self.db.execute("DELETE FROM events WHERE kind='responses_transport'")
+                for request, (start, end) in zip(("a", "d", "b"), intervals):
+                    self.add_event(request, "responses_transport", self.transport(
+                        completed_at_unix_ms=end, body_elapsed_ms=end - start,
+                    ))
+                # Count occupied milliseconds directly, including each repeated interval.
+                stop = max((end for _, end in intervals), default=0)
+                counts = [sum(start <= ms < end for start, end in intervals) for ms in range(stop)]
+                self.assertEqual(self.stream_report(), {
+                    "measured": len(intervals),
+                    "unmeasured": 3 - len(intervals),
+                    "peak": max(counts, default=0),
+                    "union_ms": sum(n > 0 for n in counts),
+                    "overlap_ms": sum(n > 1 for n in counts),
+                    "total_ms": sum(counts),
+                })
+
+    def test_stream_report_excludes_ambiguous_attempts_and_missing_transport(self):
+        self.add_event("a", "responses_transport", self.transport())
+        self.add_event("d", "responses_transport", self.transport(
+            returned_model="one", completed_at_unix_ms=900, body_elapsed_ms=100,
+        ))
+        self.add_event("d", "responses_transport", self.transport(
+            returned_model="two", completed_at_unix_ms=1200, body_elapsed_ms=200,
+        ))
+        self.assertEqual(self.stream_report(), {
+            "measured": 1,
+            "unmeasured": 2,
+            "peak": 1,
+            "union_ms": 400,
+            "overlap_ms": 0,
+            "total_ms": 400,
+        })
 
 
 if __name__ == "__main__":
