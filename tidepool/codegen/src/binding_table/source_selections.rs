@@ -43,6 +43,9 @@ impl WorldNativeDomainRetirement {
 
 struct DomainMembership {
     owner: Arc<WorldNativeDomainOwner>,
+    // Addresses below this published branch are populated by actual native
+    // requests, even when a literal or a rollback leaves no selected lease.
+    nested: HashMap<SourceInstanceDomain, Arc<WorldNativeDomainOwner>>,
     live_views: usize,
 }
 
@@ -79,14 +82,18 @@ impl SourceSelections {
         scope: ScopeId,
         view: Option<SourceSelectionView>,
     ) -> PreparedSourceSelectionReplacement {
-        let old = self.views.get(&scope);
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
-        if let Some(view) = &view {
-            for domain in view.domains.keys() {
-                if old.is_some_and(|old| old.domains.contains_key(domain)) {
-                    continue;
-                }
+        let old = self
+            .views
+            .get(&scope)
+            .map(|v| v.lifetimes().into_iter().collect::<HashSet<_>>())
+            .unwrap_or_default();
+        let new = view
+            .as_ref()
+            .map(|v| v.lifetimes().into_iter().collect::<HashSet<_>>())
+            .unwrap_or_default();
+        let added: Vec<_> = new
+            .difference(&old)
+            .map(|domain| {
                 let owner = self
                     .domains
                     .get(domain)
@@ -100,22 +107,24 @@ impl SourceSelections {
                     .unwrap_or_else(|| {
                         PreparedDomainOwner::Fresh(Arc::new(WorldNativeDomainOwner))
                     });
-                added.push((*domain, owner));
-            }
-        }
-        if let Some(old) = old {
-            for domain in old.domains.keys() {
-                if !view
-                    .as_ref()
-                    .is_some_and(|view| view.domains.contains_key(domain))
-                {
-                    removed.push(*domain);
+                (*domain, owner)
+            })
+            .collect();
+        let removed: Vec<_> = old.difference(&new).copied().collect();
+        let retirements = removed
+            .iter()
+            .map(|domain| {
+                let record = &self.domains[domain];
+                if record.live_views == 1 {
+                    1 + record.nested.len()
+                } else {
+                    0
                 }
-            }
-        }
+            })
+            .sum();
         self.views.reserve(usize::from(view.is_some()));
         self.domains.reserve(added.len());
-        self.retired.reserve(removed.len());
+        self.retired.reserve(retirements);
         PreparedSourceSelectionReplacement {
             scope,
             view,
@@ -137,6 +146,7 @@ impl SourceSelections {
                 .entry(domain)
                 .or_insert(DomainMembership {
                     owner,
+                    nested: HashMap::new(),
                     live_views: 0,
                 })
                 .live_views += 1;
@@ -152,6 +162,11 @@ impl SourceSelections {
                     .domains
                     .remove(&domain)
                     .expect("retiring source domain");
+                for owner in record.nested.into_values() {
+                    self.retired.push(WorldNativeDomainRetirement {
+                        owner: Arc::downgrade(&owner),
+                    });
+                }
                 self.retired.push(WorldNativeDomainRetirement {
                     owner: Arc::downgrade(&record.owner),
                 });
@@ -190,6 +205,7 @@ impl SourceSelections {
             .expect("materialized source selection")
     }
 
+    #[cfg(test)]
     pub(super) fn select(
         &mut self,
         scope: ScopeId,
@@ -218,13 +234,7 @@ impl SourceSelections {
             .views
             .get_mut(&scope)
             .expect("selected source scope exists");
-        let mut record = view
-            .domains
-            .get(&domain)
-            .cloned()
-            .expect("selected source domain exists");
-        record.selected.remove_mut(key);
-        view.domains.insert_mut(domain, record);
+        view.remove(domain, key);
     }
 
     pub(super) fn remove_selected_from_all_domains(
@@ -232,13 +242,8 @@ impl SourceSelections {
         scope: ScopeId,
         key: &SourceLeaseKey,
     ) {
-        let domains = self
-            .views
-            .get(&scope)
-            .map(|view| view.domains.keys().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
-        for domain in domains {
-            self.remove_selected(scope, domain, key);
+        if let Some(view) = self.views.get_mut(&scope) {
+            view.remove_everywhere(key);
         }
     }
 }
@@ -252,16 +257,24 @@ impl BindingTable {
         if !self.is_live(scope) {
             return Err(BindingPromotionError::UnverifiableSourceSelection);
         }
-        let view = self.source_selection.materialize_scope(scope);
-        if !view.domains.contains_key(&request.domain()) {
-            return Err(BindingPromotionError::MissingSourceDomain);
-        }
-        let owner = &self
+        let domain = request.domain();
+        let lifetime = self
+            .source_selection
+            .materialize_scope(scope)
+            .lifetime(domain)
+            .ok_or(BindingPromotionError::MissingSourceDomain)?;
+        let live = self
             .source_selection
             .domains
-            .get(&request.domain())
-            .expect("live view owns every source domain")
-            .owner;
+            .get_mut(&lifetime)
+            .expect("live view owns every published branch");
+        let owner = if domain == lifetime {
+            &live.owner
+        } else {
+            live.nested
+                .entry(domain)
+                .or_insert_with(|| Arc::new(WorldNativeDomainOwner))
+        };
         Ok(WorldNativeSlotPermit {
             owner: Arc::downgrade(owner),
             table: Arc::downgrade(&self.preparation_owner),
@@ -283,40 +296,20 @@ impl BindingTable {
             && self
                 .source_selection
                 .get(&scope)
-                .is_some_and(|view| view.domains.contains_key(&permit.domain()))
-            && self
-                .source_selection
-                .domains
-                .get(&permit.domain())
-                .is_some_and(|record| permit.owner.ptr_eq(&Arc::downgrade(&record.owner)))
+                .and_then(|view| view.lifetime(permit.domain()))
+                .and_then(|id| {
+                    let live = self.source_selection.domains.get(&id)?;
+                    if id == permit.domain() {
+                        Some(&live.owner)
+                    } else {
+                        live.nested.get(&permit.domain())
+                    }
+                })
+                .is_some_and(|owner| permit.owner.ptr_eq(&Arc::downgrade(owner)))
     }
 
     pub fn take_native_domain_retirements(&mut self) -> Vec<WorldNativeDomainRetirement> {
         std::mem::take(&mut self.source_selection.retired)
-    }
-
-    pub fn retained_world_native_attachment(
-        &self,
-        permit: &WorldNativeSlotPermit,
-        witness: &crate::prepared_program::WorldNativeInstanceWitness,
-    ) -> Option<crate::prepared_program::NativeInstanceAttachment> {
-        let token = &self
-            .source_instances
-            .get(&SourceLeaseKey {
-                instance: witness.instance(),
-                value: permit.request.value(),
-            })?
-            .token;
-        if token.binding_key() != permit.request.binding_key() {
-            return None;
-        }
-        Some(
-            crate::prepared_program::NativeInstanceAttachment::from_world_native_slot(
-                token.clone(),
-                permit.clone(),
-                witness.clone(),
-            ),
-        )
     }
 }
 
@@ -349,9 +342,10 @@ mod tests {
     proptest! {
         #[test]
         fn live_domain_memberships_match_recomputed_scope_views(
-            actions in prop::collection::vec((1u64..6, any::<bool>(), prop::collection::btree_set(0u64..7, 1..5)), 1..100)
+            actions in prop::collection::vec((1u64..6, any::<bool>(), prop::collection::btree_set(0u8..7, 1..5)), 1..100)
         ) {
             let mut selections = SourceSelections::default();
+            let base = SourceSelectionView::for_scope(ScopeId::ROOT);
             let mut model = HashMap::<ScopeId, std::collections::BTreeSet<SourceInstanceDomain>>::new();
             let mut snapshots = Vec::new();
             for (scope, remove, domains) in actions {
@@ -361,12 +355,26 @@ mod tests {
                     selections.remove(&scope);
                     model.remove(&scope);
                 } else {
-                    let domains = domains.into_iter().map(|slot| SourceInstanceDomain::in_view(BindingTipId(1), slot)).collect::<std::collections::BTreeSet<_>>();
-                    let view = SourceSelectionView { current: *domains.first().unwrap(), domains: domains.iter().map(|domain| (*domain, SourceDomainRecord::empty())).collect() };
+                    let mut view = base.clone();
+                    let mut expected = std::collections::BTreeSet::from([base.current]);
+                    for slot in &domains {
+                        let edge = CaptureId::new(BindingTipId(u64::from(*slot) + 1), 0);
+                        let owner = selection_owner(*slot);
+                        let record = Arc::make_mut(&mut view.root);
+                        record.captures.insert_mut(edge, Arc::default());
+                        record.authored.insert_mut(owner.clone(), AuthoredSourceOrigin {
+                            path: Arc::from([edge]),
+                            support: None,
+                        });
+                        // Derive the expected address as a caller would, independently
+                        // of the lifetime enumeration used to maintain the counters.
+                        let address = view.domain_for_owner(view.current, &owner).unwrap();
+                        prop_assert!(expected.insert(address));
+                    }
                     snapshots.push(view.clone());
                     let prepared = selections.prepare_replace(scope, Some(view));
                     selections.commit(prepared);
-                    model.insert(scope, domains);
+                    model.insert(scope, expected);
                 }
                 let mut recomputed = HashMap::<SourceInstanceDomain, usize>::new();
                 for domains in model.values() { for domain in domains { *recomputed.entry(*domain).or_default() += 1; } }

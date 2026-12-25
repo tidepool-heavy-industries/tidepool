@@ -310,6 +310,9 @@ use crate::session::{
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use tidepool_codegen::prepared_program::{
+    NativeDomainSelection, NativeInstanceLease, ScopedNativeExport, SourceInstanceLease,
+};
 use tidepool_codegen::scope::ScopeId;
 use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
 use tidepool_testing::effect_surface::TestEffectSurface;
@@ -6591,6 +6594,27 @@ fn parked_input_owner(
     issued_input(resident, &hole, site)
 }
 
+// These fixtures demand HOME exports from the current scope via their direct owner.
+fn direct_home_slot(
+    selection: &NativeDomainSelection,
+    home: &SourceInstanceLease,
+) -> ScopedNativeExport {
+    let slot = ScopedNativeExport {
+        domain: selection
+            .domain_for_owner(selection.current(), home.owner())
+            .unwrap(),
+        binding: home.binding(),
+        value: home.value(),
+    };
+    let selected = selection
+        .root(&slot)
+        .unwrap()
+        .expect("HOME is selected in its authored domain");
+    assert_eq!(selected.instance(), home.instance());
+    assert_eq!(selected.handle(), home.handle());
+    slot
+}
+
 #[test]
 fn durable_activation_binding_retains_private_authored_source_after_retirement_and_collection() {
     use crate::session::{PublicManifestCommit, PublicationDecision, RecoveryPublicOwner};
@@ -6621,24 +6645,27 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         2,
         Some(protocol_original.clone()),
     );
-    use tidepool_codegen::prepared_program::{
-        NativeDomainSelection, NativeInstanceLease, ScopedNativeExport, SourceInstanceLease,
-    };
     fn selected_home_sources(
         selection: &NativeDomainSelection,
-    ) -> impl Iterator<Item = (&ScopedNativeExport, &SourceInstanceLease)> {
-        selection
-            .roots()
-            .iter()
-            .filter_map(|(slot, lease)| match lease {
-                NativeInstanceLease::Home(home) => Some((slot, home)),
-                NativeInstanceLease::Package(_) => None,
-            })
+    ) -> impl Iterator<Item = &SourceInstanceLease> {
+        selection.selected().filter_map(|lease| match lease {
+            NativeInstanceLease::Home(home) => Some(home),
+            NativeInstanceLease::Package(_) => None,
+        })
     }
     let selected_sources = |selection: &NativeDomainSelection| {
-        selected_home_sources(selection)
-            .map(|(slot, home)| (*slot, home.binder().clone(), home.instance(), home.handle()))
-            .collect::<Vec<_>>()
+        let mut sources = selected_home_sources(selection)
+            .map(|home| {
+                (
+                    direct_home_slot(selection, home),
+                    home.binder().clone(),
+                    home.instance(),
+                    home.handle(),
+                )
+            })
+            .collect::<Vec<_>>();
+        sources.sort_by_key(|row| row.0);
+        sources
     };
     let parent_selection = resident
         .state
@@ -6706,14 +6733,6 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         physical_sources(&before_selection),
         physical_sources(&parent_selection)
     );
-    for (slot, lease) in selected_home_sources(&before_selection) {
-        assert_eq!(
-            slot.domain,
-            before_selection
-                .domain_for_owner(before_selection.current(), lease.owner())
-                .unwrap()
-        );
-    }
     let before_binding_tip = resident.state.bindings().tip_id(public);
 
     let producer_execution = Arc::new(source_action(&mut resident, |resident, _| {
@@ -6750,9 +6769,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         .product()
         .home_code_owner();
     assert_eq!(private_owner.module, private_declaration);
-    assert!(
-        selected_home_sources(&before_selection).all(|(_, lease)| lease.owner() != &private_owner)
-    );
+    assert!(selected_home_sources(&before_selection).all(|lease| lease.owner() != &private_owner));
     assert_eq!(
         before_selection
             .domain_for_owner(before_selection.current(), &private_owner)
@@ -8493,7 +8510,7 @@ fn frozen_private_execution_refuses_a_later_checked_start() {
 
 #[test]
 fn checked_binding_survives_export_and_executes_in_later_cell() {
-    use tidepool_codegen::prepared_program::{GroupInstanceId, ScopedNativeExport};
+    use tidepool_codegen::prepared_program::GroupInstanceId;
     use tidepool_toolchain::certified_products::PendingImportOwner;
 
     fn selected_home(
@@ -8501,17 +8518,19 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         scope: ScopeId,
         binder: &tidepool_repr::execution_schema::SymbolIdentity,
     ) -> (ScopedNativeExport, GroupInstanceId) {
-        resident
+        let selection = resident
             .state
             .bindings()
             .native_domain_selection_in(scope)
-            .unwrap()
-            .roots()
-            .iter()
-            .find_map(|(key, lease)| {
-                (lease.export() == binder).then_some((key.clone(), lease.instance()))
+            .unwrap();
+        let home = selection
+            .selected()
+            .find_map(|lease| match lease {
+                NativeInstanceLease::Home(home) if &home.binder().binder == binder => Some(home),
+                _ => None,
             })
-            .expect("the actual checked HOME export is selected physically")
+            .expect("the actual checked HOME export is selected physically");
+        (direct_home_slot(&selection, home), home.instance())
     }
 
     tidepool_testing::eval_harness::require_extract();
@@ -8695,10 +8714,10 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         .native_domain_selection_in(b.private_scope())
         .unwrap();
     assert!(
-        !before_b
-            .roots()
-            .keys()
-            .any(|key| key.domain == f_key.domain && key.binding == f_key.binding),
+        before_b
+            .anchor(f_key.domain, f_key.binding)
+            .unwrap()
+            .is_none(),
         "B has no selected f anchor: the next install must use weak occupancy"
     );
     let (fb, b_compiled) = run_checked_binding(

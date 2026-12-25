@@ -97,8 +97,8 @@ pub use machine::{
     ManagedBuilder, ManagedField, ManagedNode, NativeExportRequest, ParkRequest,
     PreparedCallOptions, PreparedCompileSnapshot, PreparedHandle, PreparedInput, PreparedMachine,
     PreparedMachineOptions, PreparedOuter, PreparedResult, PreparedResultBatch,
-    PreparedWorldNativeSlots, ProgramId, Quiescent, ResidencyCounts, RetirementReceipt,
-    WorldNativeInstanceWitness,
+    PreparedWorldNativeSlots, ProgramId, Quiescent, ResidencyCounts, RetainedNativeExports,
+    RetirementReceipt, WorldNativeInstanceWitness,
 };
 pub use run::{
     BatchImportContractMismatch, BatchImportSelection, ExecutionError, ImportShapeFact, RunOptions,

@@ -70,7 +70,9 @@ use tidepool_repr::{DataConId, PrincipalId};
 
 mod batch;
 mod native_slots;
-pub use native_slots::{PreparedWorldNativeSlots, WorldNativeInstanceWitness};
+pub use native_slots::{
+    PreparedWorldNativeSlots, RetainedNativeExports, WorldNativeInstanceWitness,
+};
 #[cfg(test)]
 fn interrupt_installation(install: impl FnOnce()) {
     use tracing_subscriber::layer::SubscriberExt;

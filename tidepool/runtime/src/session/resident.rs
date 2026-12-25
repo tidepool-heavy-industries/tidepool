@@ -11855,9 +11855,8 @@ mod authored_publication_tests {
             let mut first_authorization: Option<super::super::admission::AuthorizedRetainedValue> =
                 None;
             let anchors = selection
-                .roots()
-                .keys()
-                .filter(|key| parents.contains(&key.binding))
+                .selected()
+                .filter(|lease| parents.contains(&lease.binding_key()))
                 .count();
             // The session owns mutable permit bookkeeping and validates the
             // selected physical witnesses before traversing retained imports.
@@ -14715,7 +14714,7 @@ mod authored_publication_tests {
             .native_domain_selection_in(e.private_scope())
             .unwrap();
         assert!(
-            captured.roots().is_empty(),
+            captured.selected().next().is_none(),
             "D has no native instance at capture"
         );
         assert!(world.resident.state.prepared().is_none());
@@ -14778,7 +14777,7 @@ mod authored_publication_tests {
             nested_d, public_d,
             "E retains its captured D domain after both origins retire"
         );
-        assert!(selection.roots().is_empty());
+        assert!(selection.selected().next().is_none());
 
         // Verified bytes prove custody. They cannot select a continuation's
         // exact OriginalBinding on behalf of the next checked cell.
@@ -14861,7 +14860,8 @@ mod authored_publication_tests {
                         binding: acquired.code().id(),
                         value,
                     };
-                    let NativeInstanceLease::Home(lease) = &installed.roots()[&key] else {
+                    let NativeInstanceLease::Home(lease) = installed.root(&key).unwrap().unwrap()
+                    else {
                         panic!("authored export must be a HOME instance")
                     };
                     assert_eq!(lease.owner(), owner);
@@ -14885,7 +14885,7 @@ mod authored_publication_tests {
         session.retire_scope(public);
         let engine = session.state.require_prepared().unwrap();
         engine.quiesce_and_collect_now().unwrap();
-        for lease in installed.roots().values() {
+        for lease in installed.selected() {
             assert_eq!(engine.prepared_handle_of(lease.handle().raw()), None);
         }
         assert_eq!(engine.handle_count(), 0);
@@ -15522,13 +15522,14 @@ mod authored_publication_tests {
             .retain_lexical_scope(prior_entry.installation_scope.scope())
             .unwrap();
         assert!(
-            !session
+            session
                 .state
                 .bindings()
-                .native_domain_selection_in(captured_a.scope(),)
+                .native_domain_selection_in(captured_a.scope())
                 .unwrap()
-                .roots()
-                .is_empty(),
+                .selected()
+                .next()
+                .is_some(),
             "the capture retains A's actual installed native instances"
         );
         session

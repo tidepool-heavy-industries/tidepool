@@ -1,7 +1,8 @@
 use super::*;
 use crate::binding_table::source_selections::WorldNativeDomainOwner;
 use crate::binding_table::{
-    BindingTable, SourceScopeAdmission, WorldNativeDomainRetirement, WorldNativeSlotPermit,
+    BindingTable, SourceLeaseKey, SourceScopeAdmission, WorldNativeDomainRetirement,
+    WorldNativeSlotPermit,
 };
 use crate::prepared_program::{
     NativeInstanceAttachment, NativeInstanceLease, PreparedNativeCode, ScopedNativeExport,
@@ -41,6 +42,15 @@ impl WorldNativeInstanceWitness {
     pub fn instance(&self) -> GroupInstanceId {
         self.instance
     }
+}
+
+/// Many lexical requests can refer to the same installed export. Attachments
+/// prove each request. Only newly acquired physical roots require release if
+/// installation is abandoned.
+#[must_use]
+pub struct RetainedNativeExports {
+    pub attachments: std::collections::BTreeMap<ScopedNativeExport, NativeInstanceAttachment>,
+    pub acquired: Vec<NativeInstanceLease>,
 }
 
 /// An exclusive reservation for this machine. Dropping it cancels the
@@ -292,7 +302,67 @@ impl<'code> PreparedMachine<'code> {
         }
     }
 
-    pub fn retain_world_native_export(
+    /// Resolve the entire demand before returning the newly acquired roots.
+    /// A sibling first requested through several aliases needs one handle,
+    /// but every alias must carry its own checked permit and witness.
+    pub fn retain_world_native_exports<'a>(
+        &mut self,
+        table: &BindingTable,
+        requests: impl IntoIterator<Item = (&'a WorldNativeSlotPermit, &'a WorldNativeInstanceWitness)>,
+    ) -> Result<RetainedNativeExports, ExecutionError> {
+        let mut acquired = HashMap::<SourceLeaseKey, NativeInstanceLease>::new();
+        let mut attachments = std::collections::BTreeMap::new();
+        let result = (|| {
+            for (permit, witness) in requests {
+                self.validate_world_native_witness(witness, permit)?;
+                let request = permit.request();
+                let export = ScopedNativeExport {
+                    domain: permit.domain(),
+                    binding: request.binding_key(),
+                    value: request.value(),
+                };
+                let key = SourceLeaseKey {
+                    instance: witness.instance(),
+                    value: export.value,
+                };
+                let attachment = if let Some(held) =
+                    table.native_instance(&key).or_else(|| acquired.get(&key))
+                {
+                    if held.binding_key() != export.binding {
+                        return Err(Self::native_request_error(permit));
+                    }
+                    NativeInstanceAttachment::from_world_native_slot(
+                        held.clone(),
+                        permit.clone(),
+                        witness.clone(),
+                    )
+                } else {
+                    let issued = self.retain_world_native_export(witness, permit)?;
+                    acquired.insert(key, issued.lease().clone());
+                    issued
+                };
+                if attachments.insert(export, attachment).is_some() {
+                    return Err(Self::native_request_error(permit));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for root in acquired.into_values() {
+                assert!(
+                    self.release(root.handle()),
+                    "pending export owns its handle"
+                );
+            }
+            return Err(error);
+        }
+        Ok(RetainedNativeExports {
+            attachments,
+            acquired: acquired.into_values().collect(),
+        })
+    }
+
+    pub(in crate::prepared_program) fn retain_world_native_export(
         &mut self,
         witness: &WorldNativeInstanceWitness,
         permit: &WorldNativeSlotPermit,
@@ -758,9 +828,8 @@ mod tests {
         let selected = table
             .native_domain_selection_in(fork)
             .unwrap()
-            .roots()
-            .values()
-            .next()
+            .anchor(fork_permit.domain(), fork_permit.request().binding_key())
+            .unwrap()
             .unwrap()
             .clone();
         let fork_witness = machine
@@ -1123,9 +1192,11 @@ mod tests {
             .unwrap()
             .expect("the independently prepared request selected the installed code");
         assert_eq!(repeated_witness.instance(), instance);
-        let retained = table
-            .retained_world_native_attachment(&independent_permit, &repeated_witness)
+        let exported = machine
+            .retain_world_native_exports(&table, [(&independent_permit, &repeated_witness)])
             .unwrap();
+        assert!(exported.acquired.is_empty());
+        let retained = exported.attachments.into_values().next().unwrap();
         machine.validate_source_attachment(&retained).unwrap();
         assert_eq!(retained.lease().handle(), anchor.handle());
         assert_eq!(
@@ -1209,14 +1280,17 @@ mod tests {
             .install_shared_batch(existing(&installed.leases[0]))
             .unwrap();
         let observed = table.native_domain_selection_in(scope).unwrap();
-        assert_eq!(observed.roots().len(), 2);
+        assert_eq!(observed.selected().len(), 2);
         for (code, expected) in [(&first, instance), (&changed, next.leases[0].instance())] {
             let export = crate::prepared_program::ScopedNativeExport {
                 domain: observed.current(),
                 binding: code.code().id(),
                 value: ValueId(0),
             };
-            assert_eq!(observed.roots()[&export].instance(), expected);
+            assert_eq!(
+                observed.root(&export).unwrap().unwrap().instance(),
+                expected
+            );
         }
         drop(observed);
         for programs in [&installed.programs, &next.programs] {
@@ -1687,5 +1761,467 @@ mod tests {
         release_scope(&mut table, &mut machine, scope);
         machine.collect_major(machine.quiesce().unwrap()).unwrap();
         assert_eq!(machine.residency().programs, 0);
+    }
+
+    fn publish_empty_declaration(
+        table: &mut BindingTable,
+        machine: &mut PreparedMachine<'_>,
+        public: ScopeId,
+        author: &HomeCodeOwner,
+    ) {
+        use crate::binding_table::WorldDeclarationChanges;
+        let admitted = table.scope_snapshot(public).unwrap();
+        let private = table.fork_world_execution_scope(public, &admitted).unwrap();
+        let mut origin = table
+            .prepare_source_owner_origin_in(private, author.clone())
+            .unwrap();
+        let changes = table
+            .prepare_declaration_binding_changes_with_custody_in(private, &mut origin, &[], &[])
+            .unwrap();
+        table
+            .reserve_declaration(Some(origin), changes)
+            .unwrap()
+            .commit();
+        let completed = table.scope_snapshot(private).unwrap();
+        let frozen = table
+            .freeze_world_bindings(&admitted, &completed, &[])
+            .unwrap();
+        let publish = table
+            .prepare_world_publication(
+                &frozen,
+                WorldDeclarationChanges::Joined {
+                    owners: std::slice::from_ref(author),
+                    replaced: &[],
+                },
+            )
+            .unwrap();
+        table.reserve_promotion(publish).unwrap().commit();
+        release_scope(table, machine, private);
+    }
+
+    fn install_first_export(
+        table: &mut BindingTable,
+        machine: &mut PreparedMachine<'_>,
+        scope: ScopeId,
+        product: &Arc<PreparedNativeCode>,
+    ) -> GroupInstanceId {
+        let first = permit(table, scope, product, 0);
+        let receipt = machine
+            .install_shared_batch_with_leases(
+                vec![BatchProgram::Linked {
+                    code: product.clone(),
+                    imports: vec![],
+                }],
+                vec![BatchLeaseRequest::new(0, first.request().clone())],
+            )
+            .unwrap();
+        let group = receipt.leases[0].instance();
+        machine
+            .prepare_world_native_slot_publication(vec![(first, group)])
+            .unwrap()
+            .admit(table, scope, receipt.source_attachments)
+            .ok()
+            .unwrap();
+        group
+    }
+
+    #[test]
+    fn rollback_of_last_share_withdraws_same_scope_captures_only() {
+        let (product, _) = fixture();
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 4096,
+        })
+        .unwrap();
+        let mut table = BindingTable::new();
+        let public = table.mint_isolated();
+        let initial = table.scope_snapshot(public).unwrap();
+        let owner = table.fork_world_execution_scope(public, &initial).unwrap();
+        let group = install_first_export(&mut table, &mut machine, owner, &product);
+        let local = permit(&mut table, public, &product, 0);
+        let witness = machine
+            .lookup_world_native_slot(&local, None)
+            .unwrap()
+            .unwrap();
+        let batch = machine
+            .retain_world_native_exports(&table, [(&local, &witness)])
+            .unwrap();
+        assert!(batch.acquired.is_empty());
+        let shared = batch.attachments.into_values().next().unwrap();
+        let admission = machine
+            .prepare_world_native_slot_publication(vec![(local, group)])
+            .unwrap()
+            .admit(&mut table, public, vec![shared])
+            .ok()
+            .unwrap();
+        let author = home_owner(13);
+        publish_empty_declaration(&mut table, &mut machine, public, &author);
+        let sibling = table.fork_scope(public).unwrap();
+        let retained = table.scope_snapshot(sibling).unwrap();
+
+        assert!(table
+            .rollback_source_admission(public, &admission)
+            .unwrap()
+            .is_empty());
+        let after = table
+            .native_domain_selection_in(public)
+            .expect("retracting the last share must not leave a missing physical root");
+        assert_eq!(after.selected().len(), 0);
+        let captured = after.domain_for_owner(after.current(), &author).unwrap();
+        assert_ne!(captured, after.current());
+        assert_eq!(after.roots_in(captured).unwrap().count(), 0);
+        assert_eq!(table.scope_snapshot(sibling).unwrap(), retained);
+        release_scope(&mut table, &mut machine, owner);
+        assert_eq!(machine.handle_count(), 1);
+        release_scope(&mut table, &mut machine, public);
+        assert_eq!(
+            table
+                .native_domain_selection_in(sibling)
+                .unwrap()
+                .selected()
+                .len(),
+            1
+        );
+        release_scope(&mut table, &mut machine, sibling);
+        assert_eq!(machine.handle_count(), 0);
+    }
+
+    #[test]
+    fn sibling_demanded_in_both_world_and_capture_has_one_physical_root() {
+        let (product, _) = fixture();
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 4096,
+        })
+        .unwrap();
+        let mut table = BindingTable::new();
+        let public = table.mint_isolated();
+        let group = install_first_export(&mut table, &mut machine, public, &product);
+        let author = home_owner(7);
+        publish_empty_declaration(&mut table, &mut machine, public, &author);
+        let public_snapshot = table.scope_snapshot(public).unwrap();
+        let turn = table
+            .fork_world_execution_scope(public, &public_snapshot)
+            .unwrap();
+        let selection = table.native_domain_selection_in(turn).unwrap();
+        let world = selection.current();
+        let capture = selection.domain_for_owner(world, &author).unwrap();
+        assert_ne!(world, capture);
+        let binding = product.code().id();
+        let sibling = |domain| ScopedNativeExport {
+            domain,
+            binding,
+            value: ValueId(1),
+        };
+        let before = machine.handle_count();
+        let mut entries = Vec::new();
+        let mut witnesses = Vec::new();
+        for domain in [world, capture] {
+            let anchor = selection.anchor(domain, binding).unwrap().unwrap();
+            assert_eq!(anchor.instance(), group);
+            assert_eq!(anchor.value(), ValueId(0));
+            assert!(selection.root(&sibling(domain)).unwrap().is_none());
+            let req = product.request(domain, ValueId(1)).unwrap();
+            let permit = table.native_slot_permit_in(turn, &req).unwrap();
+            let witness = machine
+                .lookup_world_native_slot(&permit, Some(anchor))
+                .unwrap()
+                .unwrap();
+            assert_eq!(witness.instance(), group);
+            if let Some((other, _)) = entries.first() {
+                assert!(machine
+                    .validate_world_native_witness(&witness, other)
+                    .is_err());
+            }
+            entries.push((permit, group));
+            witnesses.push(witness);
+        }
+        // The second request is crossed deliberately. No first handle may escape.
+        assert!(machine
+            .retain_world_native_exports(
+                &table,
+                [
+                    (&entries[0].0, &witnesses[0]),
+                    (&entries[1].0, &witnesses[0])
+                ]
+            )
+            .is_err());
+        assert_eq!(machine.handle_count(), before);
+        let exports = machine
+            .retain_world_native_exports(
+                &table,
+                entries.iter().map(|(permit, _)| permit).zip(&witnesses),
+            )
+            .unwrap();
+        assert_eq!(exports.acquired.len(), 1);
+        assert_eq!(exports.attachments.len(), 2);
+        let attachments = exports.attachments.into_values().collect();
+        let admission = machine
+            .prepare_world_native_slot_publication(entries)
+            .unwrap()
+            .admit(&mut table, turn, attachments)
+            .ok()
+            .expect("each domain has its own authority for the same physical sibling");
+        assert_eq!(machine.handle_count(), before + 1);
+        assert_eq!(admission.selected_keys().len(), 1);
+        let selected = table.native_domain_selection_in(turn).unwrap();
+        let left = selected.root(&sibling(world)).unwrap().unwrap();
+        let right = selected.root(&sibling(capture)).unwrap().unwrap();
+        assert_eq!(left.instance(), group);
+        assert_eq!(left.handle(), right.handle());
+        let released = table.rollback_source_admission(turn, &admission).unwrap();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].handle(), left.handle());
+        assert!(machine.release(left.handle()));
+        assert_eq!(machine.handle_count(), before);
+        let restored = table.native_domain_selection_in(turn).unwrap();
+        for domain in [world, capture] {
+            assert!(restored.root(&sibling(domain)).unwrap().is_none());
+            assert_eq!(
+                restored
+                    .anchor(domain, binding)
+                    .unwrap()
+                    .unwrap()
+                    .instance(),
+                group
+            );
+        }
+        release_scope(&mut table, &mut machine, turn);
+        release_scope(&mut table, &mut machine, public);
+        assert_eq!(machine.handle_count(), 0);
+    }
+
+    fn admit_existing_exports(
+        table: &mut BindingTable,
+        machine: &mut PreparedMachine<'_>,
+        scope: ScopeId,
+        requests: impl IntoIterator<Item = NativeExportRequest>,
+    ) -> SourceScopeAdmission {
+        let selected = table.native_domain_selection_in(scope).unwrap();
+        let mut exports = Vec::new();
+        for request in requests {
+            let anchor = selected
+                .anchor(request.domain(), request.binding_key())
+                .unwrap();
+            let permit = table.native_slot_permit_in(scope, &request).unwrap();
+            let witness = machine
+                .lookup_world_native_slot(&permit, anchor)
+                .unwrap()
+                .unwrap();
+            exports.push((permit, witness));
+        }
+        let retained = machine
+            .retain_world_native_exports(
+                table,
+                exports.iter().map(|(permit, witness)| (permit, witness)),
+            )
+            .unwrap();
+        machine
+            .prepare_world_native_slot_publication(
+                exports
+                    .into_iter()
+                    .map(|(permit, witness)| (permit, witness.instance()))
+                    .collect(),
+            )
+            .unwrap()
+            .admit(table, scope, retained.attachments.into_values().collect())
+            .ok()
+            .unwrap()
+    }
+
+    #[test]
+    fn overlapping_receipts_reverse_only_their_surviving_choices() {
+        for replace in [true, false] {
+            let (product, _) = fixture();
+            let (other, _) = fixture_bytes(b"other-export");
+            assert_ne!(product.code().id(), other.code().id());
+            let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+                nursery_bytes: 4096,
+            })
+            .unwrap();
+            let mut table = BindingTable::new();
+            let public = table.mint_isolated();
+            install_first_export(&mut table, &mut machine, public, &product);
+            let author = home_owner(12);
+            publish_empty_declaration(&mut table, &mut machine, public, &author);
+            let admitted = table.scope_snapshot(public).unwrap();
+            let sibling = table.fork_world_execution_scope(public, &admitted).unwrap();
+            let domains = table.native_domain_selection_in(public).unwrap();
+            let here = domains.current();
+            let there = domains.domain_for_owner(here, &author).unwrap();
+            assert_ne!(here, there);
+
+            // Keep both exports alive on the other execution after rolling back
+            // a borrow here. The same physical key can then be selected again.
+            admit_existing_exports(
+                &mut table,
+                &mut machine,
+                sibling,
+                [product.request(here, ValueId(1)).unwrap()],
+            );
+            install_first_export(&mut table, &mut machine, sibling, &other);
+            let first = admit_existing_exports(
+                &mut table,
+                &mut machine,
+                public,
+                [product.request(here, ValueId(1)).unwrap()],
+            );
+            let second = admit_existing_exports(
+                &mut table,
+                &mut machine,
+                public,
+                [
+                    product.request(there, ValueId(1)).unwrap(),
+                    other.request(here, ValueId(0)).unwrap(),
+                ],
+            );
+            let export = ScopedNativeExport {
+                domain: there,
+                binding: product.code().id(),
+                value: ValueId(1),
+            };
+            assert!(table
+                .native_domain_selection_in(public)
+                .unwrap()
+                .root(&export)
+                .unwrap()
+                .is_some());
+            assert!(table
+                .rollback_source_admission(public, &first)
+                .unwrap()
+                .is_empty());
+            assert!(table
+                .native_domain_selection_in(public)
+                .unwrap()
+                .root(&export)
+                .unwrap()
+                .is_none());
+            let replacement = replace.then(|| {
+                admit_existing_exports(
+                    &mut table,
+                    &mut machine,
+                    public,
+                    [product.request(there, ValueId(1)).unwrap()],
+                )
+            });
+
+            assert!(table
+                .rollback_source_admission(public, &second)
+                .expect("loss of an alias must not strand the independent share")
+                .is_empty());
+            let after = table.native_domain_selection_in(public).unwrap();
+            assert!(after.anchor(here, other.code().id()).unwrap().is_none());
+            assert_eq!(
+                after.root(&export).unwrap().is_some(),
+                replace,
+                "a previous receipt cannot retract a replacement at the same address"
+            );
+            if let Some(receipt) = replacement {
+                assert!(table
+                    .rollback_source_admission(public, &receipt)
+                    .unwrap()
+                    .is_empty());
+            }
+            assert_eq!(table.scope_snapshot(public).unwrap(), admitted);
+            release_scope(&mut table, &mut machine, sibling);
+            release_scope(&mut table, &mut machine, public);
+            assert_eq!(machine.handle_count(), 0);
+        }
+    }
+
+    #[test]
+    fn rebasing_an_independent_export_keeps_the_newest_borrower() {
+        use crate::binding_table::WorldDeclarationChanges;
+
+        let (shared, _) = fixture();
+        let (other, _) = fixture_bytes(b"other-export");
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 4096,
+        })
+        .unwrap();
+        let mut table = BindingTable::new();
+        let public = table.mint_isolated();
+        let empty = table.scope_snapshot(public).unwrap();
+        let owner = table.fork_world_execution_scope(public, &empty).unwrap();
+        install_first_export(&mut table, &mut machine, owner, &shared);
+        let here = table.native_domain_selection_in(public).unwrap().current();
+        let borrow = || shared.request(here, ValueId(0)).unwrap();
+        let old = admit_existing_exports(&mut table, &mut machine, public, [borrow()]);
+
+        let base = table.scope_snapshot(public).unwrap();
+        let branch = table.fork_world_execution_scope(public, &base).unwrap();
+        let addition = install_first_export(&mut table, &mut machine, branch, &other);
+        let done = table.scope_snapshot(branch).unwrap();
+        let delta = table.freeze_world_bindings(&base, &done, &[]).unwrap();
+        assert!(table
+            .rollback_source_admission(public, &old)
+            .unwrap()
+            .is_empty());
+        let current = admit_existing_exports(&mut table, &mut machine, public, [borrow()]);
+        assert_eq!(table.scope_snapshot(public).unwrap(), base);
+
+        let plan = table
+            .prepare_world_publication(&delta, WorldDeclarationChanges::Unchanged)
+            .unwrap();
+        table.reserve_promotion(plan).unwrap().commit();
+        assert!(table
+            .rollback_source_admission(public, &current)
+            .expect("publishing a sibling export must preserve the current receipt")
+            .is_empty());
+        let remaining = table.native_domain_selection_in(public).unwrap();
+        assert_eq!(remaining.selected().len(), 1);
+        assert_eq!(remaining.selected().next().unwrap().instance(), addition);
+        for scope in [owner, branch, public] {
+            release_scope(&mut table, &mut machine, scope);
+        }
+        assert_eq!(machine.handle_count(), 0);
+    }
+
+    #[test]
+    fn nested_slot_lives_through_the_last_continuation_but_not_a_frozen_snapshot() {
+        let (product, _) = fixture();
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 4096,
+        })
+        .unwrap();
+        let mut table = BindingTable::new();
+        let public = table.mint_isolated();
+        let d = home_owner(20);
+        let e = home_owner(21);
+        publish_empty_declaration(&mut table, &mut machine, public, &d);
+        let early_cut = table.scope_snapshot(public).unwrap();
+        let early = table
+            .fork_world_execution_scope(public, &early_cut)
+            .unwrap();
+        publish_empty_declaration(&mut table, &mut machine, public, &e);
+        let snapshot = table.scope_snapshot(public).unwrap();
+        let continuation = table.fork_world_execution_scope(public, &snapshot).unwrap();
+        let fork = table.fork_scope(public).unwrap();
+        let request = |table: &BindingTable, scope| {
+            let view = table.native_domain_selection_in(scope).unwrap();
+            let enclosing = view.domain_for_owner(view.current(), &e).unwrap();
+            let nested = view.domain_for_owner(enclosing, &d).unwrap();
+            assert_ne!(nested, view.domain_for_owner(view.current(), &d).unwrap());
+            product.request(nested, ValueId(0)).unwrap()
+        };
+        let nested = request(&table, public);
+        let separate = request(&table, fork);
+        let original = table.native_slot_permit_in(public, &nested).unwrap();
+        let held = table.native_slot_permit_in(continuation, &nested).unwrap();
+        let independent = table.native_slot_permit_in(fork, &separate).unwrap();
+        assert!(held.owner.ptr_eq(&original.owner));
+        assert!(!held.owner.ptr_eq(&independent.owner));
+        // The early view shares the address book but has no edge for E.
+        assert!(table.native_slot_permit_in(early, &nested).is_err());
+        assert!(table.native_slot_permit_in(fork, &nested).is_err());
+        assert_eq!(table.scope_snapshot(public).unwrap(), snapshot);
+        release_scope(&mut table, &mut machine, public);
+        assert!(table.validate_native_slot_permit(continuation, &held));
+        assert!(held.owner.upgrade().is_some());
+        release_scope(&mut table, &mut machine, continuation);
+        assert!(held.owner.upgrade().is_none());
+        assert!(table.validate_native_slot_permit(fork, &independent));
+        std::hint::black_box(snapshot);
+        release_scope(&mut table, &mut machine, early);
+        release_scope(&mut table, &mut machine, fork);
+        assert!(independent.owner.upgrade().is_none());
     }
 }

@@ -1065,7 +1065,7 @@ fn selection_validation_follows_the_issuing_scope_revision() {
     let scope = scenario.parent;
     let table = &scenario.table;
     let expected = table.native_domain_selection_in(scope).unwrap();
-    assert!(!expected.roots().is_empty());
+    assert_ne!(expected.selected().len(), 0);
     let (_, validated) = measure(|| {
         table.validate_source_domain_selection_in(scope).unwrap();
     });
@@ -1151,4 +1151,229 @@ fn selection_proof_never_authorizes_a_missing_physical_instance() {
     }
     assert_eq!(scenario.machine.handle_count(), 0);
     assert!(scenario.table.is_empty());
+}
+
+struct PendingWorldDeclaration {
+    owner: HomeCodeOwner,
+    frozen: FrozenWorldBindings,
+}
+
+impl PendingWorldDeclaration {
+    fn prepare(table: &mut BindingTable, public: ScopeId, certificate: u8) -> Self {
+        let owner = HomeCodeOwner {
+            unit: "fixture".into(),
+            module: "Declaration".into(),
+            certificate: HomeCertificate([certificate; 32]),
+        };
+        let admitted = table.scope_snapshot(public).unwrap();
+        let private = table.fork_world_execution_scope(public, &admitted).unwrap();
+        let mut origin = table
+            .prepare_source_owner_origin_in(private, owner.clone())
+            .unwrap();
+        let changes = table
+            .prepare_declaration_binding_changes_with_custody_in(private, &mut origin, &[], &[])
+            .unwrap();
+        table
+            .reserve_declaration(Some(origin), changes)
+            .unwrap()
+            .commit();
+        let completed = table.scope_snapshot(private).unwrap();
+        let frozen = table
+            .freeze_world_bindings(&admitted, &completed, &[])
+            .unwrap();
+        Self { owner, frozen }
+    }
+
+    fn publish(self, table: &mut BindingTable) -> HomeCodeOwner {
+        let private = self.frozen.completed.scope();
+        let publication = table
+            .prepare_world_publication(
+                &self.frozen,
+                WorldDeclarationChanges::Joined {
+                    owners: std::slice::from_ref(&self.owner),
+                    replaced: &[],
+                },
+            )
+            .unwrap();
+        table.reserve_promotion(publication).unwrap().commit();
+        assert!(table
+            .retire_scope(private)
+            .unwrap()
+            .source_instances
+            .is_empty());
+        self.owner
+    }
+}
+
+#[test]
+fn world_declarations_keep_a_linear_history_of_unchanged_origins() {
+    let mut table = BindingTable::new();
+    let public = table.mint_isolated();
+    let mut owners = Vec::new();
+    for certificate in 1..=14 {
+        let next = PendingWorldDeclaration::prepare(&mut table, public, certificate);
+        let owner = next.publish(&mut table);
+        let view = &table.source_selection[&public];
+        let count = SourceDomainRecord::distinct_records([&view.root]).count();
+        assert!(
+            count <= owners.len() + 2,
+            "declaration {certificate} left {count} domains"
+        );
+        let selected = table.native_domain_selection_in(public).unwrap();
+        let current = selected.current();
+        let published = selected.domain_for_owner(current, &owner).unwrap();
+        assert_ne!(published, current);
+        for prior in &owners {
+            let direct = selected.domain_for_owner(current, prior).unwrap();
+            assert_ne!(direct, current);
+            assert_ne!(selected.domain_for_owner(published, prior).unwrap(), direct);
+            // Prior declarations do not learn about subsequently added owners.
+            assert_eq!(selected.domain_for_owner(direct, &owner).unwrap(), direct);
+        }
+        owners.push(owner);
+    }
+}
+
+#[test]
+fn world_rebase_distinguishes_a_late_native_choice_from_a_frozen_origin() {
+    let (image, binder) = source_image();
+    let mut scenario = Scenario::empty();
+    let mut leases = scenario.install_sources(2, &image, &binder);
+    let late = leases.pop().unwrap();
+    let independent = leases.pop().unwrap();
+    let (first, second) = (late.instance(), independent.instance());
+    assert_ne!(first, second);
+
+    let table = &mut scenario.table;
+    let public = scenario.parent;
+    let a = PendingWorldDeclaration::prepare(table, public, 1).publish(table);
+    let sibling = table.fork_scope(public).unwrap();
+    let captured = table.scope_snapshot(sibling).unwrap();
+    let pending = PendingWorldDeclaration::prepare(table, public, 2);
+    let before = table.native_domain_selection_in(public).unwrap();
+    let old_a = before.domain_for_owner(before.current(), &a).unwrap();
+    table
+        .register_source_instance_in_domain(public, old_a, late)
+        .unwrap();
+
+    let b = pending.publish(table);
+    let joined = table.native_domain_selection_in(public).unwrap();
+    let direct_a = joined.domain_for_owner(joined.current(), &a).unwrap();
+    let published_b = joined.domain_for_owner(joined.current(), &b).unwrap();
+    let frozen_a = joined.domain_for_owner(published_b, &a).unwrap();
+    assert_ne!(direct_a, frozen_a);
+    assert_eq!(joined.selected().len(), 1);
+    assert_eq!(
+        joined
+            .roots_in(direct_a)
+            .unwrap()
+            .next()
+            .unwrap()
+            .instance(),
+        first
+    );
+    assert_eq!(joined.roots_in(frozen_a).unwrap().count(), 0);
+
+    table
+        .register_source_instance_in_domain(public, frozen_a, independent)
+        .unwrap();
+    let installed = table.native_domain_selection_in(public).unwrap();
+    assert_eq!(installed.selected().len(), 2);
+    for (domain, instance) in [(direct_a, first), (frozen_a, second)] {
+        let choices: Vec<_> = installed
+            .roots_in(domain)
+            .unwrap()
+            .map(NativeInstanceLease::instance)
+            .collect();
+        assert_eq!(choices, [instance]);
+    }
+    assert_eq!(table.scope_snapshot(sibling).unwrap(), captured);
+    let drained = table.retire_scope(public).unwrap();
+    scenario.release_sources(drained.source_instances);
+    assert_eq!(scenario.machine.handle_count(), 0);
+    assert_eq!(scenario.table.scope_snapshot(sibling).unwrap(), captured);
+    let fork = scenario.table.native_domain_selection_in(sibling).unwrap();
+    assert_ne!(
+        fork.domain_for_owner(fork.current(), &a).unwrap(),
+        fork.current()
+    );
+    assert_eq!(
+        fork.domain_for_owner(fork.current(), &b).unwrap(),
+        fork.current()
+    );
+    assert_eq!(fork.selected().len(), 0);
+    scenario.table.retire_scope(sibling).unwrap();
+}
+
+#[test]
+fn shared_world_with_many_publications_keeps_one_physical_descriptor() {
+    let (image, binder) = source_image();
+    let mut scenario = Scenario::empty();
+    let lease = scenario.install_sources(1, &image, &binder).pop().unwrap();
+    scenario
+        .table
+        .register_source_instance_in(scenario.parent, lease)
+        .unwrap();
+    let public = scenario.parent;
+    let table = &mut scenario.table;
+    let original = table.native_domain_selection_in(public).unwrap();
+    let first = original.selected().next().unwrap();
+    let mut owners = Vec::new();
+    for n in 1..=32 {
+        let publication = PendingWorldDeclaration::prepare(table, public, n);
+        owners.push(publication.publish(table));
+    }
+    let before = table.scope_snapshot(public).unwrap();
+    let fork = table.fork_scope(public).unwrap();
+    let other = table.scope_snapshot(fork).unwrap();
+    assert!(Arc::ptr_eq(&before.selection.root, &other.selection.root));
+    let mut domains = HashSet::new();
+    for scope in [public, fork] {
+        let selected = table.native_domain_selection_in(scope).unwrap();
+        assert_eq!(selected.selected().len(), 1);
+        let mut caller = selected.current();
+        for owner in owners.iter().rev() {
+            let next = selected.domain_for_owner(caller, owner).unwrap();
+            assert_eq!(selected.domain_for_owner(next, owner).unwrap(), next);
+            assert_ne!(caller, next);
+            assert!(domains.insert(next));
+            let anchor = selected.anchor(next, first.binding_key()).unwrap().unwrap();
+            assert_eq!(anchor.handle(), first.handle());
+            caller = next;
+        }
+    }
+    // First demand can assign addresses, but cannot change captured meaning.
+    assert_eq!(table.scope_snapshot(public).unwrap(), before);
+    assert_eq!(table.scope_snapshot(fork).unwrap(), other);
+    let key = SourceLeaseKey::of(first);
+    assert!(table
+        .retire_source_instances_in(public, &[key])
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        table
+            .native_domain_selection_in(public)
+            .unwrap()
+            .selected()
+            .len(),
+        0
+    );
+    assert_eq!(table.scope_snapshot(fork).unwrap(), other);
+    assert_eq!(
+        table
+            .native_domain_selection_in(fork)
+            .unwrap()
+            .selected()
+            .len(),
+        1
+    );
+    assert!(table
+        .retire_scope(public)
+        .unwrap()
+        .source_instances
+        .is_empty());
+    let released = table.retire_scope(fork).unwrap().source_instances;
+    assert_eq!(released.len(), 1);
+    scenario.release_sources(released);
+    assert_eq!(scenario.machine.handle_count(), 0);
 }

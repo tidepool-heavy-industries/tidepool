@@ -6390,12 +6390,11 @@ pub(super) mod checkpoint_scope_tests {
             selected.domain_for_owner(caller, owner).unwrap()
         });
         let mut supports = selected
-            .roots()
-            .iter()
-            .filter_map(|(key, lease)| match lease {
+            .roots_in(domain)
+            .unwrap()
+            .filter_map(|lease| match lease {
                 NativeInstanceLease::Home(home)
-                    if key.domain == domain
-                        && home.binder().binder.module == "SourceDomainSupport"
+                    if home.binder().binder.module == "SourceDomainSupport"
                         && home.binder().binder.occurrence == "support" =>
                 {
                     Some(home.clone())
@@ -6596,10 +6595,9 @@ pub(super) mod checkpoint_scope_tests {
             assert_ne!(inner_d, d_domain);
             for (domain, expected) in [(d_domain, &support_a), (inner_d, &support_b)] {
                 assert!(selected
-                    .roots()
-                    .iter()
-                    .any(|(key, lease)| key.domain == domain
-                        && lease.handle() == expected.handle()
+                    .roots_in(domain)
+                    .unwrap()
+                    .any(|lease| lease.handle() == expected.handle()
                         && lease.instance() == expected.instance()));
             }
             let d2_leases: Vec<_> = selected_sources(&session, later)
@@ -6861,8 +6859,7 @@ pub(super) mod checkpoint_scope_tests {
             install_runtime_fixture_in(&mut session, a, targets, "second");
         let selected = session.bindings.native_domain_selection_in(b).unwrap();
         let anchor = selected
-            .roots()
-            .values()
+            .selected()
             .find(|lease| lease.export().occurrence == "first")
             .expect("real recursive first export is held by capture");
         let stale = session
@@ -8183,7 +8180,7 @@ pub(super) mod checkpoint_scope_tests {
         assert_durable_execution(&mut recovered, &owner_c, &source);
     }
     #[test]
-    fn prepared_generation_refuses_foreign_machine_with_matching_scope_and_snapshot() {
+    fn prepared_generation_refuses_foreign_machine_with_matching_visible_state() {
         let left_root = tempfile::tempdir().unwrap();
         let right_root = tempfile::tempdir().unwrap();
         fn empty_session(root: &Path) -> (PersistentSession, ScopeId, RecoveryPublicOwner) {
@@ -8224,10 +8221,18 @@ pub(super) mod checkpoint_scope_tests {
         let b_left = left.mint_isolated_scope();
         let b_right = right.mint_isolated_scope();
         assert_eq!(b_left, b_right);
+        let left_view = left.public_visibility_snapshot_in(b_left).unwrap();
+        let right_view = right.public_visibility_snapshot_in(b_right).unwrap();
+        assert_eq!(left_view.epoch(), right_view.epoch());
+        assert_eq!(left_view.declaration_tip(), right_view.declaration_tip());
         assert_eq!(
-            left.public_visibility_snapshot_in(b_left),
-            right.public_visibility_snapshot_in(b_right)
+            left_view.machine_incarnation(),
+            right_view.machine_incarnation()
         );
+        assert_eq!(left_view.bindings(), right_view.bindings());
+        assert_eq!(left_view.source_instances(), right_view.source_instances());
+        // Identical visible rows do not make snapshots from different issuers interchangeable.
+        assert_ne!(left_view.binding_snapshot(), right_view.binding_snapshot());
         let prepared = left
             .prepare_notebook_generation(
                 b_left,

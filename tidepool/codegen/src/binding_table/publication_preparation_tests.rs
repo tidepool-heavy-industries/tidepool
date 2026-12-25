@@ -560,31 +560,24 @@ fn declaration_frozen_support_forks_exact_ids_and_excludes_unaccepted_owners() {
         owner: &tidepool_repr::execution_schema::HomeCodeOwner,
     ) {
         let native = table.native_domain_selection_in(scope).unwrap();
-        let home = table.source_domain_selection_in(scope).unwrap();
         let view = &table.source_selection[&scope];
         assert_eq!(native.current(), view.current);
-        for (caller, record) in view.domains.iter() {
-            for (owner, origin) in record.authored.iter() {
-                assert_eq!(
-                    native.domain_for_owner(*caller, owner).unwrap(),
-                    origin.domain
-                );
-                assert_eq!(
-                    native.domain_for_owner(*caller, owner).unwrap(),
-                    home.domain_for_owner(*caller, owner).unwrap()
-                );
-            }
+        let published = native.domain_for_owner(native.current(), owner).unwrap();
+        assert_ne!(published, native.current());
+        // Recursive references stay in the captured occurrence. New owners
+        // and missing ones also resolve relative to the calling occurrence.
+        assert_eq!(
+            native.domain_for_owner(published, owner).unwrap(),
+            published
+        );
+        for caller in [native.current(), published] {
             assert_eq!(
                 native
-                    .domain_for_owner(*caller, &declaration_owner(99))
+                    .domain_for_owner(caller, &declaration_owner(99))
                     .unwrap(),
-                *caller
+                caller
             );
         }
-        assert_ne!(
-            native.domain_for_owner(native.current(), owner).unwrap(),
-            native.current()
-        );
         // An unrelated scope is not an admitted caller domain in this view.
         let foreign = table
             .native_domain_selection_in(ScopeId::ROOT)
@@ -637,17 +630,17 @@ fn declaration_frozen_support_forks_exact_ids_and_excludes_unaccepted_owners() {
     let child = table.fork_scope(public).unwrap();
     check_domains(&table, child, &owner);
     let view = &table.source_selection[&child];
-    let inherited = &view.domains[&view.current].authored[&owner];
+    let inherited = &view.root.authored[&owner];
     assert!(Arc::ptr_eq(
         issued.as_ref().unwrap(),
         inherited.support.as_ref().unwrap()
     ));
+    let original = &table.source_selection[&public];
     assert_ne!(
-        inherited.domain,
-        table.source_selection[&public].domains[&table.source_selection[&public].current].authored
-            [&owner]
-            .domain
+        view.domain_for_owner(view.current, &owner).unwrap(),
+        original.domain_for_owner(original.current, &owner).unwrap()
     );
+    assert!(Arc::ptr_eq(&view.root, &original.root));
     table.retire_scope(public).unwrap();
     let publication = table
         .prepare_authored_source_publication_in(child, later_public, &[], &[], &[owner.clone()])
@@ -1218,7 +1211,7 @@ fn detached_capture_after_adoption_preserves_hidden_dependencies() {
     assert_eq!(table.resolve_in(older, "answer").unwrap().id, hidden);
     assert!(table.tips[&child].retained.contains(&hidden));
     assert!(table.tips[&child].retained.contains(&dependency));
-    let selection = table.source_domain_selection_in(child).unwrap();
+    let selection = table.native_domain_selection_in(child).unwrap();
     assert_eq!(
         selection
             .domain_for_owner(table.source_selection[&child].current, &owner)

@@ -171,9 +171,7 @@ struct BindingPromotionPlan {
     writes: Vec<(BindingName, SessionVarId)>,
     retained: HashSet<SessionVarId>,
     source_instances: HashSet<SourceLeaseKey>,
-    source_origins: HashMap<tidepool_repr::execution_schema::HomeCodeOwner, AuthoredSourceOrigin>,
-    source_domains: HashMap<crate::prepared_program::SourceInstanceDomain, SourceDomainRecord>,
-    next_tip: Option<u64>,
+    capture: Option<PreparedCapture>,
 }
 
 /// Preview of a promotion. Only the issuing table may turn this into
@@ -456,17 +454,11 @@ struct PreparedMembership {
     new: Option<CapturableMembership>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SourceDomainRecord {
-    selected: HashTrieSetSync<SourceLeaseKey>,
-    authored: HashTrieMapSync<tidepool_repr::execution_schema::HomeCodeOwner, AuthoredSourceOrigin>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct AuthoredSourceOrigin {
-    domain: crate::prepared_program::SourceInstanceDomain,
-    support: Option<Arc<FrozenDeclarationBindingSupport>>,
-}
+mod source_domains;
+#[cfg(test)]
+use source_domains::CaptureId;
+use source_domains::{AuthoredSourceOrigin, PreparedCapture, SourceChoice, SourceDomainRecord};
+pub(crate) use source_domains::{CheckedNativeSelection, SourceSelectionView};
 
 /// An issued set can be empty. The shared allocation identifies the issuer
 /// when pairing a prepared origin with its exact declaration changes.
@@ -478,87 +470,12 @@ struct FrozenDeclarationBindingSupport {
 impl PreparedSourceOwnerOrigin {
     fn binding_support(&self) -> Option<&Arc<FrozenDeclarationBindingSupport>> {
         self.selection
-            .domains
-            .get(&self.selection.current)?
+            .root
             .authored
             .get(&self.owner)?
             .support
             .as_ref()
     }
-}
-
-impl SourceDomainRecord {
-    fn empty() -> Self {
-        Self {
-            selected: HashTrieSetSync::new_sync(),
-            authored: HashTrieMapSync::new_sync(),
-        }
-    }
-
-    /// Only needed when both branches changed the same retained domain.
-    fn with_private_edits(
-        &self,
-        domain: crate::prepared_program::SourceInstanceDomain,
-        before: &Self,
-        completed: &Self,
-    ) -> Result<Self, BindingPromotionError> {
-        let mut record = self.clone();
-        if before.selected != completed.selected {
-            for key in before.selected.iter() {
-                if !completed.selected.contains(key) && self.selected.contains(key) {
-                    record.selected.remove_mut(key);
-                }
-            }
-            for key in completed.selected.iter() {
-                if !before.selected.contains(key) && !self.selected.contains(key) {
-                    record.selected.insert_mut(key.clone());
-                }
-            }
-        }
-
-        // Keep deterministic conflict order without cloning every owner
-        // and its module and unit strings for one changed origin.
-        let mut edits = Vec::new();
-        if before.authored != completed.authored {
-            for (owner, old) in before.authored.iter() {
-                let new = completed.authored.get(owner);
-                if Some(old) != new {
-                    edits.push((owner, Some(old), new));
-                }
-            }
-            for (owner, new) in completed.authored.iter() {
-                if !before.authored.contains_key(owner) {
-                    edits.push((owner, None, Some(new)));
-                }
-            }
-        }
-        edits.sort_unstable_by_key(|(owner, _, _)| *owner);
-        for (owner, before, after) in edits {
-            let current = self.authored.get(owner);
-            if current == after {
-                continue;
-            }
-            if current != before {
-                tracing::warn!(target: "tidepool_codegen::source_selection", reason = "authored_origin_diverged", ?domain, ?owner, admitted = ?before.map(|origin| origin.domain), completed = ?after.map(|origin| origin.domain), latest = ?current.map(|origin| origin.domain), "private source delta refused");
-                return Err(BindingPromotionError::ConflictingSourceOrigin);
-            }
-            match after {
-                Some(origin) => {
-                    record.authored.insert_mut(owner.clone(), origin.clone());
-                }
-                None => {
-                    record.authored.remove_mut(owner);
-                }
-            }
-        }
-        Ok(record)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SourceSelectionView {
-    current: crate::prepared_program::SourceInstanceDomain,
-    domains: HashTrieMapSync<crate::prepared_program::SourceInstanceDomain, SourceDomainRecord>,
 }
 
 pub(crate) mod source_selections;
@@ -569,174 +486,6 @@ pub use source_selections::{WorldNativeDomainRetirement, WorldNativeSlotPermit};
 enum SourceSelectionSeed<'a> {
     Fork,
     WorldContinuation(&'a BindingScopeSnapshot),
-}
-
-impl SourceSelectionView {
-    fn for_scope(scope: ScopeId) -> Self {
-        let current = crate::prepared_program::SourceInstanceDomain::for_scope(scope);
-        let mut domains = HashTrieMapSync::new_sync();
-        domains.insert_mut(current, SourceDomainRecord::empty());
-        Self { current, domains }
-    }
-
-    fn add(&mut self, domain: crate::prepared_program::SourceInstanceDomain, key: SourceLeaseKey) {
-        let mut record = self
-            .domains
-            .get(&domain)
-            .cloned()
-            .expect("source domain was admitted");
-        record.selected.insert_mut(key);
-        self.domains.insert_mut(domain, record);
-    }
-
-    fn checked_current(self) -> Result<Self, BindingPromotionError> {
-        if !self.domains.contains_key(&self.current) {
-            return Err(BindingPromotionError::MissingSourceDomain);
-        }
-        Ok(self)
-    }
-
-    /// Apply exactly the private changes between `admitted` and `completed`
-    /// over the latest public selection. An unchanged private selection keeps
-    /// every newer public choice. A private edit whose slot already changed
-    /// differently in public is a conflict rather than a last-writer choice.
-    fn compose_private_delta(
-        latest: &Self,
-        admitted: &Self,
-        completed: &Self,
-    ) -> Result<Self, BindingPromotionError> {
-        // The persistent maps compare shared roots in constant time. Only
-        // concurrent changes on both sides require a three-way merge.
-        if completed == admitted {
-            return latest.clone().checked_current();
-        }
-        if latest == admitted {
-            return completed.clone().checked_current();
-        }
-        let mut merged = latest.clone();
-        if completed.current != admitted.current {
-            if latest.current != admitted.current && latest.current != completed.current {
-                tracing::warn!(target: "tidepool_codegen::source_selection", reason = "current_domain_diverged", latest = ?latest.current, admitted = ?admitted.current, completed = ?completed.current, "private source delta refused");
-                return Err(BindingPromotionError::ConflictingSourceOrigin);
-            }
-            merged.current = completed.current;
-        }
-
-        let mut domains = completed
-            .domains
-            .keys()
-            .chain(admitted.domains.keys())
-            .copied()
-            .collect::<Vec<_>>();
-        domains.sort();
-        domains.dedup();
-        for domain in domains {
-            let admitted_record = admitted.domains.get(&domain);
-            let completed_record = completed.domains.get(&domain);
-            let latest_record = latest.domains.get(&domain);
-            if admitted_record == completed_record || latest_record == completed_record {
-                continue;
-            }
-            if latest_record == admitted_record {
-                match completed_record {
-                    Some(record) => merged.domains.insert_mut(domain, record.clone()),
-                    None => {
-                        merged.domains.remove_mut(&domain);
-                    }
-                }
-                continue;
-            }
-            let Some(completed_record) = completed_record else {
-                tracing::warn!(target: "tidepool_codegen::source_selection", reason = "removed_domain_changed", ?domain, "private source delta refused");
-                return Err(BindingPromotionError::ConflictingSourceOrigin);
-            };
-            let Some(latest_record) = latest_record else {
-                // Public removal covers every private deletion. An addition
-                // or replacement cannot restore the missing domain.
-                if admitted_record.is_some_and(|before| {
-                    completed_record.selected.is_subset(&before.selected)
-                        && completed_record
-                            .authored
-                            .iter()
-                            .all(|(owner, origin)| before.authored.get(owner) == Some(origin))
-                }) {
-                    continue;
-                }
-                tracing::warn!(target: "tidepool_codegen::source_selection", reason = "changed_domain_absent", ?domain, "private source delta refused");
-                return Err(BindingPromotionError::ConflictingSourceOrigin);
-            };
-
-            let before = admitted_record
-                .cloned()
-                .unwrap_or_else(SourceDomainRecord::empty);
-            let record = latest_record.with_private_edits(domain, &before, completed_record)?;
-            merged.domains.insert_mut(domain, record);
-        }
-        merged.checked_current()
-    }
-
-    /// Relabel the retained semantic graph; physical leases remain unchanged.
-    fn fork(
-        &self,
-        namespace: BindingTipId,
-        roots: impl IntoIterator<Item = crate::prepared_program::SourceInstanceDomain>,
-    ) -> Result<
-        (
-            HashMap<
-                crate::prepared_program::SourceInstanceDomain,
-                crate::prepared_program::SourceInstanceDomain,
-            >,
-            HashMap<crate::prepared_program::SourceInstanceDomain, SourceDomainRecord>,
-        ),
-        BindingPromotionError,
-    > {
-        let mut pending: Vec<_> = roots.into_iter().collect();
-        let mut reachable = std::collections::BTreeSet::new();
-        while let Some(domain) = pending.pop() {
-            if !reachable.insert(domain) {
-                continue;
-            }
-            let record = self
-                .domains
-                .get(&domain)
-                .ok_or(BindingPromotionError::MissingSourceDomain)?;
-            pending.extend(record.authored.values().map(|origin| origin.domain));
-        }
-        let remap: HashMap<_, _> = reachable
-            .iter()
-            .enumerate()
-            .map(|(slot, old)| {
-                (
-                    *old,
-                    crate::prepared_program::SourceInstanceDomain::in_view(namespace, slot as u64),
-                )
-            })
-            .collect();
-        let records = reachable
-            .into_iter()
-            .map(|old| {
-                let original = self.domains.get(&old).expect("reachable domain admitted");
-                let record = SourceDomainRecord {
-                    selected: original.selected.clone(),
-                    authored: original
-                        .authored
-                        .iter()
-                        .map(|(owner, origin)| {
-                            (
-                                owner.clone(),
-                                AuthoredSourceOrigin {
-                                    domain: remap[&origin.domain],
-                                    support: origin.support.clone(),
-                                },
-                            )
-                        })
-                        .collect(),
-                };
-                (remap[&old], record)
-            })
-            .collect();
-        Ok((remap, records))
-    }
 }
 
 /// One machine-owned materialized source binder. `GroupInstanceId` prevents a
@@ -793,10 +542,7 @@ fn same_source_lease(left: &NativeInstanceLease, right: &NativeInstanceLease) ->
 pub struct SourceScopeAdmission {
     snapshot: Arc<BindingScopeSnapshot>,
     owned: Vec<SourceLeaseKey>,
-    selected: Vec<(
-        crate::prepared_program::SourceInstanceDomain,
-        SourceLeaseKey,
-    )>,
+    selected: Vec<(crate::prepared_program::SourceInstanceDomain, SourceChoice)>,
     shares: HashSet<SourceLeaseKey>,
     rolled_back: std::sync::atomic::AtomicBool,
 }
@@ -809,7 +555,12 @@ impl SourceScopeAdmission {
     /// Newly selected coordinates, including roots already held in another
     /// domain. Physical ownership and rollback stay with this receipt.
     pub fn selected_keys(&self) -> SourceLeaseKeys {
-        SourceLeaseKeys::from_unsorted(self.selected.iter().map(|(_, key)| key.clone()).collect())
+        SourceLeaseKeys::from_unsorted(
+            self.selected
+                .iter()
+                .map(|(_, choice)| choice.key().clone())
+                .collect(),
+        )
     }
 
     /// Post-install state issued by the table alongside this receipt. No
@@ -1045,13 +796,23 @@ pub struct BindingTable {
 }
 
 #[cfg(test)]
-mod source_selection_delta_tests {
-    use super::*;
-    use crate::prepared_program::{GroupInstanceId, SourceInstanceDomain};
-    use tidepool_repr::execution_schema::{HomeCertificate, HomeCodeOwner, ValueId};
+fn selection_owner(raw: u8) -> tidepool_repr::execution_schema::HomeCodeOwner {
+    use tidepool_repr::execution_schema::{HomeCertificate, HomeCodeOwner};
+    HomeCodeOwner {
+        unit: "unit".into(),
+        module: "Source".into(),
+        certificate: HomeCertificate([raw; 32]),
+    }
+}
 
-    fn domain(slot: u64) -> SourceInstanceDomain {
-        SourceInstanceDomain::in_view(BindingTipId(1), slot)
+#[cfg(test)]
+mod source_selection_delta_tests {
+    use super::{selection_owner as owner, *};
+    use crate::prepared_program::{GroupInstanceId, SourceInstanceDomain};
+    use tidepool_repr::execution_schema::{HomeCodeOwner, ValueId};
+
+    fn domain(slot: u64) -> CaptureId {
+        CaptureId::new(BindingTipId(slot + 1), 0)
     }
 
     fn key(raw: u32) -> SourceLeaseKey {
@@ -1061,48 +822,38 @@ mod source_selection_delta_tests {
         }
     }
 
-    fn owner(raw: u8) -> HomeCodeOwner {
-        HomeCodeOwner {
-            unit: "unit".into(),
-            module: "Source".into(),
-            certificate: HomeCertificate([raw; 32]),
-        }
-    }
-
     fn view(
-        current: SourceInstanceDomain,
-        selected: &[(SourceInstanceDomain, &[SourceLeaseKey])],
-        authored: &[(SourceInstanceDomain, HomeCodeOwner, SourceInstanceDomain)],
+        current: CaptureId,
+        selected: &[(CaptureId, &[SourceLeaseKey])],
+        authored: &[(CaptureId, HomeCodeOwner, CaptureId)],
     ) -> SourceSelectionView {
-        let mut domains = HashTrieMapSync::new_sync();
-        for (domain, keys) in selected {
-            let mut set = HashTrieSetSync::new_sync();
-            for key in *keys {
-                set.insert_mut(key.clone());
-            }
-            domains.insert_mut(
-                *domain,
-                SourceDomainRecord {
-                    selected: set,
-                    authored: HashTrieMapSync::new_sync(),
-                },
-            );
+        let mut records = HashMap::<CaptureId, SourceDomainRecord>::new();
+        for (id, keys) in selected {
+            records.entry(*id).or_default().selected =
+                keys.iter().cloned().map(SourceChoice::fixture).collect();
         }
-        for (domain, owner, origin) in authored {
-            let mut record = domains
-                .get(domain)
-                .cloned()
-                .unwrap_or_else(SourceDomainRecord::empty);
-            record.authored.insert_mut(
+        for (id, owner, origin) in authored {
+            records.entry(*id).or_default().authored.insert_mut(
                 owner.clone(),
                 AuthoredSourceOrigin {
-                    domain: *origin,
+                    path: if id == origin {
+                        Arc::default()
+                    } else {
+                        Arc::from([*origin])
+                    },
                     support: None,
                 },
             );
-            domains.insert_mut(*domain, record);
         }
-        SourceSelectionView { current, domains }
+        let mut root = records.remove(&current).unwrap_or_default();
+        root.captures = records
+            .into_iter()
+            .map(|(id, record)| (id, Arc::new(record)))
+            .collect();
+        SourceSelectionView::new(
+            SourceInstanceDomain::in_view(current.tip(), 0),
+            Arc::new(root),
+        )
     }
 
     #[test]
@@ -1140,19 +891,20 @@ mod source_selection_delta_tests {
 
         let merged =
             SourceSelectionView::compose_private_delta(&latest, &admitted, &completed).unwrap();
-        let record = merged.domains.get(&current).unwrap();
+        let record = &merged.root;
         for expected in [key(1), key(2), key(9)] {
             assert!(record.selected.contains(&expected));
         }
         assert!(merged
-            .domains
+            .root
+            .captures
             .get(&added)
             .unwrap()
             .authored
             .contains_key(&private_owner));
         assert!(record.authored.contains_key(&owner(9)));
-        assert!(merged.domains.contains_key(&added));
-        assert!(!merged.domains.contains_key(&removed));
+        assert!(merged.root.captures.contains_key(&added));
+        assert!(!merged.root.captures.contains_key(&removed));
     }
 
     #[test]
@@ -1171,7 +923,7 @@ mod source_selection_delta_tests {
         let merged =
             SourceSelectionView::compose_private_delta(&admitted, &admitted, &completed).unwrap();
         assert_eq!(merged, completed);
-        assert!(merged.domains.ptr_eq(&completed.domains));
+        assert!(Arc::ptr_eq(&merged.root, &completed.root));
     }
 
     #[test]
@@ -1284,10 +1036,121 @@ mod source_selection_delta_tests {
         table.reserve_promotion(prepared).unwrap().commit();
         let published = table.scope_snapshot(public).unwrap();
         assert_eq!(published, latest);
-        assert!(published
-            .selection
-            .domains
-            .ptr_eq(&latest.selection.domains));
+        assert!(Arc::ptr_eq(
+            &published.selection.root,
+            &latest.selection.root
+        ));
+    }
+
+    fn captured_history(depth: u8) -> SourceSelectionView {
+        let root = domain(0);
+        let mut view = view(root, &[(root, &[key(1), key(2), key(3)])], &[]);
+        for index in 1..=depth {
+            let earlier = view.root.clone();
+            let edge = domain(u64::from(index));
+            let next = Arc::make_mut(&mut view.root);
+            next.captures.insert_mut(edge, earlier);
+            next.authored.insert_mut(
+                owner(index),
+                AuthoredSourceOrigin {
+                    path: Arc::from([edge]),
+                    support: None,
+                },
+            );
+        }
+        view
+    }
+
+    #[test]
+    fn private_edit_keeps_a_reselected_choice_deep_in_a_capture() {
+        let before = captured_history(3);
+        let outer = before.domain_for_owner(before.current, &owner(3)).unwrap();
+        let inner = before.domain_for_owner(outer, &owner(2)).unwrap();
+        let mut public = before.clone();
+        public.remove(inner, &key(1));
+        let replacement = public.add(inner, key(1));
+        assert_eq!(public, before);
+        let mut private = before.clone();
+        private.add(inner, key(4));
+        // Force a merge at the root even when the selected subtree looks unchanged.
+        public.add(public.current, key(5));
+        let result =
+            SourceSelectionView::compose_private_delta(&public, &before, &private).unwrap();
+        let installed = result.selected_in(inner).unwrap();
+        assert!(installed
+            .get(&key(1))
+            .unwrap()
+            .same_installation(&replacement));
+        assert!(installed.contains(&key(4)));
+        assert!(result
+            .selected_in(result.current)
+            .unwrap()
+            .contains(&key(5)));
+    }
+
+    #[test]
+    fn independent_retractions_merge_once_per_shared_record() {
+        let before = captured_history(24);
+        let mut latest = before.clone();
+        let mut private = before.clone();
+        latest.remove_everywhere(&key(1));
+        private.remove_everywhere(&key(2));
+        let result =
+            SourceSelectionView::compose_private_delta(&latest, &before, &private).unwrap();
+        let records = SourceDomainRecord::distinct_records([&result.root]).collect::<Vec<_>>();
+        assert_eq!(records.len(), 25);
+        assert!(records
+            .iter()
+            .all(|record| record.selected.size() == 1 && record.selected.contains(&key(3))));
+        let mut expected = before.clone();
+        expected.remove_everywhere(&key(2));
+        expected.remove_everywhere(&key(1));
+        assert_eq!(result, expected);
+    }
+
+    proptest::proptest! {
+        // Five successive captures contain every descending subsequence of
+        // [5,4,3,2,1]. The oracle stores one independent set per occurrence.
+        #[test]
+        fn late_edits_follow_exact_lexical_paths(
+            edits in proptest::collection::vec((0usize..32, 1u32..7, proptest::bool::ANY), 1..65)
+        ) {
+            fn path(view: &SourceSelectionView, mask: usize) -> SourceInstanceDomain {
+                (1..=5).rev().filter(|i| mask & (1 << (i - 1)) != 0).fold(view.current, |caller, i| {
+                    view.domain_for_owner(caller, &owner(i)).unwrap()
+                })
+            }
+            let mut observed = captured_history(5);
+            let original = observed.clone();
+            let mut expected = vec![HashSet::from([1u32, 2, 3]); 32];
+            for (mask, raw, insert) in edits {
+                let coordinate = path(&observed, mask);
+                if insert {
+                    observed.add(coordinate, key(raw));
+                    expected[mask].insert(raw);
+                } else {
+                    observed.remove(coordinate, &key(raw));
+                    expected[mask].remove(&raw);
+                }
+            }
+            let fork = observed.fork(BindingTipId(101));
+            let mut distinct = HashSet::new();
+            for (mask, expected) in expected.iter().enumerate() {
+                let old = path(&original, mask);
+                proptest::prop_assert_eq!(original.selected_in(old).unwrap().size(), 3);
+                proptest::prop_assert_eq!(path(&observed, mask), old);
+                proptest::prop_assert!(fork.selected_in(old).is_none());
+                for selection in [&observed, &fork] {
+                    let address = path(selection, mask);
+                    proptest::prop_assert!(distinct.insert(address));
+                    let keys = selection.selected_in(address).unwrap();
+                    proptest::prop_assert_eq!(keys.size(), expected.len());
+                    for raw in expected {
+                        proptest::prop_assert!(keys.contains(&key(*raw)));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1899,6 +1762,10 @@ impl BindingTable {
         if let Some(projected) = self.capturable_membership.get_mut(&scope) {
             if !frozen && projected.source_instances.remove_mut(key) {
                 projected.break_append_proof();
+                // This scope may have published further captures since the
+                // acquisition. All of them lose this choice with its custody.
+                self.source_selection
+                    .remove_selected_from_all_domains(scope, key);
             }
         }
     }
@@ -2048,6 +1915,7 @@ impl BindingTable {
         self.register_source_instance_in_domain(scope, domain, token)
     }
 
+    #[cfg(test)]
     fn register_source_instance_in_domain(
         &mut self,
         scope: ScopeId,
@@ -2061,6 +1929,17 @@ impl BindingTable {
         if self.source_instances.contains_key(&key) {
             return Err(token);
         }
+        self.install_owned_source(scope, key.clone(), token);
+        self.source_selection.select(scope, domain, key.clone());
+        Ok(key)
+    }
+
+    fn install_owned_source(
+        &mut self,
+        scope: ScopeId,
+        key: SourceLeaseKey,
+        token: NativeInstanceLease,
+    ) {
         self.source_instances.insert(
             key.clone(),
             ScopedSourceLease {
@@ -2074,15 +1953,12 @@ impl BindingTable {
             .entry(scope)
             .or_default()
             .insert(key.clone());
-        self.add_capturable_sources(scope, [key.clone()]);
-        self.source_selection.select(scope, domain, key.clone());
+        self.add_capturable_sources(scope, [key]);
         self.changed(scope);
-        Ok(key)
     }
 
-    /// Admit a domain-qualified native batch before committing its machine pins.
-    /// Domains must already belong to this captured view and every physical root
-    /// must be new; independent mutable roots are never chosen by code identity.
+    /// Validate every lexical attachment and acquire each physical root
+    /// once. Only permit-backed aliases can name the same installed export.
     pub(crate) fn register_source_instances_in_domains(
         &mut self,
         scope: ScopeId,
@@ -2095,93 +1971,81 @@ impl BindingTable {
         let empty = SourceSelectionView::for_scope(scope);
         let view = self.source_selection.get(&scope).unwrap_or(&empty);
         let custody = self.source_membership_in(scope);
-        let mut physical = HashMap::<SourceLeaseKey, &NativeInstanceLease>::new();
-        let mut entries = Vec::new();
-        for (domain, record) in view.domains.iter() {
-            for key in record.selected.iter() {
-                if !custody.contains(key) {
-                    return Err(tokens);
-                }
-                let Some(existing) = self.source_instances.get(key) else {
-                    return Err(tokens);
-                };
-                entries.push((*domain, &existing.token));
-            }
-        }
-        let mut installs = HashSet::new();
+        let mut physical =
+            HashMap::<SourceLeaseKey, &crate::prepared_program::NativeInstanceAttachment>::new();
+        let mut after = view.clone();
+        let mut selected = Vec::new();
         for attachment in &tokens {
             if machine.validate_source_attachment(attachment).is_err() {
                 return Err(tokens);
             }
             let domain = attachment.domain();
-            let token = attachment.lease();
-            if !view.domains.contains_key(&domain) {
+            let Some(previous) = after.selected_in(domain) else {
                 return Err(tokens);
-            }
+            };
+            let token = attachment.lease();
             let key = SourceLeaseKey::of(token);
+            let installed = self.native_instance(&key);
             if let Some((permit, _)) = attachment.native_slot() {
                 if !self.validate_native_slot_permit(scope, permit) {
                     return Err(tokens);
                 }
-                if !self.source_instances.contains_key(&key) && !installs.insert(key.clone()) {
+            } else if installed.is_some() || physical.contains_key(&key) {
+                return Err(tokens);
+            }
+            if let Some(alias) = physical.insert(key.clone(), attachment) {
+                if alias.native_slot().is_none() || !same_source_lease(alias.lease(), token) {
                     return Err(tokens);
                 }
-            } else if self.source_instances.contains_key(&key) || !installs.insert(key.clone()) {
+            }
+            if installed.is_some_and(|old| !same_source_lease(old, token)) {
                 return Err(tokens);
             }
-            let existing = physical
-                .get(&key)
-                .copied()
-                .or_else(|| self.source_instances.get(&key).map(|record| &record.token));
-            if existing.is_some_and(|old| !same_source_lease(old, token)) {
-                return Err(tokens);
+            if !previous.contains(&key) {
+                let choice = after.add(domain, key);
+                selected.push((domain, choice));
             }
-            physical.insert(key, token);
-            entries.push((domain, token));
         }
-        if crate::prepared_program::NativeDomainSelection::validate(
-            view.current,
-            |domain| view.domains.contains_key(domain),
-            view.domains
-                .values()
-                .flat_map(|record| record.authored.values())
-                .map(|origin| origin.domain),
-            entries,
-        )
-        .is_err()
+        if after
+            .check(|key| {
+                if let Some(attachment) = physical.get(key) {
+                    return Some(attachment.lease());
+                }
+                if !custody.contains(key) {
+                    return None;
+                }
+                self.native_instance(key)
+            })
+            .is_err()
         {
             return Err(tokens);
         }
+
+        // Classify shares against the pre-batch table. An earlier occurrence
+        // in this batch cannot turn a new root into its own borrower.
+        let shares: HashSet<_> = physical
+            .into_keys()
+            .filter(|key| self.source_instances.contains_key(key) && !custody.contains(key))
+            .collect();
+        if !shares.is_empty() {
+            self.promoted_source_instances
+                .entry(scope)
+                .or_default()
+                .extend(shares.iter().cloned());
+            self.add_capturable_sources(scope, shares.iter().cloned());
+            self.acquire_source_shares(&shares);
+        }
         let mut owned = Vec::new();
-        let mut selected = Vec::new();
-        let mut shares = HashSet::new();
         for attachment in tokens {
-            let (domain, token) = attachment.into_parts();
+            let (_, token) = attachment.into_parts();
             let key = SourceLeaseKey::of(&token);
-            let already_selected = self
-                .source_selection
-                .get(&scope)
-                .and_then(|view| view.domains.get(&domain))
-                .is_some_and(|record| record.selected.contains(&key));
-            if !already_selected {
-                selected.push((domain, key.clone()));
+            if !self.source_instances.contains_key(&key) {
+                self.install_owned_source(scope, key.clone(), token);
+                owned.push(key);
             }
-            if self.source_instances.contains_key(&key) {
-                if !custody.contains(&key) && shares.insert(key.clone()) {
-                    self.promoted_source_instances
-                        .entry(scope)
-                        .or_default()
-                        .insert(key.clone());
-                    self.add_capturable_sources(scope, [key.clone()]);
-                    self.acquire_source_shares(&HashSet::from([key.clone()]));
-                }
-                self.source_selection.select(scope, domain, key);
-            } else {
-                owned.push(
-                    self.register_source_instance_in_domain(scope, domain, token)
-                        .expect("qualified batch prevalidated"),
-                );
-            }
+        }
+        if !selected.is_empty() {
+            self.source_selection.replace(scope, after);
         }
         self.changed(scope);
         Ok(SourceScopeAdmission {
@@ -2220,20 +2084,28 @@ impl BindingTable {
         }) {
             return None;
         }
-        if admission.selected.iter().any(|(domain, key)| {
-            !self
-                .source_selection
-                .get(&scope)
-                .and_then(|view| view.domains.get(domain))
-                .is_some_and(|record| record.selected.contains(key))
-        }) {
-            return None;
+        let mut remaining = Vec::new();
+        for (domain, choice) in &admission.selected {
+            let selected = self.source_selection.get(&scope)?.selected_in(*domain)?;
+            if selected
+                .get(choice.key())
+                .is_some_and(|current| current.same_installation(choice))
+            {
+                remaining.push((*domain, choice.key()));
+            } else if admission.shares.contains(choice.key())
+                || admission.owned.contains(choice.key())
+            {
+                // Losing our own custody or its installation is inconsistent.
+                // A selection-only alias can disappear when its lender rolls
+                // back. Its replacement, even at the same address, is newer.
+                return None;
+            }
         }
         admission
             .rolled_back
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        for (domain, key) in &admission.selected {
-            self.source_selection.remove_selected(scope, *domain, key);
+        for (domain, key) in remaining {
+            self.source_selection.remove_selected(scope, domain, key);
         }
         for key in &admission.shares {
             self.promoted_source_instances
@@ -2286,8 +2158,6 @@ impl BindingTable {
             lease.owner_retired = true;
             let unshared = lease.shares == 0;
             self.remove_capturable_source(scope, key);
-            self.source_selection
-                .remove_selected_from_all_domains(scope, key);
             self.changed(scope);
             if unshared {
                 released.push(
@@ -2345,8 +2215,8 @@ impl BindingTable {
         self.source_selection
             .get(&scope)
             .into_iter()
-            .flat_map(|view| view.domains.values())
-            .flat_map(|record| record.selected.iter().cloned())
+            .flat_map(|view| SourceDomainRecord::distinct_records([&view.root]))
+            .flat_map(|record| record.selected.iter().map(SourceChoice::key).cloned())
             .collect()
     }
 
@@ -2384,65 +2254,9 @@ impl BindingTable {
             .get(&scope)
             .cloned()
             .unwrap_or_else(|| SourceSelectionView::for_scope(scope));
-        let entries = self.source_domain_entries_in(scope, &view)?;
-        let selection = crate::prepared_program::NativeDomainSelection::new(
-            view.current,
-            view.domains
-                .iter()
-                .map(|(domain, record)| {
-                    (
-                        *domain,
-                        record
-                            .authored
-                            .iter()
-                            .map(|(owner, origin)| (owner.clone(), origin.domain))
-                            .collect(),
-                    )
-                })
-                .collect(),
-            entries,
-        )
-        .map_err(|_| BindingPromotionError::ConflictingSourceOrigin)?;
+        let checked = self.check_source_domains(scope, &view)?;
         self.record_selection_check(revision);
-        Ok(selection)
-    }
-
-    /// Freeze exact original-owner origins and their retained mutable choices.
-    /// Every returned lease is backed by this scope's current physical custody.
-    #[cfg(test)]
-    pub(crate) fn source_domain_selection_in(
-        &self,
-        scope: ScopeId,
-    ) -> Result<crate::prepared_program::SourceDomainSelection, BindingPromotionError> {
-        if self.scope_witness(scope).is_none() {
-            return Err(BindingPromotionError::UnverifiableSourceSelection);
-        }
-        let empty = SourceSelectionView::for_scope(scope);
-        let view = self.source_selection.get(&scope).unwrap_or(&empty);
-        let entries = self.source_domain_entries_in(scope, view)?;
-        crate::prepared_program::SourceDomainSelection::new(
-            view.current,
-            view.domains
-                .iter()
-                .map(|(domain, record)| {
-                    (
-                        *domain,
-                        record
-                            .authored
-                            .iter()
-                            .map(|(owner, origin)| (owner.clone(), origin.domain))
-                            .collect(),
-                    )
-                })
-                .collect(),
-            entries
-                .into_iter()
-                .filter_map(|(domain, lease)| match lease {
-                    NativeInstanceLease::Home(home) => Some((domain, home.clone())),
-                    NativeInstanceLease::Package(_) => None,
-                }),
-        )
-        .map_err(|_| BindingPromotionError::ConflictingSourceOrigin)
+        Ok(crate::prepared_program::NativeDomainSelection::new(checked))
     }
 
     fn validate_source_domain_selection_in(
@@ -2457,50 +2271,23 @@ impl BindingTable {
             // An implicit empty domain has no authored or physical edges.
             return Ok(());
         };
-        let entries = self.source_domain_entries_in(scope, view)?;
-        crate::prepared_program::NativeDomainSelection::validate(
-            view.current,
-            |domain| view.domains.contains_key(domain),
-            view.domains
-                .values()
-                .flat_map(|record| record.authored.values())
-                .map(|origin| origin.domain),
-            entries,
-        )
-        .map_err(|error| {
-            tracing::warn!(target: "tidepool_codegen::source_selection", reason = "scope_native_selection_invalid", ?scope, current = ?view.current, ?error, "source selection refused");
-            BindingPromotionError::ConflictingSourceOrigin
-        })?;
+        self.check_source_domains(scope, view)?;
         self.record_selection_check(revision);
         Ok(())
     }
 
-    fn source_domain_entries_in<'a>(
-        &'a self,
+    fn check_source_domains(
+        &self,
         scope: ScopeId,
         view: &SourceSelectionView,
-    ) -> Result<
-        Vec<(
-            crate::prepared_program::SourceInstanceDomain,
-            &'a NativeInstanceLease,
-        )>,
-        BindingPromotionError,
-    > {
+    ) -> Result<CheckedNativeSelection<'_>, BindingPromotionError> {
         let custody = self.source_membership_in(scope);
-        let mut entries = Vec::new();
-        for (domain, record) in view.domains.iter() {
-            for key in record.selected.iter() {
-                if !custody.contains(key) {
-                    return Err(BindingPromotionError::MissingOrForeignSourceInstance);
-                }
-                let lease = self
-                    .source_instances
-                    .get(key)
-                    .ok_or(BindingPromotionError::MissingOrForeignSourceInstance)?;
-                entries.push((*domain, &lease.token));
+        view.check(|key| {
+            if !custody.contains(key) {
+                return None;
             }
-        }
-        Ok(entries)
+            self.native_instance(key)
+        })
     }
 
     pub fn prepare_source_owner_origin_in(
@@ -2513,32 +2300,22 @@ impl BindingTable {
         }
         let empty = SourceSelectionView::for_scope(scope);
         let view = self.source_selection.get(&scope).unwrap_or(&empty);
-        if view
-            .domains
-            .get(&view.current)
-            .ok_or(BindingPromotionError::MissingSourceDomain)?
-            .authored
-            .get(&owner)
-            .is_some_and(|origin| origin.domain != view.current)
-        {
-            return Err(BindingPromotionError::ConflictingSourceOrigin);
-        }
         let mut selection = view.clone();
-        let mut record = selection
-            .domains
-            .get(&selection.current)
-            .cloned()
-            .expect("origin domain admitted");
-        if !record.authored.contains_key(&owner) {
-            record.authored.insert_mut(
-                owner.clone(),
-                AuthoredSourceOrigin {
-                    domain: selection.current,
-                    support: None,
-                },
-            );
+        match view.root.authored.get(&owner) {
+            Some(origin) if !origin.path.is_empty() => {
+                return Err(BindingPromotionError::ConflictingSourceOrigin);
+            }
+            Some(_) => {}
+            None => {
+                Arc::make_mut(&mut selection.root).authored.insert_mut(
+                    owner.clone(),
+                    AuthoredSourceOrigin {
+                        path: Arc::default(),
+                        support: None,
+                    },
+                );
+            }
         }
-        selection.domains.insert_mut(selection.current, record);
         Ok(PreparedSourceOwnerOrigin {
             scope,
             owner,
@@ -2699,18 +2476,8 @@ impl BindingTable {
         plan: &BindingPromotionPlan,
         mut selection: SourceSelectionView,
     ) -> Result<SourceSelectionView, BindingPromotionError> {
-        for (domain, record) in &plan.source_domains {
-            selection.domains.insert_mut(*domain, record.clone());
-        }
-        if plan.source_origins.is_empty() {
-            return selection.checked_current();
-        }
-        let record = selection
-            .domains
-            .get_mut(&selection.current)
-            .ok_or(BindingPromotionError::MissingSourceDomain)?;
-        for (owner, origin) in &plan.source_origins {
-            record.authored.insert_mut(owner.clone(), origin.clone());
+        if let Some(capture) = &plan.capture {
+            capture.attach(&mut selection)?;
         }
         Ok(selection)
     }
@@ -2802,41 +2569,17 @@ impl BindingTable {
         // Only selections that arrived independently in public can sit
         // outside the private scope's physical custody.
         let public_selected = std::cell::LazyCell::new(|| {
-            target_view
-                .domains
-                .values()
-                .flat_map(|record| record.selected.iter())
+            SourceDomainRecord::distinct_records([&target_view.root])
+                .flat_map(|record| record.selected.iter().map(SourceChoice::key))
                 .collect::<HashSet<_>>()
         });
-        let mut entries = Vec::new();
-        for (domain, record) in selection.domains.iter() {
-            for key in record.selected.iter() {
-                if !source_custody.contains(key) && !public_selected.contains(key) {
-                    return Err(BindingPromotionError::MissingOrForeignSourceInstance);
-                }
-                if !target_custody.contains(key) {
-                    return Err(BindingPromotionError::MissingOrForeignSourceInstance);
-                }
-                let instance = self
-                    .source_instances
-                    .get(key)
-                    .ok_or(BindingPromotionError::MissingOrForeignSourceInstance)?;
-                entries.push((*domain, &instance.token));
+        selection.check(|key| {
+            if (!source_custody.contains(key) && !public_selected.contains(key))
+                || !target_custody.contains(key)
+            {
+                return None;
             }
-        }
-        crate::prepared_program::NativeDomainSelection::validate(
-            selection.current,
-            |domain| selection.domains.contains_key(domain),
-            selection
-                .domains
-                .values()
-                .flat_map(|record| record.authored.values())
-                .map(|origin| origin.domain),
-            entries,
-        )
-        .map_err(|error| {
-            tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_native_selection_invalid", ?source, ?target, current = ?selection.current, ?error, "World source selection refused");
-            BindingPromotionError::ConflictingSourceOrigin
+            self.native_instance(key)
         })?;
         Ok(prepared)
     }
@@ -3053,14 +2796,11 @@ impl BindingTable {
         changes.support = Some(support.clone());
         // Publish the local prepared meaning only after every fallible check.
         // The owning table remains unchanged until this same origin commits.
-        let mut record = origin.selection.domains[&origin.selection.current].clone();
-        let mut authored = record.authored[&origin.owner].clone();
-        authored.support = Some(support);
-        record.authored.insert_mut(origin.owner.clone(), authored);
-        origin
-            .selection
-            .domains
-            .insert_mut(origin.selection.current, record);
+        Arc::make_mut(&mut origin.selection.root)
+            .authored
+            .get_mut(&origin.owner)
+            .expect("prepared owner is local")
+            .support = Some(support);
         Ok(changes)
     }
 
@@ -3102,9 +2842,7 @@ impl BindingTable {
             writes,
             retained,
             source_instances: HashSet::new(),
-            source_origins: HashMap::new(),
-            source_domains: HashMap::new(),
-            next_tip: None,
+            capture: None,
         }
     }
 
@@ -3190,23 +2928,13 @@ impl BindingTable {
             .source_selection
             .get(&source)
             .ok_or(BindingPromotionError::MissingSourceDomain)?;
-        let current = source_view
-            .domains
-            .get(&source_view.current)
-            .ok_or(BindingPromotionError::MissingSourceDomain)?;
-        let roots = accepted_owners
-            .iter()
-            .map(|owner| {
-                current
-                    .authored
-                    .get(owner)
-                    .map(|origin| origin.domain)
-                    .ok_or(BindingPromotionError::MissingSourceDomain)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let current = &source_view.root;
         let mut frozen_bindings = HashSet::new();
         for owner in accepted_owners {
-            let support = current.authored[owner]
+            let support = current
+                .authored
+                .get(owner)
+                .ok_or(BindingPromotionError::MissingSourceDomain)?
                 .support
                 .as_ref()
                 .ok_or(BindingPromotionError::MissingAuthoredBindingSupport)?;
@@ -3221,7 +2949,7 @@ impl BindingTable {
         // Only the accepted declarations contribute their hidden support.
         prepared.retained.extend(frozen_bindings);
         let target_view = self.source_selection.get(&target);
-        let target_record = target_view.and_then(|view| view.domains.get(&view.current));
+        let target_record = target_view.map(|view| &view.root);
         if accepted_owners
             .iter()
             .any(|owner| target_record.is_some_and(|record| record.authored.contains_key(owner)))
@@ -3229,15 +2957,11 @@ impl BindingTable {
             tracing::warn!(target: "tidepool_codegen::source_selection", reason = "authored_owner_already_public", ?source, ?target, current = ?target_view.map(|view| view.current), owner = ?accepted_owners.iter().find(|owner| target_record.is_some_and(|record| record.authored.contains_key(*owner))), "authored source publication refused");
             return Err(BindingPromotionError::ConflictingSourceOrigin);
         }
-        let next_tip = self
-            .next_tip
-            .checked_add(1)
-            .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
-        let (remap, records) = source_view.fork(BindingTipId(self.next_tip), roots)?;
+        let capture = current.capture(BindingTipId(self.next_tip), accepted_owners)?;
         let custody = self.source_membership_in(source);
         let target_custody = self.source_membership_in(target);
-        for record in records.values() {
-            for key in record.selected.iter() {
+        for record in capture.records() {
+            for key in record.selected.iter().map(SourceChoice::key) {
                 if !custody.contains(key) || !self.source_instances.contains_key(key) {
                     return Err(BindingPromotionError::MissingOrForeignSourceInstance);
                 }
@@ -3246,13 +2970,7 @@ impl BindingTable {
                 }
             }
         }
-        for owner in accepted_owners {
-            let mut origin = current.authored[owner].clone();
-            origin.domain = remap[&origin.domain];
-            prepared.source_origins.insert(owner.clone(), origin);
-        }
-        prepared.source_domains = records;
-        prepared.next_tip = Some(next_tip);
+        prepared.capture = Some(capture);
         Ok(prepared)
     }
 
@@ -3274,7 +2992,7 @@ impl BindingTable {
             names: prepared.names,
             custody: prepared.custody,
             selection,
-            next_tip: prepared.plan.next_tip,
+            next_tip: prepared.plan.capture.map(|capture| capture.next_tip),
         })
     }
 
@@ -3541,19 +3259,12 @@ impl BindingTable {
             .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
         let captured = self.scope_snapshot(parent)?;
         let selected = match native {
-            SourceSelectionSeed::Fork => {
-                let view = &captured.selection;
-                let (remap, records) = view.fork(id, [view.current])?;
-                SourceSelectionView {
-                    current: remap[&view.current],
-                    domains: records.into_iter().collect(),
-                }
-            }
+            SourceSelectionSeed::Fork => captured.selection.fork(id),
             SourceSelectionSeed::WorldContinuation(admitted) => {
                 if &captured != admitted {
                     return Err(BindingPromotionError::UnverifiableSourceSelection);
                 }
-                admitted.selection.clone()
+                self.source_selection.materialize_scope(parent).clone()
             }
         };
 
@@ -3566,7 +3277,6 @@ impl BindingTable {
         // reserving all physical custody. No existing frame can be reseeded.
         let child = self.mint_scope(inherited_names.clone());
         if let SourceSelectionSeed::WorldContinuation(admitted) = native {
-            self.source_selection.materialize_scope(parent);
             self.world_execution_admissions
                 .insert(child, admitted.clone());
         }

@@ -8,6 +8,7 @@ use tidepool_repr::execution_schema::{
     PackageGroupCode, ProjectedGroup, Signature, SymbolIdentity, ValueId,
 };
 
+use crate::binding_table::SourceLeaseKey;
 use tidepool_repr::native_code::NativeCodeId;
 
 use super::{CompileError, CompiledProgram, GroupInstanceId, ImageRegistry, PreparedHandle};
@@ -27,115 +28,119 @@ pub struct ScopedNativeExport {
     pub value: ValueId,
 }
 
-/// An immutable observation of the existing binding table, not a new owner of
-/// instances. Exact binding keys keep distinct histories of the same HOME
-/// binder independently selectable.
+/// An immutable observation. Each selected physical descriptor appears once.
+/// Which occurrence can use it is resolved through the frozen lexical graph.
 #[derive(Clone)]
 pub struct NativeDomainSelection {
-    current: SourceInstanceDomain,
-    authored: HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
-    roots: BTreeMap<ScopedNativeExport, NativeInstanceLease>,
+    view: crate::binding_table::SourceSelectionView,
+    leases: HashMap<SourceLeaseKey, NativeInstanceLease>,
+    by_binding: HashMap<NativeCodeId, Vec<SourceLeaseKey>>,
 }
 
 impl NativeDomainSelection {
-    fn checked_roots<'a>(
-        current: SourceInstanceDomain,
-        contains: impl Fn(&SourceInstanceDomain) -> bool,
-        targets: impl IntoIterator<Item = SourceInstanceDomain>,
-        entries: impl IntoIterator<Item = (SourceInstanceDomain, &'a NativeInstanceLease)>,
-    ) -> Result<BTreeMap<ScopedNativeExport, &'a NativeInstanceLease>, DemandError> {
-        let mut roots: BTreeMap<ScopedNativeExport, &'a NativeInstanceLease> = BTreeMap::new();
-        let mut anchors = BTreeMap::new();
-        if !contains(&current) || targets.into_iter().any(|target| !contains(&target)) {
-            return Err(DemandError::MissingDomain(current));
+    pub(crate) fn new(checked: crate::binding_table::CheckedNativeSelection<'_>) -> Self {
+        let mut by_binding: HashMap<_, Vec<_>> = HashMap::new();
+        let leases = checked
+            .leases
+            .into_iter()
+            .map(|(key, lease)| {
+                by_binding
+                    .entry(lease.binding_key())
+                    .or_default()
+                    .push(key.clone());
+                (key, lease.clone())
+            })
+            .collect();
+        for keys in by_binding.values_mut() {
+            keys.sort_unstable_by_key(|key| key.value);
         }
-        for (domain, lease) in entries {
-            if !contains(&domain) {
-                return Err(DemandError::MissingDomain(domain));
-            }
-            let binding = lease.binding_key();
-            if let Some(old) = anchors.insert((domain, binding), lease.instance()) {
-                if old != lease.instance() {
-                    tracing::warn!(target: "tidepool_codegen::source_selection", reason = "native_binding_instance_diverged", ?domain, ?binding, expected_instance = ?old, observed_instance = ?lease.instance(), "native source selection refused");
-                    return Err(DemandError::ConflictingNativeInstance { domain, binding });
-                }
-            }
-            let key = ScopedNativeExport {
-                domain,
-                binding,
-                value: lease.value(),
-            };
-            if roots.get(&key).is_some_and(|old| {
-                old.handle() != lease.handle()
-                    || old.entry_signature() != lease.entry_signature()
-                    || old.export() != lease.export()
-            }) {
-                tracing::warn!(target: "tidepool_codegen::source_selection", reason = "native_export_diverged", ?domain, ?binding, value = ?lease.value(), "native source selection refused");
-                return Err(DemandError::ConflictingNativeInstance { domain, binding });
-            }
-            roots.insert(key, lease);
+        Self {
+            view: checked.view,
+            leases,
+            by_binding,
         }
-        Ok(roots)
     }
-    pub(crate) fn validate<'a>(
-        current: SourceInstanceDomain,
-        contains: impl Fn(&SourceInstanceDomain) -> bool,
-        targets: impl IntoIterator<Item = SourceInstanceDomain>,
-        entries: impl IntoIterator<Item = (SourceInstanceDomain, &'a NativeInstanceLease)>,
-    ) -> Result<(), DemandError> {
-        Self::checked_roots(current, contains, targets, entries).map(|_| ())
+
+    pub fn current(&self) -> SourceInstanceDomain {
+        self.view.current
     }
-    pub(crate) fn new<'a>(
-        current: SourceInstanceDomain,
-        authored: HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
-        entries: impl IntoIterator<Item = (SourceInstanceDomain, &'a NativeInstanceLease)>,
-    ) -> Result<Self, DemandError> {
-        let roots = Self::checked_roots(
-            current,
-            |domain| authored.contains_key(domain),
-            authored
-                .values()
-                .flat_map(|origins| origins.values())
-                .copied(),
-            entries,
-        )?;
-        Ok(Self {
-            current,
-            authored,
-            roots: roots
-                .into_iter()
-                .map(|(key, lease)| (key, lease.clone()))
-                .collect(),
-        })
-    }
-    /// Resolve an authored HOME dependency in the caller's captured domain.
-    /// Unassociated owners remain in that caller's domain; this does not select
-    /// a native binding or authorize an export.
+
+    /// An associated owner follows a capture. Any other owner stays local.
     pub fn domain_for_owner(
         &self,
         caller: SourceInstanceDomain,
         owner: &HomeCodeOwner,
     ) -> Result<SourceInstanceDomain, DemandError> {
-        let origins = self
-            .authored
-            .get(&caller)
-            .ok_or(DemandError::MissingDomain(caller))?;
-        Ok(origins.get(owner).copied().unwrap_or(caller))
+        self.view
+            .domain_for_owner(caller, owner)
+            .ok_or(DemandError::MissingDomain(caller))
     }
-    pub fn current(&self) -> SourceInstanceDomain {
-        self.current
+
+    /// Distinct physical choices, without projecting them onto lexical paths.
+    pub fn selected(&self) -> impl ExactSizeIterator<Item = &NativeInstanceLease> {
+        self.leases.values()
     }
-    pub fn roots(&self) -> &BTreeMap<ScopedNativeExport, NativeInstanceLease> {
-        &self.roots
+
+    pub fn roots_in(
+        &self,
+        domain: SourceInstanceDomain,
+    ) -> Result<impl Iterator<Item = &NativeInstanceLease>, DemandError> {
+        let selected = self
+            .view
+            .selected_in(domain)
+            .ok_or(DemandError::MissingDomain(domain))?;
+        Ok(selected.iter().map(|choice| &self.leases[choice.key()]))
+    }
+
+    /// The first selected export is a witness for the whole binding. All
+    /// exports of this binding in this record have the same physical instance.
+    pub fn anchor(
+        &self,
+        domain: SourceInstanceDomain,
+        binding: NativeCodeId,
+    ) -> Result<Option<&NativeInstanceLease>, DemandError> {
+        let selected = self
+            .view
+            .selected_in(domain)
+            .ok_or(DemandError::MissingDomain(domain))?;
+        Ok(self.by_binding.get(&binding).and_then(|keys| {
+            keys.iter()
+                .find(|key| selected.contains(*key))
+                .map(|key| &self.leases[key])
+        }))
+    }
+
+    pub fn root(
+        &self,
+        export: &ScopedNativeExport,
+    ) -> Result<Option<&NativeInstanceLease>, DemandError> {
+        let key = self
+            .anchor(export.domain, export.binding)?
+            .map(|lease| SourceLeaseKey {
+                instance: lease.instance(),
+                value: export.value,
+            });
+        let Some(key) = key else { return Ok(None) };
+        let selected = self
+            .view
+            .selected_in(export.domain)
+            .ok_or(DemandError::MissingDomain(export.domain))?;
+        Ok(selected.contains(&key).then(|| &self.leases[&key]))
     }
 }
 
-/// Runtime selection context minted by the existing lexical scope owner.
-/// This identity is never reconstructed from durable source loss metadata.
+/// A root and a path address issued within that root. Scope and fork numbers
+/// have separate issuers, and slot zero always means the root itself.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SourceInstanceDomain {
-    namespace: crate::binding_table::BindingTipId,
+    root: DomainRoot,
     slot: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum DomainRoot {
+    Scope(crate::scope::ScopeId),
+    Fork(crate::binding_table::BindingTipId),
 }
 
 impl SourceInstanceDomain {
@@ -143,10 +148,22 @@ impl SourceInstanceDomain {
         Self::for_scope(crate::scope::ScopeId::ROOT)
     }
     pub(crate) fn for_scope(scope: crate::scope::ScopeId) -> Self {
-        Self::in_view(crate::binding_table::BindingTipId(0), scope.0)
+        Self {
+            root: DomainRoot::Scope(scope),
+            slot: 0,
+        }
     }
     pub(crate) fn in_view(namespace: crate::binding_table::BindingTipId, slot: u64) -> Self {
-        Self { namespace, slot }
+        Self {
+            root: DomainRoot::Fork(namespace),
+            slot,
+        }
+    }
+    pub(crate) fn with_slot(self, slot: u64) -> Self {
+        Self { slot, ..self }
+    }
+    pub(crate) fn slot_in(self, root: Self) -> Option<u64> {
+        (self.root == root.root).then_some(self.slot)
     }
 }
 
@@ -622,11 +639,6 @@ impl NativeInstanceLease {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DemandError {
-    #[error("conflicting physical instance for {binding:?} in {domain:?}")]
-    ConflictingNativeInstance {
-        domain: SourceInstanceDomain,
-        binding: NativeCodeId,
-    },
     #[error("exact prepared native image is unavailable")]
     MissingPreparedNativeImage,
     #[error("source module {unit}:{module} repeats original group ordinal {ordinal}")]
@@ -2421,8 +2433,8 @@ mod selection_tests {
             .ok()
             .unwrap();
         let selected = table.native_domain_selection_in(ScopeId::ROOT).unwrap();
-        assert_eq!(selected.roots().len(), 2);
-        for lease in selected.roots().values() {
+        assert_eq!(selected.selected().len(), 2);
+        for lease in selected.roots_in(domain).unwrap() {
             let NativeInstanceLease::Home(home) = lease else {
                 unreachable!()
             };
@@ -2434,15 +2446,25 @@ mod selection_tests {
 
         assert_eq!(
             selected
-                .roots()
-                .values()
+                .roots_in(domain)
+                .unwrap()
                 .map(NativeInstanceLease::instance)
                 .collect::<BTreeSet<_>>()
                 .len(),
             2
         );
         assert!(
-            table.source_domain_selection_in(ScopeId::ROOT).is_err(),
+            SourceDomainSelection::new(
+                domain,
+                HashMap::from([(domain, HashMap::new())]),
+                selected.roots_in(domain).unwrap().map(|lease| {
+                    let NativeInstanceLease::Home(home) = lease else {
+                        unreachable!()
+                    };
+                    (domain, home.clone())
+                })
+            )
+            .is_err(),
             "legacy binder-only selection cannot choose either exact history"
         );
         for lease in table
@@ -2454,8 +2476,9 @@ mod selection_tests {
         assert!(table
             .native_domain_selection_in(ScopeId::ROOT)
             .unwrap()
-            .roots()
-            .is_empty());
+            .selected()
+            .next()
+            .is_none());
     }
 
     #[test]
@@ -2550,10 +2573,18 @@ mod selection_tests {
         let issuer_view = issuer.native_domain_selection_in(scope).unwrap();
         let other_view = other.native_domain_selection_in(scope).unwrap();
         assert_eq!(issuer_view.current(), other_view.current());
-        assert_eq!(issuer_view.roots().len(), 1);
-        assert_eq!(other_view.roots().len(), 1);
-        let (key, root) = issuer_view.roots().iter().next().unwrap();
-        assert_eq!(root.handle(), other_view.roots()[key].handle());
+        assert_eq!(issuer_view.selected().len(), 1);
+        assert_eq!(other_view.selected().len(), 1);
+        let key = ScopedNativeExport {
+            domain: issuer_view.current(),
+            binding: leases[0].binding(),
+            value: leases[0].value(),
+        };
+        let root = issuer_view.root(&key).unwrap().unwrap();
+        assert_eq!(
+            root.handle(),
+            other_view.root(&key).unwrap().unwrap().handle()
+        );
         assert_eq!(issuer.mutation_revision(), revision);
         assert!(other.rollback_source_admission(scope, &admission).is_none());
         assert_eq!(other.scope_snapshot(scope).unwrap(), current);

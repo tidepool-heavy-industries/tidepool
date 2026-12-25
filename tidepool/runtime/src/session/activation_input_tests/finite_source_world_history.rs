@@ -31,22 +31,18 @@ fn selected_package_roots(
         .expect("the actual source owner issues its selected native domain");
     let domain = selection.current();
     let mut roots = BTreeMap::<NativeCodeId, NativeInstanceLease>::new();
-    for (key, lease) in selection
-        .roots()
-        .iter()
-        .filter(|(key, _)| key.domain == domain)
-    {
+    for lease in selection.roots_in(domain).unwrap() {
         if !matches!(lease, NativeInstanceLease::Package(_)) {
             continue;
         }
-        if let Some(previous) = roots.get(&key.binding) {
+        if let Some(previous) = roots.get(&lease.binding_key()) {
             assert_eq!(
                 previous.instance(),
                 lease.instance(),
                 "one selected binding in this actual domain has one physical instance"
             );
         } else {
-            roots.insert(key.binding, lease.clone());
+            roots.insert(lease.binding_key(), lease.clone());
         }
     }
     (domain, roots)
@@ -360,13 +356,14 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
         .retain_lexical_scope(installation_a.scope())
         .unwrap();
     assert!(
-        !resident
+        resident
             .state
             .bindings()
             .native_domain_selection_in(captured_a.scope())
             .unwrap()
-            .roots()
-            .is_empty(),
+            .selected()
+            .next()
+            .is_some(),
         "the capture holds A's actual installed native instances"
     );
 
@@ -406,7 +403,8 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
         let domains = resident.state.bindings().native_domain_selection_in(
             public_b,
         ).unwrap();
-        let observed = domains.roots().iter().filter_map(|(key, lease)| {
+        let observed = domains.selected().filter_map(|lease| {
+            let key = (lease.binding_key(), lease.value());
             let NativeInstanceLease::Package(package) = lease else { return None; };
             Some((key, lease.instance(), package.image().group() == expected.image().group(),
                 Arc::ptr_eq(package.image().image(), expected.image().image()),

@@ -37,6 +37,24 @@ published names. No one of these facts establishes either of the others.
    closed terms or their own qualified imports. A later published definition
    can take over the name.
 
+## Sharing a declaration's environment
+
+A declaration captures a reference to the
+[lexical graph](../tidepool/codegen/src/binding_table/source_domains.rs)
+visible when it was checked. Suppose `E` captures `D` and the notebook can
+also reach `D` directly. Both paths can share a frozen record. A later
+choice of a native value through `E` changes only that path. A World
+continuation shares the original slot identities, while a lexical fork
+starts a new set. A snapshot alone keeps no native slot alive.
+
+Visit each distinct record once when checking the graph. Follow a specific
+path when resolving a name. Enumerating every path to produce an inventory
+can turn a linear sequence of declarations into exponentially many entries.
+The [native machine](../tidepool/codegen/src/prepared_program/machine/native_slots.rs)
+checks each requested path and acquires each physical export once. If a
+request rolls back and another selects the same export again, the later
+installation has its own receipt. A sibling publication must preserve it.
+
 ## What a resumed actor can rely on
 
 The [committed root](../exomonad/actor/src/resident_actor.rs) pairs its

@@ -1228,8 +1228,9 @@ mod tests {
             table
                 .native_domain_selection_in(public)
                 .unwrap()
-                .roots()
-                .is_empty(),
+                .selected()
+                .next()
+                .is_none(),
             "generic custody publication does not select a package instance"
         );
         assert!(matches!(
@@ -1239,8 +1240,9 @@ mod tests {
         assert!(table
             .native_domain_selection_in(public)
             .unwrap()
-            .roots()
-            .is_empty());
+            .selected()
+            .next()
+            .is_none());
         let prepared = table
             .prepare_world_publication(&private_selection, Unchanged)
             .unwrap();
@@ -1248,19 +1250,20 @@ mod tests {
         let selected = table.native_domain_selection_in(public).unwrap();
         assert_eq!(selected.current(), domain);
         assert_eq!(
-            selected.roots().len(),
+            selected.selected().len(),
             1,
             "one actual selected package root"
         );
-        let held = selected.roots().values().next().unwrap();
+        let held = selected.roots_in(domain).unwrap().next().unwrap();
         assert_eq!(held.instance(), actual.instance());
         assert_eq!(held.handle(), actual.handle());
         assert!(
             table
                 .native_domain_selection_in(capture)
                 .unwrap()
-                .roots()
-                .is_empty(),
+                .selected()
+                .next()
+                .is_none(),
             "the preexisting capture retains its immutable empty selection"
         );
         drop(selected);
@@ -1340,18 +1343,16 @@ mod tests {
             .unwrap();
         table.reserve_promotion(merged_prepared).unwrap().commit();
         let latest = table.scope_snapshot(public).unwrap();
-        let latest_roots = table
-            .native_domain_selection_in(public)
-            .unwrap()
-            .roots()
-            .clone();
-        assert_eq!(latest_roots.len(), 3);
-        assert!(latest_roots
-            .values()
-            .any(|lease| lease.handle() == later_actual.handle()));
-        assert!(latest_roots
-            .values()
-            .any(|lease| lease.handle() == merged_actual.handle()));
+        let latest_roots = table.native_domain_selection_in(public).unwrap();
+        assert_eq!(latest_roots.current(), domain);
+        assert_eq!(latest_roots.selected().len(), 3);
+        assert_eq!(latest_roots.roots_in(domain).unwrap().count(), 3);
+        for installed in [&later_actual, &merged_actual] {
+            assert!(latest_roots
+                .roots_in(domain)
+                .unwrap()
+                .any(|lease| lease.handle() == installed.handle()));
+        }
 
         let parked_completed = table.scope_snapshot(parked).unwrap();
         let parked_delta = table
@@ -1362,15 +1363,19 @@ mod tests {
             .unwrap();
         table.reserve_promotion(unchanged).unwrap().commit();
         assert_eq!(table.scope_snapshot(public).unwrap(), latest);
-        let after_roots = table
-            .native_domain_selection_in(public)
-            .unwrap()
-            .roots()
-            .clone();
-        assert_eq!(after_roots.len(), latest_roots.len());
-        for (key, before) in &latest_roots {
+        let after_roots = table.native_domain_selection_in(public).unwrap();
+        assert_eq!(after_roots.current(), domain);
+        assert_eq!(after_roots.selected().len(), latest_roots.selected().len());
+        assert_eq!(after_roots.roots_in(domain).unwrap().count(), 3);
+        for before in latest_roots.roots_in(domain).unwrap() {
+            let key = crate::prepared_program::ScopedNativeExport {
+                domain,
+                binding: before.binding_key(),
+                value: before.value(),
+            };
             let after = after_roots
-                .get(key)
+                .root(&key)
+                .unwrap()
                 .expect("later public source remains selected");
             assert_eq!(after.instance(), before.instance());
             assert_eq!(after.handle(), before.handle());
@@ -1476,12 +1481,15 @@ mod tests {
         );
         publish_selected(&mut table, seed, public, owner(3));
         let original = table.scope_snapshot(public).unwrap();
-        assert!(table
-            .native_domain_selection_in(public)
+        let selected = table.native_domain_selection_in(public).unwrap();
+        let seed_domain = selected
+            .domain_for_owner(selected.current(), &owner(3))
+            .unwrap();
+        assert!(selected
+            .roots_in(seed_domain)
             .unwrap()
-            .roots()
-            .values()
             .any(|lease| lease.handle() == seed_lease.handle()));
+        drop(selected);
 
         let private = table.fork_world_execution_scope(public, &original).unwrap();
 
@@ -1497,10 +1505,13 @@ mod tests {
             .freeze_world_bindings(&original, &completed, &[])
             .unwrap();
         let selected = table.native_domain_selection_in(public).unwrap();
-        assert_eq!(selected.roots().len(), 2);
+        assert_eq!(selected.selected().len(), 2);
+        let later_domain = selected
+            .domain_for_owner(selected.current(), &owner(5))
+            .unwrap();
         assert!(selected
-            .roots()
-            .values()
+            .roots_in(later_domain)
+            .unwrap()
             .any(|lease| lease.handle() == later_lease.handle()));
         drop(selected);
 
@@ -1510,10 +1521,16 @@ mod tests {
         table.reserve_promotion(prepared).unwrap().commit();
         assert!(table.retire_scope(private).unwrap().bindings.is_empty());
         let selected = table.native_domain_selection_in(public).unwrap();
-        assert_eq!(selected.roots().len(), 2);
+        assert_eq!(selected.selected().len(), 2);
+        assert_eq!(
+            selected
+                .domain_for_owner(selected.current(), &owner(5))
+                .unwrap(),
+            later_domain
+        );
         let held = selected
-            .roots()
-            .values()
+            .roots_in(later_domain)
+            .unwrap()
             .find(|lease| lease.handle() == later_lease.handle())
             .unwrap();
         let readable = machine
@@ -1580,7 +1597,7 @@ mod tests {
             table
                 .native_domain_selection_in(disjoint_public)
                 .unwrap()
-                .roots()
+                .selected()
                 .len(),
             3,
             "seed, public B, and disjoint private A all remain selected"
@@ -1640,7 +1657,7 @@ mod tests {
         let before = table
             .native_domain_selection_in(conflict_public)
             .unwrap()
-            .roots()
+            .selected()
             .len();
         assert!(before >= 2);
         let private_selection = table
@@ -1654,14 +1671,13 @@ mod tests {
             table
                 .native_domain_selection_in(conflict_public)
                 .unwrap()
-                .roots()
+                .selected()
                 .len(),
             before
         );
         let selected = table.native_domain_selection_in(conflict_public).unwrap();
         assert!(!selected
-            .roots()
-            .values()
+            .selected()
             .any(|lease| lease.handle() == private_lease.handle()));
         drop(selected);
 
@@ -1808,16 +1824,19 @@ mod tests {
             table
                 .native_domain_selection_in(scopes[0])
                 .unwrap()
-                .roots()
+                .selected()
                 .len(),
             1
         );
         assert!(
             table
-                .source_domain_selection_in(scopes[0])
+                .native_domain_selection_in(scopes[0])
                 .unwrap()
-                .inherited()
-                .is_empty(),
+                .selected()
+                .all(|lease| matches!(
+                    lease,
+                    crate::prepared_program::NativeInstanceLease::Package(_)
+                )),
             "package custody grants no HOME selection"
         );
         let foreign_request = foreign_package.request(domains[0], ValueId(1)).unwrap();
@@ -1860,9 +1879,11 @@ mod tests {
             .admit(&mut table, scopes[0], vec![sibling])
             .ok()
             .unwrap();
-        let reused = table
-            .retained_world_native_attachment(&permit, &witness)
+        let batch = machine
+            .retain_world_native_exports(&table, [(&permit, &witness)])
             .unwrap();
+        assert!(batch.acquired.is_empty());
+        let reused = batch.attachments.into_values().next().unwrap();
         assert_eq!(reused.lease().handle(), sibling_handle);
         let repeated = table
             .register_source_instances_in_domains(scopes[0], vec![reused], &machine)
@@ -1922,7 +1943,7 @@ mod tests {
             table
                 .native_domain_selection_in(capture)
                 .unwrap()
-                .roots()
+                .selected()
                 .len(),
             2
         );

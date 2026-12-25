@@ -931,19 +931,7 @@ impl NativeInstantiationPlan {
                 .get(&occurrence.program)
                 .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
             let binding = program.code().id();
-            let anchor = selection
-                .roots()
-                .range(
-                    ScopedNativeExport {
-                        domain: occurrence.domain,
-                        binding,
-                        value: ValueId(0),
-                    }..,
-                )
-                .next()
-                .and_then(|(key, lease)| {
-                    (key.domain == occurrence.domain && key.binding == binding).then_some(lease)
-                });
+            let anchor = selection.anchor(occurrence.domain, binding)?;
             let request = program
                 .request(occurrence.domain, value)
                 .map_err(PreparedRuntimeError::Install)?;
@@ -1314,8 +1302,7 @@ impl PreparedEngine {
         let mut late_roots = Vec::<NativeInstanceLease>::new();
         let mut native_slots = Vec::with_capacity(instantiation.native_permits.len());
         let result = (|| {
-            let mut attachments = Vec::new();
-            let mut existing = BTreeMap::new();
+            let mut anchored = Vec::new();
             let mut requests = Vec::new();
             for (&(occurrence, value), permit) in &instantiation.native_permits {
                 let program = &instantiation.programs[&occurrence.program];
@@ -1327,20 +1314,7 @@ impl PreparedEngine {
                     continue;
                 }
                 if let Some(witness) = instantiation.native_anchors.get(&occurrence) {
-                    let attachment =
-                        match bindings.retained_world_native_attachment(permit, witness) {
-                            Some(held) => held,
-                            None => {
-                                let issued = self
-                                    .machine
-                                    .retain_world_native_export(witness, permit)
-                                    .map_err(PreparedRuntimeError::Install)?;
-                                late_roots.push(issued.lease().clone());
-                                issued
-                            }
-                        };
-                    existing.insert((occurrence, value), attachment.lease().clone());
-                    attachments.push(attachment);
+                    anchored.push((permit, witness));
                 } else {
                     requests.push(BatchLeaseRequest::new(
                         remapped[&occurrence],
@@ -1348,12 +1322,27 @@ impl PreparedEngine {
                     ));
                 }
             }
+            let retained = self
+                .machine
+                .retain_world_native_exports(bindings, anchored)
+                .map_err(PreparedRuntimeError::Install)?;
+            late_roots = retained.acquired;
+            let existing = |occurrence: &NativeOccurrence, value: &ValueId| {
+                retained
+                    .attachments
+                    .get(&ScopedNativeExport {
+                        domain: occurrence.domain,
+                        binding: occurrence.program,
+                        value: *value,
+                    })
+                    .map(|attachment| attachment.lease())
+            };
             let import = |slot: &ScopedNativeSlot| -> Result<BatchImport, PreparedRuntimeError> {
                 match slot {
                     ScopedNativeSlot::Local {
                         occurrence, value, ..
                     } => {
-                        if let Some(lease) = existing.get(&(*occurrence, *value)) {
+                        if let Some(lease) = existing(occurrence, value) {
                             Ok(BatchImport::Native {
                                 handle: lease.handle(),
                             })
@@ -1446,7 +1435,7 @@ impl PreparedEngine {
                             // including literal imports that have no heap lease.
                             let reused = instantiation.native_anchors.get(occurrence)
                                 .map(|witness| witness.instance())
-                                .or_else(|| existing.get(&(*occurrence, *value)).map(|lease| lease.instance()));
+                                .or_else(|| existing(occurrence,value).map(|lease| lease.instance()));
                             if let Some(instance) = reused {
                                 let held = self.programs.get(&instance.program()).ok_or_else(|| PreparedRuntimeError::certified_target_owners())?;
                                 facts.native_sources.merge(&held.native_sources);
@@ -1548,7 +1537,8 @@ impl PreparedEngine {
                 None
             };
             let target = programs.pop().expect("target follows dependency groups");
-            attachments.extend(installed.source_attachments);
+            let mut attachments = installed.source_attachments;
+            attachments.extend(retained.attachments.into_values());
             Ok(CertifiedTurnInstall {
                 target,
                 groups: programs,
