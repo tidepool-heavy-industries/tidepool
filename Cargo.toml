@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "exomonad/cli",
     "exomonad/jev-integration",
     "exomonad/host",
     "exomonad/actor",

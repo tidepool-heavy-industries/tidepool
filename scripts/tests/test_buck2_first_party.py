@@ -1437,16 +1437,29 @@ mod rooted_controls {{
 
     def test_workspace_check_declares_the_compiler_used_by_its_child_cli(self):
         metadata = json.loads(self.metadata.read_text())
-        facade = next(package for package in metadata["packages"] if package["name"] == "exomonad-host")
-        facade["targets"].append({
-            "name": "exomonad_workspace_check", "kind": ["test"], "edition": "2021",
-            "src_path": str(self.root / "exomonad/host/tests/exomonad_workspace_check.rs"),
-        })
+        integrations = ("exomonad_workspace_check", "exomonad_namespace_entry")
+        cli = self.package("exomonad-cli", "exomonad/cli", [
+            ("exomonad", "bin", "src/bin/exomonad.rs"),
+            *((target, "test", f"tests/{target}.rs") for target in integrations),
+        ])
+        metadata["packages"].append(cli)
+        metadata["workspace_members"].append(cli["id"])
         self.metadata.write_text(json.dumps(metadata))
-        self.write("exomonad/host/tests/exomonad_workspace_check.rs", "#[test] fn check() {}\n")
-        result = self.generate("--package", "exomonad-host", "--no-default-features", "exomonad-host")
+        self.write("exomonad/cli/Cargo.toml", "[package]\nname = 'exomonad-cli'\n")
+        self.write("exomonad/cli/src/bin/exomonad.rs", "fn main() {}\n")
+        for target in integrations:
+            self.write(f"exomonad/cli/tests/{target}.rs",
+                       '#[test] fn check() { let _ = env!("CARGO_BIN_EXE_exomonad"); }\n')
+        result = self.generate("--package", "exomonad-cli")
         self.assertEqual(result.returncode, 0, result.stderr)
-        group = self.rule("exomonad/host", "exomonad_workspace_check", "tidepool_rust_isolated_test")
+        for target in integrations:
+            rule = self.rule("exomonad/cli", target, "tidepool_rust_isolated_test")
+            self.assertEqual(rule["compile_env"], {"CARGO_BIN_EXE_exomonad": "$(location //exomonad/cli:exomonad)"})
+            self.assertIn("toolchains//:exomonad_runtime_tools", rule["resources"])
+            self.assertIn("//build/rust:workspace_git_bundle", rule["resources"])
+        namespace = self.rule("exomonad/cli", "exomonad_namespace_entry", "tidepool_rust_isolated_test")
+        self.assertNotIn("TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT", namespace["resource_env"])
+        group = self.rule("exomonad/cli", "exomonad_workspace_check", "tidepool_rust_isolated_test")
         for name, value in {
             "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
             "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",

@@ -13,10 +13,6 @@ keywords = ["haskell", "jit", "cranelift", "effects", "compiler"]
 categories = ["compilers"]
 
 [[bin]]
-name = "exomonad"
-path = "src/bin/exomonad.rs"
-
-[[bin]]
 name = "exomonad-view-helper"
 path = "src/bin/exomonad-view-helper.rs"
 test = false
@@ -56,7 +52,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal", "net", "io-
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
-clap.workspace = true
 axum.workspace = true
 glob.workspace = true
 frunk.workspace = true

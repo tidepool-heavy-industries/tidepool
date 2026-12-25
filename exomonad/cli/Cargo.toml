@@ -1,0 +1,34 @@
+[package]
+name = "exomonad-cli"
+autobins = false
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Exomonad command-line entry point"
+readme = "../../README.md"
+
+[[bin]]
+name = "exomonad"
+path = "src/bin/exomonad.rs"
+
+[dependencies]
+clap.workspace = true
+exomonad-actor.workspace = true
+exomonad-host.workspace = true
+exomonad-node.workspace = true
+exomonad-run-map.workspace = true
+harness.workspace = true
+serde_json.workspace = true
+tidepool-codegen.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -79,7 +79,7 @@ enum Command {
         #[arg(long)]
         until_unix_ms: Option<u64>,
         /// Lower bound relative to now, e.g. `90s`, `15m`, `2h`.
-        #[arg(long, conflicts_with = "from_unix_ms", value_parser = exomonad_host::run_map::parse_duration_ms)]
+        #[arg(long, conflicts_with = "from_unix_ms", value_parser = exomonad_run_map::parse_duration_ms)]
         since: Option<u64>,
         /// Number of slowest hosted calls to list.
         #[arg(long, default_value_t = 15)]
@@ -390,22 +390,22 @@ async fn run(command: Command) -> Result<(), HostCommandError> {
                 .map_err(HostCommandError::other)?;
 
             let codex_home = None;
-            let observation = exomonad_host::run_map::Observation {
+            let observation = exomonad_run_map::Observation {
                 now_unix_ms,
                 codex_home,
                 slowest_calls: slowest,
             };
-            let report = exomonad_host::run_map::read_observed_run_filtered(
+            let report = exomonad_run_map::read_observed_run_filtered(
                 &run_dir,
-                exomonad_host::run_map::Limits::default(),
-                exomonad_host::run_map::TimeWindow {
+                exomonad_run_map::Limits::default(),
+                exomonad_run_map::TimeWindow {
                     from_unix_ms: since
                         .map(|since| now_unix_ms.saturating_sub(since))
                         .or(from_unix_ms),
                     until_unix_ms,
                 },
                 &observation,
-                &exomonad_host::run_map::TimelineFilter {
+                &exomonad_run_map::TimelineFilter {
                     actor,
                     execution,
                     call_id,

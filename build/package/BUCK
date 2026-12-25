@@ -113,7 +113,7 @@ cp "$PWD/$(location root//:embedded_web_provenance_script)" "$SOURCE/scripts/emb
 
 local_runtime(
     name = "local_runtime",
-    host = "//exomonad/host:exomonad",
+    host = "//exomonad/cli:exomonad",
     view_helper = "//exomonad/host:exomonad-view-helper",
     frontend = "//tidepool/extract-cmd:tidepool-extract",
     worker = "//bridge/haskell:tidepool_extract_bin",

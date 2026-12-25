@@ -83,6 +83,7 @@ PROFILE_NAME = "embedded-native"
 # generators share this roster so a new development dependency cannot disappear
 # from the Reindeer inputs while remaining present in a first-party test target.
 NATIVE_PACKAGES = frozenset({
+    "exomonad-cli",
     "tidepool-atomic-write", "tidepool-repr", "tidepool-heap", "tidepool-bignum",
     "tidepool-bridge", "tidepool-effect", "tidepool-codegen", "tidepool-extract-cmd",
     "tidepool-extract-report", "tidepool-toolchain", "tidepool-bridge-derive",

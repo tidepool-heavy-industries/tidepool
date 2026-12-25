@@ -14,6 +14,7 @@ FEATURES = SCRIPT.with_name("buck2_cargo_features.py")
 PROFILE = SCRIPT.with_name("native-profile.toml")
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 ROOT_NAMES = (
+    "exomonad-cli",
     "tidepool-atomic-write", "tidepool-repr", "tidepool-heap",
     "tidepool-bignum", "tidepool-bridge", "tidepool-effect", "tidepool-codegen",
     "tidepool-extract-cmd", "tidepool-extract-report", "tidepool-toolchain",

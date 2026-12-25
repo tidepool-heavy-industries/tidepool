@@ -769,7 +769,7 @@ def test_runtime_inputs(package_name, target_name, unit=False):
         resource_env["TIDEPOOL_GHC"] = "$(exe toolchains//:ghc)"
         resource_env["TIDEPOOL_DOUBLE_ORACLE_SOURCE"] = "$(location :show_double_oracle_source)"
         resources.extend(["toolchains//:ghc", ":show_double_oracle_source"])
-    if package_name in {"exomonad-host", "exomonad-actor"}:
+    if package_name in {"exomonad-host", "exomonad-cli", "exomonad-actor"}:
         resource_env["TIDEPOOL_TEST_FIXTURE_ROOT"] = "$(location //bridge/testing:haskell_test_fixtures)"
         resources.append("//bridge/testing:haskell_test_fixtures")
     if package_name == "tidepool-codegen" and unit:
@@ -791,8 +791,9 @@ def test_runtime_inputs(package_name, target_name, unit=False):
             and target_name in {"daemon_integration", "transaction_integration", "build_products_ownership", "retained_fingerprint"})
         or (package_name == "exomonad-host" and target_name in {
             "facade_prepared_recipe_contract_test", "facade_recipe_source_capture_test",
-            "exomonad_action_surface", "exomonad_workspace_check",
+            "exomonad_action_surface",
         })
+        or (package_name == "exomonad-cli" and target_name == "exomonad_workspace_check")
         or (package_name == "tidepool-mcp" and not unit and target_name == "mcp")
     ):
         inputs.haskell_worker = True
@@ -858,7 +859,7 @@ def test_runtime_inputs(package_name, target_name, unit=False):
     if package_name == "tidepool-protocol":
         resource_env["RUSTFMT"] = "$(exe toolchains//:rustfmt)"
         resources.append("toolchains//:rustfmt")
-    if package_name == "exomonad-host":
+    if package_name in {"exomonad-host", "exomonad-cli"}:
         resource_env["EXOMONAD_WORKSPACE_GITLINK"] = "$(location //build/rust:workspace_gitlink)"
         resource_env["EXOMONAD_WORKSPACE_GIT_BUNDLE"] = "$(location //build/rust:workspace_git_bundle)"
         resource_env["PATH"] = "$(location toolchains//:exomonad_runtime_tools)/bin"
@@ -1391,7 +1392,7 @@ def homogeneous_execution_setup(package, directory, binary, target, *, execution
     }:
         compiler = CompilerOwnership.OWNED_ROOTED
         inputs = rooted_runtime_inputs(inputs)
-    if package == "exomonad-host" and target == "exomonad_workspace_check":
+    if package == "exomonad-cli" and target == "exomonad_workspace_check":
         compiler = CompilerOwnership.ROOTED
         inputs = rooted_runtime_inputs(inputs)
     if package == "tidepool-mcp" and target == "mcp":
