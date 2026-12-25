@@ -1,0 +1,29 @@
+[package]
+name = "exomonad-model-turn"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Cell model invocations and retained Harness continuations"
+
+[dependencies]
+exomonad-actor.workspace = true
+exomonad-tool.workspace = true
+harness.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tidepool-bridge-effects.workspace = true
+tidepool-handlers.workspace = true
+tidepool-repr.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait = "0.1"
+tidepool-mcp.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

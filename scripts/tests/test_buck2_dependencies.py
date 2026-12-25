@@ -19,7 +19,7 @@ ROOT_NAMES = (
     "tidepool-bignum", "tidepool-bridge", "tidepool-effect", "tidepool-codegen",
     "tidepool-extract-cmd", "tidepool-extract-report", "tidepool-toolchain",
     "tidepool-bridge-derive", "tidepool-runtime",
-    "exomonad-assets", "exomonad-host", "exomonad-model", "exomonad-tool", "tidepool-bridge-effects",
+    "exomonad-assets", "exomonad-host", "exomonad-model", "exomonad-model-turn", "exomonad-tool", "tidepool-bridge-effects",
     "exomonad-node", "exomonad-worktree", "exomonad-workspace", "exomonad-actor", "jev-integration",
     "tidepool-mcp", "tidepool-handlers", "tidepool", "tidepool-testing",
     "tidepool-test-data", "tidepool-prepared-corpus", "tidepool-protocol",

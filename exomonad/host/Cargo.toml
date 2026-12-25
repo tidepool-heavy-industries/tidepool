@@ -35,6 +35,7 @@ tidepool-handlers.workspace = true
 exomonad-worktree.workspace = true
 exomonad-workspace.workspace = true
 exomonad-model.workspace = true
+exomonad-model-turn.workspace = true
 exomonad-actor.workspace = true
 exomonad-assets.workspace = true
 exomonad-tool.workspace = true

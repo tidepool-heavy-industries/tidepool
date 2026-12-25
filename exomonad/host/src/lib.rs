@@ -7,7 +7,6 @@
 pub mod actor_host;
 pub mod exomonad;
 pub mod haskell_sources;
-pub mod model_turn;
 pub mod operator;
 
 mod generated;

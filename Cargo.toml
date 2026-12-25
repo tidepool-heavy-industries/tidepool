@@ -6,6 +6,7 @@ members = [
     "exomonad/actor",
     "exomonad/assets",
     "exomonad/model",
+    "exomonad/model-turn",
     "exomonad/node",
     "exomonad/run-map",
     "exomonad/run-state",
@@ -75,6 +76,7 @@ tidepool-extract-report = { version = "0.1.0", path = "tidepool/extract-report" 
 tidepool-handlers = { version = "0.1.0", path = "bridge/handlers" }
 tidepool-heap = { version = "0.1.0", path = "tidepool/heap" }
 tidepool-mcp = { version = "0.1.0", path = "bridge/mcp" }
+exomonad-model-turn = { version = "0.1.0", path = "exomonad/model-turn" }
 exomonad-model = { version = "0.1.0", path = "exomonad/model" }
 exomonad-node = { version = "0.1.0", path = "exomonad/node" }
 exomonad-run-map = { version = "0.1.0", path = "exomonad/run-map" }

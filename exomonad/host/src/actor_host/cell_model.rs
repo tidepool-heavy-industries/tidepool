@@ -16,10 +16,8 @@ use tidepool_repr::{DataConTable, PrincipalId};
 use tidepool_runtime::session::WorkbenchExecutionId;
 
 use super::{embedded_harness::EmbeddedHarnessRuntime, embedded_service::EmbeddedService};
-use crate::{
-    exomonad::model_catalog::{ResolvedCatalog, ResolvedModel},
-    model_turn::{CellModelService, ModelPolicy},
-};
+use crate::exomonad::model_catalog::{ResolvedCatalog, ResolvedModel};
+use exomonad_model_turn::{CellModelService, ModelPolicy, SelectedTransport};
 
 type ProviderTransport<C> = dyn Fn(&str) -> Result<C, String> + Send + Sync;
 
@@ -52,7 +50,7 @@ impl<A: Auth + 'static, C: ResponsesTransport + 'static> EmbeddedCellModelFactor
     fn selected_transport(
         &self,
         descriptor: &ActorDescriptor,
-    ) -> Result<Arc<crate::model_turn::SelectedTransport<C>>, String> {
+    ) -> Result<Arc<SelectedTransport<C>>, String> {
         let catalog = self
             .catalog
             .clone()

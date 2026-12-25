@@ -1021,7 +1021,7 @@ def host_pure_inputs():
 def unit_families(package, target):
     base = test_runtime_inputs(package, target, unit=True)
     if package == "exomonad-host":
-        pure = ["haskell_sources", "model_turn", "operator",
+        pure = ["haskell_sources", "operator",
                 "actor_host::embedded_policy::tests",
                 "actor_host::embedded_policy::operation_settlement_tests",
                 "actor_host::model_free::tests",
