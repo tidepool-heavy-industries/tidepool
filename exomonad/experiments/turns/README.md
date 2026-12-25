@@ -284,6 +284,27 @@ turns against the actual task and diff. A judgment is a lead, never a test
 receipt. Use `timeline.py RUN_ROOT TRACE --preview 240` with the paths from
 the summary for private, bounded previews.
 
+Use `response.transport` to see the requested and returned model, reasoning
+effort, dispatch, end condition and timing. Total time includes queue time.
+For a dispatched response with a positive body duration and a usable completion
+time, `stream` is the approximate half-open interval
+`[completion - body_elapsed_ms, completion)` in Unix milliseconds.
+`response.overlaps` lists the request IDs of other measured streams active
+during that interval. Look up those rows for the actors, incarnations and
+bounds. These intervals describe observed streaming. GPU time is unknown.
+
+`response.usage` reports input, cached, output and reasoning tokens from
+Harness usage events. Reasoning is part of output. An unreported total can
+still have individual counters. Zero is a measurement and null is unknown.
+A transport event alone cannot establish usage.
+
+The reader projects v3 transport and usage events independently by request ID.
+A missing event leaves that projection `missing`. Multiple events are
+`ambiguous`. A malformed event makes the projection `invalid` with an
+`invalid_count`, even if another event is valid. In those last two cases
+valid alternatives remain in `attempts` or `observations`. The timeline
+keeps one row per inference and excludes ambiguous intervals from overlaps.
+
 Each timeline row has a separate `review` with its own trace lines, coverage,
 scores and failure. A legacy primary lacks a review selection. An empty
 selection means `skipped`. For a selected review, the reader checks the

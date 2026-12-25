@@ -21,7 +21,7 @@ class TimelineTest(unittest.TestCase):
         db.executescript("""
             CREATE TABLE requests(id,parent_id,branch,embedded_run,embedded_incarnation,created_at);
             CREATE TABLE provider_requests(request_id,state,completion_event,issued_json);
-            CREATE TABLE events(id,request_id,created_at);
+            CREATE TABLE events(id INTEGER PRIMARY KEY,request_id,created_at,kind,payload);
             CREATE TABLE decisions(request_id,hook,decision,evidence,created_at,latency_ms);
             CREATE TABLE provider_items(request_id,output_index,item_hash);
             CREATE TABLE items(hash,json);
@@ -37,7 +37,7 @@ class TimelineTest(unittest.TestCase):
               ('b','completed',3,'{"purpose":"inference"}'),
               ('c','completed',4,'{"purpose":"inference"}'),
               ('d','interrupted',NULL,'{"purpose":"inference"}');
-            INSERT INTO events VALUES (1,'a',12),(3,'b',21);
+            INSERT INTO events(id,request_id,created_at) VALUES (1,'a',12),(3,'b',21);
             INSERT INTO decisions VALUES
               ('a','before-request','"Send"','null',10,0),
               ('a','after-turn','"succeeded"','{"actor":"/root","incarnation":"2"}',19,4),
@@ -87,6 +87,30 @@ class TimelineTest(unittest.TestCase):
         if events:
             self.trace.write_text('{"version":1}\n' + "".join(json.dumps(e) + "\n" for e in events))
         return list(timeline.rows(self.run_root, self.trace, preview=preview, report=report))
+
+    def transport(self, **updates):
+        payload = dict(
+            version=3, requested_model="requested", returned_model="returned",
+            effective_reasoning="high", end="clean_eof", dispatch_attempted=True,
+            completed_at_unix_ms=1000, queue_ms=250, total_ms=900, body_elapsed_ms=400,
+        )
+        payload.update(updates)
+        return payload
+
+    def usage(self, **updates):
+        payload = dict(
+            version=3, reported=True, input_tokens=10, cached_tokens=0,
+            output_tokens=20, reasoning_tokens=None,
+        )
+        payload.update(updates)
+        return payload
+
+    def add_event(self, request, kind, payload, created=0):
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        self.db.execute(
+            "INSERT INTO events(request_id,created_at,kind,payload) VALUES(?,?,?,?)",
+            (request, created, kind, raw),
+        )
 
     def test_exact_join_and_provider_order(self):
         a, d, b = self.read({"stage": "other"}, self.event())
@@ -310,6 +334,216 @@ class TimelineTest(unittest.TestCase):
              missing["scores"], missing["failure"]),
             ("missing", [], None, None, None),
         )
+
+    def test_response_transport_and_usage_projection(self):
+        payload = self.transport(
+            usage={"input_tokens": 999}, raw="LEAK-RAW", headers="LEAK-HEADERS",
+            provider_text="LEAK-TEXT", response_id="LEAK-RESPONSE-ID", metadata="LEAK-META",
+        )
+        usage = self.usage(
+            input_tokens=120, cached_tokens=0, output_tokens=28, reasoning_tokens=7,
+            raw="LEAK-USAGE-RAW",
+        )
+        self.add_event("a", "responses_transport", payload)
+        self.add_event("a", "responses_usage", usage)
+        a, d, b = self.read()
+        self.assertEqual([a["request"], d["request"], b["request"]], ["a", "d", "b"])
+        transport = a["response"]["transport"]
+        self.assertEqual(transport["status"], "observed")
+        self.assertEqual(
+            (transport["requested_model"], transport["returned_model"],
+             transport["effective_reasoning"], transport["end"]),
+            ("requested", "returned", "high", "clean_eof"),
+        )
+        self.assertEqual(
+            (transport["dispatch_attempted"], transport["queue_ms"], transport["total_ms"],
+             transport["body_elapsed_ms"], transport["completed_at_unix_ms"]),
+            (True, 250, 900, 400, 1000),
+        )
+        self.assertEqual(transport["stream"], [600, 1000])
+        self.assertEqual(transport["stream_status"], "measured")
+        self.assertNotIn("attempts", transport)
+        observed = a["response"]["usage"]
+        self.assertEqual(observed["status"], "reported")
+        self.assertEqual(
+            (observed["reported"], observed["input_tokens"], observed["cached_tokens"],
+             observed["output_tokens"], observed["reasoning_tokens"]),
+            (True, 120, 0, 28, 7),
+        )
+        self.assertNotIn("observations", observed)
+        self.assertEqual(a["response"]["overlaps"], [])
+        serialized = json.dumps(a)
+        for marker in ("LEAK-", "999"):
+            self.assertNotIn(marker, serialized)
+
+    def test_stream_interval_requires_dispatch_positive_body_and_completion(self):
+        cases = [
+            ("not_dispatched", dict(dispatch_attempted=False), None, "not_dispatched"),
+            ("unknown_dispatch", dict(dispatch_attempted=None), None, "unknown_dispatch"),
+            ("zero_body", dict(body_elapsed_ms=0), None, "no_positive_body_elapsed"),
+            ("null_completion", dict(completed_at_unix_ms=None), None, "no_usable_completion"),
+            ("completion_before_body", dict(completed_at_unix_ms=300, body_elapsed_ms=400),
+             None, "no_usable_completion"),
+            ("measured", {}, [600, 1000], "measured"),
+        ]
+        for name, updates, stream, status in cases:
+            with self.subTest(case=name):
+                self.db.execute(
+                    "DELETE FROM events WHERE kind IN ('responses_transport','responses_usage')"
+                )
+                self.add_event("a", "responses_transport", self.transport(**updates))
+                row = self.read()[0]
+                transport = row["response"]["transport"]
+                self.assertEqual((transport["stream"], transport["stream_status"]),
+                                 (stream, status))
+                self.assertEqual(transport["queue_ms"], 250)
+
+    def test_missing_unreported_and_measured_zero_usage_differ(self):
+        a, d, b = self.read()
+        for row in (a, d, b):
+            self.assertEqual(row["response"]["transport"]["status"], "missing")
+            self.assertEqual(row["response"]["transport"]["stream"], None)
+            self.assertEqual(row["response"]["transport"]["stream_status"], "missing_transport")
+            self.assertIsNone(row["response"]["transport"]["dispatch_attempted"])
+            self.assertEqual(row["response"]["usage"], dict(
+                status="missing", reported=None, input_tokens=None, cached_tokens=None,
+                output_tokens=None, reasoning_tokens=None,
+            ))
+
+        self.add_event("a", "responses_usage", self.usage(
+            reported=False, input_tokens=0, cached_tokens=0, output_tokens=None, reasoning_tokens=0,
+        ))
+        unreported = self.read()[0]["response"]["usage"]
+        self.assertEqual(
+            (unreported["status"], unreported["reported"], unreported["input_tokens"]),
+            ("unreported", False, 0),
+        )
+
+        self.db.execute("DELETE FROM events WHERE kind='responses_usage'")
+        self.add_event("a", "responses_usage", self.usage(
+            reported=True, input_tokens=0, cached_tokens=0, output_tokens=0, reasoning_tokens=0,
+        ))
+        measured = self.read()[0]["response"]["usage"]
+        self.assertEqual(
+            (measured["status"], measured["reported"], measured["input_tokens"],
+             measured["cached_tokens"], measured["output_tokens"], measured["reasoning_tokens"]),
+            ("reported", True, 0, 0, 0, 0),
+        )
+        self.assertNotEqual(
+            (unreported["status"], unreported["reported"]),
+            (measured["status"], measured["reported"]),
+        )
+
+    def test_multiple_observations_are_ambiguous_and_never_multiply_rows(self):
+        self.add_event("a", "responses_transport", self.transport(
+            returned_model="one", completed_at_unix_ms=200, body_elapsed_ms=100, queue_ms=10,
+        ))
+        self.add_event("a", "responses_transport", self.transport(
+            returned_model="two", completed_at_unix_ms=400, body_elapsed_ms=100, queue_ms=20,
+        ))
+        self.add_event("a", "responses_usage", self.usage(input_tokens=1))
+        self.add_event("a", "responses_usage", self.usage(input_tokens=2, reported=False, output_tokens=None))
+        self.add_event("c", "responses_transport", self.transport(returned_model="foreign"))
+        self.add_event("c", "responses_usage", self.usage(input_tokens=999))
+        rows = self.read()
+        self.assertEqual([row["request"] for row in rows], ["a", "d", "b"])
+        a = rows[0]
+        transport = a["response"]["transport"]
+        self.assertEqual(transport["status"], "ambiguous")
+        self.assertEqual(transport["stream_status"], "ambiguous_transport")
+        self.assertIsNone(transport["returned_model"])
+        self.assertIsNone(transport["queue_ms"])
+        self.assertIsNone(transport["stream"])
+        self.assertEqual([item["returned_model"] for item in transport["attempts"]],
+                         ["one", "two"])
+        self.assertEqual([item["stream"] for item in transport["attempts"]],
+                         [[100, 200], [300, 400]])
+        usage = a["response"]["usage"]
+        self.assertEqual(usage["status"], "ambiguous")
+        self.assertIsNone(usage["reported"])
+        self.assertIsNone(usage["input_tokens"])
+        self.assertEqual([item["input_tokens"] for item in usage["observations"]], [1, 2])
+        self.assertEqual(rows[2]["response"]["transport"]["status"], "missing")
+
+    def test_invalid_observations_are_explicit_and_do_not_leak_payload(self):
+        cases = [
+            ("malformed_json", "LEAK-MALFORMED{"),
+            ("wrong_version", self.transport(version=2)),
+            ("bool_version", self.transport(version=True)),
+            ("negative_queue", self.transport(queue_ms=-1)),
+            ("bool_queue", self.transport(queue_ms=True)),
+            ("wrong_model_type", self.transport(returned_model=7)),
+            ("wrong_dispatch_type", self.transport(dispatch_attempted=1)),
+            ("null_body", self.transport(body_elapsed_ms=None)),
+            ("missing_end", {k: v for k, v in self.transport().items() if k != "end"}),
+        ]
+        for name, payload in cases:
+            with self.subTest(case=name):
+                self.db.execute("DELETE FROM events WHERE kind='responses_transport'")
+                self.add_event("a", "responses_transport", payload)
+                row = self.read()[0]
+                transport = row["response"]["transport"]
+                self.assertEqual(
+                    (transport["status"], transport["stream"], transport["stream_status"],
+                     transport["returned_model"]),
+                    ("invalid", None, "invalid_transport", None),
+                )
+                self.assertNotIn("LEAK-MALFORMED", json.dumps(row))
+
+        usage_cases = [
+            ("malformed", "LEAK-MALFORMED{"),
+            ("version", self.usage(version=2)),
+            ("missing_reported", {k: v for k, v in self.usage().items() if k != "reported"}),
+            ("reported_int", self.usage(reported=1)),
+            ("negative_count", self.usage(input_tokens=-1)),
+            ("bool_count", self.usage(cached_tokens=False)),
+            ("string_count", self.usage(output_tokens="1")),
+            ("missing_reported_total", self.usage(output_tokens=None)),
+            ("unreported_totals", self.usage(reported=False)),
+        ]
+        for name, payload in usage_cases:
+            with self.subTest(case=name):
+                self.db.execute("DELETE FROM events WHERE kind='responses_usage'")
+                self.add_event("a", "responses_usage", payload)
+                row = self.read()[0]
+                usage = row["response"]["usage"]
+                self.assertEqual(
+                    (usage["status"], usage["reported"], usage["input_tokens"],
+                     usage["cached_tokens"], usage["output_tokens"], usage["reasoning_tokens"]),
+                    ("invalid", None, None, None, None, None),
+                )
+                self.assertNotIn("LEAK-MALFORMED", json.dumps(row))
+
+    def test_malformed_retry_does_not_promote_the_remaining_attempt(self):
+        self.add_event("a", "responses_transport", self.transport())
+        self.add_event("a", "responses_transport", "malformed")
+        self.add_event("a", "responses_transport", {"version": 3})
+        self.add_event("a", "responses_usage", self.usage())
+        response = self.read()[0]["response"]
+        transport = response["transport"]
+        self.assertEqual(transport["status"], "invalid")
+        self.assertEqual(transport["invalid_count"], 2)
+        self.assertIsNone(transport["stream"])
+        self.assertEqual([a["stream"] for a in transport["attempts"]], [[600, 1000]])
+        self.assertEqual(response["usage"]["status"], "reported")
+
+    def test_measured_stream_intervals_annotate_half_open_overlaps(self):
+        self.add_event("a", "responses_transport", self.transport(
+            returned_model="a", completed_at_unix_ms=1000, body_elapsed_ms=400,
+        ))
+        self.add_event("d", "responses_transport", self.transport(
+            returned_model="d", completed_at_unix_ms=1000, body_elapsed_ms=400,
+        ))
+        self.add_event("b", "responses_transport", self.transport(
+            returned_model="b", completed_at_unix_ms=1300, body_elapsed_ms=300,
+        ))
+        a, d, b = self.read()
+        self.assertEqual(a["response"]["transport"]["stream"], [600, 1000])
+        self.assertEqual(d["response"]["transport"]["stream"], [600, 1000])
+        self.assertEqual(b["response"]["transport"]["stream"], [1000, 1300])
+        self.assertEqual(a["response"]["overlaps"], ["d"])
+        self.assertEqual(d["response"]["overlaps"], ["a"])
+        self.assertEqual(b["response"]["overlaps"], [])
 
 
 if __name__ == "__main__":

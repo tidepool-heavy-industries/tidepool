@@ -258,6 +258,126 @@ def annotation(row, matches):
     return "ok"
 
 
+TRANSPORT_TEXT_FIELDS = ("requested_model", "returned_model", "effective_reasoning", "end")
+TRANSPORT_TIME_FIELDS = ("completed_at_unix_ms", "queue_ms", "total_ms", "body_elapsed_ms")
+USAGE_COUNT_FIELDS = ("input_tokens", "cached_tokens", "output_tokens", "reasoning_tokens")
+
+
+def counters(payload, fields):
+    if not isinstance(payload, dict) or type(payload.get("version")) is not int or payload["version"] != 3:
+        return None
+    result = {key: payload.get(key) for key in fields}
+    if any(type(value) is not int or value < 0 for value in result.values() if value is not None):
+        return None
+    return result
+
+
+def transport_attempt(payload):
+    """Project one v3 transport observation, or None if it is malformed."""
+    attempt = counters(payload, TRANSPORT_TIME_FIELDS)
+    if attempt is None:
+        return None
+    for key in TRANSPORT_TEXT_FIELDS:
+        value = payload.get(key)
+        if value is not None and not isinstance(value, str):
+            return None
+        attempt[key] = value
+    dispatched = payload.get("dispatch_attempted")
+    if dispatched is not None and type(dispatched) is not bool:
+        return None
+    attempt["dispatch_attempted"] = dispatched
+    body = attempt["body_elapsed_ms"]
+    end = attempt["completed_at_unix_ms"]
+    if not attempt["end"] or body is None:
+        return None
+    if dispatched is None:
+        stream, stream_status = None, "unknown_dispatch"
+    elif not dispatched:
+        stream, stream_status = None, "not_dispatched"
+    elif body == 0:
+        stream, stream_status = None, "no_positive_body_elapsed"
+    elif end is None or end < body:
+        stream, stream_status = None, "no_usable_completion"
+    else:
+        stream, stream_status = [end - body, end], "measured"
+    attempt["stream"] = stream
+    attempt["stream_status"] = stream_status
+    return attempt
+
+
+def usage_observation(payload):
+    """Project one v3 usage observation, or None if it is malformed."""
+    observation = counters(payload, USAGE_COUNT_FIELDS)
+    if observation is None:
+        return None
+    reported = observation["input_tokens"] is not None and observation["output_tokens"] is not None
+    if payload.get("reported") is not reported:
+        return None
+    return dict(observation, reported=reported)
+
+
+def single_observation(items, fields, plural):
+    """A malformed event cannot make its sibling look like the only attempt."""
+    if len(items) == 1 and items[0] is not None:
+        return dict(status="observed", **items[0])
+    result = dict.fromkeys(fields)
+    if not items:
+        return dict(result, status="missing")
+    valid = [item for item in items if item is not None]
+    result[plural] = valid
+    if len(valid) != len(items):
+        return dict(result, status="invalid", invalid_count=len(items) - len(valid))
+    return dict(result, status="ambiguous")
+
+
+def responses(db, run, turns):
+    transports, usages = defaultdict(list), defaultdict(list)
+    for request, kind, raw in db.execute("""
+        SELECT e.request_id,e.kind,e.payload FROM events e
+        JOIN requests r ON r.id=e.request_id
+        WHERE r.embedded_run=? AND e.kind IN ('responses_transport','responses_usage')
+        ORDER BY e.id
+    """, (run,)):
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            payload = None
+        if kind == "responses_transport":
+            transports[request].append(transport_attempt(payload))
+        else:
+            usages[request].append(usage_observation(payload))
+
+    views = {}
+    intervals = []
+    for turn in turns:
+        request = turn["request"]
+        if request in views:
+            raise ValueError(f"duplicate inference request {request}")
+        transport = single_observation(
+            transports[request], TRANSPORT_TEXT_FIELDS + TRANSPORT_TIME_FIELDS
+            + ("dispatch_attempted", "stream"), "attempts",
+        )
+        if transport["status"] != "observed":
+            transport["stream_status"] = transport["status"] + "_transport"
+        elif transport["stream"] is not None:
+            intervals.append((*transport["stream"], request))
+        usage = single_observation(usages[request], ("reported", *USAGE_COUNT_FIELDS), "observations")
+        if usage["status"] == "observed":
+            usage["status"] = "reported" if usage["reported"] else "unreported"
+        views[request] = dict(transport=transport, usage=usage, overlaps=[])
+
+    # Each surviving interval overlaps the next start. Store just the request
+    # edges, once in each direction. Actor identity and bounds live on the row.
+    active = {}
+    for start, end, request in sorted(intervals):
+        active = {other: stop for other, stop in active.items() if start < stop}
+        for other in active:
+            views[other]["overlaps"].append(request)
+            views[request]["overlaps"].append(other)
+        active[request] = end
+    return views
+
+
 def provider_output(db, row, preview):
     request = row["request"]
     origin = dict(
@@ -328,7 +448,7 @@ def rows(root, trace, preview=0, report=None):
             decisions[request] = json.loads(decision), json.loads(evidence), latency, at
         # Only original inference responses. History edits and inherited calls
         # appear elsewhere in the same store, sometimes with identical call IDs.
-        for turn in db.execute("""
+        turns = db.execute("""
             SELECT r.embedded_run AS run, r.id AS request, r.branch AS actor,
                    r.embedded_incarnation AS incarnation, r.created_at AS created_ms,
                    p.state, e.created_at AS provider_completed_ms
@@ -336,7 +456,9 @@ def rows(root, trace, preview=0, report=None):
             LEFT JOIN events e ON e.id=p.completion_event AND e.request_id=r.id
             WHERE r.embedded_run=? AND json_extract(p.issued_json,'$.purpose')='inference'
             ORDER BY r.created_at,r.rowid
-        """, (root.name,)):
+        """, (root.name,)).fetchall()
+        by_request = responses(db, root.name, turns)
+        for turn in turns:
             row = dict(turn)
             key = row["actor"], row["incarnation"]
             numbers[key] += 1
@@ -349,6 +471,7 @@ def rows(root, trace, preview=0, report=None):
                     raise ValueError(f"wrong after-turn owner for {row['request']}")
                 row.update(hook=decision, hook_ms=latency, decision_ms=at)
             row["coverage"] = annotation(row, events.pop(row["request"], []))
+            row["response"] = by_request[row["request"]]
             yield row
     report["unmatched_lines"] = sorted(item.line for group in events.values() for item in group)
 
