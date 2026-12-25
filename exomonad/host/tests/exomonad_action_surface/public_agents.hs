@@ -27,18 +27,23 @@ type MinimalSpec = AgentSpec NoTools '[]
 minimalSpec :: MinimalSpec
 minimalSpec = defaultSpec
 
-spawnFresh :: Text -> Eff ActorEffects (Either SpawnError AgentRef)
+fixtureModel :: Model DeepSeek
+fixtureModel = deepSeek "fixture" "flash" (DeepSeekOptions DeepSeekLow)
+
+spawnFresh :: Text -> Eff '[AgentLaunch, SpawnAgent DeepSeek] (Either SpawnError AgentRef)
 spawnFresh prompt =
-  spawnSubagent (FreshCtx prompt) SameDir (defaultSpawnOptions minimalSpec)
+  spawnSubagent (FreshCtx prompt) SameDir (defaultSpawnOptions fixtureModel minimalSpec)
 
 spawnFromCheckpoint
-  :: ContextCheckpoint
+  :: ContextCheckpoint DeepSeek
   -> Workspace
-  -> Eff ActorEffects (Either SpawnError AgentRef)
+  -> Eff '[AgentLaunch, ForkAgent DeepSeek] (Either SpawnError AgentRef)
 spawnFromCheckpoint context workspace =
-  spawnSubagent (ForkCtx context) workspace (defaultSpawnOptions minimalSpec)
+  spawnSubagent (ForkCtx context) workspace (defaultSpawnOptions fixtureModel minimalSpec)
 
-spawnWithActualSpec :: SpawnOptions NoTools '[] -> Eff ActorEffects (Either SpawnError AgentRef)
+spawnWithActualSpec
+  :: SpawnOptions DeepSeek NoTools '[]
+  -> Eff '[AgentLaunch, SpawnAgent DeepSeek] (Either SpawnError AgentRef)
 spawnWithActualSpec options = spawnSubagent (FreshCtx "inspect the project") SameDir options
 
 submitRaw :: AgentRef -> Int -> Eff ActorEffects (Either RequestError (Request Text))

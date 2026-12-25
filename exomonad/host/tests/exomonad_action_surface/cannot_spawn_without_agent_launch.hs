@@ -12,7 +12,10 @@ type MinimalSpec = AgentSpec NoTools '[]
 minimalSpec :: MinimalSpec
 minimalSpec = defaultSpec
 
+fixtureModel :: Model DeepSeek
+fixtureModel = deepSeek "fixture" "flash" (DeepSeekOptions DeepSeekLow)
+
 -- The empty child capability row does not grant the caller spawn authority.
-branchOnSpawnAuthority :: Eff '[Replies, Watches] (Either SpawnError AgentRef)
+branchOnSpawnAuthority :: Eff '[SpawnAgent DeepSeek, Replies, Watches] (Either SpawnError AgentRef)
 branchOnSpawnAuthority = spawnSubagent (FreshCtx "inspect") SameDir
-  (defaultSpawnOptions minimalSpec)
+  (defaultSpawnOptions fixtureModel minimalSpec)

@@ -16,15 +16,20 @@ type MinimalSpec = AgentSpec NoTools '[]
 minimalSpec :: MinimalSpec
 minimalSpec = defaultSpec
 
+fixtureModel :: Model DeepSeek
+fixtureModel = deepSeek "fixture" "flash" (DeepSeekOptions DeepSeekLow)
+
+type DelegationEffects = '[AgentLaunch, SpawnAgent DeepSeek, Replies, Watches]
+
 data DelegationError
   = SpawnFailed SpawnError
   | RequestFailed AgentRef RequestError
   | AwaitFailed AgentRef AwaitError
 
-delegateAndAwait :: Text -> Eff ActorEffects (Either DelegationError Text)
+delegateAndAwait :: Text -> Eff DelegationEffects (Either DelegationError Text)
 delegateAndAwait input = do
   spawned <- spawnSubagent (FreshCtx "answer the next typed request") SameDir
-    (defaultSpawnOptions minimalSpec)
+    (defaultSpawnOptions fixtureModel minimalSpec)
   case spawned of
     Left issue -> pure (Left (SpawnFailed issue))
     Right agent -> do
@@ -37,10 +42,10 @@ delegateAndAwait input = do
 
 delegateAndWatch
   :: Text
-  -> Eff ActorEffects (Either DelegationError (AgentRef, Watch Text))
+  -> Eff DelegationEffects (Either DelegationError (AgentRef, Watch Text))
 delegateAndWatch input = do
   spawned <- spawnSubagent (FreshCtx "answer the next typed request") SameDir
-    (defaultSpawnOptions minimalSpec)
+    (defaultSpawnOptions fixtureModel minimalSpec)
   case spawned of
     Left issue -> pure (Left (SpawnFailed issue))
     Right agent -> do

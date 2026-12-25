@@ -13,6 +13,9 @@ type MinimalSpec = AgentSpec NoTools '[Console]
 minimalSpec :: MinimalSpec
 minimalSpec = defaultSpec
 
-spawnMinimal :: Eff '[AgentLaunch] (Either SpawnError AgentRef)
+fixtureModel :: Model DeepSeek
+fixtureModel = deepSeek "fixture" "flash" (DeepSeekOptions DeepSeekLow)
+
+spawnMinimal :: Eff '[AgentLaunch, SpawnAgent DeepSeek] (Either SpawnError AgentRef)
 spawnMinimal = spawnSubagent (FreshCtx "inspect the repository") SameDir
-  (defaultSpawnOptions minimalSpec)
+  (defaultSpawnOptions fixtureModel minimalSpec)

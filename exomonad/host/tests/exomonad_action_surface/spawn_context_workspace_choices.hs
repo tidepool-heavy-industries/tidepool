@@ -13,23 +13,26 @@ type MinimalSpec = AgentSpec NoTools '[]
 minimalSpec :: MinimalSpec
 minimalSpec = defaultSpec
 
-freshFork :: Text -> Eff ActorEffects (Either SpawnError AgentRef)
+fixtureModel :: Model DeepSeek
+fixtureModel = deepSeek "fixture" "flash" (DeepSeekOptions DeepSeekLow)
+
+freshFork :: Text -> Eff '[AgentLaunch, SpawnAgent DeepSeek] (Either SpawnError AgentRef)
 freshFork prompt = spawnSubagent (FreshCtx prompt) (ForkWorktree projectHead)
-  (defaultSpawnOptions minimalSpec)
+  (defaultSpawnOptions fixtureModel minimalSpec)
 
 forkFromCheckpoint
-  :: ContextCheckpoint
+  :: ContextCheckpoint DeepSeek
   -> Workspace
-  -> Eff ActorEffects (Either SpawnError AgentRef)
+  -> Eff '[AgentLaunch, ForkAgent DeepSeek] (Either SpawnError AgentRef)
 forkFromCheckpoint captured workspace =
-  spawnSubagent (ForkCtx captured) workspace (defaultSpawnOptions minimalSpec)
+  spawnSubagent (ForkCtx captured) workspace (defaultSpawnOptions fixtureModel minimalSpec)
 
-sharedDirectory :: Eff ActorEffects (Either SpawnError AgentRef)
+sharedDirectory :: Eff '[AgentLaunch, SpawnAgent DeepSeek] (Either SpawnError AgentRef)
 sharedDirectory = spawnSubagent (FreshCtx "inspect current files") SameDir
-  (defaultSpawnOptions minimalSpec)
+  (defaultSpawnOptions fixtureModel minimalSpec)
 
 retainedWorkspace
   :: WorkspaceHandle
-  -> Eff ActorEffects (Either SpawnError AgentRef)
+  -> Eff '[AgentLaunch, SpawnAgent DeepSeek] (Either SpawnError AgentRef)
 retainedWorkspace handle = spawnSubagent (FreshCtx "continue in this workspace")
-  (ExistingWorkspace handle) (defaultSpawnOptions minimalSpec)
+  (ExistingWorkspace handle) (defaultSpawnOptions fixtureModel minimalSpec)

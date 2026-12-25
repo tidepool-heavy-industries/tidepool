@@ -13,19 +13,24 @@ type MinimalSpec = AgentSpec NoTools '[]
 minimalSpec :: MinimalSpec
 minimalSpec = defaultSpec
 
-spawnWithOrdinaryLabel :: Text -> Eff ActorEffects (Either SpawnError AgentRef)
+fixtureModel :: Model DeepSeek
+fixtureModel = deepSeek "fixture" "flash" (DeepSeekOptions DeepSeekLow)
+
+spawnWithOrdinaryLabel
+  :: Text
+  -> Eff '[AgentLaunch, SpawnAgent DeepSeek] (Either SpawnError AgentRef)
 spawnWithOrdinaryLabel label = spawnSubagent (FreshCtx "inspect") SameDir
-  ((defaultSpawnOptions minimalSpec) { spawnLabel = Just label })
+  ((defaultSpawnOptions fixtureModel minimalSpec) { spawnLabel = Just label })
 
 requestWithOrdinaryLabel
   :: AgentRef
   -> Text
-  -> Eff ActorEffects (Either RequestError (Request Text))
+  -> Eff '[Replies] (Either RequestError (Request Text))
 requestWithOrdinaryLabel agent label = request agent ("check this" :: Text)
   (defaultRequestOptions { requestLabel = Just label })
 
 watchWithOrdinaryLabel
   :: Text
   -> Await Text
-  -> Eff ActorEffects (Watch Text)
+  -> Eff '[Watches] (Watch Text)
 watchWithOrdinaryLabel label = watch (Just label)

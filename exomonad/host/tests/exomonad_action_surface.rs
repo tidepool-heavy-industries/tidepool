@@ -40,6 +40,26 @@ fn exomonad_include_paths() -> Vec<PathBuf> {
     include
 }
 
+fn assert_missing_effect(error: &tidepool_runtime::CompileError, effect: &str) {
+    let failure = tidepool_runtime::classify_compile(error);
+    assert_eq!(failure.class, tidepool_runtime::FailureClass::UserHaskell);
+    let tidepool_runtime::CompileError::Diagnostics(diagnostics) = error else {
+        panic!("expected a missing {effect} diagnostic: {error:?}");
+    };
+    // The module name itself can contain the effect name.
+    assert!(
+        diagnostics.iter().any(|diag| {
+            diag.message
+                .contains("is not a member of the type-level list")
+                && diag
+                    .message
+                    .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                    .any(|word| word == effect)
+        }),
+        "expected a missing {effect} diagnostic: {diagnostics:?}"
+    );
+}
+
 #[test]
 fn parameterized_invocation_row_keeps_external_nominal_owner_imports() {
     use tidepool_testing::effect_surface::{TestEffectSurface, TestEffectSurfaceOptions};
@@ -107,10 +127,7 @@ fn reusable_event_and_async_helpers_compile_with_narrow_rows() {
         )
     })
     .expect_err("calling async requires Green even when its module imports successfully");
-    assert_eq!(
-        tidepool_runtime::classify_compile(&error).class,
-        tidepool_runtime::FailureClass::UserHaskell
-    );
+    assert_missing_effect(&error, "Green");
 }
 
 #[test]
@@ -204,7 +221,7 @@ fn narrow_rows_refuse_unavailable_spawn_and_control_effects_after_valid_controls
             settlement,
         )
     })
-    .expect("a row with AgentLaunch admits the explicit spawn expression");
+    .expect("AgentLaunch and SpawnAgent DeepSeek admit a fresh DeepSeek child");
     tidepool_testing::with_settlement(|settlement| {
         compile_haskell(
             include_str!("exomonad_action_surface/public_agents.hs"),
@@ -224,7 +241,7 @@ fn narrow_rows_refuse_unavailable_spawn_and_control_effects_after_valid_controls
         (
             include_str!("exomonad_action_surface/helper_needs_spawn_effect.hs"),
             "spawnHelper",
-            "AgentLaunch",
+            "SpawnAgent",
         ),
         (
             include_str!("exomonad_action_surface/cannot_control_without_agent_control.hs"),
@@ -236,13 +253,7 @@ fn narrow_rows_refuse_unavailable_spawn_and_control_effects_after_valid_controls
             compile_haskell(source, target, &include_refs, settlement)
         })
         .expect_err("importing a helper does not grant its required effect");
-        let failure = tidepool_runtime::classify_compile(&error);
-        assert_eq!(failure.class, tidepool_runtime::FailureClass::UserHaskell);
-        assert!(
-            failure.message.contains(missing_effect),
-            "{}",
-            failure.message
-        );
+        assert_missing_effect(&error, missing_effect);
     }
 }
 
