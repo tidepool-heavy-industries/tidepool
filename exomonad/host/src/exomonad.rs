@@ -47,13 +47,6 @@ pub use scaffold::{FlakeLock, NewRefusal, NixLock};
 
 const EXOMONAD_CONFIG: &str = ".exomonad/config.toml";
 
-/// The `nix` executable that fetches the project's flake inputs when
-/// `[haskell.flake_sources]` pins Haskell source outside the workspace. Set by
-/// the packaged `exomonad` wrapper and the dev shell; otherwise the one on `PATH`.
-const ENV_NIX_BIN: &str = "EXOMONAD_NIX_BIN";
-/// When present, source admission uses only already available pinned inputs.
-const ENV_NIX_OFFLINE: &str = "EXOMONAD_NIX_OFFLINE";
-
 const BOUNDARY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const BOUNDARY_PROBE_ERROR_LIMIT: usize = 16 * 1024;
 const COMPILER_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -527,8 +520,8 @@ pub(crate) struct ExomonadConfig {
     pub(crate) inference: Option<model_catalog::InferenceConfig>,
     #[serde(with = "inference_selection::models_config")]
     pub(crate) models: std::collections::BTreeMap<String, Model>,
-    pub(crate) haskell: workspace::HaskellConfig,
-    pub(crate) prompts: workspace::PromptConfig,
+    pub(crate) haskell: exomonad_workspace::HaskellConfig,
+    pub(crate) prompts: exomonad_workspace::PromptConfig,
 }
 
 #[derive(Deserialize)]
@@ -547,9 +540,9 @@ struct ExomonadConfigInput {
     #[serde(default, with = "inference_selection::models_config")]
     models: std::collections::BTreeMap<String, Model>,
     #[serde(default)]
-    haskell: workspace::HaskellConfig,
+    haskell: exomonad_workspace::HaskellConfig,
     #[serde(default)]
-    prompts: workspace::PromptConfig,
+    prompts: exomonad_workspace::PromptConfig,
 }
 
 impl TryFrom<ExomonadConfigInput> for ExomonadConfig {
@@ -728,8 +721,8 @@ pub(crate) fn write_fixture_project_config(
         },
         inference: None,
         models: std::collections::BTreeMap::new(),
-        haskell: workspace::HaskellConfig::default(),
-        prompts: workspace::PromptConfig::default(),
+        haskell: exomonad_workspace::HaskellConfig::default(),
+        prompts: exomonad_workspace::PromptConfig::default(),
     };
     configure(&mut config);
     write_fixture_config(authored, &config);

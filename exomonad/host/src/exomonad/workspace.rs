@@ -3,69 +3,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use exomonad_workspace::{
+    authored_workspace_root, capture_sources, inspect_sources, provides_module,
+    resolve_source_roots,
+};
 use serde::{Deserialize, Serialize};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub(crate) struct HaskellConfig {
-    pub source_roots: Vec<PathBuf>,
-    /// Haskell source directories inside the project's flake inputs, keyed by
-    /// the input name `flake.nix` declares. Each directory is relative to the
-    /// root of the fetched input.
-    pub flake_sources: BTreeMap<String, Vec<PathBuf>>,
-    /// Directories that stand in for a pinned input while it is being
-    /// developed. Relative to `.exomonad`, like every other configured path; an
-    /// absolute path reaches a sibling checkout directly.
-    pub flake_overrides: BTreeMap<String, PathBuf>,
-    pub modules: Vec<String>,
-    pub checks: Vec<String>,
-    /// The workspace's agent spec, for a workspace that wants a name other
-    /// than the `AgentSpec.agentSpec` an actor's own checkout supplies. Rule
-    /// two of spec discovery.
-    pub spec: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for HaskellConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        #[derive(Default, Deserialize)]
-        #[serde(default, deny_unknown_fields)]
-        struct Fields {
-            source_roots: Vec<PathBuf>,
-            flake_sources: BTreeMap<String, Vec<PathBuf>>,
-            flake_overrides: BTreeMap<String, PathBuf>,
-            modules: Vec<String>,
-            checks: Vec<String>,
-            spec: Option<String>,
-            tools: Option<serde::de::IgnoredAny>,
-        }
-        let fields = Fields::deserialize(deserializer)?;
-        if fields.tools.is_some() {
-            return Err(serde::de::Error::custom(
-                "[haskell] tools is obsolete; replace it with spec = 'Module.agentSpec' and define agentSpec = defaultSpec { specTools = yourTools } in that module",
-            ));
-        }
-        Ok(Self {
-            source_roots: fields.source_roots,
-            flake_sources: fields.flake_sources,
-            flake_overrides: fields.flake_overrides,
-            modules: fields.modules,
-            checks: fields.checks,
-            spec: fields.spec,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct PromptConfig {
-    pub base: Option<PathBuf>,
-    pub agent: Option<PathBuf>,
-    pub api_guide: Option<PathBuf>,
-    pub files: BTreeMap<String, PathBuf>,
-}
 
 /// Immutable workspace inputs captured once when a fresh run is admitted.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -297,7 +241,6 @@ impl FrozenWorkspace {
             }
         }
         let model_catalog = config.resolved_catalog()?;
-        let base = workspace.join(".exomonad");
         let runtime_identity = crate::haskell_sources::runtime_capture_identity(&runtime_sources)?;
         std::fs::create_dir_all(&directory)?;
         let mut files = BTreeMap::new();
@@ -330,53 +273,8 @@ impl FrozenWorkspace {
             &mut files,
         )?;
         let runtime_orchestration = directory.join(orchestration);
-        for entry in config
-            .haskell
-            .checks
-            .iter()
-            .chain(config.haskell.spec.iter())
-        {
-            entry_module(entry)?;
-        }
-        for module in &config.haskell.modules {
-            if !valid_module(module) {
-                return Err(format!("invalid configured Haskell module: {module:?}").into());
-            }
-            let relative = module.replace('.', "/");
-            if !include.iter().any(|root| {
-                root.join(format!("{relative}.hs")).is_file()
-                    || root.join(format!("{relative}.lhs")).is_file()
-            }) {
-                return Err(format!(
-                    "configured module {module} is missing from captured source roots"
-                )
-                .into());
-            }
-        }
-        let mut prompts = BTreeMap::new();
-        for (name, path) in [
-            ("base", config.prompts.base),
-            ("agent", config.prompts.agent),
-            ("api-guide", config.prompts.api_guide),
-        ] {
-            if let Some(path) = path {
-                let text = std::fs::read_to_string(base.join(path))?;
-                if text.trim().is_empty() {
-                    return Err(format!("configured {name} prompt is empty").into());
-                }
-                prompts.insert(name.to_owned(), text);
-            }
-        }
-        for (name, path) in config.prompts.files {
-            if name.trim().is_empty() || matches!(name.as_str(), "base" | "agent" | "api-guide") {
-                return Err(format!("project prompt name is empty or reserved: {name:?}").into());
-            }
-            let text = std::fs::read_to_string(base.join(path))?;
-            if text.trim().is_empty() {
-                return Err(format!("configured project prompt {name:?} is empty").into());
-            }
-            prompts.insert(name, text);
-        }
+        config.haskell.validate_captured(&include)?;
+        let prompts = config.prompts.read(workspace)?;
         let library_identity = crate::haskell_sources::source_identity()?;
         let core_identity = generated_core_identity()?;
         let authored = include
@@ -400,12 +298,6 @@ impl FrozenWorkspace {
         );
         let resources_root = generated_root.join("resources");
         let resources_path = resources_root.join("Exomonad/Workspace.hs");
-        if include.iter().any(|root| generates_workspace_module(root)) {
-            return Err(
-                "Exomonad.Workspace and Exomonad.Models are reserved for generated interfaces"
-                    .into(),
-            );
-        }
         std::fs::create_dir_all(directory.join(&resources_root).join("Exomonad"))?;
         tidepool_atomic_write::write_durable(
             &directory.join(&resources_path),
@@ -487,11 +379,7 @@ impl FrozenWorkspace {
     /// of the Tidepool library, so the workbench offers it under `J` only
     /// where the project supplies it and a run without it compiles unchanged.
     pub(crate) fn provides_module(&self, module: &str) -> bool {
-        let relative = module.replace('.', "/");
-        self.captured_source_roots().iter().any(|root| {
-            root.join(format!("{relative}.hs")).is_file()
-                || root.join(format!("{relative}.lhs")).is_file()
-        })
+        provides_module(self.captured_source_roots(), module)
     }
 
     pub(crate) fn import_modules(&self) -> impl Iterator<Item = &str> {
@@ -526,16 +414,6 @@ fn workspace_identity(
     .to_string())
 }
 
-fn generates_workspace_module(root: &Path) -> bool {
-    ["hs", "lhs", "hs-boot", "lhs-boot"]
-        .into_iter()
-        .any(|suffix| {
-            ["Workspace", "Models"]
-                .iter()
-                .any(|name| root.join(format!("Exomonad/{name}.{suffix}")).is_file())
-        })
-}
-
 fn generated_core_identity() -> Result<String> {
     let root = tidepool_mcp::ensure_effects_core_module()?;
     Ok(root
@@ -543,30 +421,6 @@ fn generated_core_identity() -> Result<String> {
         .and_then(|name| name.to_str())
         .ok_or("generated Core directory has no valid name")?
         .to_owned())
-}
-
-/// The project-relative path of the authored workspace directory: the last
-/// configured `[haskell] source_roots` entry, resolved against `.exomonad`.
-///
-/// A project names its own package directly as `source_roots = ["."]`, or
-/// layers a checked-out workspace after a shared root as
-/// `source_roots = [".", "workspace"]` (the submodule layout `exomonad new`
-/// writes via `add_default_workspace`). Either way the last entry is the
-/// checkout that actually carries `Project/*.hs` and the `checks/` fixtures
-/// recipes read; earlier entries, when present, contribute only shared files
-/// like `AgentSpec.hs`. One resolver, reused by every recipe site that builds
-/// a fixture path instead of each hardcoding where the workspace lives.
-fn authored_workspace_root(source_roots: &[PathBuf]) -> String {
-    let last = source_roots
-        .last()
-        .map(PathBuf::as_path)
-        .unwrap_or_else(|| Path::new("."));
-    let joined: PathBuf = Path::new(".exomonad")
-        .join(last)
-        .components()
-        .filter(|component| !matches!(component, std::path::Component::CurDir))
-        .collect();
-    joined.to_string_lossy().replace('\\', "/")
 }
 
 fn resource_module(
@@ -601,452 +455,20 @@ fn resource_module(
     )
 }
 
-pub(crate) fn entry_module(entry: &str) -> Result<&str> {
-    let Some((module, function)) = entry.rsplit_once('.') else {
-        return Err(format!("Haskell entry must be Module.function: {entry}").into());
-    };
-    if !valid_module(module)
-        || !function.starts_with(|c: char| c.is_ascii_lowercase())
-        || !function
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
-    {
-        return Err(format!("invalid Haskell entry: {entry}").into());
+pub(super) struct CompilerReadObserver;
+
+impl exomonad_workspace::SourceReadObserver for CompilerReadObserver {
+    fn checkpoint(&self) -> std::io::Result<()> {
+        tidepool_extract_cmd::compiler_host_checkpoint()
     }
-    Ok(module)
-}
 
-fn valid_module(module: &str) -> bool {
-    !module.is_empty()
-        && module.split('.').all(|part| {
-            let mut chars = part.chars();
-            chars.next().is_some_and(|c| c.is_ascii_uppercase())
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
-        })
-}
-
-/// The workspace's Haskell source roots, in search order: the authored
-/// `[haskell] source_roots` relative to `.exomonad`, then whatever
-/// `[haskell.flake_sources]` selects out of the project's flake inputs.
-///
-/// One resolver, used both when a run freezes its capture and when a live
-/// reload re-reads the same roots, so a reload cannot silently read a
-/// different set of directories than the run started from.
-pub(super) fn resolve_source_roots(
-    workspace: &Path,
-    config: &HaskellConfig,
-) -> Result<Vec<PathBuf>> {
-    let base = workspace.join(".exomonad");
-    let mut roots = Vec::new();
-    for root in &config.source_roots {
-        roots.push(base.join(root).canonicalize()?);
-    }
-    roots.extend(flake_source_roots(workspace, config)?);
-    Ok(roots)
-}
-
-/// The `nix` executable Exomonad invokes. One resolution, shared by the fetch
-/// that materializes a run's pinned inputs and by the lock `exomonad new` writes.
-pub(super) fn nix_bin() -> PathBuf {
-    std::env::var_os(super::ENV_NIX_BIN).map_or_else(|| PathBuf::from("nix"), PathBuf::from)
-}
-
-/// Locking and source capture share the declared executable and network policy.
-pub(super) fn nix_command() -> std::process::Command {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "one-shot Nix source admission; not a long-lived child"
-    )]
-    let mut command = std::process::Command::new(nix_bin());
-    if std::env::var_os(super::ENV_NIX_OFFLINE).is_some() {
-        command.arg("--offline");
-    }
-    command
-}
-
-/// Fetch the project's flake inputs and return the Haskell source directories
-/// `[haskell.flake_sources]` selects from them, ordered by input name.
-///
-/// `nix flake archive` locks the project's `flake.nix`, fetches every input,
-/// and reports where each one landed. The returned directories are ordinary
-/// source roots from that point on: the caller captures them into this run's
-/// frozen workspace exactly like an authored `source_roots` entry, so a pinned
-/// dependency compiles through the same pipeline, reaches every actor through
-/// the same resident include list, and is fingerprinted by the same content
-/// walk. There is no separate dependency registry and no precompiled package.
-///
-/// The workspace is handed to `nix` the way any other `nix` command receives a
-/// project directory, so a Git workspace contributes its tracked working-tree
-/// files and a dirty `flake.nix` is read as written.
-///
-/// `[haskell.flake_overrides]` replaces an input with a local directory for
-/// this run. The project's `flake.lock` is left alone while an override is in
-/// play, so editing a dependency in place stays a working change rather than a
-/// re-pin.
-/// What `nix flake archive` answered for one project, and the state of the
-/// flake files it answered for.
-type ArchivedRoots = ((PathBuf, String), (FileStamp, FileStamp), Vec<PathBuf>);
-
-/// A file's size and modification time, or `None` when it is absent.
-type FileStamp = Option<(u64, std::time::SystemTime)>;
-
-fn file_stamp(path: &Path) -> FileStamp {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()?))
-}
-
-/// [`archive_flake_sources`], remembered while the project's flake files are
-/// unchanged.
-///
-/// A pinned input is a store path fixed by `flake.lock`, so asking again while
-/// `flake.nix` and `flake.lock` are unchanged evaluates the flake to learn what
-/// is already known. Source status and drift are read on a timer for every
-/// actor, which made that one `nix` process per actor every few seconds. An
-/// override names a local directory whose contents can change under the same
-/// flake files, so an overridden project is always asked again.
-fn flake_source_roots(workspace: &Path, config: &HaskellConfig) -> Result<Vec<PathBuf>> {
-    static REMEMBERED: std::sync::Mutex<Vec<ArchivedRoots>> = std::sync::Mutex::new(Vec::new());
-    if config.flake_sources.is_empty() || !config.flake_overrides.is_empty() {
-        return archive_flake_sources(workspace, config);
-    }
-    let key = (
-        workspace.to_path_buf(),
-        format!("{:?}", config.flake_sources),
-    );
-    let stamp = (
-        file_stamp(&workspace.join("flake.nix")),
-        file_stamp(&workspace.join("flake.lock")),
-    );
-    if let Ok(remembered) = REMEMBERED.lock() {
-        if let Some((_, _, roots)) = remembered
-            .iter()
-            .find(|(known, known_stamp, _)| *known == key && *known_stamp == stamp)
-        {
-            return Ok(roots.clone());
+    fn record_read(&self, first_read: bool, bytes: u64) {
+        use tidepool_toolchain::timing::{record_host_work, HostWorkCounter};
+        if first_read {
+            record_host_work(HostWorkCounter::ColdSourceFile, 1);
         }
+        record_host_work(HostWorkCounter::ColdSourceByte, bytes);
     }
-    let roots = archive_flake_sources(workspace, config)?;
-    // The lock file may have been written by the call above; stamp what is
-    // there now, so the next read matches it.
-    let stamp = (
-        file_stamp(&workspace.join("flake.nix")),
-        file_stamp(&workspace.join("flake.lock")),
-    );
-    if let Ok(mut remembered) = REMEMBERED.lock() {
-        remembered.retain(|(known, _, _)| *known != key);
-        remembered.push((key, stamp, roots.clone()));
-    }
-    Ok(roots)
-}
-
-fn archive_flake_sources(workspace: &Path, config: &HaskellConfig) -> Result<Vec<PathBuf>> {
-    for input in config.flake_overrides.keys() {
-        if !config.flake_sources.contains_key(input) {
-            return Err(format!(
-                "[haskell.flake_overrides] names {input:?}, which [haskell.flake_sources] does not use"
-            )
-            .into());
-        }
-    }
-    if config.flake_sources.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !workspace.join("flake.nix").is_file() {
-        return Err(format!(
-            "[haskell.flake_sources] pins source through the project's flake, but {} has no flake.nix",
-            workspace.display()
-        )
-        .into());
-    }
-    let base = workspace.join(".exomonad");
-    let nix = nix_bin();
-    let mut command = nix_command();
-    command
-        .arg("--extra-experimental-features")
-        .arg("nix-command flakes")
-        .args(["flake", "archive", "--json"]);
-    if !config.flake_overrides.is_empty() {
-        command.arg("--no-write-lock-file");
-    }
-    // `--override-input <name> path:<dir>` copies the whole directory into
-    // the nix store (a `path:` URL, chosen deliberately elsewhere so the
-    // workspace itself is handed to nix as a bare directory rather than
-    // copying build trees). Fine for a small sibling checkout; slow for one
-    // with build artifacts alongside it.
-    for (input, path) in &config.flake_overrides {
-        let directory = base.join(path).canonicalize()?;
-        let directory = directory.to_str().ok_or_else(|| {
-            format!("[haskell.flake_overrides] {input:?} is not a text path: {directory:?}")
-        })?;
-        command
-            .arg("--override-input")
-            .arg(input)
-            .arg(format!("path:{directory}"));
-    }
-    let report = command.arg(workspace).output().map_err(|error| {
-        format!(
-            "cannot start {} to fetch flake inputs: {error}",
-            nix.display()
-        )
-    })?;
-    if !report.status.success() {
-        return Err(format!(
-            "cannot fetch the project's flake inputs ({}): {}",
-            report.status,
-            String::from_utf8_lossy(&report.stderr).trim()
-        )
-        .into());
-    }
-    #[derive(Deserialize)]
-    struct Archive {
-        #[serde(default)]
-        inputs: BTreeMap<String, ArchivedInput>,
-    }
-    #[derive(Deserialize)]
-    struct ArchivedInput {
-        #[serde(default)]
-        path: Option<PathBuf>,
-    }
-    let archive: Archive = serde_json::from_slice(&report.stdout)?;
-    let mut roots = Vec::new();
-    for (input, directories) in &config.flake_sources {
-        let fetched = archive
-            .inputs
-            .get(input)
-            .ok_or_else(|| format!("the project's flake.nix declares no input named {input:?}"))?;
-        let fetched_path = fetched
-            .path
-            .as_ref()
-            .ok_or_else(|| format!("flake input {input:?} has no archived source path"))?;
-        if directories.is_empty() {
-            return Err(
-                format!("[haskell.flake_sources] {input:?} names no source directory").into(),
-            );
-        }
-        for directory in directories {
-            if directory.is_absolute()
-                || directory.components().any(|part| {
-                    !matches!(
-                        part,
-                        std::path::Component::Normal(_) | std::path::Component::CurDir
-                    )
-                })
-            {
-                return Err(format!(
-                    "[haskell.flake_sources] {input:?} directory must stay inside the input: {}",
-                    directory.display()
-                )
-                .into());
-            }
-            let root = fetched_path.join(directory);
-            if !root.is_dir() {
-                return Err(format!(
-                    "flake input {input:?} has no directory {}",
-                    directory.display()
-                )
-                .into());
-            }
-            roots.push(root);
-        }
-    }
-    Ok(roots)
-}
-
-/// Copy the authored package into an isolated check repository, excluding
-/// runtime trees.
-///
-/// The project's `flake.nix` and `flake.lock` travel with it: a package whose
-/// `[haskell.flake_sources]` names pinned Haskell does not compile without the
-/// pin, so a copy that left them behind would be a package the copy cannot
-/// build. The copy is files only; `nix` reads a Git tree's tracked files, so a
-/// destination that is a repository has to commit what it received.
-pub(crate) fn copy_authored(workspace: &Path, destination: &Path) -> Result<()> {
-    capture_tree(
-        &workspace.join(".exomonad"),
-        Path::new(".exomonad"),
-        destination,
-        &mut BTreeMap::new(),
-        true,
-    )?;
-    for name in ["flake.nix", "flake.lock"] {
-        if workspace.join(name).is_file() {
-            std::fs::copy(workspace.join(name), destination.join(name))?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn capture_sources(
-    source: &Path,
-    relative: &Path,
-    destination: &Path,
-    files: &mut BTreeMap<PathBuf, String>,
-) -> Result<()> {
-    capture_tree(source, relative, destination, files, false)
-}
-
-/// Inspect the same files and enforce the same source-tree policy as capture,
-/// without publishing or writing any source bytes.
-pub(super) fn inspect_sources(source: &Path) -> Result<BTreeMap<PathBuf, String>> {
-    let mut files = BTreeMap::new();
-    inspect_source_tree(source, Path::new(""), None, &mut files, false, &mut None)?;
-    Ok(files)
-}
-
-/// Preserve direct filesystem/checkpoint I/O through the captured source traversal.
-#[derive(Debug, thiserror::Error)]
-pub(super) enum CapturedSourceReadError {
-    #[error("{0}")]
-    Io(#[from] std::io::Error),
-    #[error("{0}")]
-    Invalid(#[source] Box<dyn std::error::Error>),
-}
-
-impl CapturedSourceReadError {
-    fn invalid(error: impl Into<Box<dyn std::error::Error>>) -> Self {
-        Self::Invalid(error.into())
-    }
-}
-
-impl From<String> for CapturedSourceReadError {
-    fn from(error: String) -> Self {
-        Self::invalid(error)
-    }
-}
-
-type CapturedSourceResult<T> = std::result::Result<T, CapturedSourceReadError>;
-
-/// A capture-local allocation safeguard, shared across every ordered root.
-/// Body bytes and retained record/path storage consume the existing capture
-/// allowance. The factory separately checks exact encoded framing size.
-pub(super) struct CapturedSourceReadBudget {
-    limit: u64,
-    consumed: u64,
-}
-
-impl CapturedSourceReadBudget {
-    pub(super) fn new(limit: u64) -> Self {
-        Self { limit, consumed: 0 }
-    }
-
-    fn charge(&mut self, bytes: u64) -> CapturedSourceResult<()> {
-        let observed = self.consumed.checked_add(bytes).ok_or_else(|| {
-            format!("captured compiler source collection accounting overflow after {} bytes; allowance is {} bytes", self.consumed, self.limit)
-        })?;
-        if observed > self.limit {
-            return Err(format!(
-                "captured compiler source collection observed {observed} accounted bytes; allowance is {} bytes",
-                self.limit,
-            ).into());
-        }
-        self.consumed = observed;
-        Ok(())
-    }
-}
-
-struct CapturedSourceFileBodies<'a> {
-    bodies: BTreeMap<PathBuf, std::sync::Arc<[u8]>>,
-    budget: &'a mut CapturedSourceReadBudget,
-}
-
-impl CapturedSourceFileBodies<'_> {
-    fn read(&mut self, source: &Path, relative: &Path) -> CapturedSourceResult<Vec<u8>> {
-        use std::io::Read;
-        // Charge both retained map keys and their value headers, plus the
-        // 64-byte hex digest, before allocating another retained record. This
-        // bounds record count too; it is not a claim of exact allocator usage.
-        let path_bytes = relative.as_os_str().as_encoded_bytes().len() as u64;
-        let record_bytes = std::mem::size_of::<(PathBuf, String)>() as u64
-            + std::mem::size_of::<(PathBuf, std::sync::Arc<[u8]>)>() as u64
-            + 64;
-        self.budget
-            .charge(path_bytes.saturating_mul(2).saturating_add(record_bytes))?;
-        let mut file = std::fs::File::from(
-            rustix::fs::open(
-                source,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::CLOEXEC
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::NONBLOCK,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(CapturedSourceReadError::invalid)?,
-        );
-        if !file.metadata()?.is_file() {
-            return Err(format!(
-                "captured compiler source is not a regular file: {}",
-                source.display()
-            )
-            .into());
-        }
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
-        let mut observed_file = false;
-        loop {
-            tidepool_extract_cmd::compiler_host_checkpoint()?;
-            // Read at most one byte beyond the remaining allowance to observe
-            // growth/oversize without allocating or retaining that byte.
-            let capacity = self
-                .budget
-                .limit
-                .saturating_sub(self.budget.consumed)
-                .saturating_add(1)
-                .min(chunk.len() as u64) as usize;
-            let count = file.read(&mut chunk[..capacity])?;
-            if !observed_file {
-                tidepool_toolchain::timing::record_host_work(
-                    tidepool_toolchain::timing::HostWorkCounter::ColdSourceFile,
-                    1,
-                );
-                observed_file = true;
-            }
-            tidepool_toolchain::timing::record_host_work(
-                tidepool_toolchain::timing::HostWorkCounter::ColdSourceByte,
-                count as u64,
-            );
-            self.budget.charge(count as u64)?;
-            tidepool_extract_cmd::compiler_host_checkpoint()?;
-            if count == 0 {
-                return Ok(bytes);
-            }
-            bytes
-                .try_reserve(count)
-                .map_err(CapturedSourceReadError::invalid)?;
-            bytes.extend_from_slice(&chunk[..count]);
-        }
-    }
-}
-
-/// Read the same captured namespace and bodies in one traversal. The caller
-/// retains the source root owner; these bytes do not select a compiler world.
-pub(super) fn read_captured_source_files(
-    source: &Path,
-    budget: &mut CapturedSourceReadBudget,
-) -> CapturedSourceResult<(
-    BTreeMap<PathBuf, String>,
-    BTreeMap<PathBuf, std::sync::Arc<[u8]>>,
-)> {
-    let mut files = BTreeMap::new();
-    let mut captured = CapturedSourceFileBodies {
-        bodies: BTreeMap::new(),
-        budget,
-    };
-    inspect_source_tree(
-        source,
-        Path::new(""),
-        None,
-        &mut files,
-        false,
-        &mut Some(&mut captured),
-    )?;
-    Ok((files, captured.bodies))
-}
-
-pub(super) fn is_haskell_source(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|extension| extension.to_str()),
-        Some("hs" | "lhs" | "hs-boot" | "lhs-boot" | "h")
-    )
 }
 
 fn capture_runtime_libraries(
@@ -1079,115 +501,6 @@ fn capture_runtime_libraries(
     Ok(captured)
 }
 
-fn capture_tree(
-    source: &Path,
-    relative: &Path,
-    destination: &Path,
-    files: &mut BTreeMap<PathBuf, String>,
-    all_authored: bool,
-) -> Result<()> {
-    inspect_source_tree(
-        source,
-        relative,
-        Some(destination),
-        files,
-        all_authored,
-        &mut None,
-    )
-    .map_err(Into::into)
-}
-
-/// Durable memory is not authored source, even when `.exomonad` is a source root.
-/// Match the runtime's exact path so ordinary authored directories named `state`
-/// remain source inputs.
-fn is_runtime_state_tree(path: &Path) -> bool {
-    path.ancestors().any(|ancestor| {
-        ancestor.file_name().is_some_and(|name| name == "state")
-            && ancestor
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|name| name == ".exomonad")
-    })
-}
-
-fn inspect_source_tree(
-    source: &Path,
-    relative: &Path,
-    destination: Option<&Path>,
-    files: &mut BTreeMap<PathBuf, String>,
-    all_authored: bool,
-    bodies: &mut Option<&mut CapturedSourceFileBodies<'_>>,
-) -> CapturedSourceResult<()> {
-    if bodies.is_some() {
-        tidepool_extract_cmd::compiler_host_checkpoint()?;
-    }
-    if let Some(destination) = destination {
-        std::fs::create_dir_all(destination.join(relative))?;
-    }
-    if is_runtime_state_tree(source) {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        if is_runtime_state_tree(&entry.path()) {
-            continue;
-        }
-        let name = entry.file_name();
-        // Source roots may be `.exomonad` itself. Runtime/build trees are not inputs.
-        if matches!(
-            name.to_str(),
-            Some("logs" | "sessions" | "runtime" | "build" | ".git" | "dist-newstyle" | "target")
-        ) {
-            continue;
-        }
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            return Err(format!(
-                "configured source tree contains a symlink: {}",
-                entry.path().display()
-            )
-            .into());
-        }
-        let path = relative.join(&name);
-        if kind.is_dir() {
-            inspect_source_tree(
-                &entry.path(),
-                &path,
-                destination,
-                files,
-                all_authored,
-                bodies,
-            )?;
-        } else if all_authored || is_haskell_source(&entry.path()) {
-            if bodies.is_some() && !kind.is_file() {
-                return Err(format!(
-                    "captured compiler source is not a regular file: {}",
-                    entry.path().display()
-                )
-                .into());
-            }
-            if bodies.is_some() {
-                tidepool_extract_cmd::compiler_host_checkpoint()?;
-            }
-            let bytes = match bodies.as_mut() {
-                Some(captured) => captured.read(&entry.path(), &path)?,
-                None => std::fs::read(entry.path())?,
-            };
-            if let Some(destination) = destination {
-                tidepool_atomic_write::write_durable(&destination.join(&path), &bytes)
-                    .map_err(CapturedSourceReadError::invalid)?;
-            }
-            if let Some(bodies) = bodies.as_mut() {
-                bodies
-                    .bodies
-                    .insert(path.clone(), std::sync::Arc::from(bytes.as_slice()));
-            }
-            files.insert(path, blake3::hash(&bytes).to_hex().to_string());
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -1195,6 +508,9 @@ mod tests {
         reason = "test: launches short-lived git one-shots to build fixture repositories"
     )]
     use super::*;
+    use exomonad_workspace::{
+        nix_bin, read_captured_source_files, CapturedSourceReadBudget, HaskellConfig, PromptConfig,
+    };
 
     #[test]
     fn compiler_source_reads_bound_oversize_and_shared_root_retention() {
@@ -1210,10 +526,12 @@ mod tests {
         let mut budget = CapturedSourceReadBudget::new(2 * headers + 24);
         let observed = HostWorkObservation::new();
         let (_, retained) = observed
-            .scope(|| read_captured_source_files(first.path(), &mut budget))
+            .scope(|| read_captured_source_files(first.path(), &mut budget, &CompilerReadObserver))
             .unwrap();
         assert_eq!(retained[Path::new("Module.hs")].as_ref(), &[b'a'; 16]);
-        let refusal = observed.scope(|| read_captured_source_files(second.path(), &mut budget));
+        let refusal = observed.scope(|| {
+            read_captured_source_files(second.path(), &mut budget, &CompilerReadObserver)
+        });
         assert!(
             refusal.is_err(),
             "two roots share one allowance; 32 body bytes cannot fit 24"
@@ -1229,7 +547,7 @@ mod tests {
         let mut small = CapturedSourceReadBudget::new(headers + 3);
         let observed = HostWorkObservation::new();
         assert!(observed
-            .scope(|| read_captured_source_files(second.path(), &mut small))
+            .scope(|| read_captured_source_files(second.path(), &mut small, &CompilerReadObserver))
             .is_err());
         assert_eq!(
             observed.snapshot().get(HostWorkCounter::ColdSourceByte),
@@ -1241,7 +559,11 @@ mod tests {
         let mut no_record = CapturedSourceReadBudget::new(headers - 1);
         let observed = HostWorkObservation::new();
         assert!(observed
-            .scope(|| read_captured_source_files(second.path(), &mut no_record))
+            .scope(|| read_captured_source_files(
+                second.path(),
+                &mut no_record,
+                &CompilerReadObserver
+            ))
             .is_err());
         assert_eq!(
             observed.snapshot().get(HostWorkCounter::ColdSourceFile),
@@ -1861,18 +1183,6 @@ mod tests {
     }
 
     #[test]
-    fn obsolete_tools_key_explains_the_spec_migration() {
-        for tools in ["'Project.Tools.tools'", "17", "[]"] {
-            let config = format!("tools = {tools}\nspec = 'Project.Spec.agentSpec'\n");
-            let error = toml::from_str::<HaskellConfig>(&config)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("[haskell] tools is obsolete"), "{error}");
-            assert!(error.contains("specTools = yourTools"), "{error}");
-        }
-    }
-
-    #[test]
     fn spec_selection_is_qualified_and_frozen_with_the_package() {
         let project = tempfile::tempdir().unwrap();
         let authored = project.path().join(".exomonad");
@@ -1974,7 +1284,7 @@ mod tests {
     #[test]
     fn unavailable_flake_input_refuses_offline_source_admission() {
         assert!(
-            std::env::var_os(super::super::ENV_NIX_OFFLINE).is_some(),
+            std::env::var_os(exomonad_workspace::ENV_NIX_OFFLINE).is_some(),
             "native source admission must explicitly refuse network fetching"
         );
         assert!(

@@ -370,7 +370,7 @@ impl SourceLayer {
         workspace: &Path,
     ) -> Result<PendingRevision> {
         let config = frozen.config()?;
-        let roots = super::workspace::resolve_source_roots(workspace, &config.haskell)?;
+        let roots = exomonad_workspace::resolve_source_roots(workspace, &config.haskell)?;
         if roots.len() != frozen.captured_source_roots().len() {
             return Err("the workspace's source-root list changed; start a new swarm".into());
         }
@@ -416,7 +416,7 @@ impl SourceLayer {
         let manifests = roots
             .iter()
             .map(|root| {
-                let files = super::workspace::inspect_sources(root)?;
+                let files = exomonad_workspace::inspect_sources(root)?;
                 Ok(tidepool_toolchain::cache::SourceRootManifest::from_file_digests(files)?)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -430,7 +430,7 @@ impl SourceLayer {
         workspace: &Path,
     ) -> Result<SourceRevision> {
         let config = frozen.config()?;
-        let roots = super::workspace::resolve_source_roots(workspace, &config.haskell)?;
+        let roots = exomonad_workspace::resolve_source_roots(workspace, &config.haskell)?;
         if roots.len() != frozen.captured_source_roots().len() {
             return Err("the workspace's source-root list changed; start a new swarm".into());
         }
@@ -446,7 +446,7 @@ impl SourceLayer {
         for (index, root) in roots.iter().enumerate() {
             let relative = PathBuf::from(index.to_string());
             let mut captured = BTreeMap::new();
-            super::workspace::capture_sources(root, &relative, pending.path(), &mut captured)?;
+            exomonad_workspace::capture_sources(root, &relative, pending.path(), &mut captured)?;
             let files = captured
                 .into_iter()
                 .map(|(path, digest)| Ok((path.strip_prefix(&relative)?.to_path_buf(), digest)))
@@ -803,8 +803,8 @@ impl RetainedSourceGraph {
         Option<Arc<tidepool_toolchain::compiler_world::CapturedCompilerSources>>,
         exomonad_actor::SourceInspectionError,
     > {
-        use super::workspace::{CapturedSourceReadBudget, CapturedSourceReadError};
         use exomonad_actor::SourceInspectionError;
+        use exomonad_workspace::{CapturedSourceReadBudget, CapturedSourceReadError};
         use tidepool_toolchain::compiler_world::{
             CapturedCompilerSourceRoot, CapturedCompilerSources,
         };
@@ -830,8 +830,12 @@ impl RetainedSourceGraph {
         let mut budget = CapturedSourceReadBudget::new(allowance);
         let mut roots = Vec::with_capacity(self.include_paths.len());
         for (path, expected) in self.include_paths.iter().zip(&self.manifests) {
-            let (files, bodies) = super::workspace::read_captured_source_files(path, &mut budget)
-                .map_err(|error| match error {
+            let (files, bodies) = exomonad_workspace::read_captured_source_files(
+                path,
+                &mut budget,
+                &super::workspace::CompilerReadObserver,
+            )
+            .map_err(|error| match error {
                 CapturedSourceReadError::Io(error) => captured_source_io_error(error),
                 error => SourceInspectionError::Unreadable(error.to_string()),
             })?;
@@ -1222,7 +1226,8 @@ impl ExomonadSourceReload {
     pub(crate) fn frozen_drift(&self) -> Result<exomonad_actor::FrozenSourceDrift> {
         let frozen_modules = manifest_of_roots(self.frozen.captured_source_roots())?;
         let config = self.frozen.config()?;
-        let live_roots = super::workspace::resolve_source_roots(&self.workspace, &config.haskell)?;
+        let live_roots =
+            exomonad_workspace::resolve_source_roots(&self.workspace, &config.haskell)?;
         let live_modules = manifest_of_roots(&live_roots)?;
         let frozen = SourceRevision {
             identity: String::new(),

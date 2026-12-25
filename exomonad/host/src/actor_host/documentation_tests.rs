@@ -135,7 +135,7 @@ async fn check_frozen_static_model_selection(
             let profile = inference.profiles.get_mut("argon").unwrap();
             profile.default = primary.into();
             profile.allowed.push("sol".into());
-            project.haskell = crate::exomonad::workspace::HaskellConfig {
+            project.haskell = exomonad_workspace::HaskellConfig {
                 source_roots: vec![".".into()],
                 modules: vec!["GeneratedModelChecks".into()],
                 ..Default::default()
@@ -3379,7 +3379,7 @@ async fn broad_collaboration_recipe_preserves_authored_compilation_workload() {
         std::path::PathBuf::from(std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT").unwrap());
     let retained = artifact_root.join("authored-workspace");
     std::fs::create_dir(&retained).unwrap();
-    crate::exomonad::workspace::copy_authored(repository.path(), &retained).unwrap();
+    exomonad_workspace::copy_authored(repository.path(), &retained).unwrap();
     super::test_campaign::record_phase(
         &phases,
         serde_json::json!({

@@ -1,0 +1,25 @@
+[package]
+name = "exomonad-workspace"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Exomonad authored workspace configuration, source resolution and capture"
+readme = "../../README.md"
+
+[dependencies]
+blake3.workspace = true
+rustix = { version = "1", features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tidepool-atomic-write.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+toml = "1.1"
+
+[lints]
+workspace = true

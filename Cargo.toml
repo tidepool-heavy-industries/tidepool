@@ -29,6 +29,7 @@ members = [
     "bridge/protocol",
     "bridge/handlers",
     "exomonad/worktree",
+    "exomonad/workspace",
     "bridge/facade",
 ]
 resolver = "2"
@@ -87,6 +88,7 @@ tidepool-test-data = { path = "bridge/test-data" }
 tidepool-prepared-corpus = { path = "tidepool/prepared-corpus" }
 tidepool-toolchain = { path = "tidepool/toolchain" }
 exomonad-worktree = { path = "exomonad/worktree" }
+exomonad-workspace = { path = "exomonad/workspace" }
 
 anyhow = "1"
 axum = "0.8"

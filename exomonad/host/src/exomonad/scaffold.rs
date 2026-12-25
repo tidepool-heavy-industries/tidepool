@@ -172,8 +172,8 @@ pub struct NixLock;
 
 impl FlakeLock for NixLock {
     fn lock(&self, workspace: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        let nix = super::workspace::nix_bin();
-        let report = super::workspace::nix_command()
+        let nix = exomonad_workspace::nix_bin();
+        let report = exomonad_workspace::nix_command()
             .arg("--extra-experimental-features")
             .arg("nix-command flakes")
             .args(["flake", "lock"])

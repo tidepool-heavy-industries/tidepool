@@ -287,7 +287,7 @@ struct PreparedRecipe {
 }
 
 fn prepare_recipe(entry: &str, selected: &FrozenWorkspace) -> Result<PreparedRecipe> {
-    let module = crate::exomonad::workspace::entry_module(entry)?;
+    let module = exomonad_workspace::entry_module(entry)?;
     let mut declarations = exomonad_effect_declarations();
     declarations.push(tidepool_mcp::recipe_check_decl());
     let effects = tidepool_mcp::ensure_effects_module(&declarations)?;
@@ -376,7 +376,7 @@ impl Driver {
             repository.path(),
             &["config", "core.hooksPath", "/dev/null"],
         )?;
-        crate::exomonad::workspace::copy_authored(workspace, repository.path())?;
+        exomonad_workspace::copy_authored(workspace, repository.path())?;
         // The pin travels with the package: `nix` resolves a project's pinned
         // Haskell source from its tracked `flake.nix`.
         git.try_run(repository.path(), &["add", "--all", "--", "."])?;

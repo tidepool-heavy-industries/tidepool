@@ -587,7 +587,7 @@ impl ExomonadSourceReload {
             .cloned()
             .collect::<BTreeSet<_>>();
         for entry in &self.frozen.checks {
-            let module = crate::exomonad::workspace::entry_module(entry).map_err(unavailable)?;
+            let module = exomonad_workspace::entry_module(entry).map_err(unavailable)?;
             checked.insert(module.to_owned());
         }
         checked.extend(helper_modules);
@@ -720,15 +720,13 @@ impl ExomonadSourceReload {
         let observed =
             (|| -> Result<SourceRevision> {
                 let config = self.frozen.config()?;
-                let run_roots = super::super::workspace::resolve_source_roots(
-                    &self.workspace,
-                    &config.haskell,
-                )?;
+                let run_roots =
+                    exomonad_workspace::resolve_source_roots(&self.workspace, &config.haskell)?;
                 let mut manifests = Vec::new();
                 let mut add =
                     |roots: &[PathBuf]| -> Result<()> {
                         let layer = roots.iter().map(|root| {
-                    let files = super::super::workspace::inspect_sources(root)?;
+                    let files = exomonad_workspace::inspect_sources(root)?;
                     Ok(tidepool_toolchain::cache::SourceRootManifest::from_file_digests(files)?)
                 }).collect::<Result<Vec<_>>>()?;
                         let revision = source_revision(self.frozen.identity(), &layer);
