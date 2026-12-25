@@ -598,10 +598,11 @@ mod tests {
 
     fn write_status(run_root: &Path, session: &str, phase: crate::exomonad::RunPhase) {
         std::fs::create_dir_all(run_root).unwrap();
-        let status = crate::exomonad::run_status_fixture(
+        let status = exomonad_run_state::RunStatus::new(
             run_root.file_name().unwrap().to_str().unwrap(),
             Path::new("/tmp/workspace"),
             session,
+            exomonad_run_state::AgentInferenceDefaults::deepseek_default(),
             phase,
         );
         std::fs::write(
