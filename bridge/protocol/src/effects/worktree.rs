@@ -20,7 +20,7 @@ use crate::types::WireDerive::{
 
 /// The derive set every Worktree wire type shares.
 const WIRE: WireDerives = WireDerives(&[DToHaskell, DFromHaskell, DClone, DDebug, DPartialEq, DEq]);
-/// …plus `Copy`, for the two payload-free sums.
+/// …plus `Copy`, for payload-free sums.
 const WIRE_COPY: WireDerives = WireDerives(&[
     DToHaskell,
     DFromHaskell,
@@ -718,6 +718,49 @@ fn type_defs() -> Vec<TypeDef> {
         },
         TypeDef {
             structural_display: false,
+            name: "WorktreeRecordStatus",
+            wire_rust: Some("WtWorktreeRecordStatus"),
+            haskell_module: None,
+            shape: TypeShape::Sum {
+                variants: vec![
+                    SumVariant {
+                        ctor: "WorktreeProvisional",
+                        fields: positional_fields![],
+                        doc: &[],
+                    },
+                    SumVariant {
+                        ctor: "WorktreeFinalized",
+                        fields: positional_fields![],
+                        doc: &[],
+                    },
+                    SumVariant {
+                        ctor: "WorktreeMounted",
+                        fields: positional_fields![],
+                        doc: &[],
+                    },
+                    SumVariant {
+                        ctor: "WorktreeRetained",
+                        fields: positional_fields![],
+                        doc: &[],
+                    },
+                ],
+            },
+            json: JsonInstance::None,
+            derives: WIRE_COPY,
+            domain: Some(DomainMap {
+                domain_path: "exomonad_worktree::WorktreeRecordStatus",
+                into_wire: Some(AdapterKind::VariantMap(&[
+                    ("Provisional", "WorktreeProvisional"),
+                    ("Finalized", "WorktreeFinalized"),
+                    ("Mounted", "WorktreeMounted"),
+                    ("Retained", "WorktreeRetained"),
+                ])),
+                from_wire: None,
+            }),
+            doc: &["Registry state, independent of the storage observed at listing time."],
+        },
+        TypeDef {
+            structural_display: false,
             name: "WorktreeSummary",
             wire_rust: Some("WtWorktreeSummary"),
             haskell_module: None,
@@ -735,6 +778,12 @@ fn type_defs() -> Vec<TypeDef> {
                         ty: HsType::Bool,
                         doc: &[],
                     },
+                    RecordField {
+                        hs_name: "summaryStatus",
+                        rust_name: "summary_status",
+                        ty: HsType::Named("WorktreeRecordStatus"),
+                        doc: &[],
+                    },
                 ],
             },
             json: JsonInstance::None,
@@ -747,9 +796,8 @@ fn type_defs() -> Vec<TypeDef> {
                 from_wire: None,
             }),
             doc: &[
-                "Haskell `WorktreeSummary`. `present` is a filesystem fact re-derived on each",
-                "listing rather than a recorded one, so a lost tree is listed rather than",
-                "failing the listing.",
+                "Haskell `WorktreeSummary`. A provisional checkout or a retained source view",
+                "can be present. Listing alone does not issue a usable handle.",
             ],
         },
         TypeDef {
@@ -1164,8 +1212,10 @@ fn helpers() -> Vec<Helper> {
             ctor: Some("WorktreeList"),
             substrate: false,
             doc: &[
-                "Every registered worktree, present or lost. A lost tree is listed",
-                "with `present = False` rather than failing the whole listing.",
+                "Every registered worktree, including lost ones (`present = False`).",
+                "Check `summaryStatus` even when present. `WorktreeProvisional` means",
+                "initialization is incomplete. `WorktreeRetained` stores a sealed view",
+                "for restoration on demand. Use `lookupWorktree` to obtain a handle.",
             ],
             body: HelperBody::Nullary,
         },

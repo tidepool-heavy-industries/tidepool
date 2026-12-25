@@ -18,7 +18,7 @@
 //! Free functions are also what the hand-written block uses, so the flip is a
 //! deletion rather than a call-site rewrite.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::{header, module_name as effect_module_name, snake_case, GeneratedFile};
 use crate::schema::{AdapterKind, Effect, TypeShape};
@@ -95,16 +95,13 @@ fn claim(
     }
 }
 
-/// Render `use path::{a, b, …};`, wrapped onto its own multi-line block only
-/// when the single-line form would not fit rustfmt's default width.
-fn render_use(path: &str, idents: &BTreeSet<&'static str>) -> String {
-    let items: Vec<&str> = idents.iter().copied().collect();
-    let joined = items.join(", ");
-    let single = format!("use {path}::{{{joined}}};\n");
-    if single.trim_end().chars().count() <= 100 {
-        single
+/// Wrap the parameter when the single-line signature exceeds rustfmt's width.
+fn signature(name: &str, param: &str, ty: &str, ret: &str) -> String {
+    let line = format!("pub(crate) fn {name}({param}: {ty}) -> {ret} {{");
+    if line.chars().count() <= 100 {
+        line
     } else {
-        format!("use {path}::{{\n    {joined},\n}};\n")
+        format!("pub(crate) fn {name}(\n    {param}: {ty},\n) -> {ret} {{")
     }
 }
 
@@ -112,8 +109,6 @@ fn body(e: &Effect) -> String {
     let mut out = header("//! ", &format!("`{}` domain↔wire adapters", e.name));
     out.push('\n');
 
-    let mut wire_imports: BTreeSet<&'static str> = BTreeSet::new();
-    let mut domain_imports: BTreeMap<&'static str, BTreeSet<&'static str>> = BTreeMap::new();
     let mut claimed: BTreeMap<&'static str, &'static str> = BTreeMap::new();
     let mut sections: Vec<String> = Vec::new();
 
@@ -150,22 +145,24 @@ fn body(e: &Effect) -> String {
                     };
                     claim(&mut claimed, wire_name, "tidepool_bridge_effects");
                     claim(&mut claimed, domain_ident, domain_module);
-                    wire_imports.insert(wire_name);
-                    domain_imports
-                        .entry(domain_module)
-                        .or_default()
-                        .insert(domain_ident);
-
                     let fn_name = format!("{}{}", snake_case(t.name), direction.suffix());
                     let param = snake_case(t.name);
+                    let signature = match direction {
+                        Direction::IntoWire => {
+                            signature(&fn_name, &param, &format!("&{domain_ident}"), wire_name)
+                        }
+                        Direction::FromWire => {
+                            signature(&fn_name, &param, &format!("&{wire_name}"), domain_ident)
+                        }
+                    };
                     sections.push(match direction {
                         Direction::IntoWire => format!(
-                            "pub(crate) fn {fn_name}({param}: &{domain_ident}) -> {wire_name} {{\n    \
+                            "{signature}\n    \
                              {wire_name} {{\n        {rust_field}: {param}.{as_str}().to_string(),\n    \
                              }}\n}}"
                         ),
                         Direction::FromWire => format!(
-                            "pub(crate) fn {fn_name}({param}: &{wire_name}) -> {domain_ident} {{\n    \
+                            "{signature}\n    \
                              {domain_ident}::{from_raw}({param}.{rust_field}.clone())\n}}"
                         ),
                     });
@@ -173,12 +170,6 @@ fn body(e: &Effect) -> String {
                 AdapterKind::VariantMap(pairs) => {
                     claim(&mut claimed, wire_name, "tidepool_bridge_effects");
                     claim(&mut claimed, domain_ident, domain_module);
-                    wire_imports.insert(wire_name);
-                    domain_imports
-                        .entry(domain_module)
-                        .or_default()
-                        .insert(domain_ident);
-
                     let fn_name = format!("{}{}", snake_case(t.name), direction.suffix());
                     let param = snake_case(t.name);
                     let mut arms = String::new();
@@ -197,32 +188,23 @@ fn body(e: &Effect) -> String {
                         Direction::IntoWire => (domain_ident, wire_name),
                         Direction::FromWire => (wire_name, domain_ident),
                     };
+                    let signature = signature(&fn_name, &param, param_ty, ret_ty);
                     sections.push(format!(
-                        "pub(crate) fn {fn_name}({param}: {param_ty}) -> {ret_ty} {{\n    \
-                         match {param} {{\n{arms}    }}\n}}"
+                        "{signature}\n    match {param} {{\n{arms}    }}\n}}"
                     ));
                 }
             }
         }
     }
 
-    let mut import_sections = Vec::new();
-    if !wire_imports.is_empty() {
-        import_sections.push((
-            "tidepool_bridge_effects",
-            render_use("tidepool_bridge_effects", &wire_imports),
-        ));
-    }
-    for (module, idents) in &domain_imports {
-        import_sections.push((module, render_use(module, idents)));
-    }
-    import_sections.sort_by_key(|(module, _)| *module);
-    let imports = import_sections
+    // Each import comes from the same claim that checked its short name.
+    let mut imports: Vec<_> = claimed
         .into_iter()
-        .map(|(_, section)| section)
-        .collect::<String>();
+        .map(|(name, module)| format!("use {module}::{name};"))
+        .collect();
     if !imports.is_empty() {
-        sections.insert(0, imports.trim_end().to_string());
+        imports.sort_unstable();
+        sections.insert(0, imports.join("\n"));
     }
 
     out.push_str(&sections.join("\n\n"));

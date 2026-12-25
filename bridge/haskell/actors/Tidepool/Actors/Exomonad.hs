@@ -191,6 +191,7 @@ module Tidepool.Actors.Exomonad
   , MergeRequest (..)
   , tryMerge
   , WorktreeReceipt (..)
+  , WorktreeRecordStatus (..)
   , WorktreeSummary (..)
   , WorktreeError (..)
   , DirtySummary (..)

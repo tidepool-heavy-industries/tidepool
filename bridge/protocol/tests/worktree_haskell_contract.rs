@@ -27,6 +27,12 @@ fn worktree_schema_is_valid() {
 fn worktree_type_def_texts_have_semantic_landmarks() {
     let declarations = worktree().type_def_texts();
     assert!(declarations.len() >= 20);
+    assert!(declarations.iter().any(|declaration| declaration.starts_with(
+        "data WorktreeRecordStatus = WorktreeProvisional | WorktreeFinalized | WorktreeMounted | WorktreeRetained "
+    )));
+    assert!(declarations.iter().any(|declaration| declaration.starts_with(
+        "data WorktreeSummary = WorktreeSummary { summaryReceipt :: WorktreeReceipt, present :: Bool, summaryStatus :: WorktreeRecordStatus }"
+    )));
     let submission = declarations
         .iter()
         .find(|declaration| declaration.starts_with("data SubmissionObservation ="))

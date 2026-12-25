@@ -35,20 +35,19 @@
 -- 'createWorktree' ('allowDirtySnapshot' ('fromCurrentRepository' "dev-tree\/root"))
 -- @
 --
--- == Retention
+-- == Listing and retention
 --
--- Managed worktrees are retained indefinitely in v1.  There is deliberately no
--- @releaseWorktree@ or @deleteWorktree@: losing work is worse than
--- accumulating it, and every tree, branch, snapshot ref, and receipt survives
--- restart under its 'WorktreeId'.  A tree a human removed by hand comes back
--- as 'WorktreeLost' and is never silently recreated.
+-- Inspect both 'present' and 'summaryStatus' on rows from 'listWorktrees'.
+-- A 'WorktreeProvisional' checkout can already be present while initialization
+-- is incomplete. 'lookupWorktree' refuses it. 'WorktreeFinalized' uses ordinary
+-- files and 'WorktreeMounted' uses a mounted source view. 'WorktreeRetained'
+-- counts as present while its working files are sealed in storage. Lookup
+-- restores them on demand.
 --
--- == Isolation
---
--- One worktree per agent, every agent isolated.  Binding a second agent to a
--- bound worktree fails explicitly.  A reviewer is isolated like everyone else
--- — give it its own worktree created 'fromWorktree' off the branch it is
--- reviewing.
+-- Managed worktrees survive actor retirement. Missing checkout storage leaves
+-- the receipt visible and lookup reports 'WorktreeLost'. A listing or handle
+-- alone grants no workspace access. For an isolated review, create a separate
+-- checkout 'fromWorktree' off the branch being reviewed.
 --
 -- == Reading @HEAD@ across a loop-iteration boundary
 --
@@ -119,6 +118,7 @@ module Tidepool.Worktree
 
     -- * Receipts and failures
   , WorktreeReceipt (..)
+  , WorktreeRecordStatus (..)
   , WorktreeSummary (..)
   , WorktreeError (..)
   , DirtySummary (..)
@@ -161,6 +161,7 @@ import Tidepool.Effects.Authored
   , WorktreeReceipt (..)
   , WorktreeSource (..)
   , WorktreeSpec (..)
+  , WorktreeRecordStatus (..)
   , WorktreeSummary (..)
   , createWorktree
   , boundWorktree

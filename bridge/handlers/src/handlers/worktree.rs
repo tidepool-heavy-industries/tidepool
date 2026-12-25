@@ -763,16 +763,13 @@ impl tidepool_effect::dispatch::EffectHandler<tidepool_mcp::CapturedOutput>
 // in `tidepool-protocol`, so their field order cannot disagree — there is no
 // longer a positional invariant to keep by hand.
 //
-// The MECHANICAL conversions (four identity newtypes, `DirtyPolicy`,
-// `InProgressKind`) come from `crate::generated::worktree_adapters`; the ones
-// carrying a DECISION stay hand-written here, and the schema records which is
-// which (`AdapterKind::HandWritten(reason)`) so a later lane can see what it
-// may safely regenerate without re-deriving the judgement.
-//
+// The schema generates mechanical conversions and records why an adapter
+// requiring a policy decision stays hand-written here.
 
 pub(crate) use crate::generated::worktree_adapters::{
     branch_name_from_wire, branch_name_to_wire, dirty_policy_from_wire, git_oid_to_wire,
     git_ref_from_wire, git_ref_to_wire, in_progress_kind_to_wire, worktree_id_to_wire,
+    worktree_record_status_to_wire,
 };
 
 /// The trust boundary where a wire id becomes a domain id.
@@ -899,6 +896,7 @@ fn summary_to_wire(s: &WorktreeSummary) -> WtWorktreeSummary {
     WtWorktreeSummary {
         summary_receipt: receipt_to_wire(&s.receipt),
         present: s.present,
+        summary_status: worktree_record_status_to_wire(s.receipt.status),
     }
 }
 
@@ -1307,7 +1305,9 @@ mod tests {
     use exomonad_worktree::create::DirtyPolicy;
     use exomonad_worktree::error::InProgressKind;
     use exomonad_worktree::id::{GitOid, GitRef};
-    use tidepool_bridge_effects::{WtDirtyPolicy, WtGitRef, WtInProgressKind, WtWorktreeSource};
+    use tidepool_bridge_effects::{
+        WtDirtyPolicy, WtGitRef, WtInProgressKind, WtWorktreeRecordStatus, WtWorktreeSource,
+    };
 
     #[test]
     fn actor_worktree_authority_is_exact_to_resource_and_incarnation() {
@@ -1863,6 +1863,11 @@ mod tests {
             ("WorkspaceHandle", 1),
             ("WorktreeHandle", 1),
             ("WorktreeReceipt", 6),
+            ("WorktreeSummary", 3),
+            ("WorktreeProvisional", 0),
+            ("WorktreeFinalized", 0),
+            ("WorktreeMounted", 0),
+            ("WorktreeRetained", 0),
             ("BranchName", 1),
             ("GitOid", 1),
             ("GitRef", 1),
@@ -2075,6 +2080,99 @@ mod tests {
     }
 
     #[test]
+    fn worktree_listing_distinguishes_present_provisional_checkout_until_finalization() {
+        use tidepool_bridge::FromHaskell;
+        use tidepool_effect::dispatch::EffectContext;
+        use WtWorktreeRecordStatus::{WorktreeFinalized, WorktreeProvisional};
+
+        let repository = exomonad_worktree::testing::TestRepo::init().unwrap();
+        repository
+            .writer()
+            .commit_file("README.md", "seed", "seed")
+            .unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let anchor = DirectoryAnchor::open_existing(storage.path()).unwrap();
+        let manager = WorktreeManager::new(
+            GitCli::new(),
+            WorktreeRegistry::open(&anchor, "registry").unwrap(),
+            storage.path().join("workspaces"),
+            repository.path(),
+        );
+        let source = worktree_id_to_wire(manager.register_source_checkout().unwrap().id());
+        let prepared = manager
+            .prepare_inherited_source(&WorktreeSource::CurrentRepository)
+            .unwrap();
+        let child = worktree_id_to_wire(&prepared.receipt().worktree_id);
+        let bindings = Arc::new(Mutex::new(BindingTable::open(&anchor, "bindings").unwrap()));
+        let authority = ActorWorktreeAuthority::new("run", bindings);
+        let principal = tidepool_repr::PrincipalId::new(2, 1);
+        authority.install_grant(principal, ActorWorktreeGrant::Repository);
+        let mut registry = ActorWorktreeRegistryHandler::new(ActorWorktreeHandler::new(
+            WorktreeHandler::from_manager(manager.clone()),
+            authority,
+        ));
+        let table = workspace_response_table();
+        let output = tidepool_mcp::CapturedOutput::new();
+        let cx = EffectContext::with_principal(&table, principal, &output);
+        let listing = |response, child_status| {
+            let rows: Result<Vec<WtWorktreeSummary>, WorktreeError> = FromHaskell::from_value(
+                &crate::test_support::response_value(response, &table),
+                &table,
+            )
+            .unwrap();
+            let rows = rows.unwrap();
+            assert_eq!(rows.len(), 2);
+            for (id, expected) in [(&source, WorktreeFinalized), (&child, child_status)] {
+                let row = rows
+                    .iter()
+                    .find(|row| &row.summary_receipt.tree_id == id)
+                    .unwrap();
+                assert!(row.present);
+                assert_eq!(row.summary_status, expected);
+            }
+        };
+        let lookup = |response| -> Result<WtWorktreeHandle, WorktreeError> {
+            FromHaskell::from_value(
+                &crate::test_support::response_value(response, &table),
+                &table,
+            )
+            .unwrap()
+        };
+
+        listing(
+            registry.worktree_registry_list(&cx).unwrap(),
+            WorktreeProvisional,
+        );
+        listing(
+            registry
+                .worktree_registry_query(&cx, Some(true), None, None)
+                .unwrap(),
+            WorktreeProvisional,
+        );
+        assert!(matches!(
+            lookup(
+                registry
+                    .worktree_registry_lookup(&cx, child.clone())
+                    .unwrap()
+            ),
+            Err(WorktreeError::WorktreeAuthorityDenied(_))
+        ));
+
+        manager.finish_committed_source(prepared).unwrap();
+        listing(
+            registry.worktree_registry_list(&cx).unwrap(),
+            WorktreeFinalized,
+        );
+        let handle = lookup(
+            registry
+                .worktree_registry_lookup(&cx, child.clone())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(handle.handle_receipt.tree_id, child);
+    }
+
+    #[test]
     fn worktree_query_filters_in_the_registry_handler() {
         let repository = exomonad_worktree::testing::TestRepo::init().unwrap();
         repository
@@ -2109,6 +2207,10 @@ mod tests {
             .unwrap();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].summary_receipt.tree_id, receipt.tree_id);
+        assert_eq!(
+            matched[0].summary_status,
+            WtWorktreeRecordStatus::WorktreeFinalized
+        );
 
         assert!(handler
             .worktree_list_matching(Some(false), None, None)
@@ -2291,14 +2393,27 @@ mod tests {
 
     #[test]
     fn summary_to_wire_carries_presence() {
-        let receipt = sample_receipt(None);
-        let present = WorktreeSummary {
-            receipt: receipt.clone(),
-            present: false,
-        };
-        let wire = summary_to_wire(&present);
-        assert_eq!(wire.summary_receipt, receipt_to_wire(&receipt));
-        assert!(!wire.present);
+        use WorktreeRecordStatus::*;
+        use WtWorktreeRecordStatus::*;
+
+        for (status, expected) in [
+            (Provisional, WorktreeProvisional),
+            (Finalized, WorktreeFinalized),
+            (Mounted, WorktreeMounted),
+            (Retained, WorktreeRetained),
+        ] {
+            let mut receipt = sample_receipt(None);
+            receipt.status = status;
+            for present in [false, true] {
+                let wire = summary_to_wire(&WorktreeSummary {
+                    receipt: receipt.clone(),
+                    present,
+                });
+                assert_eq!(wire.summary_receipt, receipt_to_wire(&receipt));
+                assert_eq!(wire.present, present);
+                assert_eq!(wire.summary_status, expected);
+            }
+        }
     }
 
     // -----------------------------------------------------------------

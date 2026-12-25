@@ -180,14 +180,23 @@ pub struct WtWorktreeHandle {
     pub handle_receipt: WtWorktreeReceipt,
 }
 
-/// Haskell `WorktreeSummary`. `present` is a filesystem fact re-derived on each
-/// listing rather than a recorded one, so a lost tree is listed rather than
-/// failing the listing.
+/// Registry state, independent of the storage observed at listing time.
+#[derive(ToHaskell, FromHaskell, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WtWorktreeRecordStatus {
+    WorktreeProvisional,
+    WorktreeFinalized,
+    WorktreeMounted,
+    WorktreeRetained,
+}
+
+/// Haskell `WorktreeSummary`. A provisional checkout or a retained source view
+/// can be present. Listing alone does not issue a usable handle.
 #[derive(ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq)]
 #[haskell(name = "WorktreeSummary")]
 pub struct WtWorktreeSummary {
     pub summary_receipt: WtWorktreeReceipt,
     pub present: bool,
+    pub summary_status: WtWorktreeRecordStatus,
 }
 
 /// A conservative merge request with named source and target roles.

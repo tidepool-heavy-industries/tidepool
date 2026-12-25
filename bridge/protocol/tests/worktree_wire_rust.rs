@@ -324,6 +324,17 @@ fn worktree_wire_types_match_the_hand_written_block_field_for_field() {
         &[("handle_receipt", "WtWorktreeReceipt")],
     );
 
+    assert_enum(
+        &module,
+        "WtWorktreeRecordStatus",
+        WIRE_COPY,
+        &[
+            "WorktreeProvisional",
+            "WorktreeFinalized",
+            "WorktreeMounted",
+            "WorktreeRetained",
+        ],
+    );
     assert_struct(
         &module,
         "WtWorktreeSummary",
@@ -333,6 +344,7 @@ fn worktree_wire_types_match_the_hand_written_block_field_for_field() {
         &[
             ("summary_receipt", "WtWorktreeReceipt"),
             ("present", "bool"),
+            ("summary_status", "WtWorktreeRecordStatus"),
         ],
     );
 

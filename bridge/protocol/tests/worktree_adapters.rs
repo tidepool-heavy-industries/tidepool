@@ -7,12 +7,7 @@ fn worktree_adapter_text() -> String {
     adapter_rs::file(&worktree).contents
 }
 
-/// Independent of the whole-text pin above: every `pub(crate) fn` in the
-/// module, in the ORDER it appears. Four `IdentityRaw` into_wire, two
-/// `IdentityRaw` from_wire (`GitRef`, `BranchName` — the latter added once
-/// `WorktreeMergeInto` needed a `BranchName` argument), one `VariantMap`
-/// from_wire (`DirtyPolicy`), one `VariantMap` into_wire (`InProgressKind`) —
-/// eight total.
+/// Pin the order of mechanical conversions emitted from the schema.
 #[test]
 fn worktree_adapter_functions_appear_in_order() {
     let text = worktree_adapter_text();
@@ -32,6 +27,7 @@ fn worktree_adapter_functions_appear_in_order() {
             "branch_name_from_wire",
             "dirty_policy_from_wire",
             "in_progress_kind_to_wire",
+            "worktree_record_status_to_wire",
         ]
     );
 }
