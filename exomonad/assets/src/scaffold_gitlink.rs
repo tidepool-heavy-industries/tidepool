@@ -92,4 +92,22 @@ mod tests {
             io::ErrorKind::InvalidData,
         );
     }
+
+    /// The source generator verifies this declared descriptor against the
+    /// source index. Test execution does not require a Git checkout.
+    #[test]
+    fn default_workspace_rev_is_this_checkouts_workspace_gitlink() {
+        let descriptor = std::env::var_os("EXOMONAD_WORKSPACE_GITLINK")
+            .map(std::path::PathBuf::from)
+            .expect(
+                "workspace gitlink proof requires its declared EXOMONAD_WORKSPACE_GITLINK input",
+            );
+        let revision = read_workspace_revision(&descriptor)
+            .expect("read the declared workspace gitlink descriptor");
+        assert_eq!(
+            revision,
+            crate::DEFAULT_WORKSPACE_REV,
+            "DEFAULT_WORKSPACE_REV must match the declared .exomonad/workspace gitlink"
+        );
+    }
 }

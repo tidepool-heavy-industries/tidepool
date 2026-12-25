@@ -284,12 +284,10 @@ impl EmbeddedService {
             return Err("embedded Store recovery requires ownership of this exact run".into());
         }
         settings.validate().map_err(|error| error.to_string())?;
-        let browser_identity =
-            harness::server::BrowserBundleIdentity::from_declared_source(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/harness-browser-source-identity.json"
-            )))
-            .map_err(|error| error.to_string())?;
+        let browser_identity = harness::server::BrowserBundleIdentity::from_declared_source(
+            exomonad_assets::BROWSER_SOURCE_IDENTITY,
+        )
+        .map_err(|error| error.to_string())?;
         let browser_bundle =
             harness::server::verify_browser_bundle(&settings.asset_root, &browser_identity)
                 .map_err(|error| error.to_string())?;
@@ -1341,11 +1339,10 @@ mod shutdown_tests {
             std::fs::write(assets.join("index.html"), "unsealed assets").unwrap();
             settings.asset_root = assets;
             settings.validate().unwrap();
-            let identity =
-                harness::server::BrowserBundleIdentity::from_declared_source(include_bytes!(
-                    concat!(env!("OUT_DIR"), "/harness-browser-source-identity.json")
-                ))
-                .unwrap();
+            let identity = harness::server::BrowserBundleIdentity::from_declared_source(
+                exomonad_assets::BROWSER_SOURCE_IDENTITY,
+            )
+            .unwrap();
             let expected = harness::server::verify_browser_bundle(&settings.asset_root, &identity)
                 .unwrap_err();
             assert!(matches!(

@@ -163,8 +163,11 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
                 ("tidepool_runtime", "lib", "src/lib.rs")]),
             self.package("tidepool-toolchain", "tidepool/toolchain", [
                 ("tidepool_toolchain", "lib", "src/lib.rs")]),
-            self.package("exomonad-host", "exomonad/host", [
+            self.package("exomonad-assets", "exomonad/assets", [
                 ("tidepool_build_script", "custom-build", "build.rs"),
+                ("exomonad_assets", "lib", "src/lib.rs"),
+            ]),
+            self.package("exomonad-host", "exomonad/host", [
                 ("exomonad_host", "lib", "src/lib.rs"),
 
                 ("exomonad", "bin", "src/bin/exomonad.rs"),
@@ -176,7 +179,10 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             self.package("exomonad-agent", "exomonad/agent", [
                 ("exomonad_agent", "lib", "src/lib.rs"),
             ])]
-        self.write("exomonad/host/build.rs", "fn main() {}\n")
+        self.write("exomonad/assets/Cargo.toml", "[package]\nname = 'exomonad-assets'\n")
+        self.write("exomonad/assets/build.rs", "fn main() {}\n")
+        self.write("exomonad/assets/src/lib.rs", 'pub static BASE: &str = include_str!("../../prompts/base.md");\n')
+        self.write("exomonad/prompts/base.md", "default instructions\n")
         for source in ("src/lib.rs", "src/main.rs", "src/bin/exomonad.rs",
                        "src/compile_report_main.rs"):
             self.write(f"exomonad/host/{source}", "fn main() {}\n")
@@ -1267,21 +1273,32 @@ mod rooted_controls {{
         self.assertEqual(set(self.root.rglob("BUCK")), set(previous))
         self.assertFalse(list(self.root.rglob(".BUCK.*.tmp")))
 
-    def test_facade_buildscript_declares_embedded_sources_and_out_dir(self):
-        self.write("exomonad/host/build.rs",
-                   'mod scaffold_gitlink { include!("src/exomonad/scaffold_gitlink.rs"); }\nfn main() {}\n')
-        self.write("exomonad/host/src/exomonad/scaffold_gitlink.rs",
+    def test_assets_buildscript_declares_embedded_sources_and_out_dir(self):
+        self.write("exomonad/assets/build.rs",
+                   'mod scaffold_gitlink { include!("src/scaffold_gitlink.rs"); }\nfn main() {}\n')
+        self.write("exomonad/assets/src/scaffold_gitlink.rs",
                    'const DECLARED: &str = include_str!("revision.txt");\n')
-        self.write("exomonad/host/src/exomonad/revision.txt", "declared revision\n")
+        self.write("exomonad/assets/src/revision.txt", "declared revision\n")
         metadata = json.loads(self.metadata.read_text())
-        facade = next(p for p in metadata["packages"] if p["name"] == "exomonad-host")
+        assets = next(p for p in metadata["packages"] if p["name"] == "exomonad-assets")
+        host = next(p for p in metadata["packages"] if p["name"] == "exomonad-host")
+        host["dependencies"].append({
+            "name": "exomonad-assets", "rename": None, "kind": None,
+            "target": None, "optional": False, "uses_default_features": True,
+            "features": [], "req": "*",
+        })
+        host_node = next(n for n in metadata["resolve"]["nodes"] if n["id"] == host["id"])
+        host_node["deps"].append({
+            "name": "exomonad_assets", "pkg": assets["id"],
+            "dep_kinds": [{"kind": None, "target": None}],
+        })
         toolchain = next(p for p in metadata["packages"] if p["name"] == "tidepool-toolchain")
-        facade["dependencies"].append({
+        assets["dependencies"].append({
             "name": "tidepool-toolchain", "rename": None, "kind": "build",
             "target": None, "optional": False, "uses_default_features": True,
             "features": [], "req": "*",
         })
-        node = next(n for n in metadata["resolve"]["nodes"] if n["id"] == facade["id"])
+        node = next(n for n in metadata["resolve"]["nodes"] if n["id"] == assets["id"])
         node["deps"].append({
             "name": "tidepool_toolchain", "pkg": toolchain["id"],
             "dep_kinds": [{"kind": "build", "target": None}],
@@ -1296,7 +1313,7 @@ mod rooted_controls {{
                     "id": package_id, "name": name, "version": version, "source": registry,
                 })
                 for kind in (None, "build"):
-                    facade["dependencies"].append({
+                    assets["dependencies"].append({
                         "name": name, "rename": None, "kind": kind, "target": None,
                         "optional": False, "uses_default_features": True,
                         "features": ["derive"] if name == "serde" else [], "req": f"={version}",
@@ -1306,57 +1323,69 @@ mod rooted_controls {{
                     "dep_kinds": [{"kind": kind, "target": None} for kind in (None, "build")],
                 })
         self.metadata.write_text(json.dumps(metadata))
-        result = self.generate("--package", "exomonad-host", "--no-default-features", "exomonad-host")
+        result = self.generate("--package", "exomonad-host", "--package", "exomonad-assets")
         self.assertEqual(result.returncode, 0, result.stderr)
-        buck, groups = self.groups("exomonad/host")
+        buck, groups = self.groups("exomonad/assets")
         manifest = self.rule("exomonad/host", "host_cargo_manifest", "export_file")
         self.assertEqual(manifest["src"], "Cargo.toml")
-        build_rule = self.rule("exomonad/host", "tidepool_build_script", "tidepool_rust_binary")
+        build_rule = self.rule("exomonad/assets", "tidepool_build_script", "tidepool_rust_binary")
         self.assertIn("//tidepool/toolchain:tidepool_toolchain", build_rule["deps"])
-        library_rule = self.rule("exomonad/host", "exomonad_host", "tidepool_rust_library")
+        library_rule = self.rule("exomonad/assets", "exomonad_assets", "tidepool_rust_library")
         self.assertNotIn("//tidepool/toolchain:tidepool_toolchain", library_rule.get("deps", []))
         for name in ("serde", "serde_json"):
             self.assertIn(f"//third-party/rust:{name}", build_rule["deps"])
             self.assertIn(f"//third-party/rust:{name}", library_rule["deps"])
-        self.assertEqual(build_rule["crate_root"], "exomonad/host/build.rs")
-        self.assertEqual(groups["tidepool_build_script_sources"]["build.rs"], "exomonad/host/build.rs")
-        for path in ("src/exomonad/scaffold_gitlink.rs", "src/exomonad/revision.txt"):
-            self.assertEqual(groups["tidepool_build_script_sources"][path], "exomonad/host/" + path)
-        run = self.rule("exomonad/host", "tidepool_build_script_run", "tidepool_buildscript_run")
+        self.assertEqual(build_rule["crate_root"], "exomonad/assets/build.rs")
+        self.assertEqual(groups["tidepool_build_script_sources"]["build.rs"], "exomonad/assets/build.rs")
+        for path in ("src/scaffold_gitlink.rs", "src/revision.txt"):
+            self.assertEqual(groups["tidepool_build_script_sources"][path], "exomonad/assets/" + path)
+        run = self.rule("exomonad/assets", "tidepool_build_script_run", "tidepool_buildscript_run")
         self.assertEqual(run["env"]["TIDEPOOL_EMBED_HASKELL"], "1")
         self.assertEqual(run["env"]["TIDEPOOL_BUILD_SOURCE_ROOT"], ".")
-        inputs = self.rule("exomonad/host", "tidepool_build_source_tree", "exomonad_host_build_inputs")
+        inputs = self.rule("exomonad/assets", "tidepool_build_source_tree", "exomonad_assets_build_inputs")
         self.assertEqual(inputs["workspace_gitlink"], "//build/rust:workspace_gitlink")
         self.assertEqual(inputs["haskell_sources"], "//bridge/haskell:facade_embedded_sources")
         self.assertEqual(inputs["workspace_sources"], "//exomonad/examples/workspace:facade_scaffold_sources")
-        self.assertEqual(sum(arguments.get("env", {}).get("OUT_DIR") ==
-                             "$(location :tidepool_build_script_run[out_dir])"
-                             for _, arguments in buck.values()), 4)
+        out_dir = "$(location :tidepool_build_script_run[out_dir])"
+        self.assertEqual(library_rule["env"]["OUT_DIR"], out_dir)
+        unit = self.rule("exomonad/assets", "exomonad_assets_unit_tests", "tidepool_rust_isolated_test")
+        self.assertEqual(unit["compile_env"]["OUT_DIR"], out_dir)
+        self.assertIn("EXOMONAD_WORKSPACE_GITLINK", self.family_for_rule("exomonad/assets", unit)["resource_env"])
+        self.assertIn("//exomonad/prompts:base_prompt", groups["exomonad_assets_sources"])
+        host_rules, host_groups = self.groups("exomonad/host")
+        host_lib = self.rule("exomonad/host", "exomonad_host", "tidepool_rust_library")
+        self.assertIn("//exomonad/assets:exomonad_assets", host_lib["deps"])
+        self.assertNotIn("//exomonad/prompts:base_prompt", host_groups["exomonad_host_sources"])
+        self.assertNotIn("tidepool_build_script", host_rules)
+        for _, arguments in host_rules.values():
+            for field in ("env", "compile_env"):
+                self.assertNotIn("OUT_DIR", arguments.get(field, {}))
         self.assertFalse(any("codex-shoal-protocol" in dependency
-                             for _, arguments in buck.values()
+                             for rules in (buck, host_rules) for _, arguments in rules.values()
                              for dependency in arguments.get("deps", []) + list(arguments.get("named_deps", {}).values())))
-        self.assertIn("src/lib.rs", groups["exomonad_host_sources"])
+        self.assertIn("src/lib.rs", host_groups["exomonad_host_sources"])
+        self.assertIn("src/lib.rs", groups["exomonad_assets_sources"])
         previous = {path: path.read_bytes() for path in self.root.rglob("BUCK")}
         for name in ("serde", "serde_json"):
             with self.subTest(missing_build_edge=name):
                 edge = next(edge for edge in node["deps"] if edge["name"] == name)
                 edge["dep_kinds"] = [{"kind": None, "target": None}]
                 self.metadata.write_text(json.dumps(metadata))
-                refused = self.generate("--package", "exomonad-host", "--no-default-features", "exomonad-host")
+                refused = self.generate("--package", "exomonad-assets", "--no-default-features", "exomonad-assets")
                 self.assertNotEqual(refused.returncode, 0)
-                self.assertIn(f"missing or ambiguous resolved dependency {name} in exomonad-host", refused.stderr)
+                self.assertIn(f"missing or ambiguous resolved dependency {name} in exomonad-assets", refused.stderr)
                 for path, contents in previous.items():
                     self.assertEqual(path.read_bytes(), contents, path)
                 edge["dep_kinds"].append({"kind": "build", "target": None})
 
-    def test_facade_buildscript_refuses_missing_rust_include_before_publication(self):
-        control = self.generate("--package", "exomonad-host")
+    def test_assets_buildscript_refuses_missing_rust_include_before_publication(self):
+        control = self.generate("--package", "exomonad-assets")
         self.assertEqual(control.returncode, 0, control.stderr)
         descriptor = self.root / "build/native-workspace-gitlink.json"
         previous = {path: path.read_bytes() for path in self.root.rglob("BUCK")}
         previous[descriptor] = descriptor.read_bytes()
-        self.write("exomonad/host/build.rs", 'include!("missing.rs");\n')
-        refused = self.generate("--package", "exomonad-host")
+        self.write("exomonad/assets/build.rs", 'include!("missing.rs");\n')
+        refused = self.generate("--package", "exomonad-assets")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("missing compile-time input", refused.stderr)
         for path, contents in previous.items():

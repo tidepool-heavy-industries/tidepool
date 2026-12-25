@@ -7,14 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
+pub(super) use exomonad_assets::DEFAULT_WORKSPACE_REV;
+use exomonad_assets::{DEFAULT_WORKSPACE_URL, JEV_DSL_URL, SCAFFOLD_PACKAGE};
 use exomonad_worktree::GitCli;
-
-include!(concat!(env!("OUT_DIR"), "/scaffold_package.rs"));
-
-#[cfg(test)]
-mod scaffold_gitlink {
-    include!("scaffold_gitlink.rs");
-}
 
 /// The configuration `exomonad new` writes. Its modules, recipes, model aliases
 /// and prompt files match the shipped workspace; only repository-specific
@@ -594,22 +589,5 @@ mod tests {
             std::io::ErrorKind::InvalidData
         );
         assert!(!workspace.path().join(".gitmodules").exists());
-    }
-
-    /// The source generator verifies this declared descriptor against the
-    /// source index. Test execution does not require a Git checkout.
-    #[test]
-    fn default_workspace_rev_is_this_checkouts_workspace_gitlink() {
-        let descriptor = std::env::var_os("EXOMONAD_WORKSPACE_GITLINK")
-            .map(std::path::PathBuf::from)
-            .expect(
-                "workspace gitlink proof requires its declared EXOMONAD_WORKSPACE_GITLINK input",
-            );
-        let revision = super::scaffold_gitlink::read_workspace_revision(&descriptor)
-            .expect("read the declared workspace gitlink descriptor");
-        assert_eq!(
-            revision, DEFAULT_WORKSPACE_REV,
-            "DEFAULT_WORKSPACE_REV must match the declared .exomonad/workspace gitlink"
-        );
     }
 }

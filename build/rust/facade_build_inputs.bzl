@@ -17,9 +17,9 @@ tidepool_facade_build_inputs = rule(
     },
 )
 
-def _exomonad_host_build_inputs_impl(ctx):
+def _exomonad_assets_build_inputs_impl(ctx):
     inputs = ctx.actions.symlinked_dir(
-        "exomonad_host_build_source_root",
+        "exomonad_assets_build_source_root",
         {
             "Cargo.toml": ctx.attrs.cargo_manifest,
             "build/native-workspace-gitlink.json": ctx.attrs.workspace_gitlink,
@@ -32,8 +32,8 @@ def _exomonad_host_build_inputs_impl(ctx):
     )
     return [DefaultInfo(default_output = inputs)]
 
-exomonad_host_build_inputs = rule(
-    impl = _exomonad_host_build_inputs_impl,
+exomonad_assets_build_inputs = rule(
+    impl = _exomonad_assets_build_inputs_impl,
     attrs = {
         "cargo_manifest": attrs.source(),
         "workspace_gitlink": attrs.source(),

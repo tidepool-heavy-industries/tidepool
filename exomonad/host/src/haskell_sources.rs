@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use exomonad_assets::DEV_SOURCE_IDENTITY;
+pub use exomonad_assets::EMBEDDED_EXOMONAD_HASKELL;
 use tidepool::haskell_sources::EMBEDDED_STDLIB;
 use tidepool_toolchain::source_bundle::{content_hash, materialize};
-include!(concat!(env!("OUT_DIR"), "/embedded_exomonad_haskell.rs"));
-include!(concat!(env!("OUT_DIR"), "/dev_source_identity.rs"));
 
 pub(crate) const DEV_SOURCE_DOMAIN: &[u8] = b"tidepool-facade-dev-source-identity";
 

@@ -860,13 +860,14 @@ def test_runtime_inputs(package_name, target_name, unit=False):
     if package_name == "tidepool-protocol":
         resource_env["RUSTFMT"] = "$(exe toolchains//:rustfmt)"
         resources.append("toolchains//:rustfmt")
-    if package_name in {"exomonad-host", "exomonad-cli"}:
+    if package_name in {"exomonad-assets", "exomonad-cli", "exomonad-host"}:
         resource_env["EXOMONAD_WORKSPACE_GITLINK"] = "$(location //build/rust:workspace_gitlink)"
+        resources.append("//build/rust:workspace_gitlink")
+    if package_name == "exomonad-host":
         resource_env["EXOMONAD_WORKSPACE_GIT_BUNDLE"] = "$(location //build/rust:workspace_git_bundle)"
         resource_env["PATH"] = "$(location toolchains//:exomonad_runtime_tools)/bin"
         resource_env["EXOMONAD_NIX_BIN"] = "$(location toolchains//:exomonad_runtime_tools)/bin/nix"
         env["EXOMONAD_NIX_OFFLINE"] = "1"
-        resources.append("//build/rust:workspace_gitlink")
         resources.append("//build/rust:workspace_git_bundle")
         resources.append("toolchains//:exomonad_runtime_tools")
     inputs.resources = sorted(set(resources))
@@ -1709,7 +1710,11 @@ for package_name, package in local.items():
     CURRENT_QUALIFICATION_SOURCES = {"Cargo.toml", "BUCK"}
     package_features, enabled_dependencies, forwarded_features = feature_plan(package)
     has_custom_build = any("custom-build" in target["kind"] for target in package["targets"])
-    if has_custom_build and package_name not in {"tidepool-codegen", "tidepool", "exomonad-host"}:
+    source_rule = {
+        "tidepool": "tidepool_facade_build_inputs",
+        "exomonad-assets": "exomonad_assets_build_inputs",
+    }.get(package_name)
+    if has_custom_build and not source_rule and package_name != "tidepool-codegen":
         raise SystemExit(f"{package_name} has a build.rs target; add a native Buck action before selecting it")
     rules = [header]
     if package_name in {"tidepool-protocol", "tidepool-mcp"}:
@@ -1723,10 +1728,10 @@ for package_name, package in local.items():
         rules.append('load("//build/rust:executable_resource.bzl", "runtime_executable")\n')
     if package_name in ("tidepool-runtime", "tidepool-toolchain"):
         rules.append('load("//build/rust:compile_fail.bzl", "rust_compile_fail")\n')
-    if package_name in {"tidepool", "exomonad-host"}:
+    if source_rule:
         rules.append('''load("//build/rust:buildscript.bzl", "tidepool_buildscript_run")
 load("//build/rust:facade_build_inputs.bzl", "{source_inputs_rule}")
-'''.replace("{source_inputs_rule}", "exomonad_host_build_inputs" if package_name == "exomonad-host" else "tidepool_facade_build_inputs"))
+'''.replace("{source_inputs_rule}", source_rule))
     normal_deps, normal_named = dependency_sets(package, enabled_dependencies, forwarded_features)
     dev_deps, dev_named = dependency_sets(package, enabled_dependencies, forwarded_features, include_dev=True)
     unit_deps, unit_named = dev_deps, dev_named
@@ -1759,9 +1764,10 @@ load("//build/rust:facade_build_inputs.bzl", "{source_inputs_rule}")
     visibility = ["PUBLIC"],
 )
 """.replace("{manifest_name}", "host_cargo_manifest" if package_name == "exomonad-host" else "facade_cargo_manifest"))
+    if source_rule:
         build_targets = [target for target in targets if "custom-build" in target["kind"]]
         if len(build_targets) != 1:
-            raise SystemExit("facade requires exactly one Cargo build.rs target")
+            raise SystemExit(f"{package_name} requires exactly one Cargo build.rs target")
         build_package = dict(package)
         build_package["dependencies"] = [
             dependency for dependency in package["dependencies"] if dependency["kind"] == "build"
@@ -1773,11 +1779,10 @@ load("//build/rust:facade_build_inputs.bzl", "{source_inputs_rule}")
             "tidepool_rust_binary", "tidepool_build_script", build_targets[0],
             package, build_deps, build_named,
         ))
-        source_rule = "exomonad_host_build_inputs" if package_name == "exomonad-host" else "tidepool_facade_build_inputs"
         source_args = ('    workspace_gitlink = "//build/rust:workspace_gitlink",\n'
                        '    workspace_sources = "//exomonad/examples/workspace:facade_scaffold_sources",\n'
-                       if package_name == "exomonad-host" else "")
-        haskell_sources = "facade_embedded_sources" if package_name == "exomonad-host" else "stdlib_embedded_sources"
+                       if package_name == "exomonad-assets" else "")
+        haskell_sources = "facade_embedded_sources" if package_name == "exomonad-assets" else "stdlib_embedded_sources"
         rules.append(source_rule + '''(
     name = "tidepool_build_source_tree",
     cargo_manifest = "Cargo.toml",
@@ -1803,7 +1808,7 @@ tidepool_buildscript_run(
     tests = [target for target in targets if "test" in target["kind"]]
     for target in libraries:
         extra = "    proc_macro = True," if "proc-macro" in target["kind"] else ""
-        if package_name in {"tidepool", "exomonad-host"}:
+        if source_rule:
             extra = '    env = {"OUT_DIR": "$(location :tidepool_build_script_run[out_dir])"},'
         rule = render_rule("tidepool_rust_library", target["name"], target, package, normal_deps, normal_named, extra, features=package_features)
         rules.append(rule)
@@ -1814,7 +1819,7 @@ tidepool_buildscript_run(
         deps = normal_deps + ([":" + libraries[0]["name"]] if libraries else [])
         binary_name = target["name"] + "_bin" if libraries and target["name"] == libraries[0]["name"] else GENERATED_BIN_NAMES.get(target["name"], target["name"])
         extra = ""
-        if package_name in {"tidepool", "exomonad-host"}:
+        if source_rule:
             extra = '    env = {"OUT_DIR": "$(location :tidepool_build_script_run[out_dir])"},'
         rules.append(render_rule("tidepool_rust_binary", binary_name, target, package, deps, normal_named, extra, features=package_features))
         NATIVE_TARGETS[package_name]["binaries"][target["name"]] = {"build": "//" + CURRENT_DIR + ":" + binary_name}
@@ -1824,7 +1829,7 @@ tidepool_buildscript_run(
         binary_name = target["name"] + "_bin" if libraries and target["name"] == libraries[0]["name"] else GENERATED_BIN_NAMES.get(target["name"], target["name"])
         deps = dev_deps + ([":" + libraries[0]["name"]] if libraries else [])
         extra = homogeneous_execution_setup(package_name, CURRENT_DIR, ":" + binary_name + "_unit_tests_binary", target["name"], execution_target=binary_name + "_unit_tests")
-        if package_name in {"tidepool", "exomonad-host"}:
+        if source_rule:
             extra += '\n    compile_env = {"OUT_DIR": "$(location :tidepool_build_script_run[out_dir])"},'
         rules.append(render_rule("tidepool_rust_isolated_test", binary_name + "_unit_tests", target, package, deps, dev_named, extra, features=package_features, test_target=True))
         NATIVE_TARGETS[package_name]["binaries"][target["name"]].update({"test_build": "//" + CURRENT_DIR + ":" + binary_name + "_unit_tests_binary", "test": "//" + CURRENT_DIR + ":" + binary_name + "_unit_tests"})
@@ -1838,13 +1843,9 @@ tidepool_buildscript_run(
         shared = package_name in {"exomonad-host", "tidepool-runtime", "exomonad-actor"}
         binary = ":" + unit_target["name"] + ("" if shared else "_binary")
         unit_extra = unit_execution_setup(package_name, CURRENT_DIR, binary, unit_target["name"])
-        if package_name == "tidepool":
+        if source_rule:
             unit_extra += '\n    compile_env = {"OUT_DIR": "$(location :tidepool_build_script_run[out_dir])"},'
-        if package_name == "exomonad-host":
-            unit_rule = "tidepool_rust_binary"
-            unit_extra = '''    env = {"OUT_DIR": "$(location :tidepool_build_script_run[out_dir])"},
-    rustc_flags = ["--test"],'''
-        if package_name in {"tidepool-runtime", "exomonad-actor"}:
+        if shared:
             unit_rule = "tidepool_rust_binary"
             unit_extra = '    rustc_flags = ["--test"],'
         rules.append(render_rule(unit_rule, unit_target["name"], unit_target, package, unit_deps, unit_named, unit_extra, features=package_features, test_target=True))
@@ -2063,7 +2064,7 @@ else:
         register_test_fixture(ROOT / relative, EXTERNAL_SOURCE_LABELS)
     fixture_resource_outputs(complete=False)
 
-if "exomonad-host" in selected:
+if selected & {"exomonad-assets", "exomonad-cli", "exomonad-host"}:
     gitlink_rows = subprocess.check_output(["git", "ls-files", "--stage", "--", ".exomonad/workspace"], cwd=ROOT, text=True).splitlines()
     if len(gitlink_rows) != 1:
         raise SystemExit("native facade needs one recorded .exomonad/workspace gitlink")

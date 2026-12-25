@@ -20,12 +20,8 @@ impl PromptId {
 
     pub(super) fn artifact(self) -> PromptArtifact {
         let body = match self {
-            Self::ExomonadBase => concat!(
-                include_str!("../../../../exomonad/prompts/base.md"),
-                "\n\n",
-                include_str!("../../../../exomonad/prompts/api-guide.md")
-            ),
-            Self::Agent => include_str!("../../../../exomonad/prompts/agent.md"),
+            Self::ExomonadBase => exomonad_assets::BASE_PROMPT,
+            Self::Agent => exomonad_assets::AGENT_PROMPT,
         };
         PromptArtifact {
             id: self,
@@ -142,8 +138,8 @@ impl FrozenBasePrompt {
     ) -> String {
         let mut body = format!(
             "{}\n\n{}",
-            core.unwrap_or(include_str!("../../../../exomonad/prompts/base.md")),
-            guide.unwrap_or(include_str!("../../../../exomonad/prompts/api-guide.md"))
+            core.unwrap_or(exomonad_assets::BASE_INSTRUCTIONS),
+            guide.unwrap_or(exomonad_assets::API_GUIDE)
         );
         if jev == JevSurface::Absent {
             body.push_str(JEV_ABSENT);
@@ -205,10 +201,7 @@ mod tests {
         assert_ne!(selected.file(), fallback.file());
         assert_eq!(
             FrozenBasePrompt::selected_body(None, Some("profile guide"), JevSurface::Installed),
-            format!(
-                "{}\n\nprofile guide",
-                include_str!("../../../../exomonad/prompts/base.md")
-            )
+            format!("{}\n\nprofile guide", exomonad_assets::BASE_INSTRUCTIONS)
         );
     }
 
