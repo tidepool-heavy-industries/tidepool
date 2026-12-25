@@ -251,8 +251,10 @@ Exercise both outcomes without inference.
 `mixed` keeps the submitted commit visible alongside a missing commit, a
 stopped worker and a typed blocker. The shared `collect` step uses `traverse`
 so any incomplete row prevents a proposal for the whole batch. `joined`
-receives six submissions in reverse order and checks their assignments,
-commits, merge parents and final file entries.
+records the finalized worktrees before the first reply, then receives six
+submissions in reverse order. It checks that every response came from a
+distinct recorded checkout and verifies assignments, commits, merge parents
+and final file entries.
 
 For a live assignment, review each candidate against its submission evidence
 and inspect the actual diff. When accepted commits are disjoint and share

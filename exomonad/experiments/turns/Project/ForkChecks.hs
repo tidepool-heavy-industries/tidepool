@@ -77,6 +77,7 @@ joined = do
   let files = ["one.txt", "two.txt", "three.txt", "four.txt", "five.txt", "six.txt"]
   void $ turn lead $ T.unlines
     [ "import Project.Forks"
+    , "import qualified Tidepool.Actors.Exomonad as A"
     , "let base = " <> gitOidLiteral base
     , "let job (path, goal) = task path goal [path] \"Commit only the assigned file and respond with its candidate.\" base"
     , "let jobs = map job [" <> T.intercalate ", " ["(" <> literal f <> ", " <> literal ("Write " <> f) <> ")" | f <- files] <> "]"
@@ -88,6 +89,7 @@ joined = do
     , "  Left _ -> False"
     ]
   workers <- replicateM (length files) activation
+  void $ turn lead "Right checkouts <- A.listWorktrees"
   commits <- forM (reverse files) $ \file -> do
     let worker = case [checkActor w | w <- workers, checkLabel w == file] of
           [actor] -> actor
@@ -103,6 +105,16 @@ joined = do
     check ("one child commit for " <> file) (T.words parents == [tip, base] && changed == file)
     pure tip
   collect lead
+  -- Compare the pre-submission registry with independent response receipts.
+  assertCell lead "every response came from a distinct finalized checkout" $ T.unlines
+    [ "case observed of"
+    , "  CandidateObservationReady rows ->"
+    , "    let issued = [A.treeId (A.summaryReceipt w) | w <- checkouts, A.present w, A.summaryStatus w == A.WorktreeFinalized]"
+    , "        used = [A.treeId r | CandidateResponseReceived _ _ reply <- rows, A.WorktreeObserved r _ _ <- [responseWorktree reply]]"
+    , "        unique xs x = length (filter (== x) xs) == 1"
+    , "    in length used == length jobs && length issued == length jobs && all (unique used) used && all (unique issued) used"
+    , "  _ -> False"
+    ]
   let tips = reverse commits
   assertCell lead "every proposal belongs to the assigned task and exact commit" $ T.unlines
     [ "case proposals of"
