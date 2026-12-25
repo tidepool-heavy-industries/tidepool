@@ -29,7 +29,10 @@ from buck2_cargo_features import (
     resolve as resolve_cargo_features,
 )
 from native_test_aliases import ALIASES
-from test_source_ownership import TEST_ONLY_FIXTURES, TEST_ONLY_MODULES, TEST_ONLY_SOURCES, integration_target_sources, registration_errors
+from test_source_ownership import (
+    TEST_ONLY_FIXTURES, TEST_ONLY_MODULES, TEST_ONLY_SOURCES,
+    integration_target_sources, registration_errors, target_module_sources,
+)
 
 
 def cargo_dependency_key(dependency):
@@ -281,6 +284,9 @@ def render_strings(values, indent=4):
 
 
 LIBRARY_TEST_FIXTURES = {
+    ("exomonad-host", "exomonad_host"): {
+        "exomonad/examples/persona/.exomonad/config.argon.toml",
+    },
     ("tidepool-extract-cmd", "tidepool-extract"): {
         "build/package/owned_service_report.py",
     },
@@ -573,18 +579,20 @@ def source_inputs(package, target, features=(), test_target=False):
     test_only = (TEST_ONLY_SOURCES.get(package["name"], frozenset())
                  if not test_target
                  else frozenset())
-    if source_root.is_relative_to(directory / "src"):
+    if "bin" in target["kind"] or "test" in target["kind"]:
+        # Executables link against their package library. Only their own
+        # module tree and includes are direct compilation inputs.
+        graph, unknown = target_module_sources([target], include_tests=test_target)
+        if unknown:
+            kind = "binary" if "bin" in target["kind"] else "integration"
+            raise SystemExit(f"unresolved {kind} modules for {package['name']}:{target['name']}")
+        sources.update(graph)
+        if not any(source.is_relative_to(directory / "src/generated") for source in graph):
+            generated_paths = []
+    elif source_root.is_relative_to(directory / "src"):
         sources.update((directory / "src").rglob("*.rs"))
         sources = {source for source in sources
                    if source.relative_to(ROOT).as_posix() not in test_only}
-        facade_unit_test = package["name"] == "exomonad-host" and target["name"].endswith("_unit_tests")
-        if package["name"] == "exomonad-host" and not facade_unit_test:
-            sources = {
-                source for source in sources
-                if source.name != "tests.rs"
-                and not source.stem.endswith("_tests")
-                and source.stem != "test_campaign"
-            }
         if "lib" in target["kind"] or "proc-macro" in target["kind"]:
             binary_roots = {
                 pathlib.Path(candidate["src_path"]).resolve()
@@ -601,16 +609,8 @@ def source_inputs(package, target, features=(), test_target=False):
                     raise SystemExit(f"missing declared codegen test-only source {source}")
                 sources.discard(source)
     else:
-        # The shared module walker owns each integration root and its #[path]
-        # children. Unknown declarations refuse generation rather than widening
-        # a target to every test source or losing a sibling module.
-        if "test" in target["kind"]:
-            graph, unknown = integration_target_sources([target])
-            if unknown:
-                raise SystemExit(f"unresolved integration modules for {package['name']}:{target['name']}")
-            sources.update(graph)
-        else:
-            sources.add(source_root)
+        sources.add(source_root)
+        generated_paths = []
     # Snapshot contents cannot contribute sources or include dependencies to a
     # native action. The producer roster owns this directory's complete closure.
     if generated_paths:

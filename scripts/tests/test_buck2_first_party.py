@@ -1225,34 +1225,66 @@ mod rooted_controls {{
         self.assertIn("references/unprojected.md", refused.stderr)
 
     def test_binary_sources_preserve_module_layouts_and_their_includes(self):
-        metadata = json.loads(self.metadata.read_text())
-        facade = next(package for package in metadata["packages"] if package["name"] == "exomonad-host")
-        binary = next(target for target in facade["targets"] if target["name"] == "exomonad")
-        binary["src_path"] = str(self.root / "exomonad/host/src/bin/exomonad.rs")
-        self.metadata.write_text(json.dumps(metadata))
-        self.write("exomonad/host/src/main.rs", "pub mod helper;\nmod tree;\nfn main() {}\n")
-        self.write("exomonad/host/src/helper.rs", "pub fn answer() -> i32 { 42 }\n")
-        self.write("exomonad/host/src/tree/mod.rs", "mod child;\n")
-        self.write("exomonad/host/src/tree/child.rs", 'const VALUE: &str = include_str!("value.txt");\n')
-        self.write("exomonad/host/src/tree/value.txt", "nested module input\n")
-        self.write("exomonad/host/src/bin/exomonad.rs", "mod sibling;\nfn main() {}\n")
-        self.write("exomonad/host/src/bin/sibling.rs", 'const VALUE: &str = include_str!("sibling.txt");\n')
-        self.write("exomonad/host/src/bin/sibling.txt", "binary module input\n")
+        package = "tidepool/extract-cmd"
+        self.write(f"{package}/src/main.rs", (
+            'pub mod helper;\nmod tree;\n#[path = "bin/cli.rs"] mod cli;\n'
+            '#[cfg(test)]\n#[path = "bin/support.rs"]\nmod support;\nfn main() {}\n'
+        ))
+        self.write(f"{package}/src/helper.rs", "pub fn answer() -> i32 { 42 }\n")
+        self.write(f"{package}/src/tree/mod.rs", "mod child;\n")
+        self.write(f"{package}/src/tree/child.rs", 'const VALUE: &str = include_str!("value.txt");\n')
+        self.write(f"{package}/src/tree/value.txt", "nested module input\n")
+        self.write(f"{package}/src/bin/cli.rs", 'const INPUT: &[u8] = include_bytes!("cli.txt");\n')
+        self.write(f"{package}/src/bin/cli.txt", "binary module input\n")
+        self.write(f"{package}/src/bin/support.rs", 'const FIXTURE: &str = include_str!("support.txt");\n')
+        self.write(f"{package}/src/bin/support.txt", "test input\n")
+        self.write(f"{package}/src/bin/other.rs", "fn main() {}\n")
+        self.write("build/protocol/outputs.txt", f"{package}/src/generated/mod.rs\n")
 
-        result = self.generate("--package", "exomonad-host")
-
+        result = self.generate("--package", "tidepool-extract-cmd")
         self.assertEqual(result.returncode, 0, result.stderr)
-        _, groups = self.groups("exomonad/host")
-        for group, sources in {
-            "exomonad_host_sources": (
-                "src/helper.rs", "src/tree/mod.rs", "src/tree/child.rs", "src/tree/value.txt",
-            ),
-            "exomonad_sources": (
-                "src/bin/exomonad.rs", "src/bin/sibling.rs", "src/bin/sibling.txt",
-            ),
-        }.items():
-            for source in sources:
-                self.assertIn(source, groups[group])
+        _, groups = self.groups(package)
+        production = {
+            "Cargo.toml", "src/main.rs", "src/helper.rs", "src/tree/mod.rs",
+            "src/tree/child.rs", "src/tree/value.txt", "src/bin/cli.rs", "src/bin/cli.txt",
+        }
+        self.assertEqual(set(groups["tidepool-extract_sources"]), production)
+        self.assertEqual(set(groups["tidepool-extract_unit_tests_sources"]),
+                         production | {"src/bin/support.rs", "src/bin/support.txt"})
+
+    def test_unresolved_binary_modules_refuse_publication(self):
+        package = "bridge/facade"
+        self.write(f"{package}/src/bin/tidepool-stamp.rs", "mod missing;\nfn main() {}\n")
+        self.write(f"{package}/BUCK", "retained graph\n")
+        result = self.generate("--package", "tidepool")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unresolved binary modules for tidepool:tidepool-stamp", result.stderr)
+        self.assertEqual((self.root / package / "BUCK").read_text(), "retained graph\n")
+
+    def test_host_production_omits_reviewed_test_helpers_and_fixtures(self):
+        package = "exomonad/host"
+        self.write(f"{package}/src/actor_host/recipe_checks.rs",
+                   '#[cfg(test)] mod tests { const TEST: &str = include_str!("fixtures/recipe_assertion_coverage.hs"); }\n')
+        fixture = "src/actor_host/fixtures/recipe_assertion_coverage.hs"
+        self.write(f"{package}/{fixture}", "module Recipe where\n")
+        self.write("build/test-fixtures.json", json.dumps({
+            "schema": 1, "kind": "haskell-test-fixtures", "files": [f"{package}/{fixture}"],
+        }))
+        self.write(f"{package}/src/actor_host/production_tests.rs", "pub fn run() {}\n")
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, groups = self.groups(package)
+        library = set(groups["exomonad_host_sources"])
+        tests = set(groups["exomonad_host_unit_tests_sources"])
+        helpers = {
+            "src/actor_host/command_test_support.rs", "src/actor_host/hosted_test_context.rs",
+            "src/actor_host/m1_browser_process.rs", "src/actor_host/m1_browser_runner.rs",
+            "src/actor_host/harness_usecase_performance.rs", "src/actor_host/scripted_three_actor_performance.rs",
+        }
+        self.assertLessEqual(helpers | {fixture}, tests - library)
+        self.assertIn("src/actor_host/production_tests.rs", library)
+        unit = self.rule(package, "exomonad_host_unit_tests", "tidepool_rust_binary")
+        self.assertLessEqual({f"{package}/{path}" for path in helpers}, set(unit["required_test_modules"]))
 
     def test_later_validation_failure_preserves_every_existing_graph(self):
         result = self.generate()

@@ -12,6 +12,24 @@ spec.loader.exec_module(finder)
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_binary_walk_tracks_cfg_test_edges_and_refuses_ambiguous_modules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            entry = root / "main.rs"
+            entry.write_text("#[cfg(test)]\nmod helper; mod worker;\n// #[cfg(test)]\nmod service;\n")
+            (root / "worker.rs").touch()
+            (root / "service.rs").touch()
+            target = {"name": "main", "kind": ["bin"], "src_path": str(entry)}
+            graph, unknown = finder.target_module_sources([target], include_tests=False)
+            self.assertEqual(unknown, set())
+            self.assertEqual(set(graph), {entry, root / "worker.rs", root / "service.rs"})
+            self.assertEqual(finder.target_module_sources([target])[1], {"main"})
+            (root / "helper.rs").touch()
+            self.assertIn(root / "helper.rs", finder.target_module_sources([target])[0])
+            (root / "worker").mkdir()
+            (root / "worker/mod.rs").touch()
+            self.assertEqual(finder.target_module_sources([target], include_tests=False)[1], {"main"})
+
     def test_deleted_owned_source_is_rejected_before_compilation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

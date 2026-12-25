@@ -47,32 +47,79 @@ TEST_ONLY_MODULES = _ownership_table("modules", (
     ('tidepool-codegen', frozenset({
         'tidepool/codegen/src/prepared_program/machine/literal_manifest_tests.rs',
     })),
+    ('exomonad-run-map', frozenset({
+        'exomonad/run-map/src/fixtures.rs',
+    })),
     ('exomonad-host', frozenset({
-        'exomonad/host/src/actor_host/deepseek_offline_acceptance.rs',
-        'exomonad/host/src/actor_host/ordinary_demand_history_tests.rs',
-        'exomonad/host/src/actor_host/operation_identity_oracle.rs',
-        'exomonad/host/src/actor_host/startup_context_acceptance_tests.rs',
-        'exomonad/host/src/actor_host/startup_persona_acceptance_tests.rs',
+        'exomonad/host/src/actor_host/agent_spec_tests.rs',
+        'exomonad/host/src/actor_host/background_command_example_tests.rs',
+        'exomonad/host/src/actor_host/call_timing_tests.rs',
+        'exomonad/host/src/actor_host/cell_compile_cost_tests.rs',
+        'exomonad/host/src/actor_host/cell_model/tests.rs',
         'exomonad/host/src/actor_host/coherent_reload_acceptance_tests.rs',
+        'exomonad/host/src/actor_host/command_jobs_tests.rs',
+        'exomonad/host/src/actor_host/command_test_support.rs',
+        'exomonad/host/src/actor_host/context_transaction_acceptance_tests.rs',
+        'exomonad/host/src/actor_host/custody_tests.rs',
+        'exomonad/host/src/actor_host/deepseek_offline_acceptance.rs',
+        'exomonad/host/src/actor_host/documentation_tests.rs',
         'exomonad/host/src/actor_host/embedded_agent_spec_tests.rs',
-        'exomonad/host/src/actor_host/jev_recording_reload_tests.rs',
+        'exomonad/host/src/actor_host/embedded_cancel_receipt_tests.rs',
+        'exomonad/host/src/actor_host/embedded_captured_unfold_tests.rs',
+        'exomonad/host/src/actor_host/embedded_checkpoint_children_survive_later_failure_tests.rs',
+        'exomonad/host/src/actor_host/embedded_checkpoint_children_tests.rs',
+        'exomonad/host/src/actor_host/embedded_checkpoint_release_tests.rs',
+        'exomonad/host/src/actor_host/embedded_command_tests.rs',
         'exomonad/host/src/actor_host/embedded_failure_projection_tests.rs',
         'exomonad/host/src/actor_host/embedded_idle_retirement_tests.rs',
+        'exomonad/host/src/actor_host/embedded_notification_tests.rs',
         'exomonad/host/src/actor_host/embedded_operation_settlement_tests.rs',
+        'exomonad/host/src/actor_host/embedded_pending_compaction_tests.rs',
+        'exomonad/host/src/actor_host/embedded_recovery_tests.rs',
+        'exomonad/host/src/actor_host/embedded_reflect_tests.rs',
+        'exomonad/host/src/actor_host/embedded_restart_driver_tests.rs',
+        'exomonad/host/src/actor_host/embedded_shutdown_tests.rs',
+        'exomonad/host/src/actor_host/fresh_child_tests.rs',
+        'exomonad/host/src/actor_host/harness_usecase_performance.rs',
+        'exomonad/host/src/actor_host/hosted_test_context.rs',
+        'exomonad/host/src/actor_host/hosted_tools_tests.rs',
+        'exomonad/host/src/actor_host/invocation_lifetime_tests.rs',
+        'exomonad/host/src/actor_host/jev_recording_reload_tests.rs',
+        'exomonad/host/src/actor_host/jev_tests.rs',
+        'exomonad/host/src/actor_host/m1_browser_process.rs',
+        'exomonad/host/src/actor_host/m1_browser_process_tests.rs',
+        'exomonad/host/src/actor_host/m1_browser_runner.rs',
         'exomonad/host/src/actor_host/m1_cancel_performance.rs',
         'exomonad/host/src/actor_host/m1_chat_projection_tests.rs',
         'exomonad/host/src/actor_host/m1_compiler_attribution_tests.rs',
-        'exomonad/host/src/actor_host/m1_operation_timings.rs',
         'exomonad/host/src/actor_host/m1_eight_actor_performance.rs',
+        'exomonad/host/src/actor_host/m1_host_tests.rs',
+        'exomonad/host/src/actor_host/m1_operation_timings.rs',
+        'exomonad/host/src/actor_host/m1_real_host_late_output_tests.rs',
         'exomonad/host/src/actor_host/m1_request_reload_tests.rs',
         'exomonad/host/src/actor_host/m1_warm_cell_performance.rs',
         'exomonad/host/src/actor_host/native_prefix_publication_tests.rs',
+        'exomonad/host/src/actor_host/observation_budget_tests.rs',
+        'exomonad/host/src/actor_host/operation_identity_oracle.rs',
+        'exomonad/host/src/actor_host/ordinary_demand_history_tests.rs',
+        'exomonad/host/src/actor_host/persona_file_tools_acceptance_tests.rs',
         'exomonad/host/src/actor_host/prepared_display_tests.rs',
         'exomonad/host/src/actor_host/prepared_runtime_acceptance.rs',
         'exomonad/host/src/actor_host/recipe_checks/prepared_contract_tests.rs',
+        'exomonad/host/src/actor_host/researcher_acceptance_tests.rs',
+        'exomonad/host/src/actor_host/scaffold_admission_tests.rs',
         'exomonad/host/src/actor_host/scripted_recursive_acceptance.rs',
+        'exomonad/host/src/actor_host/scripted_three_actor_performance.rs',
+        'exomonad/host/src/actor_host/source_reload_tests.rs',
+        'exomonad/host/src/actor_host/startup_context_acceptance_tests.rs',
+        'exomonad/host/src/actor_host/startup_persona_acceptance_tests.rs',
+        'exomonad/host/src/actor_host/terminal_transfer_tests.rs',
+        'exomonad/host/src/actor_host/test_campaign.rs',
+        'exomonad/host/src/actor_host/tests.rs',
         'exomonad/host/src/actor_host/workspace_admission_tests.rs',
+        'exomonad/host/src/exomonad/production_restart_acceptance_tests.rs',
         'exomonad/host/src/exomonad/workspace/source_capture_tests.rs',
+        'exomonad/host/src/operator/proxy/recovery_tests.rs',
     })),
     ('exomonad-actor', frozenset({
         'exomonad/actor/src/initial_context_properties.rs',
@@ -172,7 +219,30 @@ TEST_ONLY_FIXTURES = _ownership_table("fixtures", (
     ('tidepool-extract-cmd', frozenset({
         'tidepool/extract-cmd/src/fixtures/build_products_worker.rs',
     })),
+    ('exomonad-run-map', frozenset({
+        'exomonad/run-map/src/fixtures/review-trace.jsonl',
+    })),
     ('exomonad-host', frozenset({
+        'exomonad/host/src/actor_host/embedded_checkpoint_capture.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_async.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_persona_accumulate_four.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_persona_accumulate_one.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_persona_accumulate_three.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_persona_accumulate_two.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_persona_display.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_persona_edit.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_persona_read.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_persona_readback.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_persona_setup.hs',
+        'exomonad/host/src/actor_host/fixtures/harness_usecase_publish.hs',
+        'exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs',
+        'exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs',
+        'exomonad/host/src/actor_host/fixtures/recipe_non_notebook_spec.hs',
+        'exomonad/host/src/actor_host/fixtures/scripted_three_actor_capture.hs',
+        'exomonad/host/src/actor_host/fixtures/scripted_three_actor_cleanup.hs',
+        'exomonad/host/src/actor_host/fixtures/scripted_three_actor_read.hs',
+        'exomonad/host/src/actor_host/fixtures/scripted_three_actor_setup.hs',
+        'exomonad/host/src/actor_host/fixtures/three_actor_workload_roster.json',
         'exomonad/host/src/actor_host/fixtures/ordinary_demand_probe.hs',
         'exomonad/host/src/actor_host/fixtures/ordinary_history_binding.hs',
         'exomonad/host/src/actor_host/fixtures/ordinary_history_declaration.hs',
@@ -378,21 +448,26 @@ TEST_ONLY_SOURCES = {
 
 
 def integration_target_sources(targets):
-    """Map every Rust source reachable from an integration target to its target.
+    return target_module_sources(target for target in targets if "test" in target.get("kind", []))
+
+
+def target_module_sources(targets, *, include_tests=True):
+    """Map Rust modules reachable from crate roots to their owning targets.
 
     Unknown module declarations are reported separately so selectors can widen
-    their obligation instead of silently missing support files.
+    their obligation. Only an unconditional cfg(test) excludes a module from
+    the production walk. Keep both sides of feature and platform choices.
     """
     from pathlib import Path
 
     path_attr = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
-    module = re.compile(r'(?m)^[ \t]*(?P<attrs>(?:#\[[^\n]+?\][ \t]*)*)(?:(?:pub(?:\([^)]*\))?)[ \t]+)?mod[ \t]+(?P<name>\w+)[ \t]*;')
+    test_attr = re.compile(r'#\[cfg\s*\(\s*test\s*\)\s*\]')
+    module = re.compile(r'(?m)(?:(?P<line_start>^)|(?<=;))[ \t]*(?P<attrs>(?:#\[[^\]\n]*\][ \t]*)*)'
+                        r'(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>\w+)\s*;')
     result = {}
     unknown = set()
 
     for target in targets:
-        if "test" not in target.get("kind", []):
-            continue
         entry = Path(target["src_path"]).resolve()
         pending = [entry]
         seen = set()
@@ -411,27 +486,30 @@ def integration_target_sources(targets):
             source_lines = text.splitlines()
             for match in module.finditer(text):
                 line_index = text.count("\n", 0, match.start())
-                attrs = []
-                cursor = line_index - 1
+                attrs = [match["attrs"]]
+                # A preceding declaration on this line owns any earlier attributes.
+                cursor = line_index - 1 if match["line_start"] is not None else -1
                 while cursor >= 0:
                     line = source_lines[cursor].strip()
-                    if not line or line.startswith(("#[", "//", "/*", "*", "*/")):
-                        attrs.append(source_lines[cursor])
-                        cursor -= 1
-                        continue
-                    break
+                    if re.fullmatch(r'(?:#\[[^\]]*\]\s*)+(?://.*)?', line):
+                        attrs.append(line.partition("//")[0])
+                    elif line and not line.startswith(("//", "/*", "*", "*/")):
+                        break
+                    cursor -= 1
+                if not include_tests and any(test_attr.search(line) for line in attrs):
+                    continue
                 attr = [value for line in reversed(attrs) for value in path_attr.finditer(line)]
-                attr.extend(path_attr.finditer(match["attrs"]))
                 if attr:
                     child = (source.parent / attr[-1][1]).resolve()
                 else:
                     name = match["name"]
                     base = source.parent if source == entry or source.name in ("mod.rs", "lib.rs", "main.rs") else source.parent / source.stem
                     options = (base / f"{name}.rs", base / name / "mod.rs")
-                    child = next((item.resolve() for item in options if item.is_file()), None)
-                    if child is None:
+                    existing = [item.resolve() for item in options if item.is_file()]
+                    if len(existing) != 1:
                         unknown.add(target_name)
                         continue
+                    child = existing[0]
                 if not child.is_file():
                     unknown.add(target_name)
                 else:
