@@ -236,47 +236,64 @@ class BuckProfileConfiguration(unittest.TestCase):
         )
         self.assertEqual(calls[0][1]["rustc_flags"], ["-Copt-level=0", "--test"])
 
-    def test_generated_host_unit_binary_is_incremental_only_in_fast_dev(self):
+    def test_generated_host_incremental_targets_are_limited_to_fast_dev(self):
         tree = ast.parse((ROOT / "exomonad/host/BUCK").read_text())
         rules = [statement.value for statement in tree.body
                  if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
                  and isinstance(statement.value.func, ast.Name)
-                 and statement.value.func.id == "tidepool_rust_binary"]
-        arguments = [{keyword.arg: ast.literal_eval(keyword.value) for keyword in rule.keywords}
-                     for rule in rules]
-        selected = [rule for rule in arguments if rule["name"] == "exomonad_host_unit_tests"]
-        self.assertEqual(len(selected), 1)
+                 and statement.value.func.id in ("tidepool_rust_library", "tidepool_rust_binary",
+                                                 "tidepool_rust_isolated_test")]
+        expected = {"exomonad_host", "exomonad", "exomonad_host_unit_tests", "exomonad_unit_tests_binary"}
         for profile in ("fast-dev", "debug", "production"):
             with self.subTest(profile=profile):
                 namespace, calls = resolve(profile)
-                namespace["tidepool_rust_binary"](**selected[0])
-                self.assertEqual(calls[0][1]["incremental_enabled"], profile == "fast-dev")
-                self.assertIn("--test", calls[0][1]["rustc_flags"])
-                self.assertNotIn("RUSTC_BOOTSTRAP", calls[0][1]["env"])
+                for rule in rules:
+                    arguments = {keyword.arg: ast.literal_eval(keyword.value) for keyword in rule.keywords}
+                    namespace[rule.func.id](**arguments)
+                compiled = [args for kind, args in calls if kind in ("library", "binary")]
+                enabled = {args["name"] for args in compiled if args["incremental_enabled"]}
+                self.assertEqual(enabled, expected if profile == "fast-dev" else set())
+                for args in compiled:
+                    self.assertNotIn("RUSTC_BOOTSTRAP", args["env"])
 
-    def test_incremental_policy_excludes_libraries_other_binaries_and_dependencies(self):
+    def test_incremental_libraries_and_unit_tests_follow_package_and_profile(self):
         for profile in ("fast-dev", "debug", "production"):
-            for package, name, flags in (
-                ("exomonad-host", "exomonad_host", ["--test"]),
-                ("exomonad-host", "run_map_binary", ["--test"]),
-                ("harness", "exomonad_host_unit_tests", ["--test"]),
-                ("exomonad-host", "exomonad_host_unit_tests", []),
-            ):
-                with self.subTest(profile=profile, package=package, name=name, flags=flags):
+            for package in ("exomonad-actor", "tidepool-runtime", "exomonad-run-map",
+                            "exomonad-run-state", "exomonad-workspace"):
+                with self.subTest(profile=profile, package=package):
                     namespace, calls = resolve(profile)
-                    namespace["tidepool_rust_binary"](
-                        name=name, package_name=package, package_dir="owned", version="0.1.0",
-                        rustc_flags=flags,
-                    )
-                    self.assertFalse(calls[0][1]["incremental_enabled"])
-            for wrapper in ("tidepool_rust_library", "tidepool_cargo_rust_library",
-                            "tidepool_cargo_rust_binary"):
-                namespace, calls = resolve(profile)
-                arguments = {"name": "exomonad_host_unit_tests", "rustc_flags": ["--test"]}
-                if wrapper == "tidepool_rust_library":
-                    arguments.update(package_name="exomonad-host", package_dir="owned", version="0.1.0")
-                namespace[wrapper](**arguments)
-                self.assertNotIn("incremental_enabled", calls[0][1])
+                    args = dict(package_name=package, package_dir="owned", version="0.1.0")
+                    name = package.replace("-", "_")
+                    namespace["tidepool_rust_library"](name=name, **args)
+                    if package in ("exomonad-actor", "tidepool-runtime"):
+                        namespace["tidepool_rust_binary"](name=name + "_unit_tests", rustc_flags=["--test"], **args)
+                    else:
+                        namespace["tidepool_rust_isolated_test"](
+                            name=name + "_unit_tests", execution_contract=":contract", **args,
+                        )
+                    for _, compiled in calls[:2]:
+                        self.assertEqual(compiled["incremental_enabled"], profile == "fast-dev")
+                    self.assertIn("--test", calls[1][1]["rustc_flags"])
+
+    def test_incremental_policy_excludes_unrelated_targets_and_dependencies(self):
+        namespace, calls = resolve("fast-dev")
+        for package, name, flags in (
+            ("exomonad-host", "exomonad_host", ["--test"]),
+            ("exomonad-host", "exomonad_host_unit_tests", []),
+            ("exomonad-actor", "exomonad", []),
+            ("harness", "exomonad_host_unit_tests", ["--test"]),
+        ):
+            namespace["tidepool_rust_binary"](
+                name=name, package_name=package, package_dir="owned", version="0.1.0", rustc_flags=flags,
+            )
+        namespace["tidepool_rust_library"](
+            name="tidepool_heap", package_name="tidepool-heap", package_dir="owned", version="0.1.0",
+        )
+        for _, compiled in calls:
+            self.assertFalse(compiled["incremental_enabled"], compiled["name"])
+        for wrapper in ("tidepool_cargo_rust_library", "tidepool_cargo_rust_binary"):
+            namespace[wrapper](name="exomonad_host")
+            self.assertNotIn("incremental_enabled", calls[-1][1])
 
     def test_haskell_policy_retains_production_optimization(self):
         for profile, expected in (("fast-dev", []), ("debug", []), ("production", ["-O2"])):

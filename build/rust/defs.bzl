@@ -1,6 +1,6 @@
 load("//build/rust:executable-companions.bzl", "executable_companions")
 load("@prelude//:rules.bzl", "rust_binary", "rust_library", "rust_test", "sh_test")
-load("//build:native_profile.bzl", "rust_optimization_flags", "rust_optimization_level", "generated_rust_optimization_level", "host_test_incremental_enabled")
+load("//build:native_profile.bzl", "rust_optimization_flags", "rust_optimization_level", "generated_rust_optimization_level", "rust_incremental_enabled")
 load(":test_source_participation.bzl", "test_source_requirements")
 
 def _common(name, package_name, package_dir, version, env, rustc_flags, is_library = False, compiler_policy = None):
@@ -15,14 +15,26 @@ def _common(name, package_name, package_dir, version, env, rustc_flags, is_libra
 
 def tidepool_rust_library(name, package_name, package_dir, version, env = {}, rustc_flags = [], **kwargs):
     compiler_env, flags = _common(name, package_name, package_dir, version, env, rustc_flags, is_library = True)
-    rust_library(name = name, env = compiler_env, rustc_flags = flags, **kwargs)
+    rust_library(
+        name = name,
+        env = compiler_env,
+        rustc_flags = flags,
+        incremental_enabled = rust_incremental_enabled(package_name, name, is_library = True),
+        **kwargs
+    )
 
 def tidepool_rust_binary(name, package_name, package_dir, version, env = {}, rustc_flags = [], required_test_modules = [], test_fixtures = [], compiler_policy = None, **kwargs):
     compiler_env, flags = _common(name, package_name, package_dir, version, env, rustc_flags, compiler_policy = compiler_policy)
     if "--test" in rustc_flags:
         compiler_env = _test_regression_environment(compiler_env, package_dir, name)
         compiler_env = _test_source_environment(compiler_env, name, package_name, package_dir, required_test_modules, test_fixtures)
-    rust_binary(name = name, env = compiler_env, rustc_flags = flags, incremental_enabled = host_test_incremental_enabled(package_name, name, rustc_flags), **kwargs)
+    rust_binary(
+        name = name,
+        env = compiler_env,
+        rustc_flags = flags,
+        incremental_enabled = rust_incremental_enabled(package_name, name, is_test = "--test" in rustc_flags),
+        **kwargs
+    )
 
 def _test_environment(env, haskell_worker):
     env = dict(env)
@@ -192,6 +204,7 @@ def tidepool_rust_isolated_test(
         name = name + "_binary",
         env = compiler_env,
         rustc_flags = flags + ["--test"],
+        incremental_enabled = rust_incremental_enabled(package_name, name, is_test = True),
         **kwargs
     )
     tidepool_rust_test_cases(
