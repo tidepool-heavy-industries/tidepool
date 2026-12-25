@@ -938,10 +938,21 @@ fn source_commits_refuse_non_utf8_gitlinks_without_aliasing() {
     }
 }
 
+fn local_module_manager(repo: &TestRepo, scratch: &Path) -> exomonad_worktree::WorktreeManager {
+    use exomonad_worktree::{WorktreeManager, WorktreeRegistry};
+    let anchor = DirectoryAnchor::open_existing(scratch).unwrap();
+    WorktreeManager::new(
+        GitCli::new().with_env("GIT_ALLOW_PROTOCOL", "file"),
+        WorktreeRegistry::open(&anchor, "registry").unwrap(),
+        scratch.join("worktrees"),
+        repo.path(),
+    )
+}
+
 fn assert_hidden_child_refused(repo: &TestRepo, path: &str) {
     use exomonad_worktree::WorktreeSpec;
     let scratch = tempfile::tempdir().unwrap();
-    let manager = manager_over(repo, scratch.path());
+    let manager = local_module_manager(repo, scratch.path());
     assert!(repo
         .git()
         .stdout_bytes(repo.path(), &["status", "--porcelain=v1", "-z"])
@@ -1121,17 +1132,11 @@ fn staged_deinitialized_module() -> Deinitialized {
 
 #[test]
 fn managed_snapshot_preserves_staged_deinitialized_pin() {
-    use exomonad_worktree::{WorktreeManager, WorktreeRegistry, WorktreeSource, WorktreeSpec};
+    use exomonad_worktree::{WorktreeSource, WorktreeSpec};
     let fixture = staged_deinitialized_module();
     let repo = &fixture.source;
     let scratch = tempfile::tempdir().unwrap();
-    let anchor = DirectoryAnchor::open_existing(scratch.path()).unwrap();
-    let manager = WorktreeManager::new(
-        GitCli::new().with_env("GIT_ALLOW_PROTOCOL", "file"),
-        WorktreeRegistry::open(&anchor, "registry").unwrap(),
-        scratch.path().join("worktrees"),
-        repo.path(),
-    );
+    let manager = local_module_manager(repo, scratch.path());
     repo.writer().write_file("tracked", "dirty").unwrap();
     let before = crate::checkout_state(repo.git(), repo.path());
     let committed = manager
@@ -1252,4 +1257,170 @@ fn staged_gitlink_removal_refuses_a_retained_checkout_before_capture() {
         .stdout_bytes(cwd, &["ls-tree", "-z", checkpoint.as_str(), "--", DEP])
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn managed_source_validates_edits_hidden_below_a_clean_child() {
+    use exomonad_worktree::{WorktreeSource, WorktreeSpec};
+    let leaf = TestRepo::init().unwrap();
+    leaf.writer()
+        .commit_file(".gitignore", "build/\n", "ignore generated work")
+        .unwrap();
+    let original = leaf
+        .writer()
+        .commit_file("file", "original", "seed")
+        .unwrap();
+    let parent_of = |inner: &TestRepo, name: &str, path: &str| {
+        let parent = TestRepo::init().unwrap();
+        add_submodule(&parent, inner, name, path);
+        parent
+            .git()
+            .try_run(parent.path(), &["commit", "-qm", "pin"])
+            .unwrap();
+        parent
+    };
+    let grandchild = parent_of(&leaf, "leaf", "leaf with space");
+    let child = parent_of(&grandchild, "grandchild", "grandchild");
+    let direct = "vendor/child";
+    let repo = parent_of(&child, "child", direct);
+    let git = repo.git();
+    git.try_run(
+        repo.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    )
+    .unwrap();
+    let child_root = repo.path().join(direct);
+    let grandchild_root = child_root.join("grandchild");
+    git.try_run(
+        &grandchild_root,
+        &["config", "submodule.leaf.ignore", "all"],
+    )
+    .unwrap();
+    let relative = Path::new(direct).join("grandchild/leaf with space");
+    let writer = repo.writer_at(repo.path().join(&relative));
+    writer.write_file("build/ignored", "generated").unwrap();
+    let base = repo.writer().head().unwrap();
+    assert_eq!(git.checkpoint_source(repo.path(), &[]).unwrap(), base);
+    let scratch = tempfile::tempdir().unwrap();
+    let manager = local_module_manager(&repo, scratch.path());
+    let clean = manager
+        .create(&WorktreeSpec::from_current_repository("clean"))
+        .unwrap();
+    assert_eq!(
+        repo.writer_at(clean.cwd().join(&relative)).head().unwrap(),
+        original
+    );
+
+    writer.write_file("file", "edited").unwrap();
+    assert!(git
+        .stdout_bytes(
+            &child_root,
+            &["status", "--porcelain=v1", "-z", "--ignore-submodules=none"]
+        )
+        .unwrap()
+        .is_empty());
+    assert_hidden_child_refused(&repo, direct);
+    let committed = manager
+        .create_committed_fork(&WorktreeSource::CurrentRepository)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(committed.cwd().join(&relative).join("file")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(writer.cwd().join("file")).unwrap(),
+        "edited"
+    );
+    writer
+        .commit_file("file", "edited", "advance only the deepest checkout")
+        .unwrap();
+    assert_hidden_child_refused(&repo, direct);
+
+    git.try_run(writer.cwd(), &["checkout", "--detach", original.as_str()])
+        .unwrap();
+    git.try_run(
+        &grandchild_root,
+        &["submodule", "deinit", "--", "leaf with space"],
+    )
+    .unwrap();
+    assert_eq!(git.checkpoint_source(repo.path(), &[]).unwrap(), base);
+}
+
+#[test]
+fn source_inventory_rejects_redirected_or_repeated_checkouts() {
+    use exomonad_worktree::WorktreeSpec;
+    let upstream = TestRepo::init().unwrap();
+    upstream
+        .writer()
+        .commit_file("file", "old", "seed")
+        .unwrap();
+    let repo = TestRepo::init().unwrap();
+    add_submodule(&repo, &upstream, "dep", DEP);
+    let git = repo.git();
+    git.try_run(repo.path(), &["commit", "-qm", "pin"]).unwrap();
+    let base = repo.writer().head().unwrap();
+    assert_eq!(git.checkpoint_source(repo.path(), &[]).unwrap(), base);
+
+    let child = repo.path().join(DEP);
+    let scratch = tempfile::tempdir().unwrap();
+    let manager = local_module_manager(&repo, scratch.path());
+    let check = || {
+        let spec = WorktreeSpec::from_current_repository("alias").allow_dirty_snapshot();
+        for error in [
+            manager.create(&spec).unwrap_err(),
+            git.checkpoint_source(repo.path(), &[]).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, WorktreeError::GitRepositoryIdentityMismatch {path, ..} if path == &child),
+                "{error:?}"
+            );
+        }
+        assert!(manager.list().unwrap().is_empty());
+        assert_eq!(repo.writer().head().unwrap(), base);
+    };
+    // Corrupt the pointer to revisit the parent's own index and Git dir.
+    std::fs::write(
+        child.join(".git"),
+        format!("gitdir: {}\n", repo.path().join(".git").display()),
+    )
+    .unwrap();
+    check();
+
+    // An unrelated checkout with the same commit is still not the child.
+    std::fs::rename(&child, scratch.path().join("retained")).unwrap();
+    std::os::unix::fs::symlink(upstream.path(), &child).unwrap();
+    check();
+}
+
+#[test]
+fn source_inventory_distinguishes_linked_checkouts_on_one_backing() {
+    let repo = TestRepo::init().unwrap();
+    let git = repo.git();
+    let pin = repo
+        .writer()
+        .commit_file("file", "original", "seed")
+        .unwrap();
+    git.try_run(
+        repo.path(),
+        &["worktree", "add", "--detach", DEP, pin.as_str()],
+    )
+    .unwrap();
+    add_submodule(&repo, &repo, "linked", DEP);
+    git.try_run(repo.path(), &["commit", "-qm", "pin linked worktree"])
+        .unwrap();
+    let base = repo.writer().head().unwrap();
+    assert_eq!(git.checkpoint_source(repo.path(), &[]).unwrap(), base);
+    repo.writer_at(repo.path().join(DEP))
+        .write_file("file", "new")
+        .unwrap();
+    for error in source_commit_refusals(&repo) {
+        assert_eq!(error, WorktreeError::DirtySubmoduleUnsupported(DEP.into()));
+    }
 }

@@ -297,10 +297,16 @@ struct ScopedIdentity {
 }
 
 /// Physical identity of an opened directory, independent of its path spelling.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DirectoryIdentity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DirectoryIdentity {
     device: u64,
     inode: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CheckoutIdentity {
+    pub(crate) git_dir: DirectoryIdentity,
+    worktree: DirectoryIdentity,
 }
 
 impl DirectoryIdentity {
@@ -318,6 +324,29 @@ pub struct GitScopeGuard {
     backing_count: usize,
     identity_count: usize,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl GitScopeGuard {
+    /// Admission records one identity per requested checkout in input order,
+    /// independent of the backing order used to acquire permits.
+    pub(crate) fn covers_checkouts<'a>(
+        &self,
+        mut expected: impl Iterator<Item = (&'a Path, CheckoutIdentity)>,
+    ) -> bool {
+        SCOPED_IDENTITIES.with(|active| {
+            let active = active.borrow();
+            let mut admitted = active
+                .iter()
+                .filter(|entry| Arc::ptr_eq(&entry.owner, &self.owner));
+            expected.all(|(path, identity)| {
+                admitted.next().is_some_and(|entry| {
+                    entry.requested == path
+                        && entry.git_dir == identity.git_dir
+                        && entry.worktree == identity.worktree
+                })
+            }) && admitted.next().is_none()
+        })
+    }
 }
 
 impl Drop for GitScopeGuard {
@@ -864,6 +893,80 @@ impl GitCli {
                 stdout: String::new(),
                 stderr: format!("Git directory unavailable: {error}"),
             })
+    }
+
+    /// Identify the checkout itself, not the common backing shared by linked
+    /// worktrees. A nested Git invocation must resolve to its own working root.
+    pub(crate) fn checkout_identity(&self, cwd: &Path) -> Result<CheckoutIdentity, WorktreeError> {
+        let failure = |error| crate::storage::storage_failure(cwd, error);
+        let view = self.execution_view(cwd).map_err(failure)?;
+        let root = self
+            .probed_directory(cwd, &view, &["rev-parse", "--show-toplevel"])
+            .map_err(WorktreeError::GitFailure)?;
+        let worktree = view.worktree_identity().map_err(failure)?;
+        if DirectoryIdentity::of(&root).map_err(failure)? != worktree {
+            return Err(WorktreeError::GitRepositoryIdentityMismatch {
+                path: cwd.to_path_buf(),
+                detail: "Git checkout root differs from the submodule path".into(),
+            });
+        }
+        let admin = self
+            .git_directory(cwd, &view)
+            .map_err(WorktreeError::GitFailure)?;
+        Ok(CheckoutIdentity {
+            worktree,
+            git_dir: DirectoryIdentity::of(&admin).map_err(failure)?,
+        })
+    }
+
+    /// Walk a gitlink in its parent's view. A missing directory is a normal
+    /// deletion. A symlink to a different checkout is not an initialized child.
+    pub(crate) fn initialized_gitlink(
+        &self,
+        parent: &Path,
+        relative: &str,
+    ) -> Result<bool, WorktreeError> {
+        use rustix::fs::{openat, statat, AtFlags, Mode, OFlags};
+        use rustix::io::Errno;
+        let path = parent.join(relative);
+        let failure = |error| crate::storage::storage_failure(&path, error);
+        let view = self.execution_view(parent).map_err(failure)?;
+        let mut directory = view.open_directory(view.directory()).map_err(failure)?;
+        for part in Path::new(relative).components() {
+            let std::path::Component::Normal(name) = part else {
+                return Err(crate::storage::storage_failure(
+                    &path,
+                    "invalid gitlink path",
+                ));
+            };
+            directory = match openat(
+                &directory,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd.into(),
+                Err(Errno::NOENT) => return Ok(false),
+                Err(Errno::NOTDIR | Errno::LOOP) => {
+                    return Err(WorktreeError::GitRepositoryIdentityMismatch {
+                        path,
+                        detail: "gitlink path does not name a direct directory".into(),
+                    })
+                }
+                Err(error) => return Err(failure(error.into())),
+            };
+        }
+        match statat(&directory, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
+                rustix::fs::FileType::RegularFile | rustix::fs::FileType::Directory => Ok(true),
+                _ => Err(WorktreeError::GitRepositoryIdentityMismatch {
+                    path,
+                    detail: "gitlink metadata is not a file or directory".into(),
+                }),
+            },
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(failure(error.into())),
+        }
     }
 
     /// Bind host Git operations to the same mounted filesystem as its owner.
@@ -1426,15 +1529,14 @@ pub mod inspect {
         Ok(retained)
     }
 
-    // Git forwards command-scoped configuration to status in a submodule,
-    // whereas --untracked-files alone only controls the immediate checkout.
+    // Each admitted checkout reports its own files and pin changes. Avoid
+    // recursively rechecking descendants from every ancestor's status call.
     const SOURCE_STATUS: &[&str] = &[
-        "-c",
-        "status.showUntrackedFiles=normal",
         "status",
         "--porcelain=v1",
         "-z",
-        "--ignore-submodules=none",
+        "--untracked-files=normal",
+        "--ignore-submodules=dirty",
     ];
 
     pub(crate) fn has_uncommitted_changes(

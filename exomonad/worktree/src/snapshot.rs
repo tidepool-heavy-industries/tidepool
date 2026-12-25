@@ -41,7 +41,7 @@
 //! half-merged tree is a reproducible base for the wrong program, so refusing
 //! is the correct outcome, not a limitation to work around.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::create::{DirtyPolicy, EXOMONAD_SNAPSHOT_REF_PREFIX};
@@ -303,7 +303,7 @@ fn submodules(git: &GitCli, source: &Path) -> Result<BTreeMap<String, Submodule>
         let root = source.join(&record.path);
         let state = if record.stage != IndexStage::Merged {
             Submodule::Unmerged
-        } else if git.try_exists(&root.join(".git"))? {
+        } else if git.initialized_gitlink(source, &record.path)? {
             Submodule::Checkout { root, indexed }
         } else {
             Submodule::Uninitialized(indexed)
@@ -313,57 +313,99 @@ fn submodules(git: &GitCli, source: &Path) -> Result<BTreeMap<String, Submodule>
     Ok(modules)
 }
 
-/// Discover the backing set before admission, then verify it under the sorted
-/// permits. The same inventory drives the dirtiness check and gitlink capture.
+/// The source can record a new direct pin. Every checkout below that pin
+/// must already be represented by its parent's commit.
+struct Checkout {
+    root: PathBuf,
+    via: Option<String>,
+    identity: crate::git::CheckoutIdentity,
+    modules: BTreeMap<String, Submodule>,
+}
+
+fn inventory(git: &GitCli, source: &Path) -> Result<Vec<Checkout>, WorktreeError> {
+    let mut pending = vec![(source.to_path_buf(), None::<String>)];
+    let mut checkouts = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some((root, via)) = pending.pop() {
+        let identity = git.checkout_identity(&root)?;
+        if !seen.insert(identity.git_dir) {
+            return Err(WorktreeError::GitRepositoryIdentityMismatch {
+                path: root,
+                detail: "source inventory revisits a checkout's Git directory".into(),
+            });
+        }
+        let modules = submodules(git, &root)?;
+        for (path, module) in &modules {
+            if let Submodule::Checkout { root, .. } = module {
+                pending.push((root.clone(), Some(via.as_ref().unwrap_or(path).clone())));
+            }
+        }
+        checkouts.push(Checkout {
+            root,
+            via,
+            identity,
+            modules,
+        });
+    }
+    Ok(checkouts)
+}
+
+/// Admit the entire backing set in one ordered transaction. Recheck the
+/// recorded edges parent-first, never following a newly discovered edge
+/// while holding permits for the old inventory.
 fn source_write_scope<'a>(
     git: &'a GitCli,
     source: &'a Path,
 ) -> Result<SourceWriteScope<'a>, WorktreeError> {
-    let modules = submodules(git, source)?;
-    let mut paths = vec![source];
-    paths.extend(modules.values().filter_map(|module| match module {
-        Submodule::Checkout { root, .. } => Some(root.as_path()),
-        _ => None,
-    }));
+    let checkouts = inventory(git, source)?;
+    let paths: Vec<_> = checkouts.iter().map(|entry| entry.root.as_path()).collect();
     let guard = git.write_scope_many(&paths)?;
-    if submodules(git, source)? != modules {
+    if !guard.covers_checkouts(checkouts.iter().map(|c| (c.root.as_path(), c.identity))) {
         return Err(crate::storage::storage_failure(
             source,
-            "source submodule set changed while acquiring Git admission",
+            "source checkout identity changed while acquiring Git admission",
         ));
+    }
+    for checkout in &checkouts {
+        if submodules(git, &checkout.root)? != checkout.modules {
+            return Err(crate::storage::storage_failure(
+                &checkout.root,
+                "source submodule set changed while acquiring Git admission",
+            ));
+        }
     }
     if let Some(kind) = inspect::in_progress(git, source)? {
         return Err(WorktreeError::SourceOperationInProgress(kind));
     }
-    if !modules.is_empty() {
-        // Keep Git's validation of the .gitmodules mapping. Its human-readable
-        // output is never a path source.
-        git.try_read(source, &["submodule", "status", "--cached"])?;
-    }
     let mut index_only = BTreeMap::new();
     let mut changes = BTreeMap::new();
-    for (path, module) in modules {
-        let change = match module {
-            Submodule::Uninitialized(indexed) => {
-                index_only.insert(path, indexed);
-                continue;
+    for checkout in checkouts {
+        if !checkout.modules.is_empty() {
+            // Validate the .gitmodules mapping without parsing display output.
+            git.try_read(&checkout.root, &["submodule", "status", "--cached"])?;
+        }
+        if let Some(direct) = checkout.via {
+            if inspect::has_uncommitted_changes(git, &checkout.root)? {
+                changes.insert(direct, GitlinkChange::Uncommitted);
             }
-            Submodule::Unmerged => GitlinkChange::Uncommitted,
-            Submodule::Checkout { root, indexed } => {
-                if inspect::has_uncommitted_changes(git, &root)? {
-                    GitlinkChange::Uncommitted
-                } else if git
-                    .try_read(&root, &["rev-parse", "--verify", "HEAD"])?
-                    .trimmed()
-                    != indexed.as_str()
-                {
-                    GitlinkChange::ChangedPin
-                } else {
-                    continue;
+            continue;
+        }
+        for (path, module) in checkout.modules {
+            match module {
+                Submodule::Uninitialized(indexed) => {
+                    index_only.insert(path, indexed);
+                }
+                Submodule::Unmerged => {
+                    changes.insert(path, GitlinkChange::Uncommitted);
+                }
+                Submodule::Checkout { root, indexed } => {
+                    let head = git.try_read(&root, &["rev-parse", "--verify", "HEAD"])?;
+                    if head.trimmed() != indexed.as_str() {
+                        changes.insert(path, GitlinkChange::ChangedPin);
+                    }
                 }
             }
-        };
-        changes.insert(path, change);
+        }
     }
     // A retained repository is neither a staged deletion we can simply
     // commit nor an ordinary untracked directory. Git add would silently
