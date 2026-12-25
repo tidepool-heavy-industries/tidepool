@@ -15445,9 +15445,14 @@ mod authored_publication_tests {
                 ..
             })
         ));
+        let cancelled_scope = cancelled_entry.installation_scope().scope();
+        let abandoned_scope = abandoned.installation_scope().scope();
         drop(cancelled_entry);
         drop(abandoned);
         assert!(session.settle_dropped_custody() >= 2);
+        for retired in [cancelled_scope, abandoned_scope] {
+            assert!(!session.state.bindings().is_live(retired));
+        }
         assert!(
             !session.state.require_prepared().unwrap().unpin(program),
             "pre-hole cancellation released actual install pin"
@@ -15616,14 +15621,48 @@ mod authored_publication_tests {
             "actual closed source executed after prior cutoff; witnessed native sites={sites}"
         );
         cutoff.reopen(prior.lease().original_source()).unwrap();
-        let prior_program = prior_entry.entry.installation.as_ref().unwrap().program;
+        // Keep the original scope live, so settling an abandoned entry
+        // has to reverse its admission even with a child sharing every root.
+        let owner = prior_entry.installation_scope().clone();
+        let installation = prior_entry.entry.installation.as_ref().unwrap();
+        let prior_program = installation.program;
+        let selected = installation.source_keys.as_ref().unwrap().selected_keys();
+        assert!(!selected.is_empty());
+        let bindings = session.state.bindings();
+        assert_eq!(bindings.source_instance_keys_in(owner.scope()), selected);
+        assert_eq!(
+            bindings.source_instance_keys_in(captured_a.scope()),
+            selected
+        );
+        let captured = bindings.scope_snapshot(captured_a.scope()).unwrap();
         drop(prior_entry);
         session.settle_dropped_custody();
+        let bindings = session.state.bindings();
+        assert!(bindings.is_live(owner.scope()));
+        assert!(bindings.source_instance_keys_in(owner.scope()).is_empty());
+        assert_eq!(
+            bindings.scope_snapshot(captured_a.scope()).unwrap(),
+            captured
+        );
+        let engine = session.state.prepared().unwrap();
+        let retained = bindings.source_instances_in(captured_a.scope());
+        for lease in &retained {
+            assert_eq!(
+                engine.prepared_handle_of(lease.handle().raw()),
+                Some(lease.handle())
+            );
+        }
         assert!(!session
             .state
             .require_prepared()
             .unwrap()
             .unpin(prior_program));
+        drop(captured_a);
+        session.settle_dropped_custody();
+        let engine = session.state.prepared().unwrap();
+        for lease in retained {
+            assert_eq!(engine.prepared_handle_of(lease.handle().raw()), None);
+        }
     }
 
     #[test]
