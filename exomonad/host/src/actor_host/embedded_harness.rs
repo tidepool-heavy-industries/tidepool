@@ -2249,7 +2249,10 @@ impl Provider for EmbeddedDispatcher {
                     None => binding,
                 };
                 let binding = Arc::new(binding);
-                if let Err(error) = context.completion.register(operation, binding.clone()) {
+                if let Err(error) = context
+                    .completion
+                    .register(operation, binding.completion_source())
+                {
                     return unavailable_context_completion(JobOutput::Completed(Err(error
                         .to_string()
                         .into())));
@@ -2355,6 +2358,7 @@ impl Provider for EmbeddedDispatcher {
         };
         if let Some(binding) = binding {
             return binding
+                .completion_source()
                 .completion(output.clone())
                 .unwrap_or_else(|| unavailable_context_completion(output));
         }

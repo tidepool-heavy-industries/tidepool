@@ -124,7 +124,9 @@ async fn research_history(child_machines: HostedChildMachines, script: ResearchS
     )
     .await
     .unwrap();
-    host.run_scenario(|host| Box::pin(async move {
+    let first_activation = Arc::new(std::sync::OnceLock::new());
+    let observed = first_activation.clone();
+    host.run_scenario(move |host| Box::pin(async move {
         let root = host.context.conversation_identity().unwrap().actor;
         let mut pending = VecDeque::new();
         host.input("Run the complete two-request researcher tutorial.").await.unwrap();
@@ -170,6 +172,7 @@ async fn research_history(child_machines: HostedChildMachines, script: ResearchS
         let installation = host.context.observer.installation(child_actor).await;
         let retained_a = installation.policy.snapshot_for_request().unwrap();
         let activation_a = retained_a.request_reply_activation().unwrap();
+        assert!(observed.set(Arc::downgrade(&activation_a)).is_ok());
         for declaration in retained_a.tools() {
             if let exomonad_tool::HostedTool::Function(declaration) = declaration {
                 let advertised = first.request.tools.iter().find(|tool| tool["name"] == declaration.name).unwrap();
@@ -319,6 +322,10 @@ async fn research_history(child_machines: HostedChildMachines, script: ResearchS
         drop(requests);
         completed.finish();
     })).await;
+    assert!(
+        first_activation.get().unwrap().upgrade().is_none(),
+        "a settled scheduler job retained the request's activation and source lease"
+    );
 }
 
 #[tokio::test]

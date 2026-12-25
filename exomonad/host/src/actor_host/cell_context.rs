@@ -1,5 +1,5 @@
 //! Per-invocation draft authority; durable publication belongs to the harness Store.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use exomonad_actor::{CellExit, ContextReq, HostedContextBinding};
 use exomonad_tool::ToolInvocationContext;
@@ -62,17 +62,38 @@ pub(super) struct EmbeddedContextBinding {
     original_text: OriginalTextObserver,
     retained_exchange: ExchangeObserver,
     state: Arc<Mutex<DraftState>>,
-    request_reply: Option<EmbeddedRequestReply>,
+    completion: Arc<CellCompletion>,
 }
 
 struct EmbeddedRequestReply {
     activation: Arc<exomonad_actor::RequestReplyActivation>,
     admission: harness::provider::InvocationAdmission,
     identity: harness::embedding::HostIdentity,
-    terminal: Mutex<Option<harness::provider::InvocationTerminal>>,
+    terminal: OnceLock<harness::provider::InvocationTerminal>,
+}
+
+// Harness keeps this projection for both the ordinary and cancellation waiters.
+// It must not own the live invocation. A request's admission points back to the
+// scheduler jobs that retain their completion sources.
+#[derive(Default)]
+struct CellCompletion {
+    sealed: OnceLock<SealedDraft>,
+}
+
+struct SealedDraft {
+    exit: CellExit,
+    edit: SealedEdit,
+    terminal: Option<harness::provider::InvocationTerminal>,
+}
+
+enum SealedEdit {
+    Unedited,
+    Selection(ContextDraft),
+    Transaction(ContextTransactionDraft, DraftEligibility),
 }
 
 struct DraftState {
+    request_reply: Option<Arc<EmbeddedRequestReply>>,
     lifecycle: DraftLifecycle,
     // Staging a patch records a transaction. Its document stays at the
     // invocation's Store-issued cut until publication.
@@ -88,10 +109,7 @@ enum DraftLifecycle {
         execution: WorkbenchExecutionId,
         principal: PrincipalId,
     },
-    Finished {
-        exit: CellExit,
-        draft: DraftEligibility,
-    },
+    Finished,
     Cancelled {
         execution: Option<WorkbenchExecutionId>,
     },
@@ -155,8 +173,9 @@ impl EmbeddedContextBinding {
             transaction_observer,
             original_text,
             retained_exchange,
-            request_reply: None,
+            completion: Arc::default(),
             state: Arc::new(Mutex::new(DraftState {
+                request_reply: None,
                 lifecycle: DraftLifecycle::Waiting,
                 inspection,
                 next_model: None,
@@ -167,7 +186,7 @@ impl EmbeddedContextBinding {
     }
 
     pub(super) fn with_request_reply(
-        mut self,
+        self,
         activation: Arc<exomonad_actor::RequestReplyActivation>,
         admission: Option<harness::provider::InvocationAdmission>,
         identity: harness::embedding::HostIdentity,
@@ -177,31 +196,35 @@ impl EmbeddedContextBinding {
         if admission.activation() != scope.as_ref() {
             return Err("call admission belongs to a different request activation".into());
         }
-        self.request_reply = Some(EmbeddedRequestReply {
+        self.state.lock().request_reply = Some(Arc::new(EmbeddedRequestReply {
             activation,
             admission,
             identity,
-            terminal: Mutex::new(None),
-        });
+            terminal: OnceLock::new(),
+        }));
         Ok(self)
+    }
+
+    pub(super) fn completion_source(&self) -> Arc<dyn InvocationCompletionSource> {
+        self.completion.clone()
     }
 
     #[cfg(test)]
     fn terminal(&self) -> Option<CellExit> {
-        let state = self.state.lock();
-        match &state.lifecycle {
-            DraftLifecycle::Finished { exit, .. } => Some(exit.clone()),
-            _ => None,
-        }
+        self.completion
+            .sealed
+            .get()
+            .map(|sealed| sealed.exit.clone())
     }
 }
 
-impl InvocationCompletionSource for EmbeddedContextBinding {
+impl InvocationCompletionSource for CellCompletion {
     fn completion(&self, output: JobOutput) -> Option<ProviderCompletion> {
-        let state = self.state.lock();
-        let DraftLifecycle::Finished { exit, draft } = &state.lifecycle else {
-            return None;
-        };
+        let SealedDraft {
+            exit,
+            edit,
+            terminal,
+        } = self.sealed.get()?;
         // Native finalization seals this exact exit before delivering the
         // owner reply. Both result waiters therefore read the same draft and
         // eligibility even when cancellation observes the reply first.
@@ -224,35 +247,21 @@ impl InvocationCompletionSource for EmbeddedContextBinding {
         };
         let full_success =
             exit.permits_context_commit() && matches!(&output, JobOutput::Completed(Ok(_)));
-        let context = if let Some((patch, _)) = &state.staged {
-            let transaction = ContextTransactionDraft {
-                patch: patch.clone(),
-                next_model: state.next_model.clone(),
-                next_effort: state.next_effort,
-            };
-            if full_success && matches!(draft, DraftEligibility::Retained) {
-                ContextDisposition::Transaction(transaction)
-            } else {
-                ContextDisposition::Discarded(transaction)
+        let context = match edit {
+            SealedEdit::Transaction(transaction, DraftEligibility::Retained) if full_success => {
+                ContextDisposition::Transaction(transaction.clone())
             }
-        } else if full_success
-            && (state.next_model.is_some() || state.next_effort.is_some())
-            && matches!(draft, DraftEligibility::Retained)
-        {
-            ContextDisposition::Draft(ContextDraft {
-                document: state.inspection.document.clone(),
-                next_model: state.next_model.clone(),
-                next_effort: state.next_effort,
-            })
-        } else {
-            ContextDisposition::Unedited
+            SealedEdit::Transaction(transaction, _) => {
+                ContextDisposition::Discarded(transaction.clone())
+            }
+            SealedEdit::Selection(draft) if full_success => {
+                ContextDisposition::Draft(draft.clone())
+            }
+            SealedEdit::Selection(_) | SealedEdit::Unedited => ContextDisposition::Unedited,
         };
         Some(ProviderCompletion {
             output_format: super::embedded_harness::native_output_format(&output),
-            activation_terminal: self
-                .request_reply
-                .as_ref()
-                .and_then(|reply| reply.terminal.lock().clone()),
+            activation_terminal: terminal.clone(),
             output,
             full_success,
             context,
@@ -281,7 +290,8 @@ impl HostedContextBinding for EmbeddedContextBinding {
             RequestReplyAdmissionError as Error,
         };
         use harness::provider::{InvocationAdmissionError, InvocationState};
-        let reply = self.request_reply.as_ref().ok_or_else(|| {
+        // The claim takes the scheduler lock. Never call back under the draft lock.
+        let reply = self.state.lock().request_reply.clone().ok_or_else(|| {
             Error::Unavailable("invocation has no request-bound scheduler admission".into())
         })?;
         if !std::ptr::eq(activation, reply.activation.as_ref()) {
@@ -310,7 +320,7 @@ impl HostedContextBinding for EmbeddedContextBinding {
             claim(&pending)
         }) {
             Ok(((), terminal)) => {
-                *reply.terminal.lock() = Some(terminal);
+                reply.terminal.get_or_init(|| terminal);
                 Ok(())
             }
             Err(InvocationAdmissionError::Claim(error)) => Err(error),
@@ -491,7 +501,7 @@ impl HostedContextBinding for EmbeddedContextBinding {
         let execution = match &state.lifecycle {
             DraftLifecycle::Waiting => None,
             DraftLifecycle::Active { execution, .. } => Some(execution.clone()),
-            DraftLifecycle::Finished { .. } | DraftLifecycle::Cancelled { .. } => return,
+            DraftLifecycle::Finished | DraftLifecycle::Cancelled { .. } => return,
         };
         state.lifecycle = DraftLifecycle::Cancelled { execution };
     }
@@ -505,9 +515,46 @@ impl HostedContextBinding for EmbeddedContextBinding {
             } => (execution, DraftEligibility::Revoked),
             _ => return,
         };
-        if execution == &exit.execution {
-            state.lifecycle = DraftLifecycle::Finished { exit, draft };
+        if execution != &exit.execution {
+            return;
         }
+        // Only an explicit selection without a patch needs the document.
+        // A rejected transaction still needs its exact patch for reconciliation.
+        let next_model = state.next_model.take();
+        let next_effort = state.next_effort;
+        let edit = if let Some((patch, _)) = state.staged.take() {
+            SealedEdit::Transaction(
+                ContextTransactionDraft {
+                    patch,
+                    next_model,
+                    next_effort,
+                },
+                draft,
+            )
+        } else if matches!(draft, DraftEligibility::Retained)
+            && exit.permits_context_commit()
+            && (next_model.is_some() || next_effort.is_some())
+        {
+            SealedEdit::Selection(ContextDraft {
+                document: std::mem::take(&mut state.inspection.document),
+                next_model,
+                next_effort,
+            })
+        } else {
+            SealedEdit::Unedited
+        };
+        state.lifecycle = DraftLifecycle::Finished;
+        // The actor admits a reply synchronously before finishing the cell.
+        // Keep its receipt and release the live activation outside the lock.
+        let reply = state.request_reply.take();
+        let terminal = reply.as_ref().and_then(|r| r.terminal.get().cloned());
+        self.completion.sealed.get_or_init(|| SealedDraft {
+            exit,
+            edit,
+            terminal,
+        });
+        drop(state);
+        drop(reply);
     }
 }
 
@@ -519,7 +566,7 @@ mod tests {
 
     fn binding() -> EmbeddedContextBinding {
         EmbeddedContextBinding {
-            request_reply: None,
+            completion: Arc::default(),
             invocation: ToolInvocationContext {
                 origin: ToolInvocationOrigin::Model(OriginalOperation {
                     origin: ConversationOrigin::External {
@@ -573,6 +620,7 @@ mod tests {
                 }))
             }),
             state: Arc::new(Mutex::new(DraftState {
+                request_reply: None,
                 lifecycle: DraftLifecycle::Waiting,
                 inspection: harness::context::inspect_context(&harness::context::ContextDocument {
                     blocks: Vec::new(),
@@ -647,6 +695,7 @@ mod tests {
             cleanup_confirmed: true,
         });
         let completion = binding
+            .completion_source()
             .completion(JobOutput::Completed(Ok(serde_json::json!(true))))
             .unwrap();
         let ContextDisposition::Transaction(transaction) = completion.context else {
@@ -677,6 +726,7 @@ mod tests {
                 cleanup_confirmed: true,
             });
             let completion = binding
+                .completion_source()
                 .completion(JobOutput::Completed(Err("later statement failed".into())))
                 .unwrap();
             assert!(!completion.full_success);
@@ -736,6 +786,7 @@ mod tests {
             cleanup_confirmed: true,
         });
         let completion = binding
+            .completion_source()
             .completion(JobOutput::Completed(Ok(serde_json::json!(true))))
             .unwrap();
         let ContextDisposition::Draft(draft) = completion.context else {
@@ -823,6 +874,7 @@ mod tests {
         });
         assert!(matches!(
             binding
+                .completion_source()
                 .completion(JobOutput::Completed(Ok(serde_json::json!(true))))
                 .unwrap()
                 .context,
@@ -870,6 +922,7 @@ mod tests {
         binding.finish(exit.clone());
         assert_eq!(binding.terminal(), Some(exit));
         let completion = binding
+            .completion_source()
             .completion(JobOutput::Completed(Ok(serde_json::json!(true))))
             .unwrap();
         let disposition = completion.context;
@@ -913,7 +966,10 @@ mod tests {
         assert!(prepare_result(&binding, ContextReq::GetContextWith, principal).is_err());
         let output = JobOutput::Completed(Ok(serde_json::json!({"published": true})));
         for _ in 0..2 {
-            let completion = binding.completion(output.clone()).unwrap();
+            let completion = binding
+                .completion_source()
+                .completion(output.clone())
+                .unwrap();
             assert_eq!(completion.output, output);
             assert!(completion.full_success);
             assert_eq!(completion.context, ContextDisposition::Unedited);
@@ -936,6 +992,7 @@ mod tests {
         binding.cancel();
         assert_eq!(binding.terminal(), Some(exit));
         let completion = binding
+            .completion_source()
             .completion(JobOutput::Completed(Ok(serde_json::json!(true))))
             .unwrap();
         let disposition = completion.context;
@@ -945,7 +1002,7 @@ mod tests {
     #[test]
     fn completion_source_exposes_sealed_draft_before_the_provider_waiter() {
         let binding = Arc::new(binding());
-        let source: Arc<dyn InvocationCompletionSource> = binding.clone();
+        let source = binding.completion_source();
         let output = JobOutput::Completed(Ok(serde_json::json!({"exact": "owner receipt"})));
         assert!(source.completion(output.clone()).is_none());
         let execution = WorkbenchExecutionId::from_digest([8; 16]);
@@ -992,6 +1049,17 @@ mod tests {
             principal
         )
         .is_err());
+        let live_binding = Arc::downgrade(&binding);
+        let live_draft = Arc::downgrade(&binding.state);
+        drop(binding);
+        assert!(
+            live_binding.upgrade().is_none(),
+            "the scheduler kept the invocation binding"
+        );
+        assert!(
+            live_draft.upgrade().is_none(),
+            "the scheduler kept the live inspection"
+        );
         assert_eq!(source.completion(output), Some(owner));
     }
 
@@ -1018,6 +1086,7 @@ mod tests {
         });
 
         let completion = binding
+            .completion_source()
             .completion(JobOutput::Completed(Ok(serde_json::json!(true))))
             .unwrap();
         let ContextDisposition::Draft(draft) = completion.context else {
@@ -1053,6 +1122,7 @@ mod tests {
             });
 
             let completion = binding
+                .completion_source()
                 .completion(JobOutput::Completed(Ok(serde_json::json!(true))))
                 .unwrap();
             assert_eq!(completion.context, ContextDisposition::Unedited);
@@ -1079,7 +1149,10 @@ mod tests {
                 cleanup_confirmed,
             });
             let output = JobOutput::Completed(Ok(serde_json::json!({"rendered": "success"})));
-            let completion = binding.completion(output.clone()).unwrap();
+            let completion = binding
+                .completion_source()
+                .completion(output.clone())
+                .unwrap();
             assert_eq!(completion.output, output);
             assert!(!completion.full_success);
             assert_eq!(completion.context, ContextDisposition::Unedited);
@@ -1096,6 +1169,7 @@ mod tests {
                 .unwrap();
             binding.cancel();
             assert!(binding
+                .completion_source()
                 .completion(JobOutput::Completed(Ok(serde_json::json!(true))))
                 .is_none());
             binding.finish(CellExit {
@@ -1105,6 +1179,7 @@ mod tests {
             });
             let receipt = Err("exact retained prefix error".into());
             let completion = binding
+                .completion_source()
                 .completion(JobOutput::Completed(receipt.clone()))
                 .unwrap();
             if cleanup_confirmed {
@@ -1133,7 +1208,10 @@ mod tests {
             JobOutput::Cancelled,
             JobOutput::Interrupted,
         ] {
-            let completion = binding.completion(output.clone()).unwrap();
+            let completion = binding
+                .completion_source()
+                .completion(output.clone())
+                .unwrap();
             assert_eq!(completion.output, output);
             assert!(!completion.full_success);
             assert_eq!(completion.context, ContextDisposition::Unedited);
