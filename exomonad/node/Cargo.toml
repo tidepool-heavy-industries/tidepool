@@ -10,6 +10,11 @@ authors.workspace = true
 rust-version.workspace = true
 description = "Durable delivery and process substrate for interactive Exomonad actors"
 
+[[bin]]
+name = "exomonad-view-helper"
+path = "src/bin/exomonad-view-helper.rs"
+test = false
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

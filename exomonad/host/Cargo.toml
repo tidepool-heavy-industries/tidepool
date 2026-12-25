@@ -12,10 +12,6 @@ readme = "../../README.md"
 keywords = ["haskell", "jit", "cranelift", "effects", "compiler"]
 categories = ["compilers"]
 
-[[bin]]
-name = "exomonad-view-helper"
-path = "src/bin/exomonad-view-helper.rs"
-test = false
 
 [[test]]
 name = "host_protocol_acceptance"

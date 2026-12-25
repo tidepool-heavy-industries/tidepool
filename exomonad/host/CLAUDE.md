@@ -1,7 +1,8 @@
 # exomonad-host — Exomonad runtime composition
 
-This package owns the Exomonad host, provider integration, operator interfaces,
-run-map inspection and the `exomonad` and `exomonad-view-helper` binaries.
+This package owns the Exomonad host, provider integration and operator interfaces.
+`exomonad-cli` owns the `exomonad` binary. `exomonad-node` owns the retained-view
+command protocol and its `exomonad-view-helper` binary.
 `src/exomonad.rs` owns CLI/project defaults, tmux startup and environment
 forwarding. `src/actor_host.rs` composes the actor runtime, worktrees, provider
 attachment and hosted workbench. Provider transport belongs to the pinned

@@ -84,7 +84,6 @@ fn spawn_worker(invocation: ProcessInvocation) -> (Worker, MountNamespace) {
 }
 
 /// Exercises the production helper with byte arguments and environment values.
-/// Build `exomonad-view-helper` beside this target before executing this test.
 #[test]
 fn view_helper_preserves_raw_arguments_environment_cwd_and_streams() {
     use std::ffi::{OsStr, OsString};
@@ -188,8 +187,7 @@ fn view_helper_acquisition_retains_its_view_and_rejects_expired_descriptors() {
 mod measurements {
     use super::*;
 
-    /// Manual paired measurement. Build `exomonad-view-helper` first, then run
-    /// this ignored test once without tracing for latency and once under `strace`
+    /// Run the measurement once without tracing for latency and once under `strace`
     /// for clone/exec evidence. `VIEW_SPAWN_BENCH_RSS_MIB` adds touched host RSS.
     #[test]
     #[ignore = "manual retained-view spawn measurement"]

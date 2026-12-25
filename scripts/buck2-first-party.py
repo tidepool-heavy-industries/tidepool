@@ -743,10 +743,11 @@ def test_runtime_inputs(package_name, target_name, unit=False):
     resource_env = inputs.resource_env
     resources = inputs.resources
     fixture_names = []
-    if package_name == "exomonad-worktree" and target_name == "worktree":
-        inputs.companion_executables["exomonad-view-helper"] = "//exomonad/node:view_helper_fixture"
-    if package_name == "exomonad-node" and target_name == "overlay_rotation":
-        inputs.companion_executables["exomonad-view-helper"] = ":view_helper_fixture"
+    if (package_name, target_name) in {
+        ("exomonad-worktree", "worktree"),
+        ("exomonad-node", "overlay_rotation"),
+    }:
+        inputs.companion_executables["exomonad-view-helper"] = "//exomonad/node:exomonad-view-helper"
     if package_name == "tidepool-atomic-write" and target_name == "strict_directory":
         resource_env["TIDEPOOL_DIRECTORY_FAULT_LIBRARY"] = "$(location :directory_fault_shared)"
         resources.append(":directory_fault_shared")
@@ -1718,19 +1719,6 @@ for package_name, package in local.items():
         rules.append('load("//build/rust:source_snapshot.bzl", "native_source_snapshot")\n')
     if package_name == "tidepool-codegen":
         rules.append('load("//build/rust:codegen-md5.bzl", "tidepool_codegen_md5")\n')
-    if package_name == "exomonad-node":
-        rules.append("""tidepool_rust_binary(
-    name = "view_helper_fixture",
-    package_name = "exomonad-host",
-    package_dir = "exomonad/host",
-    version = """ + json.dumps(package["version"]) + """,
-    crate_root = "exomonad/host/src/bin/exomonad-view-helper.rs",
-    edition = "2021",
-    srcs_filegroup = "//exomonad/host:exomonad-view-helper_sources",
-    deps = [":exomonad_node"],
-    visibility = ["PUBLIC"],
-)
-""")
     if package_name == "tidepool-toolchain":
         rules.append('load("//build/rust:executable_resource.bzl", "runtime_executable")\n')
     if package_name in ("tidepool-runtime", "tidepool-toolchain"):

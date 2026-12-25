@@ -168,7 +168,6 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
                 ("exomonad_host", "lib", "src/lib.rs"),
 
                 ("exomonad", "bin", "src/bin/exomonad.rs"),
-                ("exomonad-view-helper", "bin", "src/view_helper.rs"),
                 ("tidepool-compile-report", "bin", "src/compile_report_main.rs"),
             ]),
             self.package("tidepool-testing", "bridge/testing", [
@@ -178,7 +177,7 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
                 ("exomonad_agent", "lib", "src/lib.rs"),
             ])]
         self.write("exomonad/host/build.rs", "fn main() {}\n")
-        for source in ("src/lib.rs", "src/main.rs", "src/bin/exomonad.rs", "src/view_helper.rs",
+        for source in ("src/lib.rs", "src/main.rs", "src/bin/exomonad.rs",
                        "src/compile_report_main.rs"):
             self.write(f"exomonad/host/{source}", "fn main() {}\n")
         self.write("bridge/facade/Cargo.toml", "[package]\nname = 'tidepool'\n")
@@ -1332,7 +1331,7 @@ mod rooted_controls {{
         self.assertEqual(inputs["workspace_sources"], "//exomonad/examples/workspace:facade_scaffold_sources")
         self.assertEqual(sum(arguments.get("env", {}).get("OUT_DIR") ==
                              "$(location :tidepool_build_script_run[out_dir])"
-                             for _, arguments in buck.values()), 5)
+                             for _, arguments in buck.values()), 4)
         self.assertFalse(any("codex-shoal-protocol" in dependency
                              for _, arguments in buck.values()
                              for dependency in arguments.get("deps", []) + list(arguments.get("named_deps", {}).values())))
@@ -1709,7 +1708,43 @@ pub mod outer {
                            "tidepool_rust_isolated_test")
         self.assertEqual(binary["required_test_modules"], ["tidepool/extract-cmd/src/main.rs"])
 
+    def test_retained_view_families_use_the_installed_node_helper(self):
+        metadata = json.loads(self.metadata.read_text())
+        helper = "exomonad-view-helper"
+        for package, directory, test in (
+            ("exomonad-node", "exomonad/node", "overlay_rotation"),
+            ("exomonad-worktree", "exomonad/worktree", "worktree"),
+        ):
+            targets = [(package.replace("-", "_"), "lib", "src/lib.rs"),
+                       (test, "test", f"tests/{test}.rs")]
+            if package == "exomonad-node":
+                targets.append((helper, "bin", f"src/bin/{helper}.rs"))
+            metadata["workspace_members"].append(package)
+            fixture = self.package(package, directory, targets)
+            for target in fixture["targets"]:
+                if target["name"] == helper:
+                    target["test"] = False
+            metadata["packages"].append(fixture)
+            self.write(f"{directory}/Cargo.toml", f"[package]\nname = '{package}'\n")
+            for _, kind, source in targets:
+                self.write(f"{directory}/{source}", "#[test] fn view() {}" if kind == "test" else "")
+        self.metadata.write_text(json.dumps(metadata))
+        result = self.generate("--package", "exomonad-node", "--package", "exomonad-worktree")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
+        runtime = self.rule(GENERATOR.parent.parent / "build/package", "local_runtime", "local_runtime")
+        self.assertEqual(runtime["view_helper"], f"//exomonad/node:{helper}")
+        binaries = {name: rule for name, (kind, rule) in self.rules("exomonad/node").items()
+                    if kind == "tidepool_rust_binary"}
+        self.assertEqual(set(binaries), {helper})
+        binary = binaries[helper]
+        self.assertIn(":exomonad_node", binary["deps"])
+        self.assertEqual(binary["crate_root"], f"exomonad/node/src/bin/{helper}.rs")
+        consumers = [self.rule("exomonad/worktree", "worktree")]
+        for family in ("ordinary", "delegated", "measurements"):
+            consumers.append(self.rule("exomonad/node", f"overlay_rotation_{family}_tests"))
+        for consumer in consumers:
+            self.assertEqual(consumer["companion_executables"], {helper: runtime["view_helper"]})
 
     def test_delegated_command_resource_target_requires_four_ignored_cases(self):
         metadata = json.loads(self.metadata.read_text())
