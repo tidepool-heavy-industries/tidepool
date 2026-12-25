@@ -87,16 +87,15 @@ test-workflow-scripts:
     bash scripts/buck2-run.sh test --local-only -c remote.enabled=false -c {{quote("tidepool.profile=" + native_profile)}} //scripts:native_workflow_tests //scripts:buck_cache_gate_tests //build/rust:proptest_persistence_tests //build/rust:configured_service_refusal_tests
 
 # Local runtime inputs and the run-owned compiler source share one package owner.
-exomonad-build:
-    bash scripts/buck2-run.sh build -c {{quote("tidepool.profile=" + native_profile)}} //build/package:local_runtime
+exomonad-build: (build "//build/package:local_runtime")
 
 [positional-arguments]
 exomonad-run *args:
-    bash scripts/buck2-run.sh run -c {{quote("tidepool.profile=" + native_profile)}} //build/package:local_runtime -- "$@"
+    bash scripts/buck2-run.sh run --local-only -c remote.enabled=false -c {{quote("tidepool.profile=" + native_profile)}} //build/package:local_runtime -- "$@"
 
 [positional-arguments]
 exomonad-init *args:
-    bash scripts/buck2-run.sh run -c {{quote("tidepool.profile=" + native_profile)}} //build/package:local_runtime -- init "$@"
+    bash scripts/buck2-run.sh run --local-only -c remote.enabled=false -c {{quote("tidepool.profile=" + native_profile)}} //build/package:local_runtime -- init "$@"
 
 
 # Only the actual test child enters the delegated service; Buck stays outside it.

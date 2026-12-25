@@ -87,7 +87,8 @@ exit 8
                                     text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
             self.assertEqual(record.read_text().splitlines(), [
-                'run', '-c', 'tidepool.profile=production', '//build/package:local_runtime',
+                'run', '--local-only', '-c', 'remote.enabled=false', '-c', 'tidepool.profile=production',
+                '//build/package:local_runtime',
                 '--', 'check', '--workspace', str(root / 'workspace'), '--recipes'])
             record.unlink()
             rejected = subprocess.run(command + ['obsolete-descriptor'], text=True,

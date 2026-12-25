@@ -401,10 +401,12 @@ os.execv(sys.executable, [sys.executable, str(root / 'isolated-libtest.py'),
         build = ("build", "--local-only", "-c", "remote.enabled=false", "-c", "tidepool.profile=fast-dev")
         first = self.start_custody_command(*build, "//pkg:a", "//pkg:b", BUILD_GATE="first")
         self.wait_path(self.root / "first", first)
-        second = self.start_custody_command(
-            "build", "-c", "tidepool.profile=production", "//build/package:local_runtime", BUILD_GATE="second")
+        second = self.start_custody_command(*build, "//build/package:local_runtime", BUILD_GATE="second")
         self.wait_path(self.root / "second", second)
         self.assertIsNone(first.poll())
+        # A bare invocation omits the local execution and configuration overrides.
+        bare = self.start_custody_command("build", "-c", "tidepool.profile=fast-dev", "//pkg:a")
+        self.assert_waiting(bare)
         run = self.start_custody_command("run")
         self.assert_waiting(run)
         (self.root / "first-release").touch()
@@ -418,7 +420,7 @@ os.execv(sys.executable, [sys.executable, str(root / 'isolated-libtest.py'),
         self.assertEqual(second.returncode, 0)
         self.wait_path(self.root / "entered", run)
         (self.root / "release").touch()
-        for process in (run, output):
+        for process in (run, output, bare):
             _, stderr = process.communicate(timeout=10)
             self.assertEqual(process.returncode, 0, stderr)
 
@@ -426,7 +428,8 @@ os.execv(sys.executable, [sys.executable, str(root / 'isolated-libtest.py'),
         self.custody_fixture()
         test = self.start_custody_command("run")
         self.wait_path(self.root / "entered", test)
-        build = self.start_custody_command("build", "-c", "tidepool.profile=fast-dev", "//pkg:a")
+        build = self.start_custody_command(
+            "build", "--local-only", "-c", "remote.enabled=false", "-c", "tidepool.profile=fast-dev", "//pkg:a")
         self.assert_waiting(build)
         (self.root / "release").touch()
         stdout, stderr = test.communicate(timeout=10)

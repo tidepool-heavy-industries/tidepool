@@ -21,13 +21,14 @@ def lease_mode(argv):
     # Plain builds return only a status. Buck owns all action dependencies
     # and materialization. Run/test consumers can reopen output paths after
     # compilation, so exclude every other command until they settle.
-    if argv[:2] != ["buck", "build"] or os.environ.get("TIDEPOOL_BUCK_CONFIG_FILE"):
+    # Keep concurrent callers on the same execution policy. The launcher
+    # removes these overrides uniformly when the cache owns local execution.
+    if os.environ.get("TIDEPOOL_BUCK_CONFIG_FILE"):
         return fcntl.LOCK_EX
-    args = argv[2:]
-    if args[:3] == ["--local-only", "-c", "remote.enabled=false"]:
-        args = args[3:]
-    if (len(args) >= 3 and args[0] == "-c" and args[1].startswith("tidepool.profile=")
-            and all(label.startswith("//") for label in args[2:])):
+    prefix = ["buck", "build", "--local-only", "-c", "remote.enabled=false", "-c"]
+    args = argv[len(prefix):]
+    if (argv[:len(prefix)] == prefix and len(args) >= 2 and args[0].startswith("tidepool.profile=")
+            and all(label.startswith("//") for label in args[1:])):
         return fcntl.LOCK_SH
     return fcntl.LOCK_EX
 
