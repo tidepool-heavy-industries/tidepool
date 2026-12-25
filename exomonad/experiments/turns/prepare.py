@@ -33,12 +33,23 @@ def prepare(workspace, credential, systemd_slice, example=False):
     if base.count("module AgentSpec") != 1 or "afterTurn" in base:
         raise SystemExit("Expected the original workspace spec without a turn hook")
     secret = workspace.with_name(workspace.name + ".browser-secret")
+    modules = ["Browse.hs", "Project/Tools.hs", "Project/Forks.hs", "Project/ForkChecks.hs",
+               "TurnEvents.hs", "TurnContext.hs", "Cartridges.hs"]
+    destinations = [secret, project / "BaseSpec.hs", project / "Cartridges",
+                    *(project / module for module in modules)]
+    conflicts = []
+    for destination in destinations:
+        if os.path.lexists(destination):
+            conflicts.append(destination)
+        elif os.path.lexists(destination.parent) and not destination.parent.is_dir():
+            conflicts.append(destination.parent)
+    if conflicts:
+        listed = ", ".join(dict.fromkeys(str(path) for path in conflicts))
+        raise SystemExit(f"Experiment destination already exists or is blocked: {listed}")
     with secret.open("x") as out:
         out.write(secrets.token_urlsafe(32))
     with (project / "BaseSpec.hs").open("x") as out:
         out.write(base.replace("module AgentSpec", "module BaseSpec"))
-    modules = ["Browse.hs", "Project/Tools.hs", "Project/Forks.hs", "Project/ForkChecks.hs",
-               "TurnEvents.hs", "TurnContext.hs", "Cartridges.hs"]
     for module in modules:
         (project / module).parent.mkdir(exist_ok=True)
         with (project / module).open("x") as out:

@@ -37,8 +37,8 @@ class PrepareTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name).resolve()
-        self.workspace = root / "work"
+        self.root = Path(tmp.name).resolve()
+        self.workspace = self.root / "work"
         init_repo(self.workspace)
         self.project = self.workspace / ".exomonad"
         self.project.mkdir()
@@ -46,8 +46,9 @@ class PrepareTests(unittest.TestCase):
         (self.project / "AgentSpec.hs").write_text(SPEC)
         git(self.workspace, "add", ".exomonad")
         git(self.workspace, "commit", "-qm", "Scaffold workspace")
-        self.credential = root / "dummy-credential"
+        self.credential = self.root / "dummy-credential"
         self.credential.write_text("dummy\n")
+        self.secret = self.workspace.with_name(self.workspace.name + ".browser-secret")
 
     def install(self, example=False):
         output = io.StringIO()
@@ -55,6 +56,30 @@ class PrepareTests(unittest.TestCase):
             prepare.prepare(self.workspace, self.credential, None, example=example)
         self.assertEqual(output.getvalue().strip(), git(self.workspace, "rev-parse", "HEAD"))
         self.assertEqual(git(self.workspace, "status", "--porcelain"), "")
+
+    def commit(self, *paths, message="Occupy destination"):
+        git(self.workspace, "add", "--", *paths)
+        git(self.workspace, "commit", "-qm", message)
+
+    def snapshot(self):
+        files = {}
+        for path in sorted(self.workspace.rglob("*")):
+            relative = path.relative_to(self.workspace)
+            if relative.parts[0] == ".git":
+                continue
+            files[str(relative)] = path.read_bytes() if path.is_file() else None
+        return {
+            "head": git(self.workspace, "rev-parse", "HEAD"),
+            "status": git(self.workspace, "status", "--porcelain"),
+            "files": files,
+            "secret": self.secret.read_bytes() if self.secret.exists() else None,
+        }
+
+    def assert_refused(self, expected):
+        before = self.snapshot()
+        with self.assertRaisesRegex(SystemExit, expected):
+            self.install()
+        self.assertEqual(self.snapshot(), before)
 
     def test_default_setup_commits_sources_and_preserves_shared_workspace(self):
         shared = self.workspace.with_name("shared")
@@ -106,3 +131,40 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(git(self.workspace, "status", "--porcelain"), before)
         self.assertEqual(spec.read_text(), SPEC + "-- local edit\n")
         self.assertFalse(self.workspace.with_name("work.browser-secret").exists())
+
+    def test_existing_base_spec_is_refused_without_changes(self):
+        (self.project / "BaseSpec.hs").write_text("-- occupied\n")
+        self.commit(".exomonad/BaseSpec.hs", message="Occupy base spec")
+        self.assert_refused(r"BaseSpec\.hs")
+
+    def test_existing_nested_module_is_refused_without_changes(self):
+        module = self.project / "Project" / "Forks.hs"
+        module.parent.mkdir()
+        module.write_text("module Forks where\n")
+        self.commit(".exomonad/Project/Forks.hs", message="Occupy nested module")
+        self.assert_refused(r"Forks\.hs")
+
+    def test_existing_cartridges_directory_is_refused_without_changes(self):
+        cartridges = self.project / "Cartridges"
+        cartridges.mkdir()
+        (cartridges / "keep.hs").write_text("module Keep where\n")
+        self.commit(".exomonad/Cartridges/keep.hs", message="Occupy cartridges")
+        self.assert_refused(r"Cartridges")
+
+    def test_existing_adjacent_secret_is_refused_and_preserved(self):
+        self.secret.write_text("keep\n")
+        self.assert_refused(r"browser-secret")
+
+    def test_existing_project_directory_is_not_a_destination_conflict(self):
+        parent = self.project / "Project"
+        parent.mkdir()
+        existing = parent / "Existing.hs"
+        existing.write_text("module Existing where\n")
+        self.commit(".exomonad/Project/Existing.hs", message="Existing project file")
+        self.install()
+        self.assertEqual(existing.read_text(), "module Existing where\n")
+        self.assertTrue((parent / "Forks.hs").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()
