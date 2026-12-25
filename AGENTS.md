@@ -217,6 +217,18 @@ without weakening identity checks or reflexively raising every limit.
   For example, an `afterTurn` hook can send a reminder through the actor inbox.
   Before adding a primitive, identify the missing event, fact or guarantee
   and give it to the subsystem that can establish it.
+- Keep the Haskell / `Jev` (System 1) / model-actor (System 2) boundary sharp.
+  Haskell owns exact facts, tool-call predicates, path membership, counts, and
+  one-shot reminder cooldowns. `Jev` is System-1 fuzzy pattern recognition
+  (`recognize a messy pattern -> select a prepared next action`) over a narrow
+  unstructured slice after Haskell establishes the trigger: write direct,
+  clause-free recognition questions without `"Require ... / Exclude ..."`
+  preconditions, and connect every `Jev` call to a live continuation rather
+  than passive per-turn rubric telemetry. Multi-step dataflow and
+  counterfactual code/test verification belong in System-2 model turns or
+  hosted review actors; enforce contributor design rules through types,
+  property tests, and review rather than transcribing them into per-turn `Jev`
+  checklists.
 - Notebook cells of raw Haskell are the primary resident-agent interaction surface.
   Do not add JSON/tool-call ceremony where ordinary Haskell syntax suffices.
 - Prefer `Member Effect effects` constraints to naming or depending on a

@@ -96,18 +96,21 @@ Each wave should produce usable behavior and evidence for the next design slice.
 
 ## Evidence sufficiency for semantic automation
 
-For every new or changed Jev judgment, review the exact packet and its production
-consumer together. Write down the question, the facts needed to answer it, where
-those facts came from, and what happens when they are missing. Commit IDs, job
-handles, check names and summaries locate evidence; they do not supply the source,
-diagnostics or acceptance evidence the judgment may need. Retrieve the smallest
-sufficient evidence from its existing owner before asking.
+Jev is System 1: fast, fuzzy pattern recognition (`recognize a pattern in messy
+text -> select a typed next action`), complementing exact Haskell logic and
+System-2 model reasoning. For every new or changed Jev judgment, review the
+exact packet and its production consumer together. Check deterministic admission,
+provenance, tool-call history, path sets, counts and one-shot cooldown latches
+in Haskell first, then retrieve the smallest unstructured slice (`stderr`, a
+log excerpt, candidate passages) that lets Jev recognize which branch applies.
+Commit IDs, job handles and check names locate evidence; fetch the relevant
+excerpt from its owner before asking.
 
 Bound inputs explicitly. Preserve omission, unavailable output, stale source and
-uncertainty as facts; never silently replace them with empty or successful evidence.
-Keep deterministic admission, provenance, counts and limits in code. Use shared
-state and one packet for related judgments when they need the same evidence.
-A typed answer only establishes shape; its meaning remains an empirical claim.
+uncertainty as typed facts so doubt or `insufficient_evidence` can fetch more
+context or hand back to System 2. Keep multi-step dataflow and counterfactual
+code verification (*"would removing one check still satisfy the assertion?"*)
+in System-2 review actors rather than one-pass Jev predicates.
 
 Probe counterexamples as well as happy paths: identical IDs with different source
 content, irrelevant changes, omitted/binary content, ambiguous diagnostics,
@@ -223,25 +226,30 @@ do not turn these experiments into a commitment to one complete framework.
 ### Distill small decision flows into actors
 
 A core RSI goal is to distill recurring decision trees into Haskell effects and
-small flowchart-style actors, using Jev for semantic branching. Start with the
-mind-numbing bookkeeping: one repeated five-tool-call sequence, a routine relay,
-or the first diagnostic reads after a failure. Choose a narrow episode with a
-clear input, useful output and stopping point. Replacing that episode is enough;
-do not expand it into replacing the agent's whole engineering assignment.
+small flowchart-style actors, using Jev for System-1 fuzzy pattern recognition
+(`recognize a messy symptom -> dispatch its prepared next action`). Start with
+the mind-numbing bookkeeping: one repeated five-tool-call sequence, a routine
+relay, or the first diagnostic reads after a failure. Choose a narrow episode
+with a clear input, useful output and stopping point. Replacing that episode is
+enough; do not expand it into replacing the agent's whole engineering assignment.
 
-Draw the observed flow before implementing it. Code handles exact conditions,
-identities and transitions; Jev interprets bounded evidence where choosing the
-next branch needs semantic understanding. The actor retains the original handles,
-intermediate evidence and continuation across events. Its Haskell interface lets
-the frontier model supply context, permitted actions and decision criteria once,
-then receive the result or the specific question the flow could not settle.
+Draw the observed flow before implementing it. Haskell `case` handles exact
+conditions, identities, counts, path sets and one-shot cooldown latches; Jev
+matches fuzzy patterns in bounded unstructured text where choosing the next
+branch needs recognition rather than a regex; System-2 model turns and review
+actors handle multi-step diagnosis and counterfactual code verification. The
+actor retains the original handles, intermediate evidence and continuation
+across events. Its Haskell interface lets the frontier model supply context,
+permitted actions and decision criteria once, then receive the result or the
+specific question the flow could not settle.
 
 For example: a command fails, the agent reads stderr, chooses a diagnostic read,
 reads its output and summarizes what to do next. A small actor can retain the
-failure, let Jev select among supplied read-only probes, execute a bounded probe,
-and return the original outcome with useful diagnostic evidence. The agent still
-owns the repair. Similarly, a flow can deliver a baseline update and collect
-incorporation evidence while leaving semantic conflicts with the component owner.
+failure, let Jev recognize the failure pattern among supplied read-only probes,
+execute a bounded probe, and return the original outcome with useful diagnostic
+evidence. The agent still owns the repair. Similarly, a flow can deliver a
+baseline update and collect incorporation evidence while leaving semantic
+conflicts with the component owner.
 
 Prefer a small complete flow over a collection of wrappers that still requires
 the model to perform every transition. Reuse existing effects, routing callbacks
@@ -252,24 +260,24 @@ Keep useful partial coverage: automating a modest fraction of opportunities can
 pay off without generalizing the flow to every case.
 
 Audit the graph of work across model rounds, tool calls, forks, replies, review
-and integration. The worker tree alone is insufficient: children return evidence
-and decisions to parents, and repairs and follow-ups create further dependencies.
-Find small recurring sequences where authored Haskell can save frontier model
-rounds, improve results, or supply a bounded stronger judgment to a cheaper node.
+and integration. Children return evidence and decisions to parents, and repairs
+and follow-ups create further dependencies. Find small recurring sequences where
+authored Haskell can save frontier model rounds, improve results, or supply a
+bounded judgment to a cheaper node.
 
-Move exact operations into deterministic code and contextual decisions into
-bounded Jev judgments. Choose a model tier from the uncertainty and expected
-value of the decision; retain useful policy or procedure in Haskell where
-possible. A compiled procedure does not
-itself establish Astra-level judgment quality: evaluate the resulting decisions.
+Move exact operations into deterministic code and fuzzy pattern recognition into
+bounded, clause-free Jev judgments. Choose a model tier from the uncertainty and
+expected value of the decision; retain policy and cooldown state in Haskell, and
+evaluate the resulting decisions on real episodes.
 
 Start with modest, composable wins. A follow-up that saves a few frontier rounds
-in roughly 30% of opportunities can justify a cheap judgment even if that judgment
-runs on every opportunity. That fraction is an illustrative payoff, not a quota
-or measured rate. Preserve a useful fallback for the remaining cases. Accumulate
-several proven improvements instead of requiring the first workflow to cover all
-cases. Include useful vigilance and coordination that agents previously omitted
-because performing it through model rounds cost too much.
+in roughly 30% of opportunities can justify a cheap judgment on that trigger,
+provided a useful fallback handles the remaining cases. Accumulate several
+proven improvements instead of requiring the first workflow to cover all cases.
+Gate automated hooks on exact Haskell triggers and connect every Jev call to a
+concrete continuation; do not build passive per-turn rubric sweeps, `"Require /
+Exclude"` legalistic Jev prompts, or per-turn checklists transcribed from
+contributor design rules.
 
 For each intervention record:
 

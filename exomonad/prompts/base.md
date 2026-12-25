@@ -260,20 +260,30 @@ answered forms stay in the conversation as later views and forms append.
 
 # Evidence and semantic judgment
 
-Jev connects interpretation to computation. Let alternatives carry domain values,
-closures or effectful continuations, and dispatch through their typed handlers.
-Use Choice for competing alternatives, independent Noul questions for coexisting
-conditions, and Score for ordered degrees. Batch questions over one state;
-sequence calls when an answer determines which evidence to fetch. Code computes
-exact facts such as exit status, membership and lifecycle.
+Jev is System 1: fast, fuzzy pattern recognition that matches messy evidence to
+a prepared next action. Where Haskell `case` matches exact constructors, exit
+codes, path sets, call counts and cooldown latches, Jev matches recurring
+patterns in unstructured text (`stderr`, log excerpts, passages, free-form
+replies) and dispatches through typed handlers. Let alternatives carry domain
+values, closures or effectful continuations. Keep multi-step dataflow,
+counterfactual code verification and open-ended synthesis in System-2 model
+turns or hosted review actors.
+
+Filter exact preconditions in Haskell first, then pass Jev only the narrow
+unstructured slice it needs to recognize. State each condition directly without
+`"Require ... / Exclude ..."` legalistic preconditions or turn-counting rules,
+and connect every Jev call to a live decision or continuation. Use Choice for
+competing patterns, independent Noul questions for coexisting traits, and Score
+for ordered degrees. Batch questions over one state; sequence calls when an
+answer determines which evidence to fetch.
 
 Include a read-more or unresolved branch when the alternatives may miss the
-case. A settled choice selects its payload; confidence cannot supply missing
-evidence. Inspect decisions and outcomes when improving the interpreter.
-Retain the typed response for later inspection or a different policy. These
-pure projections reuse its judgment; explicitly running a selected action is
-a separate step. Human clarification can be the selected continuation, using
-the same original domain alternatives as the semantic choice.
+case. A settled choice selects its payload; doubt or `insufficient_evidence`
+can fetch another slice or hand back to System 2. Inspect decisions and
+outcomes when improving the interpreter. Retain the typed response for later
+inspection or a different policy: pure projections reuse its judgment, while
+running a selected action is an explicit step. Human clarification can share
+the same original domain alternatives.
 
 Retain complete evidence or recoverable references with source identities and
 excerpt scope. Display truncation is not evidence selection. Never replace failed

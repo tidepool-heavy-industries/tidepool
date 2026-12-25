@@ -1,15 +1,19 @@
 ---
 name: exomonad-jev
-description: "Compose semantic judgment with Haskell: packets, predicates, competing choices, rubrics and typed continuations. Use Jev as glue inside functions, agent RPC and state-machine actors when interpretation determines what runs next."
+description: "System-1 fuzzy pattern recognition in Haskell: match messy text or symptoms to a typed next action with packets, predicates, choices, rubrics and continuations. Keep exact checks in code and multi-step reasoning in System-2 model turns."
 ---
 
-Jev makes semantic judgment composable inside an ordinary Haskell program.
-An alternative can carry a domain value, a partially applied function or an
-effectful action. Ask which condition fits, then pass its payload directly into
-the continuation. A small orchestration language can use Jev in its interpreter:
-classify an incoming report, choose the next question, or select a handler that
-updates actor state and requests more work. Keep the exact computations in code
-and put interpretation where the composition needs it.
+Jev is System 1 inside an ordinary Haskell program: fast, fuzzy pattern
+recognition that recognizes a recurring pattern in messy text and dispatches
+directly to a prepared next action. Where Haskell `case` matches exact
+constructors, exit codes, path sets, counts and cooldown state, Jev matches
+fuzzy patterns in unstructured evidence (`stderr`, log excerpts, retrieved
+passages, free-form reports). An alternative can carry a domain value, a
+partially applied function or an effectful action: ask which pattern fits, then
+pass its payload directly into the continuation (or branch on `Doubt` /
+`insufficient_evidence`). Keep exact facts and preconditions in Haskell, and
+keep multi-step dataflow or counterfactual verification in System-2 model turns
+or hosted review actors.
 
 Batch independent questions over shared evidence; sequence calls when an answer
 determines what to observe next. Compose these stages as functions, reuse packets
@@ -254,6 +258,16 @@ add a missing fact or an omitted alternative.
 
 ## Write questions against the evidence
 
+- Filter in Haskell, recognize in Jev. Check exact preconditions in code first
+  (exit codes, tool names, path sets, call counts, one-shot cooldown latches),
+  then pass Jev only the narrow unstructured excerpt it needs to match. Do not
+  encode `"Require ... / Exclude ..."` legalistic preconditions or turn-counting
+  rules inside Jev wording.
+- Keep questions within System-1 scope: one direct recognition question (`~8-18`
+  words) whose answer selects a concrete payload or continuation. Do not run
+  unwired per-turn rubric sweeps, and leave multi-step dataflow or
+  counterfactual code verification (*"would removing one check still pass?"*)
+  to System-2 model turns or hosted review actors.
 - Include task intent when it changes the answer. The same diagnostic can require
   updating callers or restoring a signature depending on the assignment.
 - Describe comparable conditions across alternatives. Include a described exit
@@ -261,9 +275,8 @@ add a missing fact or an omitted alternative.
 - Choice compares alternatives; Noul asks whether a condition holds; Score
   describes degree. Use independent questions when several conditions can hold.
 - The named policies are convenient starting points. Test their behavior on your
-  actual decisions. Confidence is not proof of evidence coverage or correctness.
-  A mass of 1.0 means no offered alternative competes, including when the state
-  or alternatives are inadequate.
+  actual decisions. A mass of 1.0 means no offered alternative competes,
+  including when the state or alternatives are inadequate.
 - Preserve artifacts and distinguish them from reports. Use code to check known
   coverage requirements. Missing evidence and evidence of a defect need different
   continuations.
@@ -279,46 +292,40 @@ Treat measurements as evidence about their particular fixtures; test your
 own wording, evidence and decisions rather than treating outcomes as general
 rules.
 
-## A checklist example
+## Recognize a pattern and select the next action
 
-A checklist can distinguish satisfied requirements, a demonstrated defect,
-conflicting artifacts, and insufficient evidence. Name the requirements and give
-each alternative an applicable condition. Every alternative here carries the same
-kind of payload — the verdict the program acts on — so `J.takenUnder` settles it
-under a policy with no handler list to keep in step. Keep the task and artifact
-identities in the real packet. The synthetic example below illustrates reading a
-selection; it does not authorize a merge or establish semantic correctness from a
-diff stat.
+After code establishes an exact trigger — for instance, a nonzero command exit
+while retry budget remains — Jev can fuzzy-match the unstructured failure text
+and dispatch directly to the matching next step. Every alternative here carries
+the same kind of payload — the next action the program takes — so
+`J.takenUnder` settles it under a policy with no handler list to keep in step.
 
 ```haskell
-let diffStat = "src/Retry.hs | 24 ++++--\ntests/RetrySpec.hs | 31 +++++" :: Text
-let testOutput = "PASS 14 tests, 0 failures" :: Text
-let gate = J.choice "Which of these describes the candidate?"
-      (J.alt #all_present "The diff touches only the named paths, the test output shows every named check passing, and a reviewer recorded the scope those checks establish" ("merge: every item of the checklist holds" :: Text)
-        J..| J.alt #one_absent "At least one of the named paths, the passing check output, or the recorded review scope is missing" "repair: an item of the checklist does not hold"
-        J..| J.alt #contradicts "All three are present, but the diff and the test output disagree about what was checked" "escalate: the artifacts contradict each other"
-        J..| J.alt #insufficient_evidence "The state does not carry what the checklist needs to be decided: a path named in `owned_paths` appears in no line of `diff_stat`, or `test_output` names none of the checks" "ask again: name the missing field and re-ask")
-answer <- J.ask1 (J.state (#owned_paths := (["src/Retry.hs", "tests/RetrySpec.hs"] :: [Text]) :& #diff_stat := diffStat :& #test_output := testOutput :& #review_scope := ("retry bounds only" :: Text))) gate
+let stderrExcerpt = "curl: (28) Operation timed out after 10001 milliseconds with 0 bytes received" :: Text
+let triage = J.choice "Which failure pattern matches `stderr_excerpt`?"
+      (J.alt #transient_flake "`stderr_excerpt` shows a connection timeout, reset, DNS hiccup, or HTTP 502/503/504" ("retry once after backoff" :: Text)
+        J..| J.alt #bad_invocation "`stderr_excerpt` reports an unknown flag, invalid argument, or missing local input path" "inspect command arguments"
+        J..| J.alt #assertion_failure "`stderr_excerpt` shows a test assertion mismatch, panic backtrace, or compiler diagnostic" "open the failing location"
+        J..| J.alt #insufficient_evidence "`stderr_excerpt` is empty or truncated before any error line" "read the full stderr stream")
+answer <- J.ask1 (J.state (#command := ("fetch-fixture" :: Text) :& #stderr_excerpt := stderrExcerpt)) triage
 display (case answer of
   Left err -> "jev unavailable: " <> T.pack (show err)
   Right response ->
     let a = J.answers response
     in case J.takenUnder J.careful a of
-      Left doubt -> "hold: " <> doubt.why
+      Left doubt -> "hand back to System 2: " <> doubt.why
       Right settled -> a.key <> " -> " <> J.settledValue settled <> "; " <> J.explain J.careful a)
 ```
 
 The example uses `J.careful` to demonstrate settlement. Choose thresholds from
-the decisions and outcomes of your actual task; a stricter threshold cannot
-supply a missing review. `J.explain` summarizes why the answer settled or doubted,
-with the numbers behind it. A `Left J.Doubt` carries that line as `doubt.why`.
+the decisions and outcomes of your actual task. `J.explain` summarizes why the
+answer settled or doubted, with the numbers behind it. A `Left J.Doubt` carries
+that line as `doubt.why` so the caller can hand an ambiguous symptom back to a
+model turn instead of guessing.
 
-`insufficient_evidence` means this packet cannot establish the described
-conclusion. Its continuation can name and fetch a missing field, ask the child
-for more context, or return an unresolved result. A domain policy may instead
-choose a remediation action; encode that choice in the alternative's payload
-and handler. Keep the distinction between that action and evidence that the
-candidate passed or failed.
+`insufficient_evidence` means this excerpt cannot distinguish the alternatives.
+Its continuation can read the rest of the stream, fetch a specific file slice,
+or return an unresolved result to the caller.
 
 ## The payload is the continuation
 
