@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import importlib.util
 import io
 import itertools
@@ -892,6 +893,82 @@ class IsolatedLibtestTests(unittest.TestCase):
         self.assertTrue(passed)
         self.assertFalse(root.exists())
         self.assertTrue(record['artifacts_removed_after_success'])
+
+    def test_claimed_output_root_matches_owned_compiler_and_cleanup(self):
+        root = Path(self.tmp.name).resolve()
+        actual = root / 'actual'
+        (actual / 'child').mkdir(parents=True)
+        (root / 'alias').symlink_to(actual / 'child', target_is_directory=True)
+        resources = self.owned_service_resources()
+        requirement = self.requirement('owned-rooted', resources=resources)
+        name = 'suite::works'
+        key = hashlib.sha256(name.encode()).hexdigest()
+
+        def execute(args, timeout, environment=None):
+            if discovered := self.discover(args):
+                return discovered
+            compiler = Path(args[2])
+            compiler.mkdir()
+            write_owned_service_report(compiler.resolve(strict=True))
+            return completed_process(args, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+
+        for origin in ('ordinary', 'parent'):
+            with self.subTest(origin=origin), patch.dict(os.environ, resources):
+                parent = actual / 'child' if origin == 'ordinary' else root / 'alias'
+                requested = parent / '..' / origin
+                expected = actual / origin
+                if origin == 'ordinary':
+                    result, _, errors = self.invoke([
+                        '--exact', name, '--expected-count', '1', '--output-dir', str(requested),
+                        *self.contract_arguments(default=requirement),
+                        *[word for key_name in resources for word in ('--resource-env', key_name)]],
+                        execute)
+                else:
+                    stderr = io.StringIO()
+                    with patch.object(runner, 'execute', side_effect=execute), \
+                         contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                        result = runner.parent_issued_case(str(self.binary), name, requirement, requested)
+                    errors = stderr.getvalue()
+                record = json.loads((expected / f'{key}.json').read_text())['execution']
+                artifacts = expected / key / 'artifacts'
+                self.assertEqual(record['command'][2], str(artifacts / 'compiler'))
+                self.assertEqual(record['artifact_custody']['path'], str(artifacts))
+                self.assertEqual(record['compiler_cleanup_status'], 'confirmed')
+                self.assertEqual(result, 0, errors)
+
+    def test_claim_refuses_leaf_symlinks_and_reusing_existing_output(self):
+        root = Path(self.tmp.name)
+        directory = root / 'results'
+        directory.mkdir()
+        link = root / 'link'
+        link.symlink_to(directory, target_is_directory=True)
+        with self.assertRaises(OSError) as refused:
+            runner.claim_output_directory(link)
+        self.assertEqual(refused.exception.errno, errno.ELOOP)
+        self.assertEqual(list(directory.iterdir()), [])
+
+        claimed = runner.claim_output_directory(Path(os.path.relpath(directory)))
+        self.assertEqual(claimed, directory.resolve(strict=True))
+        (claimed / 'result').write_text('earlier result')
+        with self.assertRaises(FileExistsError):
+            runner.claim_output_directory(directory)
+        self.assertEqual((claimed / 'result').read_text(), 'earlier result')
+
+    def test_claim_refuses_a_different_directory_during_resolution(self):
+        directory = Path(self.tmp.name) / 'results'
+        original = directory.with_name('original')
+        resolve = Path.resolve
+
+        def replace(path, *, strict):
+            path.rename(original)
+            path.mkdir()
+            return resolve(path, strict=strict)
+
+        with patch.object(Path, 'resolve', replace), self.assertRaises(OSError) as refused:
+            runner.claim_output_directory(directory)
+        self.assertEqual(refused.exception.errno, errno.ESTALE)
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(list(original.iterdir()), [])
 
     def test_concurrent_empty_root_observations_admit_only_one_runner(self):
         root = Path(self.tmp.name) / 'contended-results'

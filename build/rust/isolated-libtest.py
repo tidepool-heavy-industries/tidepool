@@ -2073,11 +2073,19 @@ def claim_output_directory(directory):
     if directory.is_symlink():
         raise OSError(errno.ELOOP, 'output directory is a symlink', str(directory))
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Compiler issuance, cleanup receipts and result files must use one path.
+    # Resolve after creation: collapsing ".." lexically can cross a symlink
+    # to a different parent. Keep the original leaf's identity through resolution.
+    selected = directory.lstat()
+    directory = directory.resolve(strict=True)
+    if not os.path.samestat(selected, directory.lstat()):
+        raise OSError(errno.ESTALE, 'output directory changed during resolution', str(directory))
     if next(directory.iterdir(), None) is not None:
         raise FileExistsError(errno.EEXIST, 'output directory is not empty', str(directory))
     # Keep the claim after interruption, too. Exclusive creation admits only one
     # concurrent runner even when both observed an empty directory.
     (directory / '.isolated-libtest-run').mkdir(mode=0o700)
+    return directory
 
 
 def family_discovery_summary(contract, assignment, family_name, selected_count):
@@ -2122,8 +2130,7 @@ def parent_issued_case(binary, name, requirement, output_dir, *, timeout=600):
     requirement = execution_contract.validate_requirement(requirement)
     validate_family_resources(requirement, requirement['resource_env'])
     resolve_resource_environment(requirement['resource_env'])
-    output_dir = Path(output_dir).absolute()
-    claim_output_directory(output_dir)
+    output_dir = claim_output_directory(Path(output_dir))
     record = {'execution_origin': 'parent_issued'}
     artifact_root = output_dir / hashlib.sha256(name.encode()).hexdigest() / 'artifacts'
     with child_process_signals():
@@ -2187,7 +2194,7 @@ def main(argv=None):
 
         if options.output_dir is not None:
             try:
-                claim_output_directory(options.output_dir)
+                options.output_dir = claim_output_directory(options.output_dir)
             except OSError as error:
                 print(f'libtest output admission failed: {error}', file=sys.stderr)
                 return 1
