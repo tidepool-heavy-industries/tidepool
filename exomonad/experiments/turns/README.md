@@ -9,6 +9,18 @@ attach short advice to a successful shell result.
 An agent can still read workspace logs through its existing tools.
 Both hooks are synchronous and count towards turn latency.
 
+## Work in the notebook
+
+The lead and each worker get one persistent `haskell` tool. It runs cells
+in order with context edits. Use the same tool to try a pure predicate,
+fork work, or revise the next model context. Independent actors can still
+work in parallel.
+
+Imports resolve against the installed sources in `.exomonad`. If you're
+editing the example in `exomonad/experiments/turns`, use the notebook to
+reproduce the starting behavior and try a small alternative side by side.
+Install the reviewed change in a fresh workspace to check the edited modules.
+
 ## Read source in slots
 
 The trial overlays `Project.Tools` in the first source root. It adds `browse` and `recall_page`
@@ -74,9 +86,10 @@ without that effect skips both hooks. All profiles share the project tool record
 One grouped Jev call covers the first pass. The supplied cartridges ask
 about assignment constraints only with visible instructions, report quality
 only with assistant prose and the code diff only with tracked changes.
-Notebook questions require a visible `haskell` call. A shell read of code
-that mentions Jev or spawning children is insufficient. Check-result questions
-require a paired tool result. A diff describes the patch so far. Credit a
+Notebook questions require a visible notebook call in the current turn.
+The selector also recognizes `haskell_sync` in recordings from the shared
+workbench. Mentions in prose, arguments and results don't count. Check-result
+questions require a paired tool result. A diff describes the patch so far. Credit a
 particular turn with an edit only if its own calls support that attribution.
 An omitted question has no score. For example, an argument rejected before
 a command starts can trigger `exomonad_dispatch_refused`. A later correction

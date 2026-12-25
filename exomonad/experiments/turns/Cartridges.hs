@@ -27,7 +27,7 @@ questions input = concat
   , named "exomonad" [q | not (null calls), q <- Exomonad.calls]
   , named "exomonad" [q | any pageRead (calls ++ recentCalls), q <- Exomonad.pages]
   , named "exomonad" [q | hasResults, q <- Exomonad.results]
-  , named "exomonad" [q | invoked "haskell", q <- Exomonad.notebook]
+  , named "exomonad" [q | any invoked ["haskell", "haskell_sync"], q <- Exomonad.notebook]
   , named "exomonad" [q | any invoked ["bash", "write_stdin", "read_output", "cancel_command"], q <- Exomonad.commands]
   ]
   where

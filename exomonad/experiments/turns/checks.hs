@@ -36,6 +36,19 @@ let (names, queryPlan) = Events.plan sample
 let (bare, _) = Events.plan (Json.object ["current" Json..= Context.activity 4 1200 items])
 let (pending, _) = Events.plan (Json.object ["current" Json..= Context.activity 1 1200 [Core.TurnToolCall "a" "haskell" "pure ()"]])
 let (report, _) = Events.plan (Json.object ["current" Json..= Context.activity 1 1200 [Core.TurnMessage Core.RoleAssistant "Done"]])
+let visible n xs = fst (Events.plan (Json.object ["current" Json..= Context.activity n 1200 xs]))
+let notebooks = length . filter (== ("exomonad_binding_reuse" :: Text))
+let syncCall = Core.TurnToolCall "h" "haskell_sync" "pure ()"
+let syncPending = visible 1 [syncCall]
+let syncDone = visible 1 [syncCall, Core.TurnToolResult "h" "()"]
+let both = visible 2 [Core.TurnToolCall "a" "haskell" "pure ()", syncCall]
+let shellCall = Core.TurnToolCall "s" "bash" "echo haskell_sync"
+let mention = visible 1 [shellCall, Core.TurnToolResult "s" "haskell_sync"]
+let orphan = visible 1 [Core.TurnToolResult "h" "haskell_sync"]
+let nearName = visible 1 [Core.TurnToolCall "h" "haskell_sync_extra" "pure ()"]
+let hidden = visible 1 [shellCall, syncCall]
+let prior = fst (Events.plan (Json.object ["previous" Json..= [Json.object ["activity" Json..= Context.activity 1 1200 [syncCall]]]]))
+let prose = visible 1 [Core.TurnMessage Core.RoleAssistant "Next I will call haskell_sync."]
 let browsing = Context.activity 1 1200 [Core.TurnToolCall "a" "browse" "{}"]
 let pageQuestions value = "exomonad_page_churn" `elem` fst (Events.plan value)
 let pageGroups = pageQuestions (Json.object ["current" Json..= browsing]) && pageQuestions (Json.object ["previous" Json..= [Json.object ["activity" Json..= browsing]]]) && "exomonad_page_churn" `notElem` names
@@ -94,6 +107,10 @@ let checks =
       , ("older_task", window == replicate 6 earlier && retained == [clip "Fix the parser"])
       , ("gating", all (`elem` names) gated && all (`notElem` bare) gated && Events.validLabels bare)
       , ("tool_groups", "exomonad_jev_fanout" `notElem` names && "exomonad_jev_fanout" `elem` pending && "exomonad_retained_read" `elem` names && "exomonad_retained_read" `notElem` pending)
+      , ("notebook_once", all ((== 1) . notebooks) [pending, syncPending, syncDone, both])
+      , ("notebook_visible_calls_only", all ((== 0) . notebooks) [prose, mention, orphan, nearName, hidden, prior])
+      , ("paired_dispatch", all (elem "exomonad_dispatch_refused") [syncDone, mention]
+          && all (notElem "exomonad_dispatch_refused") [syncPending, orphan, prose])
       , ("result_groups", "engineering_check_failure" `elem` names && "engineering_check_failure" `notElem` pending && "engineering_verification" `notElem` report)
       , ("advice_gate", Advice.eligible call success && not (Advice.eligible call (receipt Command.CleanupUnknown)) && not (Advice.eligible call (result Json.Null)))
       , ("no_fabricated_edit", "engineering_diagnostic_response" `notElem` report && "engineering_recovery_confirmed" `notElem` pending)

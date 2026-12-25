@@ -3,8 +3,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeOperators #-}
 
--- The first source root supplies the same record for the root, reviewer
--- and recursive workspaces. Only this trial adds a source reader.
+-- Leads, reviewers and recursive workers share one context-ordered notebook
+-- per actor. The field selects the public name independently of scheduling.
 module Project.Tools (WorkspaceTools (..), tools) where
 
 import qualified Browse
@@ -13,7 +13,7 @@ import Data.Text (Text)
 import GHC.Generics (Generic)
 import Tidepool.Agent.Watch (Watches)
 import Tidepool.Agent.Contract
-  ( AsServerT, HaskellTools, haskellTools, KnownToolEffects, ConcurrentEffects
+  ( AsServerT, HaskellCell, haskellSync, haskellTools, KnownToolEffects, ConcurrentEffects
   , type (:-), Sync, Call, ReloadInput, ReloadError, ReloadOutcome, standardReload, presentWith, syncTool, raiseContextOrdered )
 import Tidepool.Effects.Core (BoundWorktree, Commands, Console, Jev, Reflect, ResultReference)
 import Tidepool.Agent.Reply (Replies)
@@ -22,7 +22,7 @@ import qualified Project.Shell as Shell
 import qualified Project.ReviewTools as ReviewTools
 
 data WorkspaceTools effects mode = WorkspaceTools
-  { notebook :: HaskellTools effects mode
+  { haskell :: mode :- Sync (HaskellCell effects)
   , shell :: Command.ShellTools mode
   , review :: ReviewTools.ReviewTools mode
   , browse :: mode :- Sync (Call Browse.Input (Either Text Browse.Page))
@@ -38,7 +38,7 @@ tools ::
   ) =>
   WorkspaceTools effects (AsServerT (Eff effects))
 tools = WorkspaceTools
-  { notebook = haskellTools
+  { haskell = haskellSync haskellTools
   , shell = Shell.tools
   , review = ReviewTools.tools
   , reload = standardReload

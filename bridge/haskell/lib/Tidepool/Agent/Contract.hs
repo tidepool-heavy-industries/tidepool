@@ -336,7 +336,7 @@ concurrentHaskellDescription =
 
 contextOrderedHaskellDescription :: Text
 contextOrderedHaskellDescription =
-  "Wait for the cell to settle before this actor's next inference. Shares haskell's effects and scope; this endpoint alone grants no context-editing authority. " <> haskellCellDescription
+  "Run a cell in order with context edits. The actor receives its result before the next inference. Check the installed effects for context editing and reload. " <> haskellCellDescription
 
 -- | Notebook tools for a host without context-transaction support.
 data ConcurrentHaskellTools effects mode = ConcurrentHaskellTools
@@ -350,8 +350,8 @@ concurrentHaskellTools = ConcurrentHaskellTools
   { haskell = HaskellTool concurrentHaskellDescription
   }
 
--- | Both notebooks use the same effects and resident scope. The synchronous
--- endpoint holds the calling actor's next inference until the cell settles.
+-- | Both entries use the same resident scope and base effect row. The host
+-- adds invocation-only effects when admitting the context-ordered entry.
 data HaskellTools effects mode = HaskellTools
   { haskell :: mode :- HaskellCell effects
   , haskellSync :: mode :- Sync (HaskellCell effects)

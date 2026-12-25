@@ -3,7 +3,7 @@ Inspect receipts before retrying. `display value` gives bounded output.
 When the notebook admits `Introspection`, use qualified
 `Tidepool.Introspection.info` and `typeOf` for names and types.
 
-`haskell` is asynchronous; `haskell_sync` waits with the same effects.
+Check the notebook's installed effects. Calls settle before the next inference.
 Only synchronous profiles admit `ContextReadWrite` (`setNextModel`, `setNextReasoning`).
 Accepted edits and model/reasoning choices commit or reject together.
 Stage refusal preserves prior intent; patches never change settings by themselves.
