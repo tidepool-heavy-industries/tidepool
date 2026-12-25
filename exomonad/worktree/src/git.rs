@@ -1386,6 +1386,46 @@ pub mod inspect {
         Ok(PathBuf::from(out.trimmed()))
     }
 
+    /// A staged removal is absent from ls-files. Read HEAD's mode directly
+    /// from the staged diff so regular-file deletions remain byte-transparent.
+    pub(crate) fn retained_deleted_gitlinks(
+        git: &GitCli,
+        source: &Path,
+    ) -> Result<Vec<String>, WorktreeError> {
+        use crate::storage::storage_failure;
+        let bytes = git.stdout_bytes(
+            source,
+            &[
+                "diff",
+                "--cached",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--diff-filter=D",
+                "--ignore-submodules=none",
+            ],
+        )?;
+        // Disabling renames makes every deletion exactly a header and a path.
+        let mut fields = nul_terminated_fields(&bytes).map_err(|e| storage_failure(source, e))?;
+        let mut retained = Vec::new();
+        while let Some(header) = fields.next() {
+            let path = fields
+                .next()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| storage_failure(source, "missing staged deletion path"))?;
+            if !header.starts_with(b":") || !header.ends_with(b" D") {
+                return Err(storage_failure(source, "malformed staged deletion header"));
+            }
+            if header.starts_with(b":160000 ") {
+                let path = path_text(path).map_err(|e| storage_failure(source, e))?;
+                if git.try_exists(&source.join(path).join(".git"))? {
+                    retained.push(path.to_owned());
+                }
+            }
+        }
+        Ok(retained)
+    }
+
     // Git forwards command-scoped configuration to status in a submodule,
     // whereas --untracked-files alone only controls the immediate checkout.
     const SOURCE_STATUS: &[&str] = &[

@@ -1203,3 +1203,53 @@ fn unstaged_gitlink_deletion_still_wins_over_a_staged_pin() {
             .is_empty());
     }
 }
+
+#[test]
+fn staged_gitlink_removal_refuses_a_retained_checkout_before_capture() {
+    use exomonad_worktree::WorktreeSpec;
+    let inner = TestRepo::init().unwrap();
+    inner.writer().commit_file("file", "A", "first").unwrap();
+    let repo = TestRepo::init().unwrap();
+    let git = repo.git();
+    let cwd = repo.path();
+    add_submodule(&repo, &inner, "dep", DEP);
+    repo.writer()
+        .commit_file("tracked", "original", "pin")
+        .unwrap();
+    git.try_run(cwd, &["rm", "--cached", "--", DEP]).unwrap();
+    let child = cwd.join(DEP);
+    repo.writer_at(&child)
+        .write_file("file", "uncommitted")
+        .unwrap();
+    repo.writer().write_file("tracked", "working edit").unwrap();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let manager = manager_over(&repo, scratch.path());
+    let before = repository_state(git, cwd);
+    let spec = WorktreeSpec::from_current_repository("pending-removal");
+    assert!(
+        matches!(manager.create(&spec), Err(WorktreeError::SourceDirty(summary)) if summary.staged == [DEP])
+    );
+    let spec = spec.allow_dirty_snapshot();
+    let expected = WorktreeError::DirtySubmoduleUnsupported(DEP.into());
+    for error in source_commit_refusals(&repo) {
+        assert_eq!(error, expected);
+    }
+    assert_eq!(manager.create(&spec).unwrap_err(), expected);
+    assert!(manager.list().unwrap().is_empty());
+    assert_eq!(repository_state(git, cwd), before);
+    assert_eq!(
+        std::fs::read_to_string(child.join("file")).unwrap(),
+        "uncommitted"
+    );
+
+    // A staged deletion with no checkout left is ordinary captured work.
+    std::fs::rename(child, scratch.path().join("retained")).unwrap();
+    let snapshot = manager.create(&spec).unwrap();
+    assert!(!snapshot.cwd().join(DEP).exists());
+    let checkpoint = git.checkpoint_source(cwd, &[]).unwrap();
+    assert!(git
+        .stdout_bytes(cwd, &["ls-tree", "-z", checkpoint.as_str(), "--", DEP])
+        .unwrap()
+        .is_empty());
+}

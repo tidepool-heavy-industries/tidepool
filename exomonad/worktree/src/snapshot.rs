@@ -99,7 +99,11 @@ pub(crate) fn observe_source<'a>(
     let mut pre_status = inspect::source_dirty_summary(git, source)?;
     // Child-local configuration can still hide nested changes from the parent.
     // Include the direct observations before deciding whether HEAD suffices.
-    pre_status.unstaged.extend(scope.changes.keys().cloned());
+    for (path, change) in &scope.changes {
+        if !matches!(change, GitlinkChange::RetainedDeletion) {
+            pre_status.unstaged.push(path.clone());
+        }
+    }
     pre_status.unstaged.sort();
     pre_status.unstaged.dedup();
     if policy == DirtyPolicy::RequireClean && !pre_status.is_clean() {
@@ -262,12 +266,13 @@ struct SourceWriteScope<'a> {
 enum GitlinkChange {
     ChangedPin,
     Uncommitted,
+    RetainedDeletion,
 }
 
 impl<'a> SourceWriteScope<'a> {
     fn into_commit(self) -> Result<SourceCommit<'a>, WorktreeError> {
         for (path, change) in self.changes {
-            if matches!(change, GitlinkChange::Uncommitted) {
+            if !matches!(change, GitlinkChange::ChangedPin) {
                 return Err(WorktreeError::DirtySubmoduleUnsupported(path.into()));
             }
         }
@@ -359,6 +364,12 @@ fn source_write_scope<'a>(
             }
         };
         changes.insert(path, change);
+    }
+    // A retained repository is neither a staged deletion we can simply
+    // commit nor an ordinary untracked directory. Git add would silently
+    // reintroduce a gitlink without capturing the files inside it.
+    for path in inspect::retained_deleted_gitlinks(git, source)? {
+        changes.insert(path, GitlinkChange::RetainedDeletion);
     }
     Ok(SourceWriteScope {
         commit: SourceCommit {
