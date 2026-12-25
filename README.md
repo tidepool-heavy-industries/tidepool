@@ -382,7 +382,9 @@ See [AGENTS.md](AGENTS.md) for contributor guidance.
 | Actors and workbench | [`exomonad/actor/`](exomonad/actor/) |
 | Managed worktrees | [`exomonad/worktree/`](exomonad/worktree/) |
 | Generic public facade and utilities | [`bridge/facade/`](bridge/facade/), [`tidepool/`](tidepool/) |
-| Exomonad host and binaries | [`exomonad/host/`](exomonad/host/) |
+| Exomonad host and CLI | [`exomonad/host/`](exomonad/host/), [`exomonad/cli/`](exomonad/cli/) |
+| Workspace and embedded inputs | [`exomonad/workspace/`](exomonad/workspace/), [`exomonad/assets/`](exomonad/assets/) |
+| Run status and inspection | [`exomonad/run-state/`](exomonad/run-state/), [`exomonad/run-map/`](exomonad/run-map/) |
 
 Use focused checks while developing:
 

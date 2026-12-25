@@ -244,7 +244,13 @@ without weakening identity checks or reflexively raising every limit.
   belongs to the pinned Harness runtime.
 - `exomonad-actor`: actor identity, lifecycle, mailbox, and resident workbench.
 - `tidepool`: the generic public facade, standard library and utility binaries.
-- `exomonad-host`: Exomonad host composition, operator interfaces and binaries.
+- `exomonad-host`: actor launch, runtime composition and operator interfaces.
+- `exomonad-cli`, `exomonad-node`: the Exomonad command and the view helper.
+- `exomonad-workspace`, `exomonad-assets`: authored workspace capture and
+  build-owned Haskell, prompts and scaffold data.
+- `exomonad-run-state`, `exomonad-run-map`: shared status and trace records
+  and the reader for retained run artifacts.
+- `exomonad-model-turn`: cell model invocations and retained Harness callbacks.
 - `exomonad-worktree`: managed coding checkouts and repository observation.
 
 Read the nearest nested `AGENTS.md` before editing a subsystem. Use
@@ -331,15 +337,15 @@ reports evidence; it does not merge, prune, move branches or block pushes.
 
 | Mechanism | Owning source |
 |---|---|
-| Exomonad CLI, actor launch composition, prompt assembly | `exomonad/host/src/exomonad.rs`, `exomonad/host/src/actor_host.rs`, `exomonad/host/src/actor_host/prompt_catalog.rs` |
+| Exomonad CLI, actor launch composition, prompt assembly | `exomonad/cli/src/bin/exomonad.rs`, `exomonad/host/src/exomonad.rs`, `exomonad/host/src/actor_host.rs`, `exomonad/host/src/actor_host/prompt_catalog.rs` |
 | Shipped resident instructions and shared API guide | `exomonad/prompts/` |
 | Installed workspace skills | `.exomonad/workspace/skills/` in the shared Gitlink. See `exomonad/examples/workspace/README.md` for publication. |
 | Repository skill links and sources | `.agents/skills/` links to `exomonad/examples/workspace/.exomonad/skills/` |
 | Agent spec discovery, reload, and lifecycle hooks | `exomonad/actor/src/{agent_spec,tool_contract,resident_actor}.rs`, provider integration in `exomonad/host/src/actor_host/embedded_harness.rs`, reload publication in `exomonad/actor/src/resident_actor/owned_workbench/reload.rs`; Haskell side in `bridge/haskell/lib/Tidepool/Reload.hs` and `bridge/haskell/lib/Tidepool/Agent/Contract.hs` |
 | Comparing two declared tool surfaces | `exomonad/tool/src/surface.rs` |
-| Source layers: capture, typecheck, atomic publication, drift | `exomonad/host/src/exomonad/source.rs` |
+| Source layers: capture, typecheck, atomic publication, drift | `exomonad/workspace/src/capture.rs`, `exomonad/host/src/exomonad/source.rs` |
 | Jev operators | the pinned `jev-dsl` flake input, fronted per workspace by `.exomonad/Jev/Operators.hs` |
-| Run trace (structured JSONL under `.exomonad/logs/`) | `exomonad/host/src/exomonad.rs` |
+| Run trace (structured JSONL under `.exomonad/logs/`) | `exomonad/run-state/src/trace.rs`, `exomonad/host/src/exomonad.rs` |
 | Actor identity, lifecycle, mailbox, resident actor workbench | `exomonad-actor` |
 | Native provider transport and actor attachment | `exomonad/host/src/actor_host/{embedded_service,embedded_harness,provider_attachment}.rs`; provider transport and tool-call parsing in pinned Harness |
 | Process mount boundary and durable inbox | `exomonad/node/src/process_boundary.rs`, `exomonad/node/src/inbox.rs` |

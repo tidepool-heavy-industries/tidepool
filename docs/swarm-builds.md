@@ -35,8 +35,9 @@ Do not claim remote qualification from local results.
 ### Checkout output custody
 
 `scripts/buck2-run.sh` holds a checkout lease from configuration validation
-through command exit. Ordinary `just build //pkg:target`, `just check` and
-`just exomonad-build` return only a status and share the lease. Buck schedules
+through command exit. Ordinary `just build //pkg:target`, `just typecheck PACKAGE`,
+`just check` and `just exomonad-build` return only a status and share the lease.
+Buck schedules
 these builds and their dependencies. It can still queue conflicting commands.
 Use matching profiles, stable inputs and separate resource admission for each
 invocation. Additional flags such as `--out` or `--show-full-simple-output`,
@@ -65,6 +66,16 @@ after its command returns. SIGKILL or a supervisor crash can release the lease
 before an orphaned child settles; verify and settle surviving work before
 starting another command. The supervisor does not claim arbitrary service cleanup.
 
+### Quick Rust feedback
+
+Use `just typecheck exomonad-workspace` to check a library and its unit
+harness. For a binary-only package, `just typecheck exomonad-cli` selects
+its binaries and their unit harnesses. To check one target, pass a build
+label from `just check-plan PACKAGE`, such as
+`just typecheck //exomonad/host:exomonad_host`. Multiple selectors share one
+Buck invocation. These commands request Rust `[check]` diagnostics. Use the
+counted test command for execution and `just check` for full compile coverage.
+
 ### Test profiles and link inputs
 
 Ordinary `just test-lib`, `test-target`, `test-bin`, `test-native`, `quick` and
@@ -87,19 +98,19 @@ not qualify production bytes.
 
 Fast-dev compiles test harnesses at O0, including engine unit tests that compile
 their owning code again. The production libraries of `tidepool-codegen`,
-`tidepool-repr` and `tidepool-heap` remain O3 and are reused by consumers. This
+`tidepool-repr`, `tidepool-heap` and `tidepool-toolchain` remain O3 and are reused by consumers. This
 policy follows package identity and rule kind, so renaming a target cannot
 change its optimization. Production selects O3 throughout and GHC `-O2`; debug
 selects O0 throughout. Third-party Rust targets retain the pinned toolchain's
 existing optimization policy.
 
-Only the `exomonad-host` unit-test binary also enables rustc incremental
-compilation in fast-dev. Prelude retains its declared incremental state in
-this checkout's Buck outputs, runs that action locally and forbids shared-cache
-uploads. Other Rust targets, and every production or debug build, keep their
-existing nonincremental policy. Initial state creation costs time and scratch
-space; changed-source reuse and storage growth require separate measurement.
-Output maintenance or checkout retirement can discard this disposable state.
+In fast-dev, `build/native_profile.bzl` enables local rustc incremental
+compilation for the resident libraries, their unit harnesses and the CLI.
+Buck retains this state per action in the checkout and disables cache uploads
+for those actions. Integration tests, third-party code and the production
+and debug profiles stay nonincremental. Reuse a configured checkout for
+successive edits. A new worktree has to establish its own incremental state.
+Output maintenance or checkout retirement can discard that state.
 
 Native linking retains the pinned GCC driver and selects the declared Nix LLD
 output through its rooted binary directory. Configure refuses a missing LLD

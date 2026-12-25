@@ -9,7 +9,12 @@ attachment and hosted workbench. Provider transport belongs to the pinned
 Harness runtime; actor identity and authority belong to `exomonad-actor`;
 compilation and machine sessions belong to `tidepool-runtime`.
 
-The host embeds actor Haskell, scaffold defaults and browser source provenance.
+`exomonad-model-turn` owns the retained model service. The host selects the
+transport and enforces actor grants. `exomonad-run-state` owns status and trace
+records shared with the independent `exomonad-run-map` reader.
+
+`exomonad-assets` embeds actor Haskell, prompts, scaffold defaults and browser
+source provenance. `exomonad-workspace` validates and captures authored inputs.
 The `tidepool` facade supplies its build-owned stdlib. `tidepool-toolchain` owns
 source-bundle emission, materialization and validation. Development identity
 covers the ordered pair of stdlib and actor roots; source capture must validate
