@@ -1382,27 +1382,30 @@ mod rooted_controls {{
 
     def test_public_run_map_reader_uses_the_normal_library_without_runtime_resources(self):
         metadata = json.loads(self.metadata.read_text())
-        facade = next(package for package in metadata["packages"] if package["name"] == "exomonad-host")
-        facade["targets"].append({
-            "name": "run_map", "kind": ["test"], "edition": "2021",
-            "src_path": str(self.root / "exomonad/host/tests/run_map.rs"),
-        })
+        package = self.package("exomonad-run-map", "exomonad/run-map", [
+            ("exomonad_run_map", "lib", "src/lib.rs"),
+            ("run_map", "test", "tests/run_map.rs"),
+        ])
+        metadata["packages"].append(package)
+        metadata["workspace_members"].append(package["id"])
         self.metadata.write_text(json.dumps(metadata))
-        source = "#[test] fn partial_map() { let _ = exomonad_host::run_map::Limits::default(); }\n"
-        self.write("exomonad/host/tests/run_map.rs", source)
-        result = self.generate("--package", "exomonad-host")
+        self.write("exomonad/run-map/Cargo.toml", "[package]\nname = 'exomonad-run-map'\n")
+        self.write("exomonad/run-map/src/lib.rs", "pub struct Limits;\n")
+        source = "#[test] fn partial_map() { let _ = exomonad_run_map::Limits; }\n"
+        self.write("exomonad/run-map/tests/run_map.rs", source)
+        result = self.generate("--package", "exomonad-host", "--package", "exomonad-run-map")
         self.assertEqual(result.returncode, 0, result.stderr)
-        group = self.rule("exomonad/host", "run_map", "tidepool_rust_isolated_test")
-        family = self.family_for_rule("exomonad/host", group)
+        group = self.rule("exomonad/run-map", "run_map", "tidepool_rust_isolated_test")
+        family = self.family_for_rule("exomonad/run-map", group)
         self.assertEqual(family["compiler"], "none")
         self.assertEqual(family["isolation"], "process")
         self.assertEqual(group.get("resources", []), [])
         self.assertEqual(group.get("resource_env", {}), {})
         self.assertFalse(group.get("haskell_worker", False))
-        self.assertIn(":exomonad_host", group["deps"])
-        integration = self.rule("exomonad/host", "run_map_sources", "rust_filegroup")
+        self.assertIn(":exomonad_run_map", group["deps"])
+        integration = self.rule("exomonad/run-map", "run_map_sources", "rust_filegroup")
         self.assertEqual(set(integration["mapped_srcs"]), {"Cargo.toml", "tests/run_map.rs"})
-        library = self.rule("exomonad/host", "exomonad_host_sources", "rust_filegroup")
+        library = self.rule("exomonad/run-map", "exomonad_run_map_sources", "rust_filegroup")
         self.assertNotIn("tests/run_map.rs", library["mapped_srcs"])
 
     def test_public_protocol_driver_uses_one_bundle_without_outer_compiler(self):

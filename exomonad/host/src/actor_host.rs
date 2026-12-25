@@ -914,19 +914,7 @@ fn append_inheritance_authority(instructions: &mut String) {
     instructions.push_str("\nInherited parent bindings do not grant parent authority; the runtime policy above governs this actor.\n");
 }
 
-/// The selected root is observed before browser attachment filtering. Absence
-/// of a terminal is only absence of an observation, never proof of liveness.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RootActorObservation {
-    pub actor: ActorRef,
-    pub terminal: Option<ActorTerminal>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct HostActorObservation {
-    pub root: RootActorObservation,
-    pub actors: Vec<harness::server::HostActorProjection>,
-}
+pub use exomonad_run_state::{HostActorObservation, RootActorObservation};
 
 #[derive(Debug, Clone)]
 pub enum ActorHostReadiness {
@@ -2550,39 +2538,39 @@ async fn run_owned(
                 let availability = match build {
                     Some(build) => match build.inspect_artifact(&relative_path).await {
                         ArtifactInspection::Present(layers) => {
-                            crate::run_map::ArtifactAvailability::BackingEntries {
+                            exomonad_run_state::ArtifactAvailability::BackingEntries {
                                 entries: layers
                                     .into_iter()
-                                    .map(|layer| crate::run_map::ArtifactLayer {
+                                    .map(|layer| exomonad_run_state::ArtifactLayer {
                                         order: layer.order,
                                         host_path: layer.path.display().to_string(),
                                         current_upper: layer.current_upper,
                                     })
                                     .collect(),
-                                visible_source: crate::run_map::Evidence::Unknown {
+                                visible_source: exomonad_run_state::Evidence::Unknown {
                                     reason: "physical backing paths do not prove merged overlay visibility".into(),
                                 },
                             }
                         }
                         ArtifactInspection::Missing => {
-                            crate::run_map::ArtifactAvailability::Missing
+                            exomonad_run_state::ArtifactAvailability::Missing
                         }
                         ArtifactInspection::Retired => {
-                            crate::run_map::ArtifactAvailability::Retired
+                            exomonad_run_state::ArtifactAvailability::Retired
                         }
                         ArtifactInspection::RefusedPath => {
-                            crate::run_map::ArtifactAvailability::RefusedPath
+                            exomonad_run_state::ArtifactAvailability::RefusedPath
                         }
                         ArtifactInspection::Unknown(reason) => {
-                            crate::run_map::ArtifactAvailability::Unknown { reason }
+                            exomonad_run_state::ArtifactAvailability::Unknown { reason }
                         }
                     },
-                    None if retired => crate::run_map::ArtifactAvailability::Retired,
-                    None => crate::run_map::ArtifactAvailability::Unknown {
+                    None if retired => exomonad_run_state::ArtifactAvailability::Retired,
+                    None => exomonad_run_state::ArtifactAvailability::Unknown {
                         reason: "No active build overlay owner for this exact actor".into(),
                     },
                 };
-                crate::run_map::ArtifactProvenance {
+                exomonad_run_state::ArtifactProvenance {
                     run_id,
                     actor,
                     logical_path,
@@ -2888,7 +2876,7 @@ fn active_run_for_workspace_in(
                 })
             }
         };
-        let status = crate::exomonad::decode_run_status(&bytes).map_err(|error| {
+        let status = exomonad_run_state::decode_run_status(&bytes).map_err(|error| {
             exomonad_worktree::WorktreeError::StorageFailure {
                 path: run_root.join("status.json"),
                 detail: error.to_string(),

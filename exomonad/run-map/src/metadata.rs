@@ -1,48 +1,11 @@
 //! Bounded metadata projection; these observations never grant runtime custody.
 use super::Evidence;
-use crate::exomonad::{RunPhase, RunStatus};
 use exomonad_actor::ActorRef;
+use exomonad_run_state::{RunPhase, RunStatus};
 use serde::Serialize;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-
-/// One read-only operator observation of a build artifact. Backing entries
-/// are physical regular files in retained layers. Overlay metadata may make
-/// an entry a whiteout; this does not prove artifact content or which copy
-/// the merged view presented.
-#[derive(Debug, Serialize)]
-pub struct ArtifactProvenance {
-    pub run_id: String,
-    pub actor: ActorRef,
-    pub logical_path: String,
-    pub availability: ArtifactAvailability,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ArtifactAvailability {
-    BackingEntries {
-        entries: Vec<ArtifactLayer>,
-        visible_source: Evidence<String>,
-    },
-    Missing,
-    /// No build view remains with this actor owner; backing storage may still
-    /// be retained elsewhere and its release is not inferred.
-    Retired,
-    RefusedPath,
-    Unknown {
-        reason: String,
-    },
-}
-
-#[derive(Debug, Serialize)]
-pub struct ArtifactLayer {
-    /// Backing layer order is bottom to top, with the writable upper last.
-    pub order: usize,
-    pub host_path: String,
-    pub current_upper: bool,
-}
 
 #[derive(Debug, Serialize)]
 pub struct RootBinding {
@@ -128,7 +91,7 @@ pub(super) fn read_root(run: &Path, read_bound: u64) -> RootBinding {
         if bytes.len() as u64 == read_bound {
             return None;
         }
-        crate::exomonad::decode_run_status(&bytes).ok()
+        exomonad_run_state::decode_run_status(&bytes).ok()
     })();
     let (root_actor, expected_thread) = match status.map(|status| status.phase) {
         Some(RunPhase::Ready {
@@ -255,38 +218,9 @@ pub(super) fn recorded_link(payload: &serde_json::Value, source: &str) -> Eviden
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run_map::{read_windowed_run, Limits};
-    use exomonad_actor::ActorId;
+    use crate::{read_windowed_run, Limits};
     use serde_json::json;
     use std::fs;
-
-    #[test]
-    fn artifact_receipt_keeps_backing_entries_distinct_from_visible_source() {
-        let receipt = ArtifactProvenance {
-            run_id: "run-1".into(),
-            actor: ActorRef::first(ActorId(3)),
-            logical_path: "/tmp/exomonad-actor-workspace/.exomonad/build/cargo/evidence.json"
-                .into(),
-            availability: ArtifactAvailability::BackingEntries {
-                entries: vec![ArtifactLayer {
-                    order: 0,
-                    host_path: "/private/lower/evidence.json".into(),
-                    current_upper: false,
-                }],
-                visible_source: Evidence::Unknown {
-                    reason: "overlay visibility not inspected".into(),
-                },
-            },
-        };
-        let value = serde_json::to_value(receipt).unwrap();
-        assert_eq!(value["run_id"], "run-1");
-        assert_eq!(value["availability"]["state"], "backing_entries");
-        assert_eq!(value["availability"]["entries"][0]["current_upper"], false);
-        assert_eq!(
-            value["availability"]["visible_source"]["certainty"],
-            "unknown"
-        );
-    }
 
     #[test]
     fn run_map_window_preserves_untimed_and_links_only_structured_edges() {
@@ -350,7 +284,7 @@ mod tests {
         fs::create_dir(dir.path().join("7-2")).unwrap();
         fs::write(
             dir.path().join("status.json"),
-            serde_json::to_value(crate::exomonad::run_status_fixture(
+            serde_json::to_value(crate::fixtures::run_status_fixture(
                 "test",
                 Path::new("/sanitized"),
                 "test",
@@ -424,7 +358,7 @@ mod tests {
             json!({"version":4,"thread":"thread-root"}).to_string(),
         )
         .unwrap();
-        let mut status = serde_json::to_value(crate::exomonad::run_status_fixture(
+        let mut status = serde_json::to_value(crate::fixtures::run_status_fixture(
             "test",
             Path::new("/sanitized"),
             "test",
@@ -439,8 +373,8 @@ mod tests {
         .unwrap();
         for version in [
             0,
-            crate::exomonad::STATUS_VERSION - 1,
-            crate::exomonad::STATUS_VERSION + 1,
+            exomonad_run_state::STATUS_VERSION - 1,
+            exomonad_run_state::STATUS_VERSION + 1,
             u32::MAX,
         ] {
             status["version"] = json!(version);
@@ -466,7 +400,7 @@ mod tests {
         fs::create_dir(dir.path().join("7-2")).unwrap();
         fs::write(
             dir.path().join("status.json"),
-            serde_json::to_value(crate::exomonad::run_status_fixture(
+            serde_json::to_value(crate::fixtures::run_status_fixture(
                 "test",
                 Path::new("/sanitized"),
                 "test",

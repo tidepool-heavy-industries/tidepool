@@ -5,6 +5,8 @@ members = [
     "exomonad/actor",
     "exomonad/model",
     "exomonad/node",
+    "exomonad/run-map",
+    "exomonad/run-state",
     "exomonad/tool",
     "tidepool/repr",
     "tidepool/bignum",
@@ -71,6 +73,8 @@ tidepool-heap = { version = "0.1.0", path = "tidepool/heap" }
 tidepool-mcp = { version = "0.1.0", path = "bridge/mcp" }
 exomonad-model = { version = "0.1.0", path = "exomonad/model" }
 exomonad-node = { version = "0.1.0", path = "exomonad/node" }
+exomonad-run-map = { version = "0.1.0", path = "exomonad/run-map" }
+exomonad-run-state = { version = "0.1.0", path = "exomonad/run-state" }
 exomonad-tool = { version = "0.1.0", path = "exomonad/tool" }
 harness = { git = "https://github.com/tidepool-heavy-industries/exomonad-harness.git", rev = "a8263fa3aaa71e4877f7cafdfa859f4fd9b5139e", package = "harness" }
 harness-schema = { git = "https://github.com/tidepool-heavy-industries/exomonad-harness.git", rev = "a8263fa3aaa71e4877f7cafdfa859f4fd9b5139e", package = "harness-schema" }

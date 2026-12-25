@@ -9,7 +9,6 @@ pub mod exomonad;
 pub mod haskell_sources;
 pub mod model_turn;
 pub mod operator;
-pub mod run_map;
 
 mod generated;
 

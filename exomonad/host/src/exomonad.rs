@@ -20,18 +20,21 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
 
-pub(crate) const STATUS_VERSION: u32 = 5;
 // Root startup includes up to five minutes of resource admission before launch.
 const INTERACTIVE_START_TIMEOUT: Duration = Duration::from_secs(420);
 mod compiler_service;
 mod execution_policy;
 pub(crate) mod host_shutdown;
+use exomonad_run_state::{decode_run_status, inference_selection};
 pub use host_shutdown::PublishedReceipt as PublishedHostShutdownReceipt;
-mod inference_selection;
 mod launch_preflight;
 pub mod lifecycle_outcome;
 pub(crate) mod model_catalog;
-pub use inference_selection::AgentInferenceDefaults as ExomonadAgentDefaults;
+pub use exomonad_run_state::{
+    AgentInferenceDefaults as ExomonadAgentDefaults, BoundedStorageObservation,
+    RecoveredActorObservation, RecoveryStage, ResourceServiceObservation, RootReadiness, RunPhase,
+    RunRootObservation, RunStatus,
+};
 pub mod resources;
 pub(crate) mod run_admission;
 mod runtime_inputs;
@@ -1304,109 +1307,6 @@ fn resolve_agent_defaults(
             .unwrap_or(configured.reasoning),
     };
     validate_agent_defaults(resolved, "resolved Exomonad agent defaults")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunStatus {
-    pub version: u32,
-    #[serde(default)]
-    pub host_generation: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unavailable_actors: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    /// Confirmed conversation transfers. Readiness and continuity of live
-    /// Haskell bindings are separate observations.
-    pub recovered_actors: Vec<RecoveredActorObservation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// Latest host-owned observation, retained after host exit.
-    pub actors: Option<Vec<harness::server::HostActorProjection>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root: Option<RunRootObservation>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lost_state: Vec<String>,
-    #[serde(default)]
-    pub resource_service: ResourceServiceObservation,
-    #[serde(default)]
-    pub run_storage: BoundedStorageObservation,
-    pub run_id: String,
-    pub workspace: PathBuf,
-    pub session: String,
-    pub agent: ExomonadAgentDefaults,
-    pub phase: RunPhase,
-}
-
-/// Readiness is admitted for this exact selection; replacement resets it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunRootObservation {
-    pub actor: ActorRef,
-    pub terminal: Option<exomonad_actor::ActorTerminal>,
-    pub readiness: RootReadiness,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RootReadiness {
-    Awaiting,
-    Interactive,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveredActorObservation {
-    pub predecessor: ActorRef,
-    pub actor: ActorRef,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceServiceObservation {
-    /// `None` means no observation was attempted for this status record.
-    pub healthy: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resources: Option<exomonad_node::command_resources::CommandResourceObservation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BoundedStorageObservation {
-    pub bytes: u64,
-    pub entries: u64,
-    pub unreadable: u64,
-    pub truncated: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum RunPhase {
-    Starting,
-    Recovering {
-        stage: RecoveryStage,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        restored_source: Option<String>,
-    },
-    AwaitingBinding {
-        root_actor: ActorRef,
-    },
-    Ready {
-        root_actor: ActorRef,
-        root_thread: String,
-    },
-    EmbeddedReady {
-        root_actor: ActorRef,
-        browser_address: std::net::SocketAddr,
-    },
-    Failed {
-        error: String,
-    },
-    Exited,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryStage {
-    ReopeningSource,
-    StoppingPredecessors,
-    ReconcilingResources,
-    RestoringActors,
 }
 
 /// Replace this CLI process with the compiler's finite workload owner. The
@@ -3481,7 +3381,7 @@ async fn observe_startup(
     >,
 ) -> Result<Option<RunStatus>, HostCommandError> {
     let initial = read_matching_startup_status(status_path, run_id, minimum_generation).await?;
-    if let Some(failure) = initial.as_ref().and_then(RunStatus::startup_root_failure) {
+    if let Some(failure) = initial.as_ref().and_then(startup_root_failure) {
         return Err(failure);
     }
     let fallback = match pane_observation.await {
@@ -3500,7 +3400,8 @@ async fn observe_startup(
             .await
             .ok()
             .flatten()
-            .and_then(|status| status.startup_root_failure());
+            .as_ref()
+            .and_then(startup_root_failure);
         return Err(terminal.unwrap_or(fallback));
     }
     // Readiness can also change during pane observation, including replacement
@@ -3510,7 +3411,7 @@ async fn observe_startup(
     else {
         return Ok(None);
     };
-    if let Some(failure) = status.startup_root_failure() {
+    if let Some(failure) = startup_root_failure(&status) {
         return Err(failure);
     }
     match &status.phase {
@@ -3559,145 +3460,15 @@ async fn wait_until_interactive(
     })?
 }
 
-pub(crate) fn decode_run_status(bytes: &[u8]) -> Result<RunStatus, Box<dyn std::error::Error>> {
-    let status: RunStatus = serde_json::from_slice(bytes)?;
-    if status.version != STATUS_VERSION {
-        return Err(runtime_error(format!(
-            "unsupported Exomonad run status version {} (expected {STATUS_VERSION})",
-            status.version
-        )));
+fn startup_root_failure(status: &RunStatus) -> Option<HostCommandError> {
+    let root = status.root.as_ref()?;
+    if root.readiness != RootReadiness::Awaiting {
+        return None;
     }
-    Ok(status)
-}
-
-impl RunStatus {
-    fn new(
-        run_id: &str,
-        workspace: &Path,
-        session: &str,
-        agent: ExomonadAgentDefaults,
-        phase: RunPhase,
-    ) -> Self {
-        Self {
-            version: STATUS_VERSION,
-            host_generation: 0,
-            unavailable_actors: Vec::new(),
-            recovered_actors: Vec::new(),
-            actors: None,
-            root: None,
-            lost_state: Vec::new(),
-            resource_service: ResourceServiceObservation::default(),
-            run_storage: BoundedStorageObservation::default(),
-            run_id: run_id.into(),
-            workspace: workspace.into(),
-            session: session.into(),
-            agent,
-            phase,
-        }
-    }
-
-    fn at_generation(mut self, generation: u64) -> Self {
-        self.host_generation = generation;
-        self
-    }
-
-    fn replace_actor_observations(
-        &mut self,
-        host_generation: u64,
-        observation: crate::actor_host::HostActorObservation,
-    ) -> bool {
-        if self.host_generation != host_generation {
-            return false;
-        }
-        let before_root = self.root.clone();
-        let before_phase = self.phase.clone();
-        let actors_changed = self.actors.as_ref() != Some(&observation.actors);
-        let incoming = observation.root;
-        let same_root = self
-            .root
-            .as_ref()
-            .is_some_and(|root| root.actor == incoming.actor);
-        if !same_root {
-            let phase_root = match self.phase {
-                RunPhase::Ready { root_actor, .. }
-                | RunPhase::EmbeddedReady { root_actor, .. }
-                | RunPhase::AwaitingBinding { root_actor } => Some(root_actor),
-                _ => None,
-            };
-            let previous_ready = self.root.is_none()
-                && matches!(self.phase,
-                RunPhase::Ready { root_actor, .. } | RunPhase::EmbeddedReady { root_actor, .. }
-                if root_actor == incoming.actor);
-            if self
-                .root
-                .as_ref()
-                .map(|root| root.actor)
-                .or(phase_root)
-                .is_some_and(|previous| previous != incoming.actor)
-            {
-                self.phase = RunPhase::Starting;
-            }
-            self.root = Some(RunRootObservation {
-                actor: incoming.actor,
-                terminal: incoming.terminal,
-                readiness: if previous_ready {
-                    RootReadiness::Interactive
-                } else {
-                    RootReadiness::Awaiting
-                },
-            });
-        } else if let Some(root) = &mut self.root {
-            if root.terminal.is_none() {
-                root.terminal = incoming.terminal;
-            }
-        }
-        if let Some(root) = &self.root {
-            if let Some(terminal) = &root.terminal {
-                if root.readiness == RootReadiness::Awaiting
-                    || matches!(
-                        terminal.kind,
-                        exomonad_actor::ActorExitKind::Failed
-                            | exomonad_actor::ActorExitKind::Interrupted
-                    )
-                {
-                    self.phase = RunPhase::Failed {
-                        error: terminal.summary.clone(),
-                    };
-                }
-            }
-        }
-        self.actors = Some(observation.actors);
-        actors_changed || before_root != self.root || before_phase != self.phase
-    }
-
-    fn admit_embedded_ready(&mut self, root: ActorRef, address: std::net::SocketAddr) -> bool {
-        let Some(observed) = &mut self.root else {
-            return false;
-        };
-        if observed.actor != root
-            || observed.terminal.is_some()
-            || matches!(self.phase, RunPhase::Failed { .. } | RunPhase::Exited)
-        {
-            return false;
-        }
-        observed.readiness = RootReadiness::Interactive;
-        self.phase = RunPhase::EmbeddedReady {
-            root_actor: root,
-            browser_address: address,
-        };
-        true
-    }
-
-    fn startup_root_failure(&self) -> Option<HostCommandError> {
-        let root = self.root.as_ref()?;
-        if root.readiness != RootReadiness::Awaiting {
-            return None;
-        }
-        Some(HostCommandError::StartupRootTerminated {
-            root: root.actor,
-            terminal: root.terminal.clone()?,
-        })
-    }
+    Some(HostCommandError::StartupRootTerminated {
+        root: root.actor,
+        terminal: root.terminal.clone()?,
+    })
 }
 
 async fn observe_resource_service(
@@ -3973,29 +3744,12 @@ pub fn exomonad_journal_path(workspace: &Path, run_id: &str) -> PathBuf {
         .join(format!("{run_id}-journal.jsonl"))
 }
 
-/// Target for the text a cell actually carried. It is written to the run-local
-/// JSONL file and to nothing else: the human log and the tmux pane switch it
-/// off explicitly, and no request-update payload is ever routed here.
-pub const CONTENT_TARGET: &str = "exomonad::content";
+pub use exomonad_run_state::trace::CONTENT_TARGET;
 
 fn host_pane_filter() -> tracing_subscriber::EnvFilter {
     tracing_subscriber::EnvFilter::new(
         "warn,exomonad_host=info,tidepool::exomonad=info,tidepool::actor_host=info,exomonad::content=off",
     )
-}
-
-/// Directives for the JSON trace. Spans and their fields at `info`, the
-/// content target in full. `EXOMONAD_TRACE` replaces the whole set when a run
-/// wants more (or less).
-fn host_trace_filter() -> tracing_subscriber::EnvFilter {
-    let configured = std::env::var("EXOMONAD_TRACE").ok();
-    let directives = configured
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        // Cranelift logs the full text of every function it defines at
-        // `info`, hundreds of kilobytes each; one cell wrote 390 MB of it.
-        .unwrap_or("info,cranelift_jit=warn,cranelift_codegen=warn,exomonad::content=trace");
-    tracing_subscriber::EnvFilter::new(directives)
 }
 
 fn host_tracing_subscriber<D, P, J>(
@@ -4020,21 +3774,10 @@ where
         .with_target(false)
         .with_writer(pane_writer)
         .with_filter(host_pane_filter());
-    // Span close carries the duration and every field recorded during the
-    // span, which is what makes one cell reconstructable from this file
-    // alone.
-    let trace = tracing_subscriber::fmt::layer()
-        .json()
-        .with_current_span(true)
-        .with_span_list(true)
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .with_ansi(false)
-        .with_writer(trace_writer)
-        .with_filter(host_trace_filter());
     tracing_subscriber::registry()
         .with(detailed)
         .with(pane)
-        .with(trace)
+        .with(exomonad_run_state::trace::json_layer(trace_writer))
 }
 
 /// The returned guard owns the trace appender's flush thread. Bind it for the
@@ -4187,9 +3930,6 @@ fn deployment_environment_unsets(
 fn runtime_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(message.into()))
 }
-
-#[cfg(test)]
-pub(crate) use tests::{run_map_trace_action, run_map_trace_fixture, run_status_fixture};
 
 #[cfg(test)]
 mod tests {
@@ -5535,51 +5275,6 @@ mod tests {
             .collect()
     }
 
-    // Read-only status data: this does not admit an actor or launch a provider.
-    pub(crate) fn run_status_fixture(
-        run_id: &str,
-        workspace: &Path,
-        session: &str,
-        phase: RunPhase,
-    ) -> RunStatus {
-        let status = RunStatus::new(run_id, workspace, session, test_agent_defaults(), phase);
-        assert_eq!(
-            decode_run_status(&serde_json::to_vec(&status).unwrap()).unwrap(),
-            status,
-        );
-        status
-    }
-
-    // The real production formatter and scoped dispatcher supply run-map tests;
-    // input acquisition/formatting happens outside their decoder allocation window.
-    pub(crate) fn run_map_trace_action(action: impl FnOnce()) -> String {
-        let detailed = CapturedWriter::default();
-        let pane = CapturedWriter::default();
-        let trace = CapturedWriter::default();
-        let subscriber = host_tracing_subscriber(
-            detailed,
-            pane,
-            trace.clone(),
-            detailed_filter_without_content(),
-        );
-        tracing::subscriber::with_default(subscriber, action);
-        trace.text()
-    }
-
-    pub(crate) fn run_map_trace_fixture(source: &str) -> String {
-        run_map_trace_action(|| {
-            let actor = tracing::info_span!("actor", actor = "3@1");
-            let _actor = actor.enter();
-            let cell = tracing::info_span!("cell", execution = "projection-execution");
-            let _cell = cell.enter();
-            tracing::info!(target: CONTENT_TARGET, source, "cell input unit source");
-            tracing::info!(target: CONTENT_TARGET, status = "Committed", output = "42", "input unit receipt");
-            tracing::info!(target: "exomonad_actor::resident_actor",
-                actor = "3@1", target = "4@1", from_slot = true,
-                reason = "λ notification", "actor notification sent");
-        })
-    }
-
     #[test]
     fn host_trace_nests_one_cell_and_keeps_content_out_of_the_human_log() {
         let detailed = CapturedWriter::default();
@@ -5869,56 +5564,6 @@ mod tests {
         assert!(!pane.contains('\u{1b}'));
     }
 
-    #[test]
-    fn run_status_round_trips_as_a_closed_sum() {
-        let root_actor = ActorRef::first(exomonad_actor::ActorId(9));
-        for phase in [
-            RunPhase::AwaitingBinding { root_actor },
-            RunPhase::Ready {
-                root_actor,
-                root_thread: "thread".into(),
-            },
-        ] {
-            let status = RunStatus::new(
-                "run-1",
-                Path::new("/tmp/work"),
-                "exomonad-work",
-                test_agent_defaults(),
-                phase,
-            );
-            let encoded = serde_json::to_vec(&status).unwrap();
-            assert_eq!(status.version, STATUS_VERSION);
-            assert_eq!(decode_run_status(&encoded).unwrap(), status);
-        }
-
-        let current = RunStatus::new(
-            "run-1",
-            Path::new("/tmp/work"),
-            "exomonad-work",
-            test_agent_defaults(),
-            RunPhase::AwaitingBinding { root_actor },
-        );
-        let mut value = serde_json::to_value(&current).unwrap();
-        let object = value.as_object_mut().unwrap();
-        object.remove("recovered_actors");
-        object.remove("lost_state");
-        object.remove("resource_service");
-        object.remove("root");
-        let decoded = decode_run_status(&serde_json::to_vec(&value).unwrap()).unwrap();
-        assert_eq!(decoded, current);
-        assert_eq!(decoded.resource_service.healthy, None);
-        for version in [0, 3, 4, 6] {
-            value["version"] = version.into();
-            let bytes = serde_json::to_vec(&value).unwrap();
-            assert!(decode_run_status(&bytes)
-                .unwrap_err()
-                .to_string()
-                .contains(&format!(
-                    "unsupported Exomonad run status version {version}"
-                )));
-        }
-    }
-
     fn root_observation(
         root: ActorRef,
         terminal: Option<exomonad_actor::ActorTerminal>,
@@ -6030,7 +5675,7 @@ mod tests {
                     matches!(retained.phase, RunPhase::Failed { .. }),
                     !ready || fails_ready
                 );
-                assert_eq!(retained.startup_root_failure().is_some(), !ready);
+                assert_eq!(startup_root_failure(&retained).is_some(), !ready);
                 assert!(!retained.admit_embedded_ready(root, "127.0.0.1:1234".parse().unwrap()));
                 retained.replace_actor_observations(2, root_observation(root, None, vec![]));
                 assert_eq!(retained.root.as_ref().unwrap().terminal, Some(terminal));
@@ -6040,7 +5685,7 @@ mod tests {
                 };
                 retained.replace_actor_observations(2, root_observation(next, None, vec![]));
                 assert_eq!(retained.phase, RunPhase::Starting);
-                assert!(retained.startup_root_failure().is_none());
+                assert!(startup_root_failure(&retained).is_none());
                 assert!(!retained.admit_embedded_ready(root, "127.0.0.1:1234".parse().unwrap()));
                 assert!(retained.admit_embedded_ready(next, "127.0.0.1:1234".parse().unwrap()));
             }
@@ -6098,7 +5743,7 @@ mod tests {
         assert!(write_actor_observations(&options.status_path, "run-1", 1, observation).unwrap());
         let mut expected =
             decode_run_status(&std::fs::read(&options.status_path).unwrap()).unwrap();
-        assert!(expected.startup_root_failure().is_some());
+        assert!(startup_root_failure(&expected).is_some());
         expected.lost_state.push("retained observation".into());
         write_status(&options.status_path, &expected).unwrap();
         write_host_terminal_status(&options, 1, RunPhase::Exited).unwrap();
@@ -6110,7 +5755,7 @@ mod tests {
             terminal_status, expected,
             "terminal publication retains the entire matching observation"
         );
-        assert!(terminal_status.startup_root_failure().is_some());
+        assert!(startup_root_failure(&terminal_status).is_some());
         assert!(write_host_terminal_status(&options, 0, RunPhase::Exited).is_err());
         drop(lease);
         let lease = crate::actor_host::HostIncarnationLease::claim(&anchor).unwrap();

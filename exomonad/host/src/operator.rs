@@ -82,7 +82,10 @@ type InspectGraph = dyn Fn(
         Result<Option<Vec<exomonad_actor::ActorGraphNode>>, exomonad_actor::DirectoryError>,
     > + Send
     + Sync;
-type InspectArtifact = dyn Fn(exomonad_actor::ActorRef, PathBuf) -> BoxFuture<'static, crate::run_map::ArtifactProvenance>
+type InspectArtifact = dyn Fn(
+        exomonad_actor::ActorRef,
+        PathBuf,
+    ) -> BoxFuture<'static, exomonad_run_state::ArtifactProvenance>
     + Send
     + Sync;
 
@@ -1562,11 +1565,11 @@ mod artifact_tests {
             Arc::new(move |actor, relative_path| {
                 observed.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
-                    crate::run_map::ArtifactProvenance {
+                    exomonad_run_state::ArtifactProvenance {
                         run_id: "test-run".into(),
                         actor,
                         logical_path: relative_path.display().to_string(),
-                        availability: crate::run_map::ArtifactAvailability::Unknown {
+                        availability: exomonad_run_state::ArtifactAvailability::Unknown {
                             reason: "no active owner".into(),
                         },
                     }

@@ -1,6 +1,6 @@
 //! Host measurements within the dispatched execution of each scripted display.
 use super::{ClientRequests, CompilerInvocation, MeasurementProfile, OperationId};
-use crate::run_map::{InvocationOutcome, InvocationSummary};
+use exomonad_run_map::{InvocationOutcome, InvocationSummary};
 use serde::Serialize;
 use std::fs::File;
 use std::io::Write;

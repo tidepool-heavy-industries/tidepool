@@ -1413,7 +1413,7 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run_map::{read_observed_run, Limits};
+    use crate::{read_observed_run, Limits};
     use serde_json::json;
     use std::fs;
 
@@ -1481,11 +1481,11 @@ mod tests {
         fs::create_dir_all(&codex).unwrap();
         fs::write(
             run.join("status.json"),
-            serde_json::to_vec(&crate::exomonad::run_status_fixture(
+            serde_json::to_vec(&crate::fixtures::run_status_fixture(
                 "run-7",
                 &workspace,
                 "test",
-                crate::exomonad::RunPhase::Ready {
+                exomonad_run_state::RunPhase::Ready {
                     root_actor: exomonad_actor::ActorRef::first(exomonad_actor::ActorId(1)),
                     root_thread: "thread-root".into(),
                 },
@@ -1597,7 +1597,7 @@ mod tests {
         .collect()
     }
 
-    fn observe_raw(run: &Path, observation: &Observation) -> crate::run_map::RunMap {
+    fn observe_raw(run: &Path, observation: &Observation) -> crate::RunMap {
         read_observed_run(run, Limits::default(), TimeWindow::default(), observation).unwrap()
     }
 
@@ -1610,7 +1610,7 @@ mod tests {
         }
     }
 
-    fn observe(run: &Path, codex: Option<PathBuf>, after_write_ms: u64) -> crate::run_map::RunMap {
+    fn observe(run: &Path, codex: Option<PathBuf>, after_write_ms: u64) -> crate::RunMap {
         let observation = observation(run, codex, after_write_ms);
         let mut report = observe_raw(run, &observation);
         let (_, trace) = super::super::trace::read_trace(
@@ -1824,7 +1824,7 @@ mod tests {
 
     #[test]
     fn duration_parser_accepts_units_and_rejects_bare_numbers() {
-        use crate::run_map::parse_duration_ms;
+        use crate::parse_duration_ms;
         assert_eq!(parse_duration_ms("15m"), Ok(900_000));
         assert_eq!(parse_duration_ms("2h"), Ok(7_200_000));
         assert_eq!(parse_duration_ms("90s"), Ok(90_000));

@@ -6,6 +6,12 @@ Resource, isolation and watchdog ownership belong to the family.
 ALIASES = {'//bridge/testing:tidepool_testing_unit_tests_binary': {'testing_fixture_resource_tests': ['fixtures::tests::existing_binary_reads_changed_fixture_bytes',
                                                                                             'fixtures::tests::missing_and_non_utf8_fixtures_fail_explicitly',
                                                                                             'fixtures::tests::fixture_names_refuse_absolute_and_parent_components']},
+ '//exomonad/run-state:exomonad_run_state_unit_tests_binary': {
+     'inference_selection_tests': [
+         'inference_selection::tests::legacy_config_remains_openai_and_new_config_is_explicit',
+         'inference_selection::tests::qualified_config_refuses_cross_backend_and_legacy_effort_ambiguity',
+         'inference_selection::tests::gemini_config_admits_only_argon_and_typed_efforts',
+     ]},
  '//exomonad/actor:actor_binary': {'actor_captured_job_type_test': ['resident_local_actor::resident_captured_source_retains_the_parked_job_for_a_later_cell'],
                                    'actor_command_id_binding_tests': ['resident_local_actor::resident_explicit_command_binding_returns_reference_without_command_presentation',
                                                                       'resident_local_actor::resident_failed_cell_discards_command_binding_and_retains_job_output'],
@@ -238,9 +244,7 @@ ALIASES = {'//bridge/testing:tidepool_testing_unit_tests_binary': {'testing_fixt
                                                                                   'actor_host::source_reload_tests::a_reloaded_module_starts_a_fresh_notebook_and_preserves_issued_bindings',
                                                                                   'actor_host::documentation_tests::stateful_recipe_controls_keep_sources_and_use_explicit_fresh_starts'],
                                               'facade_terminal_transfer_test': ['actor_host::terminal_transfer_tests::request_local_reply_helper_settles_exact_request_and_keeps_actor_live'],
-                                              'host_inference_config_tests': ['exomonad::inference_selection::tests::legacy_config_remains_openai_and_new_config_is_explicit',
-                                                                              'exomonad::inference_selection::tests::qualified_config_refuses_cross_backend_and_legacy_effort_ambiguity',
-                                                                              'exomonad::tests::retained_launch_selection_preserves_legacy_openai_without_rewriting',
+                                              'host_inference_config_tests': ['exomonad::tests::retained_launch_selection_preserves_legacy_openai_without_rewriting',
                                                                               'exomonad::tests::launch_version_and_selection_shape_must_agree',
                                                                               'actor_host::display_output::transport_admission_tests::preadmitted_transport_requires_unopened_store_and_preserves_existing_state',
                                                                               'actor_host::display_output::transport_admission_tests::preadmitted_transport_does_not_treat_uninspectable_store_as_fresh',

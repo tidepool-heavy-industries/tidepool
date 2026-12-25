@@ -1,0 +1,26 @@
+[package]
+name = "exomonad-run-state"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Versioned Exomonad run status, artifact observations, and trace format"
+
+[dependencies]
+exomonad-actor.workspace = true
+exomonad-node.workspace = true
+harness.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+
+[dev-dependencies]
+toml = "1.1"
+
+[lints]
+workspace = true

@@ -738,8 +738,6 @@ class RuntimeInputs:
 
 
 def test_runtime_inputs(package_name, target_name, unit=False):
-    if package_name == "exomonad-host" and target_name == "run_map" and not unit:
-        return RuntimeInputs()
     inputs = RuntimeInputs()
     env = inputs.env
     resource_env = inputs.resource_env
@@ -1020,7 +1018,7 @@ def host_pure_inputs():
 def unit_families(package, target):
     base = test_runtime_inputs(package, target, unit=True)
     if package == "exomonad-host":
-        pure = ["haskell_sources", "model_turn", "operator", "run_map",
+        pure = ["haskell_sources", "model_turn", "operator",
                 "actor_host::embedded_policy::tests",
                 "actor_host::embedded_policy::operation_settlement_tests",
                 "actor_host::model_free::tests",

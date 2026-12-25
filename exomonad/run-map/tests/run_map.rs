@@ -1,6 +1,6 @@
-//! Artifact reader behavior through the normal public host library.
+//! Artifact reader behavior through the public run-map library.
 
-use exomonad_host::run_map::{read_run, Evidence, Limits};
+use exomonad_run_map::{read_run, Evidence, Limits};
 use std::fs;
 #[cfg(target_pointer_width = "64")]
 use std::{io, path::Path};

@@ -20,15 +20,15 @@
 //!    after-tool annotation many times is a model stuck in a loop.
 //! 6. On each later wake pass `--since 15m` (or the interval since the last
 //!    wake) to see only new events; deliveries still show the whole inbox.
+#[cfg(test)]
+mod fixtures;
 mod metadata;
 mod review;
 mod trace;
 mod trace_projection;
+pub use exomonad_run_state::{ArtifactAvailability, ArtifactLayer, ArtifactProvenance, Evidence};
 use metadata::{binding_thread, read_root, recorded_link};
-pub use metadata::{
-    ArtifactAvailability, ArtifactLayer, ArtifactProvenance, RecordedLink, RootBinding, TimeWindow,
-    WatchState,
-};
+pub use metadata::{RecordedLink, RootBinding, TimeWindow, WatchState};
 pub use review::{
     ActorDeliveries, CancellationRow, Deliveries, DeliveryRow, Fence, HostInput, MessagePhase,
     Notification, Observation, Percentiles, Provenance, Receipt, RepeatGroup, Review, Section,
@@ -42,14 +42,6 @@ pub use trace::{
     TimingLink, TraceProducerObservation, TraceReadEnd, TraceReadHealth, TraceSnapshot,
     TraceSummary,
 };
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "certainty", rename_all = "snake_case")]
-pub enum Evidence<T> {
-    Observed { value: T, source: String },
-    Inferred { value: T, reason: String },
-    Unknown { reason: String },
-}
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -649,11 +641,11 @@ mod tests {
         fs::create_dir_all(trace_path.parent().unwrap()).unwrap();
         fs::write(
             run.join("status.json"),
-            serde_json::to_vec(&crate::exomonad::run_status_fixture(
+            serde_json::to_vec(&crate::fixtures::run_status_fixture(
                 "wave",
                 &workspace,
                 "session",
-                crate::exomonad::RunPhase::Ready {
+                exomonad_run_state::RunPhase::Ready {
                     root_actor: exomonad_actor::ActorRef::first(exomonad_actor::ActorId(1)),
                     root_thread: "thread-1".into(),
                 },

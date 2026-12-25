@@ -317,8 +317,7 @@ fn matches_selection(
 }
 impl InvocationSummary {
     /// Parse a live measurement through the same bounded schema as a saved host trace.
-    #[cfg(test)]
-    pub(crate) fn from_measurement_fields(fields: &str, execution: &str) -> Result<Self, String> {
+    pub fn from_measurement_fields(fields: &str, execution: &str) -> Result<Self, String> {
         let span = serde_json::json!({"name":"cell", "execution":execution});
         let row = format!(r#"{{"fields":{fields},"span":{span}}}"#);
         let record =
@@ -905,7 +904,7 @@ fn unknown<T>(reason: &str) -> Evidence<T> {
     }
 }
 
-fn read_status(run: &Path, bound: u64) -> Option<(crate::exomonad::RunStatus, String)> {
+fn read_status(run: &Path, bound: u64) -> Option<(exomonad_run_state::RunStatus, String)> {
     let path = run.join("status.json");
     let mut bytes = Vec::new();
     File::open(&path)
@@ -917,7 +916,7 @@ fn read_status(run: &Path, bound: u64) -> Option<(crate::exomonad::RunStatus, St
         return None;
     }
     Some((
-        crate::exomonad::decode_run_status(&bytes).ok()?,
+        exomonad_run_state::decode_run_status(&bytes).ok()?,
         path.display().to_string(),
     ))
 }
@@ -1504,7 +1503,7 @@ mod tests {
     #[test]
     fn production_invocation_summary_roundtrips_through_host_formatter_and_reader() {
         use tidepool_toolchain::timing::{record_host_work, HostWorkCounter, InvocationTiming};
-        let encoded = crate::exomonad::run_map_trace_action(|| {
+        let encoded = crate::fixtures::run_map_trace_action(|| {
             let span = tracing::info_span!(
                 "cell",
                 execution = "actual-execution",

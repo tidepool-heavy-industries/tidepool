@@ -77,7 +77,7 @@ fn live_run_roots(runs_dir: &Path, session: &str) -> Result<Vec<PathBuf>, ProxyE
         let Ok(bytes) = std::fs::read(&status_path) else {
             continue;
         };
-        let Ok(status) = crate::exomonad::decode_run_status(&bytes) else {
+        let Ok(status) = exomonad_run_state::decode_run_status(&bytes) else {
             continue;
         };
         if status.session != session {

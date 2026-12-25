@@ -88,6 +88,7 @@ NATIVE_PACKAGES = frozenset({
     "tidepool-extract-report", "tidepool-toolchain", "tidepool-bridge-derive",
     "tidepool-runtime", "tidepool-mcp", "tidepool-handlers", "tidepool",
     "exomonad-host", "exomonad-model", "exomonad-tool", "tidepool-bridge-effects",
+    "exomonad-run-state", "exomonad-run-map",
     "exomonad-node", "exomonad-worktree", "exomonad-actor", "jev-integration",
     "tidepool-testing", "tidepool-test-data", "tidepool-prepared-corpus", "tidepool-protocol",
 })

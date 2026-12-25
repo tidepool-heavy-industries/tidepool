@@ -1,6 +1,6 @@
 //! Read-only partial run-map consumer; not a launch/control command.
+use exomonad_run_map::{read_windowed_run, Limits, TimeWindow};
 use std::path::PathBuf;
-use exomonad_host::run_map::{read_windowed_run, Limits, TimeWindow};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or("usage: run_map RUN_DIRECTORY")?);

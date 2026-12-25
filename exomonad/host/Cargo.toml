@@ -25,10 +25,6 @@ test = false
 name = "host_protocol_acceptance"
 path = "tests/host_protocol_acceptance.rs"
 
-[[test]]
-name = "run_map"
-path = "tests/run_map.rs"
-
 [dependencies]
 tidepool.workspace = true
 async-trait = "0.1"
@@ -50,6 +46,7 @@ exomonad-actor.workspace = true
 exomonad-tool.workspace = true
 harness.workspace = true
 exomonad-node.workspace = true
+exomonad-run-state.workspace = true
 tidepool-atomic-write.workspace = true
 tidepool-extract-cmd.workspace = true
 serde.workspace = true
@@ -75,6 +72,7 @@ rusqlite.workspace = true
 reqwest.workspace = true
 
 [dev-dependencies]
+exomonad-run-map.workspace = true
 proptest.workspace = true
 tidepool-testing.workspace = true
 tokio-tungstenite = "0.29"

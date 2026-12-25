@@ -588,8 +588,8 @@ mod tests {
 
     #[test]
     fn ignored_content_growth_does_not_allocate_a_payload_tree() {
-        let small = crate::exomonad::run_map_trace_fixture("\n🦀\\").into_bytes();
-        let large = crate::exomonad::run_map_trace_fixture(&"\n🦀\\".repeat(16_384)).into_bytes();
+        let small = crate::fixtures::run_map_trace_fixture("\n🦀\\").into_bytes();
+        let large = crate::fixtures::run_map_trace_fixture(&"\n🦀\\".repeat(16_384)).into_bytes();
         fn project(bytes: &[u8]) -> Vec<Record<'_>> {
             bytes
                 .split(|byte| *byte == b'\n')
@@ -636,18 +636,18 @@ mod tests {
         let trace = workspace.join(".exomonad/logs/projection.jsonl");
         std::fs::create_dir_all(&run).unwrap();
         std::fs::create_dir_all(trace.parent().unwrap()).unwrap();
-        let status = crate::exomonad::run_status_fixture(
+        let status = crate::fixtures::run_status_fixture(
             "projection",
             &workspace,
             "session",
-            crate::exomonad::RunPhase::Ready {
+            exomonad_run_state::RunPhase::Ready {
                 root_actor: exomonad_actor::ActorRef::first(exomonad_actor::ActorId(3)),
                 root_thread: "thread-3".into(),
             },
         );
         let status_bytes = serde_json::to_vec(&status).unwrap();
         assert_eq!(
-            crate::exomonad::decode_run_status(&status_bytes).unwrap(),
+            exomonad_run_state::decode_run_status(&status_bytes).unwrap(),
             status,
         );
         std::fs::write(run.join("status.json"), status_bytes).unwrap();

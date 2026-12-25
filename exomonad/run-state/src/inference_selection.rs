@@ -239,7 +239,7 @@ mod tests {
     }
 }
 
-pub(super) mod backend_config {
+pub mod backend_config {
     use super::*;
     pub fn serialize<S: serde::Serializer>(
         backend: &Backend,
@@ -257,7 +257,7 @@ pub(super) mod backend_config {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct InferenceLimitOverrides {
+pub struct InferenceLimitOverrides {
     pub max_output_tokens: Option<u32>,
     pub connect_timeout_secs: Option<u64>,
     pub total_timeout_secs: Option<u64>,
@@ -284,7 +284,7 @@ impl InferenceLimitOverrides {
     }
 }
 
-pub(super) mod models_config {
+pub mod models_config {
     use super::*;
     use std::collections::BTreeMap;
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
