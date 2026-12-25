@@ -3403,19 +3403,16 @@ async fn broad_collaboration_recipe_preserves_authored_compilation_workload() {
     result.expect("the full authored collaboration recipe must execute with its broad import set");
 }
 
+fn recipe_boundary_workspace(entry: &str) -> tempfile::TempDir {
+    let repository = recipe_workspace(None);
+    super::test_campaign::install_recipe_boundary_check(repository.path(), entry);
+    super::test_campaign::commit_workspace(repository.path());
+    repository
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn recipe_execution_releases_preparation_before_nested_actor_compilation() {
-    let repository = recipe_workspace(Some(&["Project.RecipeBoundaryChecks.nestedCompilation"]));
-    let authored = repository.path().join(".exomonad");
-    std::fs::write(
-        authored.join("Project/RecipeBoundaryChecks.hs"),
-        include_str!("fixtures/recipe_unbound_restart.hs"),
-    )
-    .unwrap();
-    crate::exomonad::edit_fixture_project_config(&authored, |project| {
-        project.haskell.modules.clear();
-    });
-    super::test_campaign::commit_workspace(repository.path());
+    let repository = recipe_boundary_workspace("Project.RecipeBoundaryChecks.nestedCompilation");
     crate::exomonad::check(Some(repository.path().to_path_buf()), true)
         .await
         .expect("recipe effects must acquire the same single-worker compiler after preparation");
@@ -3423,19 +3420,7 @@ async fn recipe_execution_releases_preparation_before_nested_actor_compilation()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recipe_restart_reinstalls_the_unbound_conversation_service() {
-    let repository = recipe_workspace(Some(&["Project.RecipeBoundaryChecks.unboundAcrossRestart"]));
-    let authored = repository.path().join(".exomonad");
-    std::fs::write(
-        authored.join("Project/RecipeBoundaryChecks.hs"),
-        include_str!("fixtures/recipe_unbound_restart.hs"),
-    )
-    .unwrap();
-    // Keep the shipped spec's service requirements; notebook module exposure
-    // is qualified by the separate authored source gate.
-    crate::exomonad::edit_fixture_project_config(&authored, |project| {
-        project.haskell.modules.clear();
-    });
-    super::test_campaign::commit_workspace(repository.path());
+    let repository = recipe_boundary_workspace("Project.RecipeBoundaryChecks.unboundAcrossRestart");
     crate::exomonad::check(Some(repository.path().to_path_buf()), true)
         .await
         .expect("each recipe incarnation must install the same unbound reader");
@@ -3454,13 +3439,9 @@ async fn recipe_checks_reject_a_candidate_only_defect_and_accept_its_repair() {
         ];
     });
     super::test_campaign::commit_workspace(repository.path());
-    let work = repository
-        .path()
-        .join(".exomonad/checks/project_decision_consumer.hs");
+    let work = super::test_campaign::scaffolded_package(repository.path())
+        .join("checks/project_decision_consumer.hs");
     let original = std::fs::read_to_string(&work).unwrap();
-    crate::exomonad::check(Some(repository.path().to_path_buf()), true)
-        .await
-        .unwrap();
     let correct_input = "let changedQuestions = raiseQuestion newer openQuestions";
     assert_eq!(original.matches(correct_input).count(), 1);
     let broken = original.replace(
@@ -3477,51 +3458,50 @@ async fn recipe_checks_reject_a_candidate_only_defect_and_accept_its_repair() {
     let error = crate::exomonad::check(Some(repository.path().to_path_buf()), true)
         .await
         .unwrap_err();
+    // The submitted cell echoes the label even on unrelated turn failures.
     assert!(
-        error
-            .to_string()
-            .contains("an old answer cannot clear a changed question or rewind the task source"),
+        error.to_string().contains(
+            "Check assertion failed: an old answer cannot clear a changed question or rewind the task source"
+        ),
         "{error}"
     );
+    // Re-select the same checkout. The repaired drive also serves as the
+    // positive control for every step leading up to the failed assertion.
     std::fs::write(&work, original).unwrap();
     crate::exomonad::check(Some(repository.path().to_path_buf()), true)
         .await
         .unwrap();
 }
 
-/// A recipe module that fails to COMPILE (not merely fails an assertion) must
-/// still surface GHC's own diagnostic text — file:line:col, severity, and
-/// message — not just `CompileError`'s one-line "N diagnostic(s)" summary.
-/// Regression for the dev-friction bug where a lane had to reconnect to the
-/// compile daemon by hand to see what GHC actually said.
+/// Surface the compiler's diagnostic through the same check that runs recipes.
 #[tokio::test(flavor = "multi_thread")]
 async fn recipe_check_compile_failure_reports_the_ghc_diagnostic_text() {
-    let repository = recipe_workspace(Some(&["Project.CollaborationChecks.collaboration"]));
-    let work = repository.path().join(".exomonad/Project/Checks.hs");
+    let entry = "Project.RecipeBoundaryChecks.nestedCompilation";
+    let repository = recipe_boundary_workspace(entry);
+    let work =
+        super::test_campaign::scaffolded_package(repository.path()).join("Project/Checks.hs");
     let original = std::fs::read_to_string(&work).unwrap();
-    let broken = original.replace(
-        "readFile actor (checkSource name) >>= void . turn actor",
-        "readFile actor (checkSource name) >>= void . undefinedRecipeIdentifierXyz",
-    );
-    assert_ne!(broken, original, "fixture no longer matches replaced text");
+    // Inject a bad declaration independently of how the recipe implements its helpers.
+    let broken = format!("{original}\nrecipeDiagnosticProbe = undefinedRecipeIdentifierXyz\n");
     std::fs::write(&work, broken).unwrap();
-    super::test_campaign::commit_workspace(repository.path());
     let error = crate::exomonad::check(Some(repository.path().to_path_buf()), true)
         .await
         .unwrap_err();
     let message = error.to_string();
     assert!(
-        message.contains("Haskell compilation failed") || message.contains("compilation failed"),
+        message.contains(&format!("recipe {entry} compilation failed")),
         "{message}"
     );
     assert!(
-        message.contains("undefinedRecipeIdentifierXyz") && message.contains("not in scope"),
+        message.contains("Project/Checks.hs:")
+            && message.contains("undefinedRecipeIdentifierXyz")
+            && message.contains("not in scope"),
         "{message}"
     );
     std::fs::write(&work, original).unwrap();
     crate::exomonad::check(Some(repository.path().to_path_buf()), true)
         .await
-        .expect("the restored Collaboration recipe must execute after the compiler refusal");
+        .expect("the restored dependency must admit a real actor turn after compiler refusal");
 }
 
 #[tokio::test(flavor = "multi_thread")]

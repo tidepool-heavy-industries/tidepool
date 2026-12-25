@@ -4,6 +4,8 @@ module Project.RecipeBoundaryChecks (nestedCompilation, unboundAcrossRestart, di
 
 import Control.Monad.Freer (Eff, Member)
 import qualified Data.Text as Text
+-- The diagnostic check breaks and restores this shipped dependency.
+import Project.Checks ()
 import Tidepool.Check
 
 nestedCompilation :: Member RecipeCheck effects => Eff effects ()

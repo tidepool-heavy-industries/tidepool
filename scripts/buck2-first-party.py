@@ -1131,6 +1131,10 @@ def unit_families(package, target):
             "launch_inputs": TestFamily(CompilerOwnership.NONE, launch_inputs, {"exact": launch_inputs_cases}),
             "hosted": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(), {"modules": [*hosted_modules, *owned_exomonad], "exclude_exact": launch_inputs_cases, "exclude_modules": [*measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", "exomonad::production_restart_acceptance_tests::process_helpers", *browser]}, delegated=True,
                 case_timeouts={
+                    # The rejected candidate and repaired handoff took 266s and 335s
+                    # in production, before the separate source preflight. Allow cold
+                    # compiler setup and slower profiles for this paired history.
+                    "actor_host::documentation_tests::recipe_checks_reject_a_candidate_only_defect_and_accept_its_repair": 1200,
                     # Three real host processes, cold checkpoints and seven native Haskell calls.
                     # The fresh calls and first cold admission alone take over 520s in fast-dev.
                     "exomonad::production_restart_acceptance_tests::outer_host_stop_and_crash_restore_accepted_source_and_selected_account_without_replay": 1200,

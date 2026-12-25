@@ -1413,24 +1413,12 @@ mod tests {
 
         let workspace = tempfile::tempdir().unwrap();
         crate::actor_host::test_campaign::scaffold_workspace(workspace.path());
-        let authored = workspace.path().join(".exomonad");
-        std::fs::create_dir_all(authored.join("Project")).unwrap();
-        std::fs::write(
-            authored.join("Project/RecipeBoundaryChecks.hs"),
-            include_str!("fixtures/recipe_unbound_restart.hs"),
-        )
-        .unwrap();
-        crate::exomonad::edit_fixture_project_config(&authored, |project| {
-            project.haskell.modules.clear();
-            project.haskell.checks = vec!["Project.RecipeBoundaryChecks.displayPublication".into()];
-        });
+        let entry = "Project.RecipeBoundaryChecks.displayPublication";
+        crate::actor_host::test_campaign::install_recipe_boundary_check(workspace.path(), entry);
         let selection = tempfile::tempdir().unwrap();
         let selected =
             FrozenWorkspace::capture_for_check(workspace.path(), selection.path()).unwrap();
-        let prepared = tokio::task::block_in_place(|| {
-            prepare_recipe("Project.RecipeBoundaryChecks.displayPublication", &selected)
-        })
-        .unwrap();
+        let prepared = tokio::task::block_in_place(|| prepare_recipe(entry, &selected)).unwrap();
         let mut driver = Driver::start(workspace.path(), selected).await.unwrap();
         let mut origins = Vec::new();
         for round in 0..2 {

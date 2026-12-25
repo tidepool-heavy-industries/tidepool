@@ -1849,6 +1849,11 @@ impl crate::exomonad::FlakeLock for DeclaredWorkspaceLock {
     }
 }
 
+/// The checkout whose pin the scaffold verifies, separate from project overrides.
+pub(super) fn scaffolded_package(workspace: &Path) -> std::path::PathBuf {
+    workspace.join(".exomonad/workspace")
+}
+
 /// Construct the shipped workspace through the production scaffold owner.
 /// Local fixture modules may then shadow its recorded shared-source root.
 pub(super) fn scaffold_workspace(workspace: &Path) {
@@ -1864,16 +1869,29 @@ pub(super) fn scaffold_workspace(workspace: &Path) {
     )
     .unwrap();
     let revision = exomonad_worktree::GitCli::new()
-        .try_read(
-            &workspace.join(".exomonad/workspace"),
-            &["rev-parse", "HEAD"],
-        )
+        .try_read(&scaffolded_package(workspace), &["rev-parse", "HEAD"])
         .unwrap();
     assert_eq!(
         revision.trimmed(),
         declared["revision"].as_str().unwrap(),
         "the hosted workspace must compile the recorded shared source"
     );
+}
+
+/// Keep the shipped spec and its service requirements. The boundary cases
+/// use a local module and need no additional notebook imports.
+pub(super) fn install_recipe_boundary_check(workspace: &Path, entry: &str) {
+    let authored = workspace.join(".exomonad");
+    std::fs::create_dir_all(authored.join("Project")).unwrap();
+    std::fs::write(
+        authored.join("Project/RecipeBoundaryChecks.hs"),
+        include_str!("fixtures/recipe_unbound_restart.hs"),
+    )
+    .unwrap();
+    crate::exomonad::edit_fixture_project_config(&authored, |project| {
+        project.haskell.modules.clear();
+        project.haskell.checks = vec![entry.into()];
+    });
 }
 
 #[test]
