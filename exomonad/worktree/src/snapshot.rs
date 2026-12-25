@@ -79,9 +79,7 @@ pub fn snapshot_source(
 
 /// Keep the clean decision and the snapshot tied to the same admitted checkouts.
 pub(crate) struct ObservedSource<'a> {
-    git: &'a GitCli,
-    source: &'a Path,
-    _guard: GitWriteGuard,
+    commit: SourceCommit<'a>,
     pre_status: DirtySummary,
     source_head: GitOid,
 }
@@ -107,7 +105,7 @@ pub(crate) fn observe_source<'a>(
     if policy == DirtyPolicy::RequireClean && !pre_status.is_clean() {
         return Err(WorktreeError::SourceDirty(pre_status));
     }
-    let guard = scope.into_commit_guard()?;
+    let commit = scope.into_commit()?;
     let source_head = GitOid::from_raw(
         git.try_run(source, &["rev-parse", "HEAD"])?
             .trimmed()
@@ -115,9 +113,7 @@ pub(crate) fn observe_source<'a>(
     );
 
     Ok(ObservedSource {
-        git,
-        source,
-        _guard: guard,
+        commit,
         pre_status,
         source_head,
     })
@@ -129,12 +125,11 @@ pub(crate) fn write_snapshot(
     temp_index_dir: &Path,
 ) -> Result<SnapshotReceipt, WorktreeError> {
     let ObservedSource {
-        git,
-        source,
-        _guard,
+        commit,
         pre_status,
         source_head,
     } = observed;
+    let (git, source) = (commit.git, commit.source);
     let mut captured_paths: Vec<String> = pre_status
         .staged
         .iter()
@@ -163,9 +158,11 @@ pub(crate) fn write_snapshot(
             detail: "temp index path is not valid UTF-8".to_string(),
         }
     })?;
-    let temp_git = git.with_env("GIT_INDEX_FILE", temp_index_path_utf8.as_str());
-
-    temp_git.try_run(source, &["read-tree", "HEAD"])?;
+    let temp_git = commit.temporary_index(temp_index_path_utf8, |path| {
+        captured_paths
+            .binary_search_by(|entry| entry.as_str().cmp(path))
+            .is_ok()
+    })?;
     if !captured_paths.is_empty() {
         let mut add_args: Vec<String> = vec![
             "--literal-pathspecs".to_string(),
@@ -223,8 +220,42 @@ pub(crate) fn write_snapshot(
 
 /// The guard keeps the exact observed source and its checked-out submodules
 /// admitted until the caller has committed the working tree.
-struct SourceWriteScope {
-    guard: GitWriteGuard,
+pub(crate) struct SourceCommit<'a> {
+    git: &'a GitCli,
+    source: &'a Path,
+    _guard: GitWriteGuard,
+    index_only: BTreeMap<String, GitOid>,
+}
+
+impl SourceCommit<'_> {
+    /// A deinitialized submodule has no checkout to supply a pin to git add.
+    /// Seed selected pins from the admitted index first. Git can then apply
+    /// ordinary working-tree changes, including an unstaged directory deletion.
+    pub(crate) fn temporary_index(
+        &self,
+        index: &camino::Utf8Path,
+        selected: impl Fn(&str) -> bool,
+    ) -> Result<GitCli, WorktreeError> {
+        let git = self.git.with_env("GIT_INDEX_FILE", index.as_str());
+        git.try_run(self.source, &["read-tree", "HEAD"])?;
+        let mut overrides = Vec::new();
+        for (path, pin) in &self.index_only {
+            if selected(path) {
+                overrides.push("--cacheinfo".to_owned());
+                overrides.push(format!("160000,{pin},{path}"));
+            }
+        }
+        if !overrides.is_empty() {
+            let mut args = vec!["update-index".to_owned(), "--add".to_owned()];
+            args.extend(overrides);
+            git.try_run(self.source, &args)?;
+        }
+        Ok(git)
+    }
+}
+
+struct SourceWriteScope<'a> {
+    commit: SourceCommit<'a>,
     changes: BTreeMap<String, GitlinkChange>,
 }
 
@@ -233,28 +264,28 @@ enum GitlinkChange {
     Uncommitted,
 }
 
-impl SourceWriteScope {
-    fn into_commit_guard(self) -> Result<GitWriteGuard, WorktreeError> {
+impl<'a> SourceWriteScope<'a> {
+    fn into_commit(self) -> Result<SourceCommit<'a>, WorktreeError> {
         for (path, change) in self.changes {
             if matches!(change, GitlinkChange::Uncommitted) {
                 return Err(WorktreeError::DirtySubmoduleUnsupported(path.into()));
             }
         }
-        Ok(self.guard)
+        Ok(self.commit)
     }
 }
 
-pub(crate) fn checkpoint_scope(
-    git: &GitCli,
-    source: &Path,
-) -> Result<GitWriteGuard, WorktreeError> {
-    source_write_scope(git, source)?.into_commit_guard()
+pub(crate) fn checkpoint_scope<'a>(
+    git: &'a GitCli,
+    source: &'a Path,
+) -> Result<SourceCommit<'a>, WorktreeError> {
+    source_write_scope(git, source)?.into_commit()
 }
 
 #[derive(PartialEq, Eq)]
 enum Submodule {
     Unmerged,
-    Uninitialized,
+    Uninitialized(GitOid),
     Checkout { root: PathBuf, indexed: GitOid },
 }
 
@@ -270,7 +301,7 @@ fn submodules(git: &GitCli, source: &Path) -> Result<BTreeMap<String, Submodule>
         } else if git.try_exists(&root.join(".git"))? {
             Submodule::Checkout { root, indexed }
         } else {
-            Submodule::Uninitialized
+            Submodule::Uninitialized(indexed)
         };
         modules.insert(record.path, state);
     }
@@ -279,7 +310,10 @@ fn submodules(git: &GitCli, source: &Path) -> Result<BTreeMap<String, Submodule>
 
 /// Discover the backing set before admission, then verify it under the sorted
 /// permits. The same inventory drives the dirtiness check and gitlink capture.
-fn source_write_scope(git: &GitCli, source: &Path) -> Result<SourceWriteScope, WorktreeError> {
+fn source_write_scope<'a>(
+    git: &'a GitCli,
+    source: &'a Path,
+) -> Result<SourceWriteScope<'a>, WorktreeError> {
     let modules = submodules(git, source)?;
     let mut paths = vec![source];
     paths.extend(modules.values().filter_map(|module| match module {
@@ -301,10 +335,14 @@ fn source_write_scope(git: &GitCli, source: &Path) -> Result<SourceWriteScope, W
         // output is never a path source.
         git.try_read(source, &["submodule", "status", "--cached"])?;
     }
+    let mut index_only = BTreeMap::new();
     let mut changes = BTreeMap::new();
     for (path, module) in modules {
         let change = match module {
-            Submodule::Uninitialized => continue,
+            Submodule::Uninitialized(indexed) => {
+                index_only.insert(path, indexed);
+                continue;
+            }
             Submodule::Unmerged => GitlinkChange::Uncommitted,
             Submodule::Checkout { root, indexed } => {
                 if inspect::has_uncommitted_changes(git, &root)? {
@@ -322,5 +360,13 @@ fn source_write_scope(git: &GitCli, source: &Path) -> Result<SourceWriteScope, W
         };
         changes.insert(path, change);
     }
-    Ok(SourceWriteScope { guard, changes })
+    Ok(SourceWriteScope {
+        commit: SourceCommit {
+            git,
+            source,
+            _guard: guard,
+            index_only,
+        },
+        changes,
+    })
 }

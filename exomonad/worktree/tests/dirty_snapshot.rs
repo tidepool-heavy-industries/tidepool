@@ -1072,3 +1072,134 @@ fn source_commits_check_the_child_even_when_it_hides_its_own_gitlink() {
         .unwrap();
     assert_hidden_child_refused(&repo, path);
 }
+
+const DEP: &str = "dep with space";
+
+struct Deinitialized {
+    source: TestRepo,
+    _upstream: TestRepo,
+    committed: exomonad_worktree::GitOid,
+    staged: exomonad_worktree::GitOid,
+}
+
+fn staged_deinitialized_module() -> Deinitialized {
+    let upstream = TestRepo::init().unwrap();
+    let committed = upstream.writer().commit_file("file", "A", "first").unwrap();
+    let source = TestRepo::init().unwrap();
+    let git = source.git();
+    let cwd = source.path();
+    add_submodule(&source, &upstream, "dep", DEP);
+    source
+        .writer()
+        .commit_file("tracked", "original", "record pin")
+        .unwrap();
+    let staged = upstream
+        .writer()
+        .commit_file("file", "B", "second")
+        .unwrap();
+    git.try_run(cwd, &["submodule", "deinit", "--", DEP])
+        .unwrap();
+    assert!(cwd.join(DEP).read_dir().unwrap().next().is_none());
+    git.try_run(
+        cwd,
+        &[
+            "update-index",
+            "--cacheinfo",
+            "160000",
+            staged.as_str(),
+            DEP,
+        ],
+    )
+    .unwrap();
+    Deinitialized {
+        source,
+        _upstream: upstream,
+        committed,
+        staged,
+    }
+}
+
+#[test]
+fn managed_snapshot_preserves_staged_deinitialized_pin() {
+    use exomonad_worktree::{WorktreeManager, WorktreeRegistry, WorktreeSource, WorktreeSpec};
+    let fixture = staged_deinitialized_module();
+    let repo = &fixture.source;
+    let scratch = tempfile::tempdir().unwrap();
+    let anchor = DirectoryAnchor::open_existing(scratch.path()).unwrap();
+    let manager = WorktreeManager::new(
+        GitCli::new().with_env("GIT_ALLOW_PROTOCOL", "file"),
+        WorktreeRegistry::open(&anchor, "registry").unwrap(),
+        scratch.path().join("worktrees"),
+        repo.path(),
+    );
+    repo.writer().write_file("tracked", "dirty").unwrap();
+    let before = crate::checkout_state(repo.git(), repo.path());
+    let committed = manager
+        .create_committed_fork(&WorktreeSource::CurrentRepository)
+        .unwrap();
+    assert_eq!(
+        repo.writer_at(committed.cwd().join(DEP)).head().unwrap(),
+        fixture.committed
+    );
+    let spec = WorktreeSpec::from_current_repository("deinitialized");
+    assert!(
+        matches!(manager.create(&spec), Err(WorktreeError::SourceDirty(summary)) if summary.staged == [DEP])
+    );
+    let snapshot = manager.create(&spec.allow_dirty_snapshot()).unwrap();
+    assert!(snapshot.receipt().snapshot_ref.is_some());
+    assert_eq!(
+        repo.writer_at(snapshot.cwd().join(DEP)).head().unwrap(),
+        fixture.staged
+    );
+    assert_eq!(
+        std::fs::read_to_string(snapshot.cwd().join("tracked")).unwrap(),
+        "dirty"
+    );
+    assert_eq!(crate::checkout_state(repo.git(), repo.path()), before);
+}
+
+#[test]
+fn checkpoint_preserves_deinitialized_pin_and_exclusions() {
+    let fixture = staged_deinitialized_module();
+    let repo = &fixture.source;
+    let git = repo.git();
+    let cwd = repo.path();
+    let pin = |spec: &str| {
+        git.try_read(cwd, &["rev-parse", &format!("{spec}:{DEP}")])
+            .unwrap()
+            .trimmed()
+            .to_owned()
+    };
+    repo.writer().write_file("tracked", "first edit").unwrap();
+    git.checkpoint_source(cwd, &[DEP.into()]).unwrap();
+    assert_eq!(pin("HEAD"), fixture.committed.as_str());
+    assert_eq!(pin(""), fixture.staged.as_str());
+    repo.writer().write_file("tracked", "second edit").unwrap();
+    git.checkpoint_source(cwd, &[]).unwrap();
+    assert_eq!(pin("HEAD"), fixture.staged.as_str());
+    assert_eq!(pin(""), fixture.staged.as_str());
+    assert_eq!(
+        git.try_read(cwd, &["show", "HEAD:tracked"]).unwrap().stdout,
+        "second edit"
+    );
+}
+
+#[test]
+fn unstaged_gitlink_deletion_still_wins_over_a_staged_pin() {
+    let fixture = staged_deinitialized_module();
+    let repo = &fixture.source;
+    let git = repo.git();
+    let cwd = repo.path();
+    std::fs::remove_dir(cwd.join(DEP)).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let snapshot =
+        snapshot_source(git, cwd, &WorktreeId::from_raw("deleted"), scratch.path()).unwrap();
+    assert_eq!(snapshot.pre_status.unstaged, [DEP]);
+    let checkpoint = git.checkpoint_source(cwd, &[]).unwrap();
+    for commit in [snapshot.snapshot_commit, checkpoint] {
+        assert!(git
+            .stdout_bytes(cwd, &["ls-tree", "-z", commit.as_str(), "--", DEP])
+            .unwrap()
+            .is_empty());
+    }
+}

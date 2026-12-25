@@ -1183,7 +1183,7 @@ impl GitCli {
         repo: &Path,
         excluded: &[OsString],
     ) -> Result<GitOid, WorktreeError> {
-        let _admission = crate::snapshot::checkpoint_scope(self, repo)?;
+        let commit = crate::snapshot::checkpoint_scope(self, repo)?;
         inspect::work_tree(self, repo)?;
         self.try_run(repo, &["symbolic-ref", "HEAD"])?;
         let head = GitOid::from_raw(
@@ -1212,8 +1212,6 @@ impl GitCli {
                 path: index.clone(),
                 detail: "temporary index path is not valid UTF-8".to_owned(),
             })?;
-        let temp_git = self.with_env("GIT_INDEX_FILE", index.as_str());
-        temp_git.try_run(repo, &["read-tree", "HEAD"])?;
 
         // Enumerate eligible files before asking Git to create any blobs.
         // The HEAD-backed temporary index covers tracked deletions and ordinary
@@ -1236,7 +1234,6 @@ impl GitCli {
                 .map(<[u8]>::to_vec)
                 .collect()
         };
-        let mut eligible = split(temp_git.stdout_bytes(repo, &list)?);
         let staged = split(self.stdout_bytes(repo, &list)?);
         let mut deleted_args = vec![
             OsString::from("ls-files"),
@@ -1247,6 +1244,10 @@ impl GitCli {
         ];
         deleted_args.extend(paths.iter().cloned());
         let deleted = split(self.stdout_bytes(repo, &deleted_args)?);
+        let temp_git = commit.temporary_index(index, |path| {
+            staged.contains(path.as_bytes()) && !deleted.contains(path.as_bytes())
+        })?;
+        let mut eligible = split(temp_git.stdout_bytes(repo, &list)?);
         eligible.extend(staged.into_iter().filter(|path| !deleted.contains(path)));
         if eligible.is_empty() {
             return Ok(head);
