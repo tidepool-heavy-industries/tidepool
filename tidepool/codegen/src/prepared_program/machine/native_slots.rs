@@ -1806,10 +1806,19 @@ mod tests {
         product: &Arc<PreparedNativeCode>,
     ) -> GroupInstanceId {
         let first = permit(table, scope, product, 0);
+        install_export(table, machine, scope, first)
+    }
+
+    fn install_export(
+        table: &mut BindingTable,
+        machine: &mut PreparedMachine<'_>,
+        scope: ScopeId,
+        first: WorldNativeSlotPermit,
+    ) -> GroupInstanceId {
         let receipt = machine
             .install_shared_batch_with_leases(
                 vec![BatchProgram::Linked {
-                    code: product.clone(),
+                    code: first.request().code().clone(),
                     imports: vec![],
                 }],
                 vec![BatchLeaseRequest::new(0, first.request().clone())],
@@ -2028,6 +2037,260 @@ mod tests {
     }
 
     #[test]
+    fn registration_refuses_an_alternate_handle_for_a_real_export() {
+        let (product, _) = fixture();
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 4096,
+        })
+        .unwrap();
+        let mut table = BindingTable::new();
+        let scope = table.mint_isolated();
+        let group = install_first_export(&mut table, &mut machine, scope, &product);
+        let request = permit(&mut table, scope, &product, 0);
+        let witness = machine
+            .lookup_world_native_slot(&request, None)
+            .unwrap()
+            .unwrap();
+        let before = table.scope_snapshot(scope).unwrap();
+        // Model a second acquisition before the holder was noticed. Both
+        // handles are machine-issued, but custody must remain unambiguous.
+        let alternate = machine
+            .retain_world_native_export(&witness, &request)
+            .unwrap();
+        machine.validate_source_attachment(&alternate).unwrap();
+        assert_eq!(alternate.lease().instance(), group);
+        let extra = alternate.lease().handle();
+        assert_ne!(extra, table.source_instances_in(scope)[0].handle());
+        assert!(machine
+            .prepare_world_native_slot_publication(vec![(request, group)])
+            .unwrap()
+            .admit(&mut table, scope, vec![alternate])
+            .is_err());
+        assert_eq!(table.scope_snapshot(scope).unwrap(), before);
+        assert!(machine.release(extra));
+        release_scope(&mut table, &mut machine, scope);
+        assert_eq!(machine.handle_count(), 0);
+    }
+
+    #[derive(Debug, Clone)]
+    enum SelectionEdit {
+        SelectSibling([bool; 4]),
+        Retract(usize),
+        InstallDistinct(usize),
+    }
+
+    #[test]
+    fn native_selection_matches_path_and_receipt_history() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        use std::cell::RefCell;
+
+        let (product, _) = fixture();
+        let (distinct, _) = fixture_bytes(b"independent");
+        assert_ne!(product.code().id(), distinct.code().id());
+        let history = prop::collection::vec(
+            prop_oneof![
+                3 => any::<[bool; 4]>().prop_map(SelectionEdit::SelectSibling),
+                2 => (0usize..16).prop_map(SelectionEdit::Retract),
+                2 => (0usize..5).prop_map(SelectionEdit::InstallDistinct),
+            ],
+            1..24,
+        );
+        let mut config = Config::default();
+        if let Some(path) = option_env!("TIDEPOOL_PROPTEST_REGRESSIONS") {
+            config.failure_persistence = Some(Box::new(
+                proptest::test_runner::FileFailurePersistence::Direct(path),
+            ));
+        }
+        let mut config = proptest::test_runner::contextualize_config(config);
+        config.source_file = Some(file!());
+        config.test_name = Some(concat!(
+            module_path!(),
+            "::native_selection_matches_path_and_receipt_history"
+        ));
+        #[derive(Default, serde::Serialize)]
+        struct Coverage {
+            configured_cases: u32,
+            callbacks_including_replay_and_shrinking: usize,
+            prefixes: usize,
+            requests: usize,
+            multipath: usize,
+            retractions: usize,
+            foreign: usize,
+            conflicting: usize,
+            independent: usize,
+        }
+        let coverage = RefCell::new(Coverage {
+            configured_cases: config.cases,
+            ..Coverage::default()
+        });
+        let result = TestRunner::new(config).run(&history, |edits| {
+            let mut counts = coverage.borrow_mut();
+            counts.callbacks_including_replay_and_shrinking += 1;
+            let mut table = BindingTable::new();
+            let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+                nursery_bytes: 4096,
+            })
+            .unwrap();
+            let scope = table.mint_isolated();
+            let shared = install_first_export(&mut table, &mut machine, scope, &product);
+            let d = home_owner(1);
+            let e = home_owner(2);
+            publish_empty_declaration(&mut table, &mut machine, scope, &d);
+            publish_empty_declaration(&mut table, &mut machine, scope, &e);
+            let selection = table.native_domain_selection_in(scope).unwrap();
+            let root = selection.current();
+            let direct = selection.domain_for_owner(root, &d).unwrap();
+            let outer = selection.domain_for_owner(root, &e).unwrap();
+            let nested = selection.domain_for_owner(outer, &d).unwrap();
+            let paths = [root, direct, outer, nested];
+            prop_assert_eq!(paths.into_iter().collect::<HashSet<_>>().len(), paths.len());
+            let fork = table.fork_scope(scope).unwrap();
+            let foreign = table.native_domain_selection_in(fork).unwrap().current();
+            prop_assert!(selection.roots_in(foreign).is_err());
+            // The first outstanding acquisition owns the handle. Other
+            // requests add only their previously absent paths, and retracting
+            // an old request cannot withdraw a later choice of the same path.
+            let mut receipts = Vec::new();
+            let mut holder = None;
+            let mut chosen = [None; 4];
+            let mut separate = [None; 4];
+            for edit in edits {
+                match edit {
+                    SelectionEdit::SelectSibling(mask) => {
+                        counts.requests += 1;
+                        let id = receipts.len();
+                        let mut requests = Vec::new();
+                        for (i, domain) in paths.into_iter().enumerate() {
+                            if mask[i] {
+                                requests.push(product.request(domain, ValueId(1)).unwrap());
+                                holder.get_or_insert(id);
+                                chosen[i].get_or_insert(id);
+                            }
+                        }
+                        if requests.len() > 1 {
+                            counts.multipath += 1;
+                        }
+                        receipts.push(Some(admit_existing_exports(
+                            &mut table,
+                            &mut machine,
+                            scope,
+                            requests,
+                        )));
+                    }
+                    SelectionEdit::Retract(index) => {
+                        let len = receipts.len();
+                        if len == 0 {
+                            continue;
+                        }
+                        let id = index % len;
+                        let Some(receipt) = receipts[id].take() else {
+                            continue;
+                        };
+                        counts.retractions += 1;
+                        let released = table.rollback_source_admission(scope, &receipt).unwrap();
+                        prop_assert!(table.rollback_source_admission(scope, &receipt).is_none());
+                        prop_assert_eq!(released.len(), usize::from(holder == Some(id)));
+                        if holder == Some(id) {
+                            holder = None;
+                            chosen.fill(None);
+                            prop_assert!(machine.release(released[0].handle()));
+                        } else {
+                            for path in &mut chosen {
+                                if *path == Some(id) {
+                                    *path = None;
+                                }
+                            }
+                        }
+                    }
+                    SelectionEdit::InstallDistinct(index) => {
+                        let domain = paths.get(index).copied().unwrap_or(foreign);
+                        let batch = machine
+                            .install_shared_batch_with_leases(
+                                vec![BatchProgram::Linked {
+                                    code: distinct.clone(),
+                                    imports: vec![],
+                                }],
+                                vec![BatchLeaseRequest::new(
+                                    0,
+                                    distinct.request(domain, ValueId(0)).unwrap(),
+                                )],
+                            )
+                            .unwrap();
+                        let before = table.scope_snapshot(scope).unwrap();
+                        let result = table.register_source_instances_in_domains(
+                            scope,
+                            batch.source_attachments,
+                            &machine,
+                        );
+                        let instance = batch.leases[0].instance();
+                        if index == paths.len() || separate[index].is_some() {
+                            if index == paths.len() {
+                                counts.foreign += 1;
+                            } else {
+                                counts.conflicting += 1;
+                            }
+                            prop_assert!(result.is_err());
+                            prop_assert_eq!(table.scope_snapshot(scope).unwrap(), before);
+                            prop_assert!(machine.release(batch.leases[0].handle()));
+                        } else {
+                            counts.independent += 1;
+                            prop_assert!(result.is_ok());
+                            prop_assert!(!separate.contains(&Some(instance)));
+                            separate[index] = Some(instance);
+                        }
+                    }
+                }
+
+                counts.prefixes += 1;
+                let selected = table.native_domain_selection_in(scope).unwrap();
+                let physical =
+                    1 + usize::from(holder.is_some()) + separate.iter().flatten().count();
+                prop_assert_eq!(selected.selected().len(), physical);
+                prop_assert_eq!(machine.handle_count(), physical);
+                for (i, domain) in paths.into_iter().enumerate() {
+                    let binding = product.code().id();
+                    let sibling = ScopedNativeExport {
+                        domain,
+                        binding,
+                        value: ValueId(1),
+                    };
+                    prop_assert_eq!(
+                        selected
+                            .root(&sibling)
+                            .unwrap()
+                            .map(NativeInstanceLease::instance),
+                        chosen[i].map(|_| shared)
+                    );
+                    let anchor = selected.anchor(domain, binding).unwrap().unwrap();
+                    prop_assert_eq!((anchor.instance(), anchor.value()), (shared, ValueId(0)));
+                    prop_assert_eq!(
+                        selected
+                            .anchor(domain, distinct.code().id())
+                            .unwrap()
+                            .map(NativeInstanceLease::instance),
+                        separate[i]
+                    );
+                    prop_assert_eq!(
+                        selected.roots_in(domain).unwrap().count(),
+                        1 + usize::from(chosen[i].is_some()) + usize::from(separate[i].is_some())
+                    );
+                }
+            }
+            release_scope(&mut table, &mut machine, scope);
+            prop_assert_eq!(machine.handle_count(), 1);
+            release_scope(&mut table, &mut machine, fork);
+            prop_assert_eq!(machine.handle_count(), 0);
+            Ok(())
+        });
+        eprintln!(
+            "source_selection_campaign={}",
+            serde_json::json!(coverage.into_inner())
+        );
+        result.unwrap();
+    }
+
+    #[test]
     fn overlapping_receipts_reverse_only_their_surviving_choices() {
         for replace in [true, false] {
             let (product, _) = fixture();
@@ -2129,6 +2392,15 @@ mod tests {
 
     #[test]
     fn rebasing_an_independent_export_keeps_the_newest_borrower() {
+        check_rebased_borrower(&[]);
+    }
+
+    #[test]
+    fn rebasing_an_edit_in_a_nested_capture_keeps_the_newest_borrower() {
+        check_rebased_borrower(&[home_owner(1), home_owner(2)]);
+    }
+
+    fn check_rebased_borrower(authors: &[HomeCodeOwner]) {
         use crate::binding_table::WorldDeclarationChanges;
 
         let (shared, _) = fixture();
@@ -2139,16 +2411,29 @@ mod tests {
         .unwrap();
         let mut table = BindingTable::new();
         let public = table.mint_isolated();
+        for author in authors {
+            publish_empty_declaration(&mut table, &mut machine, public, author);
+        }
+        let selected = table.native_domain_selection_in(public).unwrap();
+        let mut here = selected.current();
+        let mut ancestors = Vec::new();
+        for author in authors.iter().rev() {
+            ancestors.push(here);
+            here = selected.domain_for_owner(here, author).unwrap();
+            assert!(!ancestors.contains(&here));
+        }
         let empty = table.scope_snapshot(public).unwrap();
         let owner = table.fork_world_execution_scope(public, &empty).unwrap();
-        install_first_export(&mut table, &mut machine, owner, &shared);
-        let here = table.native_domain_selection_in(public).unwrap().current();
         let borrow = || shared.request(here, ValueId(0)).unwrap();
+        let first = table.native_slot_permit_in(owner, &borrow()).unwrap();
+        install_export(&mut table, &mut machine, owner, first);
         let old = admit_existing_exports(&mut table, &mut machine, public, [borrow()]);
 
         let base = table.scope_snapshot(public).unwrap();
         let branch = table.fork_world_execution_scope(public, &base).unwrap();
-        let addition = install_first_export(&mut table, &mut machine, branch, &other);
+        let request = other.request(here, ValueId(0)).unwrap();
+        let next = table.native_slot_permit_in(branch, &request).unwrap();
+        let addition = install_export(&mut table, &mut machine, branch, next);
         let done = table.scope_snapshot(branch).unwrap();
         let delta = table.freeze_world_bindings(&base, &done, &[]).unwrap();
         assert!(table
@@ -2168,7 +2453,17 @@ mod tests {
             .is_empty());
         let remaining = table.native_domain_selection_in(public).unwrap();
         assert_eq!(remaining.selected().len(), 1);
-        assert_eq!(remaining.selected().next().unwrap().instance(), addition);
+        for ancestor in ancestors {
+            assert!(remaining.roots_in(ancestor).unwrap().next().is_none());
+        }
+        assert_eq!(
+            remaining
+                .anchor(here, other.code().id())
+                .unwrap()
+                .unwrap()
+                .instance(),
+            addition
+        );
         for scope in [owner, branch, public] {
             release_scope(&mut table, &mut machine, scope);
         }

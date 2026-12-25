@@ -184,118 +184,6 @@ pub struct SourceDomainSelection {
     anchors: HashMap<(SourceInstanceDomain, HomeCodeOwner, u32), SourceInstanceLease>,
 }
 
-#[cfg(test)]
-impl SourceDomainSelection {
-    fn validate_domains(
-        current: SourceInstanceDomain,
-        contains: impl Fn(&SourceInstanceDomain) -> bool,
-        targets: impl IntoIterator<Item = SourceInstanceDomain>,
-    ) -> Result<(), DemandError> {
-        if !contains(&current) || targets.into_iter().any(|target| !contains(&target)) {
-            return Err(DemandError::MissingDomain(current));
-        }
-        Ok(())
-    }
-
-    fn validate_anchor(
-        domain: SourceInstanceDomain,
-        incoming: &SourceInstanceLease,
-        previous: Option<&SourceInstanceLease>,
-    ) -> Result<(), DemandError> {
-        if previous.is_some_and(|old| old.instance() != incoming.instance()) {
-            return Err(DemandError::ConflictingDomainInstance {
-                domain,
-                binder: incoming.binder().clone(),
-            });
-        }
-        Ok(())
-    }
-
-    fn validate_binder(
-        domain: SourceInstanceDomain,
-        binder: &SourceBinder,
-        instance: GroupInstanceId,
-        handle: PreparedHandle,
-        previous: Option<&SourceInstanceLease>,
-    ) -> Result<(), DemandError> {
-        if previous.is_some_and(|old| old.instance() != instance || old.handle() != handle) {
-            return Err(DemandError::ConflictingDomainInstance {
-                domain,
-                binder: binder.clone(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Check the same domain and exact-instance rules without owning copies of
-    /// leases or authored maps when the caller only needs validation.
-    pub(crate) fn validate<'a>(
-        current: SourceInstanceDomain,
-        contains: impl Fn(&SourceInstanceDomain) -> bool,
-        targets: impl IntoIterator<Item = SourceInstanceDomain>,
-        entries: impl IntoIterator<Item = (SourceInstanceDomain, &'a SourceInstanceLease)>,
-    ) -> Result<(), DemandError> {
-        Self::validate_domains(current, &contains, targets)?;
-        let mut inherited = BTreeMap::new();
-        let mut anchors = HashMap::new();
-        for (domain, lease) in entries {
-            if !contains(&domain) {
-                return Err(DemandError::MissingDomain(domain));
-            }
-            let group = (domain, lease.owner(), lease.original_ordinal());
-            Self::validate_anchor(domain, lease, anchors.insert(group, lease))?;
-            let previous = inherited.insert((domain, lease.binder()), lease);
-            Self::validate_binder(
-                domain,
-                lease.binder(),
-                lease.instance(),
-                lease.handle(),
-                previous,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn new(
-        current: SourceInstanceDomain,
-        authored: HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
-        entries: impl IntoIterator<Item = (SourceInstanceDomain, SourceInstanceLease)>,
-    ) -> Result<Self, DemandError> {
-        Self::validate_domains(
-            current,
-            |domain| authored.contains_key(domain),
-            authored
-                .values()
-                .flat_map(|origins| origins.values())
-                .copied(),
-        )?;
-        let mut inherited = BTreeMap::new();
-        let mut anchors = HashMap::new();
-
-        for (domain, lease) in entries {
-            if !authored.contains_key(&domain) {
-                return Err(DemandError::MissingDomain(domain));
-            }
-            let group = (domain, lease.owner().clone(), lease.original_ordinal());
-            let previous = anchors.insert(group, lease.clone());
-            Self::validate_anchor(domain, &lease, previous.as_ref())?;
-            let key = ScopedSourceBinder {
-                domain,
-                source: lease.binder().clone(),
-            };
-            let instance = lease.instance();
-            let handle = lease.handle();
-            let previous = inherited.insert(key.clone(), lease);
-            Self::validate_binder(domain, &key.source, instance, handle, previous.as_ref())?;
-        }
-        Ok(Self {
-            current,
-            authored,
-            inherited,
-            anchors,
-        })
-    }
-}
 impl SourceDomainSelection {
     pub fn current(&self) -> SourceInstanceDomain {
         self.current
@@ -655,13 +543,6 @@ pub enum DemandError {
     InvalidInheritedInstance(SourceBinder),
     #[error("source group has invalid original binder inventory for {0:?}")]
     InvalidGroup(SourceBinder),
-    #[error(
-        "source selection domain {domain:?} contains conflicting mutable instances for {binder:?}"
-    )]
-    ConflictingDomainInstance {
-        domain: SourceInstanceDomain,
-        binder: SourceBinder,
-    },
     #[error("source selection domain {0:?} is absent or not closed")]
     MissingDomain(SourceInstanceDomain),
     #[error("domain demand does not match original certified group {owner:?} ordinal {ordinal}")]
@@ -2106,9 +1987,6 @@ mod selection_tests {
         BatchLeaseRequest, BatchProgram, PreparedMachine, PreparedMachineOptions,
     };
     use crate::scope::ScopeId;
-    use proptest::prelude::*;
-    use proptest::test_runner::{Config, TestRunner};
-    use std::cell::Cell;
 
     fn installed_leases() -> (PreparedMachine<'static>, Vec<SourceInstanceLease>) {
         installed_leases_with_ordinals([4, 4])
@@ -2150,273 +2028,15 @@ mod selection_tests {
         (machine, leases)
     }
 
-    #[derive(Debug, Eq, PartialEq)]
-    enum Refusal {
-        Missing(SourceInstanceDomain),
-        Conflict(SourceInstanceDomain, SourceBinder),
-    }
-
-    fn refusal(result: Result<(), DemandError>) -> Result<(), Refusal> {
-        result.map_err(|error| match error {
-            DemandError::MissingDomain(domain) => Refusal::Missing(domain),
-            DemandError::ConflictingDomainInstance { domain, binder } => {
-                Refusal::Conflict(domain, binder)
-            }
-            error => panic!("unexpected domain selection error: {error:?}"),
-        })
-    }
-
-    // A full pairwise scan of explicit rows, independent of the production indexes
-    // and shared compatibility predicates. The incoming row owns a conflict's label.
-    fn row_oracle(
-        current: SourceInstanceDomain,
-        authored: &HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
-        rows: &[(SourceInstanceDomain, SourceInstanceLease)],
-    ) -> Result<(), Refusal> {
-        if !authored.contains_key(&current)
-            || authored
-                .values()
-                .flat_map(|origins| origins.values())
-                .any(|target| !authored.contains_key(target))
-        {
-            return Err(Refusal::Missing(current));
-        }
-        for (index, (domain, incoming)) in rows.iter().enumerate() {
-            if !authored.contains_key(domain) {
-                return Err(Refusal::Missing(*domain));
-            }
-            let previous = &rows[..index];
-            if previous.iter().any(|(old_domain, old)| {
-                old_domain == domain
-                    && old.owner() == incoming.owner()
-                    && old.original_ordinal() == incoming.original_ordinal()
-                    && old.instance() != incoming.instance()
-            }) || previous.iter().any(|(old_domain, old)| {
-                old_domain == domain
-                    && old.binder() == incoming.binder()
-                    && (old.instance() != incoming.instance() || old.handle() != incoming.handle())
-            }) {
-                return Err(Refusal::Conflict(*domain, incoming.binder().clone()));
-            }
-        }
-        Ok(())
-    }
-
-    fn compare(
-        current: SourceInstanceDomain,
-        authored: &HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
-        rows: &[(SourceInstanceDomain, SourceInstanceLease)],
-    ) -> Result<(), Refusal> {
-        let expected = row_oracle(current, authored, rows);
-        let owned = refusal(
-            SourceDomainSelection::new(current, authored.clone(), rows.iter().cloned()).map(|_| ()),
-        );
-        let borrowed = refusal(SourceDomainSelection::validate(
-            current,
-            |domain| authored.contains_key(domain),
-            authored
-                .values()
-                .flat_map(|origins| origins.values())
-                .copied(),
-            rows.iter().map(|(domain, lease)| (*domain, lease)),
-        ));
-        assert_eq!(owned, expected);
-        assert_eq!(borrowed, expected);
-        expected
-    }
-
-    #[test]
-    fn borrowed_selection_matches_explicit_rows_across_domain_histories() {
-        let (mut machine, leases) = installed_leases();
-        let extra_handle = machine
-            .retain_top(leases[0].instance().program(), leases[0].value())
-            .unwrap();
-        let mut table = BindingTable::new();
-        let domains = [
-            SourceInstanceDomain::single(),
-            SourceInstanceDomain::for_scope(table.mint_isolated()),
-            SourceInstanceDomain::for_scope(table.mint_isolated()),
-        ];
-        let closed: HashMap<_, _> = domains
-            .iter()
-            .map(|domain| (*domain, HashMap::new()))
-            .collect();
-        let first = (domains[0], leases[0].clone());
-        assert_eq!(
-            compare(domains[0], &closed, &[first.clone(), first.clone()]),
-            Ok(())
-        );
-        assert_eq!(
-            compare(
-                domains[0],
-                &closed,
-                &[first.clone(), (domains[1], leases[1].clone())]
-            ),
-            Ok(())
-        );
-        assert!(matches!(
-            compare(
-                domains[0],
-                &closed,
-                &[first.clone(), (domains[0], leases[1].clone())]
-            ),
-            Err(Refusal::Conflict(_, _))
-        ));
-        let mut changed_handle = leases[0].clone();
-        changed_handle.physical.handle = extra_handle;
-        assert!(matches!(
-            compare(domains[0], &closed, &[first, (domains[0], changed_handle)]),
-            Err(Refusal::Conflict(_, _))
-        ));
-
-        let strategy = (
-            any::<[bool; 3]>(),
-            0usize..3,
-            proptest::collection::vec((0usize..3, 0usize..3), 0..8),
-            proptest::collection::vec(
-                (
-                    0usize..3,
-                    0usize..2,
-                    0usize..2,
-                    0u32..3,
-                    0usize..3,
-                    any::<bool>(),
-                ),
-                0..20,
-            ),
-        );
-        let mut config = Config::default();
-        if let Some(path) = option_env!("TIDEPOOL_PROPTEST_REGRESSIONS") {
-            config.failure_persistence = Some(Box::new(
-                proptest::test_runner::FileFailurePersistence::Direct(path),
-            ));
-        }
-        let mut config = proptest::test_runner::contextualize_config(config);
-        config.source_file = Some(file!());
-        config.test_name = Some(concat!(
-            module_path!(),
-            "::borrowed_selection_matches_explicit_rows_across_domain_histories"
-        ));
-        let configured_cases = config.cases;
-        let callbacks = Cell::new(0usize);
-        let prefixes = Cell::new(0usize);
-        let accepted = Cell::new(0usize);
-        let missing = Cell::new(0usize);
-        let conflicts = Cell::new(0usize);
-        let observe = |result: Result<(), Refusal>| {
-            prefixes.set(prefixes.get() + 1);
-            match result {
-                Ok(()) => accepted.set(accepted.get() + 1),
-                Err(Refusal::Missing(_)) => missing.set(missing.get() + 1),
-                Err(Refusal::Conflict(_, _)) => conflicts.set(conflicts.get() + 1),
-            }
-        };
-        let result =
-            TestRunner::new(config).run(&strategy, |(present, current, transitions, history)| {
-                callbacks.set(callbacks.get() + 1);
-                let mut authored: HashMap<_, HashMap<_, _>> = domains
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| present[*index])
-                    .map(|(_, domain)| (*domain, HashMap::new()))
-                    .collect();
-                for (from, to) in transitions {
-                    if let Some(origins) = authored.get_mut(&domains[from]) {
-                        origins.insert(leases[0].owner().clone(), domains[to]);
-                    }
-                }
-                let mut rows = Vec::new();
-                observe(compare(domains[current], &authored, &rows));
-                for (domain, instance, owner, ordinal, binder, alternate_handle) in history {
-                    let mut lease = leases[instance].clone();
-                    lease.evidence.owner.module = format!("Owner{owner}");
-                    lease.evidence.original_ordinal = ordinal;
-                    lease.evidence.binder = super::tests::source(&format!("binder{binder}"));
-                    if alternate_handle {
-                        lease.physical.handle = extra_handle;
-                    }
-                    rows.push((domains[domain], lease));
-                    // Every prefix is the current selection plus one incoming row.
-                    observe(compare(domains[current], &authored, &rows));
-                }
-                Ok(())
-            });
-        eprintln!(
-            "source_selection_campaign={}",
-            serde_json::json!({
-                "configured_cases": configured_cases,
-                "callbacks_including_replay_and_shrinking": callbacks.get(),
-                "prefixes": prefixes.get(), "accepted": accepted.get(),
-                "missing_domain": missing.get(), "conflicting_instance": conflicts.get(),
-            })
-        );
-        result.unwrap();
-    }
-
-    #[test]
-    fn borrowed_selection_validation_avoids_owned_lease_allocations() {
-        let (_machine, leases) = installed_leases();
-        let current = SourceInstanceDomain::single();
-        let authored = HashMap::from([(
-            current,
-            HashMap::from([(leases[0].owner().clone(), current)]),
-        )]);
-        let rows: Vec<_> = (0..128)
-            .map(|index| {
-                let mut lease = leases[0].clone();
-                lease.evidence.binder = super::tests::source(&format!("selected{index}"));
-                (current, lease)
-            })
-            .collect();
-        compare(current, &authored, &rows).unwrap();
-        let owned = crate::binding_table::cost_tests::measure(|| {
-            for _ in 0..32 {
-                std::hint::black_box(
-                    SourceDomainSelection::new(current, authored.clone(), rows.iter().cloned())
-                        .unwrap(),
-                );
-            }
-        });
-        let borrowed = crate::binding_table::cost_tests::measure(|| {
-            for _ in 0..32 {
-                SourceDomainSelection::validate(
-                    current,
-                    |domain| authored.contains_key(domain),
-                    authored
-                        .values()
-                        .flat_map(|origins| origins.values())
-                        .copied(),
-                    rows.iter().map(|(domain, lease)| (*domain, lease)),
-                )
-                .unwrap();
-            }
-        });
-        let owned_counts = serde_json::to_value(owned.1).unwrap();
-        let borrowed_counts = serde_json::to_value(borrowed.1).unwrap();
-        assert!(
-            borrowed_counts["allocations"].as_u64().unwrap()
-                < owned_counts["allocations"].as_u64().unwrap()
-        );
-        assert!(
-            borrowed_counts["allocated_bytes"].as_u64().unwrap()
-                < owned_counts["allocated_bytes"].as_u64().unwrap()
-        );
-        eprintln!(
-            "source_selection_validation_cost={}",
-            serde_json::json!({
-                "selected_rows": rows.len(), "repetitions": 32,
-                "measurement_scope": "current-thread validation, excluding fixture construction and JIT; owned comparison is current constructor",
-                "owned": {"elapsed_ns": owned.0, "allocations": owned_counts},
-                "borrowed": {"elapsed_ns": borrowed.0, "allocations": borrowed_counts},
-            })
-        );
-    }
-
     #[test]
     fn exact_home_bindings_keep_same_binder_histories_distinct() {
         let (mut machine, leases) = installed_leases_with_ordinals([4, 5]);
         assert_eq!(leases[0].binder(), leases[1].binder());
         assert_ne!(leases[0].binding(), leases[1].binding());
+        let expected = leases
+            .iter()
+            .map(|lease| (lease.binding(), lease.instance()))
+            .collect::<Vec<_>>();
         let mut table = BindingTable::new();
         let domain = table
             .native_domain_selection_in(ScopeId::ROOT)
@@ -2453,20 +2073,17 @@ mod selection_tests {
                 .len(),
             2
         );
-        assert!(
-            SourceDomainSelection::new(
-                domain,
-                HashMap::from([(domain, HashMap::new())]),
-                selected.roots_in(domain).unwrap().map(|lease| {
-                    let NativeInstanceLease::Home(home) = lease else {
-                        unreachable!()
-                    };
-                    (domain, home.clone())
-                })
-            )
-            .is_err(),
-            "legacy binder-only selection cannot choose either exact history"
-        );
+        for (binding, instance) in expected {
+            assert_eq!(
+                selected
+                    .anchor(domain, binding)
+                    .unwrap()
+                    .unwrap()
+                    .instance(),
+                instance,
+                "same binder spelling does not collapse distinct exact histories"
+            );
+        }
         for lease in table
             .rollback_source_admission(ScopeId::ROOT, &admission)
             .unwrap()

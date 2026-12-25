@@ -1306,6 +1306,57 @@ fn world_rebase_distinguishes_a_late_native_choice_from_a_frozen_origin() {
 }
 
 #[test]
+fn borrowed_selection_validation_avoids_owned_lease_allocations() {
+    let (image, binder) = source_image();
+    let mut scenario = Scenario::empty();
+    let public = scenario.parent;
+    let leases = scenario.install_sources(16, &image, &binder);
+    let table = &mut scenario.table;
+    let authors: Vec<_> = (1..=16)
+        .map(|n| PendingWorldDeclaration::prepare(table, public, n).publish(table))
+        .collect();
+    let base = table.native_domain_selection_in(public).unwrap();
+    for (author, lease) in authors.iter().zip(leases) {
+        let domain = base.domain_for_owner(base.current(), author).unwrap();
+        table
+            .register_source_instance_in_domain(public, domain, lease)
+            .unwrap();
+    }
+    let view = &table.source_selection[&public];
+    let selected = table.native_domain_selection_in(public).unwrap();
+    assert_eq!(selected.selected().len(), authors.len());
+    let checked = table.check_source_domains(public, view).unwrap();
+    assert_eq!(checked.leases.len(), authors.len());
+
+    // Compare the uncached verification used before capture with building
+    // the complete owned demand index over the same graph.
+    let borrowed = measure(|| {
+        for _ in 0..32 {
+            black_box(table.check_source_domains(public, view).unwrap());
+        }
+    });
+    let owned = measure(|| {
+        for _ in 0..32 {
+            black_box(table.native_domain_selection_in(public).unwrap());
+        }
+    });
+    assert!(borrowed.1.allocations < owned.1.allocations);
+    assert!(borrowed.1.requested_bytes() < owned.1.requested_bytes());
+    eprintln!(
+        "source_selection_validation_cost={}",
+        serde_json::json!({
+            "selected_rows": authors.len(), "repetitions": 32,
+            "measurement_scope": "current-thread graph validation versus owned demand index, excluding fixture construction and JIT",
+            "owned": {"elapsed_ns": owned.0, "allocations": owned.1},
+            "borrowed": {"elapsed_ns": borrowed.0, "allocations": borrowed.1},
+        })
+    );
+    let drained = table.retire_scope(public).unwrap();
+    scenario.release_sources(drained.source_instances);
+    assert_eq!(scenario.machine.handle_count(), 0);
+}
+
+#[test]
 fn shared_world_with_many_publications_keeps_one_physical_descriptor() {
     let (image, binder) = source_image();
     let mut scenario = Scenario::empty();
