@@ -3,9 +3,6 @@
 //! Every test here runs against a REAL temporary repository built by
 //! [`exomonad_worktree::testing::TestRepo`] and driven by its scripted writer;
 //! there is no mock of git.
-//!
-//! `snapshot_source` calls `git::inspect::dirty_summary` (`pre_status`
-//! source) after its refuse-first checks.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,7 +14,7 @@ use exomonad_worktree::{
     GitCli, InProgressKind, WorktreeError, WorktreeId, EXOMONAD_SNAPSHOT_REF_PREFIX,
 };
 
-use crate::{repository_state, RepositoryState};
+use crate::{manager_over, repository_state, RepositoryState};
 
 #[cfg(unix)]
 fn set_executable(path: &Path) {
@@ -939,4 +936,139 @@ fn source_commits_refuse_non_utf8_gitlinks_without_aliasing() {
             matches!(error, WorktreeError::StorageFailure { detail, .. } if detail.contains("not valid UTF-8"))
         );
     }
+}
+
+fn assert_hidden_child_refused(repo: &TestRepo, path: &str) {
+    use exomonad_worktree::WorktreeSpec;
+    let scratch = tempfile::tempdir().unwrap();
+    let manager = manager_over(repo, scratch.path());
+    assert!(repo
+        .git()
+        .stdout_bytes(repo.path(), &["status", "--porcelain=v1", "-z"])
+        .unwrap()
+        .is_empty());
+    let before = repository_state(repo.git(), repo.path());
+    let spec = WorktreeSpec::from_current_repository("with-hidden-change");
+    let error = manager.create(&spec).unwrap_err();
+    assert!(
+        matches!(&error, WorktreeError::SourceDirty(summary)
+        if summary.unstaged == [path]),
+        "{error:?}"
+    );
+    let expected = WorktreeError::DirtySubmoduleUnsupported(path.into());
+    assert_eq!(
+        manager.create(&spec.allow_dirty_snapshot()).unwrap_err(),
+        expected
+    );
+    assert!(manager.list().unwrap().is_empty());
+    for error in source_commit_refusals(repo) {
+        assert_eq!(error, expected);
+    }
+    assert_eq!(repository_state(repo.git(), repo.path()), before);
+}
+
+#[test]
+fn source_commits_distinguish_hidden_untracked_files_from_ignored_files() {
+    let inner = TestRepo::init().unwrap();
+    inner
+        .writer()
+        .commit_file(".gitignore", "build/\n", "seed")
+        .unwrap();
+    let repo = TestRepo::init().unwrap();
+    let git = repo.git();
+    let cwd = repo.path();
+    let path = ".exomonad/workspace";
+    add_submodule(&repo, &inner, "real", path);
+    git.try_run(cwd, &["commit", "-qm", "record module"])
+        .unwrap();
+    git.try_run(cwd, &["config", "submodule.real.ignore", "all"])
+        .unwrap();
+    let child = repo.writer_at(cwd.join(path));
+    git.try_run(child.cwd(), &["config", "status.showUntrackedFiles", "no"])
+        .unwrap();
+    child.write_file("build/cache", "ignored").unwrap();
+    let base = repo.writer().head().unwrap();
+    assert_eq!(git.checkpoint_source(cwd, &[]).unwrap(), base);
+    child
+        .write_file("Draft.hs", "module Draft where\n")
+        .unwrap();
+    assert_hidden_child_refused(&repo, path);
+
+    let pin = child
+        .commit_file("Draft.hs", "module Draft where\n", "advance child")
+        .unwrap();
+    // Once staged, the direct checkout matches the index. Only an explicit
+    // comparison against HEAD can now distinguish this pin from a clean tree.
+    repo.writer().stage(path).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let manager = manager_over(&repo, scratch.path());
+    let spec = exomonad_worktree::WorktreeSpec::from_current_repository("advanced-pin");
+    assert!(
+        matches!(manager.create(&spec), Err(WorktreeError::SourceDirty(summary)) if summary.staged == [path])
+    );
+    let worktree = manager.create(&spec.allow_dirty_snapshot()).unwrap();
+    assert!(worktree.receipt().snapshot_ref.is_some());
+    assert_eq!(
+        repo.writer_at(worktree.cwd().join(path)).head().unwrap(),
+        pin
+    );
+    let checkpoint = git.checkpoint_source(cwd, &[]).unwrap();
+    assert_ne!(checkpoint, base);
+    assert_eq!(
+        git.try_read(cwd, &["rev-parse", &format!("{checkpoint}:{path}")])
+            .unwrap()
+            .trimmed(),
+        pin.as_str()
+    );
+    assert_eq!(
+        std::fs::read_to_string(child.cwd().join("build/cache")).unwrap(),
+        "ignored"
+    );
+}
+
+#[test]
+fn source_commits_check_the_child_even_when_it_hides_its_own_gitlink() {
+    let nested = TestRepo::init().unwrap();
+    nested
+        .writer()
+        .commit_file("file", "old", "nested seed")
+        .unwrap();
+    let inner = TestRepo::init().unwrap();
+    add_submodule(&inner, &nested, "nested", "nested");
+    inner
+        .git()
+        .try_run(inner.path(), &["commit", "-qm", "pin nested"])
+        .unwrap();
+    let repo = TestRepo::init().unwrap();
+    let path = "child";
+    add_submodule(&repo, &inner, "child", path);
+    let git = repo.git();
+    git.try_run(repo.path(), &["commit", "-qm", "pin child"])
+        .unwrap();
+    let child = repo.path().join(path);
+    git.try_run(
+        &child,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ],
+    )
+    .unwrap();
+    git.try_run(&child, &["config", "submodule.nested.ignore", "all"])
+        .unwrap();
+    let base = repo.writer().head().unwrap();
+    assert_eq!(git.checkpoint_source(repo.path(), &[]).unwrap(), base);
+    let nested = repo.writer_at(child.join("nested"));
+    nested.write_file("file", "new").unwrap();
+    assert_hidden_child_refused(&repo, path);
+    nested.write_file("file", "old").unwrap();
+    git.try_run(nested.cwd(), &["config", "status.showUntrackedFiles", "no"])
+        .unwrap();
+    nested
+        .write_file("draft", "ordinary untracked file")
+        .unwrap();
+    assert_hidden_child_refused(&repo, path);
 }

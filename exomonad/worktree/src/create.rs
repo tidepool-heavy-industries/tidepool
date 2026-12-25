@@ -1435,26 +1435,16 @@ impl WorktreeManager {
         policy: DirtyPolicy,
         id: &WorktreeId,
     ) -> Result<(GitOid, Option<GitRef>), WorktreeError> {
-        if let Some(kind) = inspect::in_progress(&self.git, repo)? {
-            return Err(WorktreeError::SourceOperationInProgress(kind));
+        let observed = crate::snapshot::observe_source(&self.git, repo, policy)?;
+        if let Some(head) = observed.clean_head() {
+            return Ok((head.clone(), None));
         }
-        let summary = inspect::dirty_summary(&self.git, repo)?;
-        if summary.is_clean() {
-            let out = self.git.try_run(repo, &["rev-parse", "HEAD"])?;
-            return Ok((GitOid::from_raw(out.trimmed()), None));
-        }
-        match policy {
-            DirtyPolicy::RequireClean => Err(WorktreeError::SourceDirty(summary)),
-            DirtyPolicy::AllowDirtySnapshot => {
-                let temp_index_dir = self
-                    .worktree_root
-                    .join(".tidepool-snapshot-index")
-                    .join(id.as_str());
-                let receipt =
-                    crate::snapshot::snapshot_source(&self.git, repo, id, &temp_index_dir)?;
-                Ok((receipt.snapshot_commit, Some(receipt.snapshot_ref)))
-            }
-        }
+        let temp_index_dir = self
+            .worktree_root
+            .join(".tidepool-snapshot-index")
+            .join(id.as_str());
+        let receipt = crate::snapshot::write_snapshot(observed, id, &temp_index_dir)?;
+        Ok((receipt.snapshot_commit, Some(receipt.snapshot_ref)))
     }
 
     /// Look a finalized worktree up by durable id. Missing registered storage

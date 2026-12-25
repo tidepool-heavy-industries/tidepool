@@ -1183,7 +1183,7 @@ impl GitCli {
         repo: &Path,
         excluded: &[OsString],
     ) -> Result<GitOid, WorktreeError> {
-        let _admission = crate::snapshot::source_write_scope(self, repo)?;
+        let _admission = crate::snapshot::checkpoint_scope(self, repo)?;
         inspect::work_tree(self, repo)?;
         self.try_run(repo, &["symbolic-ref", "HEAD"])?;
         let head = GitOid::from_raw(
@@ -1272,7 +1272,16 @@ impl GitCli {
         add.push(file_arg);
         temp_git.try_run(repo, &add)?;
 
-        let changed = match temp_git.run(repo, &["diff", "--cached", "--quiet", "--exit-code"]) {
+        let changed = match temp_git.run(
+            repo,
+            &[
+                "diff",
+                "--cached",
+                "--quiet",
+                "--exit-code",
+                "--ignore-submodules=none",
+            ],
+        ) {
             Ok(_) => false,
             Err(failure) if failure.exit_code == Some(1) => true,
             Err(failure) => return Err(WorktreeError::GitFailure(failure)),
@@ -1376,22 +1385,42 @@ pub mod inspect {
         Ok(PathBuf::from(out.trimmed()))
     }
 
-    /// The source's dirty state, read without changing anything.
-    ///
-    /// Lives here rather than in [`crate::snapshot`] because BOTH the clean
-    /// path (to produce [`WorktreeError::SourceDirty`]) and the snapshot path
-    /// (to record `pre_status`) need it, and two notions of "dirty" that drift
-    /// apart would let a source be refused by one and captured differently by
-    /// the other.
-    ///
-    /// One byte-preserving observation classifies ordinary entries and counts
-    /// ignored entries, retaining Git's normal untracked-directory grouping.
+    // Git forwards command-scoped configuration to status in a submodule,
+    // whereas --untracked-files alone only controls the immediate checkout.
+    const SOURCE_STATUS: &[&str] = &[
+        "-c",
+        "status.showUntrackedFiles=normal",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignore-submodules=none",
+    ];
+
+    pub(crate) fn has_uncommitted_changes(
+        git: &GitCli,
+        root: &Path,
+    ) -> Result<bool, WorktreeError> {
+        Ok(!git.stdout_bytes(root, SOURCE_STATUS)?.is_empty())
+    }
+
+    /// A source capture must see staged gitlinks even when the user has
+    /// configured ordinary status to ignore submodule changes.
+    pub(crate) fn source_dirty_summary(
+        git: &GitCli,
+        source: &Path,
+    ) -> Result<crate::error::DirtySummary, WorktreeError> {
+        let mut args = SOURCE_STATUS.to_vec();
+        args.push("--ignored=matching");
+        let out = git.stdout_bytes(source, &args)?;
+        summarize_status(source, &out)
+    }
+
+    /// Ordinary repository observation honors Git's submodule display policy.
+    /// Merge and submission use it to report the state visible in the project.
     pub fn dirty_summary(
         git: &GitCli,
         source: &Path,
     ) -> Result<crate::error::DirtySummary, WorktreeError> {
-        use std::collections::BTreeSet;
-
         let out = git.stdout_bytes(
             source,
             &[
@@ -1402,7 +1431,16 @@ pub mod inspect {
                 "--ignored=matching",
             ],
         )?;
-        let entries = super::parse_porcelain_v1_z(&out)
+        summarize_status(source, &out)
+    }
+
+    fn summarize_status(
+        source: &Path,
+        out: &[u8],
+    ) -> Result<crate::error::DirtySummary, WorktreeError> {
+        use std::collections::BTreeSet;
+
+        let entries = super::parse_porcelain_v1_z(out)
             .map_err(|error| crate::storage::storage_failure(source, error))?;
 
         let mut staged = BTreeSet::new();

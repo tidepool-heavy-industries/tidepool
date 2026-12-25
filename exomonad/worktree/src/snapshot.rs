@@ -44,7 +44,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::create::EXOMONAD_SNAPSHOT_REF_PREFIX;
+use crate::create::{DirtyPolicy, EXOMONAD_SNAPSHOT_REF_PREFIX};
 use crate::error::{DirtySummary, WorktreeError};
 use crate::git::{inspect, GitCli, GitWriteGuard, IndexEntry, IndexQuery, IndexStage};
 use crate::id::{GitOid, GitRef, WorktreeId};
@@ -73,21 +73,74 @@ pub fn snapshot_source(
     worktree_id: &WorktreeId,
     temp_index_dir: &Path,
 ) -> Result<SnapshotReceipt, WorktreeError> {
+    let observed = observe_source(git, source, DirtyPolicy::AllowDirtySnapshot)?;
+    write_snapshot(observed, worktree_id, temp_index_dir)
+}
+
+/// Keep the clean decision and the snapshot tied to the same admitted checkouts.
+pub(crate) struct ObservedSource<'a> {
+    git: &'a GitCli,
+    source: &'a Path,
+    _guard: GitWriteGuard,
+    pre_status: DirtySummary,
+    source_head: GitOid,
+}
+
+impl ObservedSource<'_> {
+    pub(crate) fn clean_head(&self) -> Option<&GitOid> {
+        self.pre_status.is_clean().then_some(&self.source_head)
+    }
+}
+
+pub(crate) fn observe_source<'a>(
+    git: &'a GitCli,
+    source: &'a Path,
+    policy: DirtyPolicy,
+) -> Result<ObservedSource<'a>, WorktreeError> {
     let scope = source_write_scope(git, source)?;
-    let pre_status = inspect::dirty_summary(git, source)?;
+    let mut pre_status = inspect::source_dirty_summary(git, source)?;
+    // Child-local configuration can still hide nested changes from the parent.
+    // Include the direct observations before deciding whether HEAD suffices.
+    pre_status.unstaged.extend(scope.changes.keys().cloned());
+    pre_status.unstaged.sort();
+    pre_status.unstaged.dedup();
+    if policy == DirtyPolicy::RequireClean && !pre_status.is_clean() {
+        return Err(WorktreeError::SourceDirty(pre_status));
+    }
+    let guard = scope.into_commit_guard()?;
     let source_head = GitOid::from_raw(
         git.try_run(source, &["rev-parse", "HEAD"])?
             .trimmed()
             .to_string(),
     );
 
+    Ok(ObservedSource {
+        git,
+        source,
+        _guard: guard,
+        pre_status,
+        source_head,
+    })
+}
+
+pub(crate) fn write_snapshot(
+    observed: ObservedSource<'_>,
+    worktree_id: &WorktreeId,
+    temp_index_dir: &Path,
+) -> Result<SnapshotReceipt, WorktreeError> {
+    let ObservedSource {
+        git,
+        source,
+        _guard,
+        pre_status,
+        source_head,
+    } = observed;
     let mut captured_paths: Vec<String> = pre_status
         .staged
         .iter()
         .cloned()
         .chain(pre_status.unstaged.iter().cloned())
         .chain(pre_status.untracked.iter().cloned())
-        .chain(scope.changed_gitlinks)
         .collect();
     captured_paths.sort();
     captured_paths.dedup();
@@ -170,9 +223,32 @@ pub fn snapshot_source(
 
 /// The guard keeps the exact observed source and its checked-out submodules
 /// admitted until the caller has committed the working tree.
-pub(crate) struct SourceWriteScope {
-    _guard: GitWriteGuard,
-    changed_gitlinks: Vec<String>,
+struct SourceWriteScope {
+    guard: GitWriteGuard,
+    changes: BTreeMap<String, GitlinkChange>,
+}
+
+enum GitlinkChange {
+    ChangedPin,
+    Uncommitted,
+}
+
+impl SourceWriteScope {
+    fn into_commit_guard(self) -> Result<GitWriteGuard, WorktreeError> {
+        for (path, change) in self.changes {
+            if matches!(change, GitlinkChange::Uncommitted) {
+                return Err(WorktreeError::DirtySubmoduleUnsupported(path.into()));
+            }
+        }
+        Ok(self.guard)
+    }
+}
+
+pub(crate) fn checkpoint_scope(
+    git: &GitCli,
+    source: &Path,
+) -> Result<GitWriteGuard, WorktreeError> {
+    source_write_scope(git, source)?.into_commit_guard()
 }
 
 #[derive(PartialEq, Eq)]
@@ -203,10 +279,7 @@ fn submodules(git: &GitCli, source: &Path) -> Result<BTreeMap<String, Submodule>
 
 /// Discover the backing set before admission, then verify it under the sorted
 /// permits. The same inventory drives the dirtiness check and gitlink capture.
-pub(crate) fn source_write_scope(
-    git: &GitCli,
-    source: &Path,
-) -> Result<SourceWriteScope, WorktreeError> {
+fn source_write_scope(git: &GitCli, source: &Path) -> Result<SourceWriteScope, WorktreeError> {
     let modules = submodules(git, source)?;
     let mut paths = vec![source];
     paths.extend(modules.values().filter_map(|module| match module {
@@ -228,30 +301,26 @@ pub(crate) fn source_write_scope(
         // output is never a path source.
         git.try_read(source, &["submodule", "status", "--cached"])?;
     }
-    let mut changed_gitlinks = Vec::new();
+    let mut changes = BTreeMap::new();
     for (path, module) in modules {
-        let (root, indexed) = match module {
+        let change = match module {
             Submodule::Uninitialized => continue,
-            Submodule::Unmerged => {
-                return Err(WorktreeError::DirtySubmoduleUnsupported(path.into()))
+            Submodule::Unmerged => GitlinkChange::Uncommitted,
+            Submodule::Checkout { root, indexed } => {
+                if inspect::has_uncommitted_changes(git, &root)? {
+                    GitlinkChange::Uncommitted
+                } else if git
+                    .try_read(&root, &["rev-parse", "--verify", "HEAD"])?
+                    .trimmed()
+                    != indexed.as_str()
+                {
+                    GitlinkChange::ChangedPin
+                } else {
+                    continue;
+                }
             }
-            Submodule::Checkout { root, indexed } => (root, indexed),
         };
-        // A superproject commit records only a nested HEAD. Reject uncommitted
-        // data before any mutation, but capture a clean checkout's new pin.
-        if !git
-            .stdout_bytes(&root, &["status", "--porcelain=v1", "-z"])?
-            .is_empty()
-        {
-            return Err(WorktreeError::DirtySubmoduleUnsupported(path.into()));
-        }
-        let head = git.try_read(&root, &["rev-parse", "--verify", "HEAD"])?;
-        if head.trimmed() != indexed.as_str() {
-            changed_gitlinks.push(path);
-        }
+        changes.insert(path, change);
     }
-    Ok(SourceWriteScope {
-        _guard: guard,
-        changed_gitlinks,
-    })
+    Ok(SourceWriteScope { guard, changes })
 }
