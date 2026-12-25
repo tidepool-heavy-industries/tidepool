@@ -49,7 +49,7 @@ suite-plan package:
 quick:
     python3 scripts/native-workflow.py --profile {{quote(native_profile)}} quick
 
-# Typecheck a Rust library and its unit harness, or exact labels from check-plan.
+# Typecheck packages or exact check-plan labels. Add --with-unit-tests for package unit harnesses.
 [positional-arguments]
 typecheck +packages_or_labels:
     python3 scripts/native-workflow.py --profile {{quote(native_profile)}} typecheck "$@"

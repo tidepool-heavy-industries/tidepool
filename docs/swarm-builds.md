@@ -68,9 +68,9 @@ starting another command. The supervisor does not claim arbitrary service cleanu
 
 ### Quick Rust feedback
 
-Use `just typecheck exomonad-workspace` to check a library and its unit
-harness. For a binary-only package, `just typecheck exomonad-cli` selects
-its binaries and their unit harnesses. To check one target, pass a build
+Use `just typecheck exomonad-workspace` to check a library. For a binary-only
+package, `just typecheck exomonad-cli` selects its binaries. Add
+`--with-unit-tests` to check the corresponding unit harnesses as well. To check one target, pass a build
 label from `just check-plan PACKAGE`, such as
 `just typecheck //exomonad/host:exomonad_host`. Multiple selectors share one
 Buck invocation. These commands request Rust `[check]` diagnostics. Use the

@@ -407,12 +407,21 @@ class NativeWorkflowTests(unittest.TestCase):
         _, calls = self.invoke(["check"])
         self.assertEqual(calls[0].args, ("build", ["//pkg:example", "//pkg:scenario_binary", "//pkg:unit"]))
 
-    def test_typecheck_focuses_on_the_library_and_its_unit_harness(self):
+    def test_typecheck_skips_unit_compilation_until_selected(self):
+        with patch.object(workflow, "roster", return_value=self.mixed_metadata()), \
+             patch.object(workflow, "buck", return_value=0) as buck, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(workflow.main(["typecheck", "example"]), 0)
+            buck.assert_called_once_with("build", ["//pkg:example[check]"], profile="fast-dev")
+            buck.reset_mock()
+            self.assertEqual(workflow.main(["typecheck", "//pkg:unit"]), 0)
+            buck.assert_called_once_with("build", ["//pkg:unit[check]"], profile="fast-dev")
+
+    def test_typecheck_can_include_the_unit_harness(self):
         data = self.mixed_metadata()
         data["packages"]["example"]["binaries"]["cli"] = {"build": "//pkg:cli"}
         with patch.object(workflow, "roster", return_value=data), \
              patch.object(workflow, "buck", return_value=7) as buck, contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(workflow.main(["typecheck", "example", "example"]), 7)
+            self.assertEqual(workflow.main(["typecheck", "--with-unit-tests", "example", "example"]), 7)
         buck.assert_called_once_with("build", ["//pkg:example[check]", "//pkg:unit[check]"], profile="fast-dev")
 
     def test_typecheck_accepts_exact_build_labels_and_packages_without_unit_or_library_targets(self):
@@ -424,7 +433,7 @@ class NativeWorkflowTests(unittest.TestCase):
              patch.object(workflow, "buck", return_value=0) as buck, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(workflow.main(["--profile", "debug", "typecheck", "derive", "cli",
                                             "root//pkg:scenario_binary"]), 0)
-        buck.assert_called_once_with("build", ["//cli:cli[check]", "//cli:unit[check]", "//derive:derive[check]",
+        buck.assert_called_once_with("build", ["//cli:cli[check]", "//derive:derive[check]",
                                                "//pkg:scenario_binary[check]"], profile="debug")
 
     def test_typecheck_refuses_empty_unknown_and_execution_selectors_before_buck(self):

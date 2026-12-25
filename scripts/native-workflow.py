@@ -162,7 +162,7 @@ def native_family_selection(data, registry, label):
     return None
 
 
-def compile_labels(packages, selected, *, kinds=TARGET_KINDS):
+def compile_labels(packages, selected, *, kinds=TARGET_KINDS, with_tests=True):
     """Resolve production and test consumers from the generated Cargo roster."""
     labels = set()
     for name in selected or sorted(packages):
@@ -185,20 +185,23 @@ def compile_labels(packages, selected, *, kinds=TARGET_KINDS):
                     directory, separator, target_label = label.removeprefix("//").partition(":")
                     if not label.startswith("//") or not directory or not separator or not target_label:
                         raise ValueError(f"{name}/{kind}/{target_name}: invalid {key} label {label!r}")
-                labels.update(target[key] for key in ("build", "test_build") if key in target)
+                if "build" in target:
+                    labels.add(target["build"])
+                if with_tests and "test_build" in target:
+                    labels.add(target["test_build"])
     if not labels:
         raise ValueError("no declared native consumers selected")
     return sorted(labels)
 
 
-def typecheck_labels(packages, selectors):
-    """Use the library and its unit harness by default, or binaries for a bin-only package."""
+def typecheck_labels(packages, selectors, *, with_unit_tests=False):
+    """Check the library or, for binary-only packages, the executables."""
     labels = set()
     explicit = set()
     for selector in selectors:
         if selector in packages:
             kind = "libraries" if packages[selector]["libraries"] else "binaries"
-            labels.update(compile_labels(packages, [selector], kinds=(kind,)))
+            labels.update(compile_labels(packages, [selector], kinds=(kind,), with_tests=with_unit_tests))
         else:
             explicit.add(canonical_label(selector))
     if explicit:
@@ -317,7 +320,9 @@ def main(argv=None):
     for name in ("suite", "suite-plan"):
         commands.add_parser(name).add_argument("package")
     commands.add_parser("quick")
-    commands.add_parser("typecheck").add_argument("packages_or_labels", nargs="+")
+    typecheck = commands.add_parser("typecheck")
+    typecheck.add_argument("--with-unit-tests", action="store_true", help="include unit harnesses of selected packages")
+    typecheck.add_argument("packages_or_labels", nargs="+")
     for name in ("check", "check-plan"):
         commands.add_parser(name).add_argument("packages", nargs="*")
     commands.add_parser("lint")
@@ -344,7 +349,7 @@ def main(argv=None):
         validate_libtest_arguments(arguments, family, alias)
         return execute("run", [target], arguments)
     if options.command == "typecheck":
-        labels = typecheck_labels(packages, options.packages_or_labels)
+        labels = typecheck_labels(packages, options.packages_or_labels, with_unit_tests=options.with_unit_tests)
         print("Rust typecheck targets:\n" + "\n".join(labels), file=sys.stderr, flush=True)
         return execute("build", labels)
     if options.command in ("check", "check-plan"):
