@@ -36,6 +36,12 @@ enum SessionPurpose {
     Campaign,
 }
 
+struct ClaimedRoot {
+    session_root: Arc<tempfile::TempDir>,
+    session_directory: tidepool_atomic_write::DirectoryAnchor,
+    host_incarnation: Arc<HostIncarnationLease>,
+}
+
 impl ModelFreeSession {
     /// Every recipe incarnation starts with the same assertion vocabulary.
     /// A reader exposes Reflect while retaining the typed absence of a provider.
@@ -124,25 +130,54 @@ impl ModelFreeSession {
         )
             -> Result<ResidentForest<ExomonadHandlerStack, CapturedOutput>>,
     ) -> Result<Self> {
-        let (session_root, capabilities) = match &purpose {
-            SessionPurpose::Recipe(root) => (
-                Arc::clone(root),
-                recipe_capabilities(
-                    config
-                        .workspace_inputs
-                        .as_ref()
-                        .ok_or("a recipe needs a frozen workspace")?,
-                )?,
-            ),
+        let session_root = match &purpose {
+            SessionPurpose::Recipe(root) => Arc::clone(root),
             #[cfg(test)]
-            SessionPurpose::Campaign => (
-                Arc::new(tempfile::tempdir()?),
-                admitted_capabilities(config.workspace_inputs.as_ref())?,
-            ),
+            SessionPurpose::Campaign => Arc::new(tempfile::tempdir()?),
         };
-        let session_directory =
-            tidepool_atomic_write::DirectoryAnchor::open_existing(session_root.path())?;
-        let host_incarnation = Arc::new(HostIncarnationLease::claim(&session_directory)?);
+        Self::with_host_lease(session_root, APPLICATION_SHUTDOWN_TIMEOUT, |claimed| {
+            Self::install_root(
+                claimed,
+                config,
+                transform,
+                conversation,
+                model_factory,
+                purpose,
+                configure_forest,
+            )
+        })
+        .await
+    }
+
+    async fn install_root(
+        claimed: ClaimedRoot,
+        config: &ActorHostConfig,
+        transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
+        conversation: Option<exomonad_actor::ConversationReader>,
+        model_factory: Option<Arc<dyn exomonad_actor::CellModelFactory>>,
+        purpose: SessionPurpose,
+        configure_forest: impl FnOnce(
+            ResidentForest<ExomonadHandlerStack, CapturedOutput>,
+            Arc<tidepool_runtime::session::CompiledTurn>,
+            &Path,
+        )
+            -> Result<ResidentForest<ExomonadHandlerStack, CapturedOutput>>,
+    ) -> Result<Self> {
+        let ClaimedRoot {
+            session_root,
+            session_directory,
+            host_incarnation,
+        } = claimed;
+        let capabilities = match &purpose {
+            SessionPurpose::Recipe(_) => recipe_capabilities(
+                config
+                    .workspace_inputs
+                    .as_ref()
+                    .ok_or("a recipe needs a frozen workspace")?,
+            )?,
+            #[cfg(test)]
+            SessionPurpose::Campaign => admitted_capabilities(config.workspace_inputs.as_ref())?,
+        };
         let worktree_directory = config.run_directory.child("check-worktrees")?;
         let (worktrees, bindings) =
             actor_worktree_resources_at(&worktree_directory, &config.workspace)?;
@@ -225,68 +260,27 @@ impl ModelFreeSession {
         if let Some(layers) = &source_layers {
             layers.bind_run(actor.identity().into());
         }
-        let root_installation = match tokio::time::timeout(
-            ROOT_POLICY_INSTALL_TIMEOUT,
-            deployments.recv(),
-        )
-        .await
-        {
+        let installation = match tokio::time::timeout(ROOT_POLICY_INSTALL_TIMEOUT, deployments.recv()).await {
             Ok(Some(LocalResidentDeployment::PolicyInstalled(installation)))
-                if installation.actor.identity() == actor.identity() =>
-            {
-                *installation
-            }
-            Ok(Some(LocalResidentDeployment::PolicyInstalled(installation))) => {
-                return Err(failed_root_start_cleanup(
-                    forest,
-                    hosted,
-                    format!(
-                        "received root policy installation for unexpected actor {:?}, expected {:?}",
-                        installation.actor.identity(),
-                        actor.identity()
-                    ),
-                )
-                .await);
-            }
-            Ok(Some(LocalResidentDeployment::Retired { actor, terminal })) => {
-                return Err(failed_root_start_cleanup(
-                    forest,
-                    hosted,
-                    format!(
-                        "root {actor:?} retired before installing its application: {terminal:?}"
-                    ),
-                )
-                .await);
-            }
-            Ok(Some(deployment)) => {
-                return Err(failed_root_start_cleanup(
-                    forest,
-                    hosted,
-                    format!(
-                        "received {} before root policy installation",
-                        deployment.kind()
-                    ),
-                )
-                .await);
-            }
-            Ok(None) => {
-                return Err(failed_root_start_cleanup(
-                    forest,
-                    hosted,
-                    "deployment channel closed before root policy installation".into(),
-                )
-                .await);
-            }
-            Err(_) => {
-                return Err(failed_root_start_cleanup(
-                    forest,
-                    hosted,
-                    format!(
-                        "timed out after {ROOT_POLICY_INSTALL_TIMEOUT:?} waiting for root policy installation"
-                    ),
-                )
-                .await);
-            }
+                if installation.actor.identity() == actor.identity() => Ok(*installation),
+            Ok(Some(LocalResidentDeployment::PolicyInstalled(installation))) => Err(format!(
+                "received root policy installation for unexpected actor {:?}, expected {:?}",
+                installation.actor.identity(), actor.identity(),
+            )),
+            Ok(Some(LocalResidentDeployment::Retired { actor, terminal })) => Err(format!(
+                "root {actor:?} retired before installing its application: {terminal:?}"
+            )),
+            Ok(Some(deployment)) => Err(format!(
+                "received {} before root policy installation", deployment.kind(),
+            )),
+            Ok(None) => Err("deployment channel closed before root policy installation".into()),
+            Err(_) => Err(format!(
+                "timed out after {ROOT_POLICY_INSTALL_TIMEOUT:?} waiting for root policy installation"
+            )),
+        };
+        let root_installation = match installation {
+            Ok(installation) => installation,
+            Err(cause) => return Err(failed_root_start_cleanup(forest, hosted, cause).await),
         };
         Ok(Self {
             session_root,
@@ -303,6 +297,42 @@ impl ModelFreeSession {
             root_installation,
         })
     }
+
+    // The install future owns every host handle it creates. After a refusal,
+    // drop that future before asking the lock owner to confirm physical release.
+    async fn with_host_lease<F: std::future::Future<Output = Result<Self>>>(
+        session_root: Arc<tempfile::TempDir>,
+        budget: Duration,
+        install: impl FnOnce(ClaimedRoot) -> F,
+    ) -> Result<Self> {
+        let session_directory =
+            tidepool_atomic_write::DirectoryAnchor::open_existing(session_root.path())?;
+        let host_incarnation = Arc::new(HostIncarnationLease::claim(&session_directory)?);
+        let mut released = host_incarnation.release_observation();
+        let claimed = ClaimedRoot {
+            session_root: Arc::clone(&session_root),
+            session_directory,
+            host_incarnation,
+        };
+        let error = match install(claimed).await {
+            Ok(session) => return Ok(session),
+            Err(error) => error,
+        };
+        let Err(detail) = await_host_lease_release(&mut released, budget).await else {
+            return Err(error);
+        };
+        match error.downcast::<UnconfirmedRootStart>() {
+            Ok(mut failed) => {
+                failed.cleanup.push_str("; ");
+                failed.cleanup.push_str(&detail);
+                Err(failed)
+            }
+            Err(cause) => Err(Box::new(UnconfirmedRootStart {
+                cause,
+                cleanup: detail,
+            })),
+        }
+    }
 }
 
 async fn failed_root_start_cleanup(
@@ -312,6 +342,9 @@ async fn failed_root_start_cleanup(
 ) -> Box<dyn std::error::Error> {
     let mut details = Vec::new();
     match tokio::time::timeout(FAILED_START_FOREST_SHUTDOWN_TIMEOUT, forest.shutdown()).await {
+        Ok(outcomes) if outcomes.is_empty() => {
+            details.push("no root shutdown receipt after admission".into());
+        }
         Ok(outcomes) => {
             for outcome in outcomes.into_iter().filter(|outcome| !outcome.is_confirmed()) {
                 details.push(format!("forest cleanup unconfirmed: {outcome:?}"));
@@ -329,16 +362,17 @@ async fn failed_root_start_cleanup(
         return runtime_error(cause);
     }
     Box::new(UnconfirmedRootStart {
-        cause,
+        cause: runtime_error(cause),
         cleanup: details.join("; "),
     })
 }
 
-/// Post-admission startup can fail independently of the previous swarm.
+/// Startup can fail independently of the previous swarm's shutdown.
 #[derive(Debug, thiserror::Error)]
 #[error("{cause}; startup cleanup unconfirmed: {cleanup}")]
 pub(super) struct UnconfirmedRootStart {
-    cause: String,
+    #[source]
+    cause: Box<dyn std::error::Error>,
     pub(super) cleanup: String,
 }
 
@@ -353,5 +387,62 @@ pub(super) async fn abort_hosted(
         Err(_) => Err(format!(
             "hosted root abort join exceeded {ABORT_JOIN_TIMEOUT:?}; completion is unconfirmed"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_install_distinguishes_a_released_host_from_a_retained_owner() {
+        for (retain, forest_failed) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let storage = Arc::new(tempfile::tempdir().unwrap());
+            let mut held = None;
+            let error = ModelFreeSession::with_host_lease(
+                Arc::clone(&storage),
+                Duration::ZERO,
+                |claimed| {
+                    if retain {
+                        held = Some(Arc::clone(&claimed.host_incarnation));
+                    }
+                    async move {
+                        // Simulate a last owner in the failed installation itself.
+                        let _owner = claimed;
+                        let refusal = runtime_error("root installation refused");
+                        if forest_failed {
+                            return Err(Box::new(UnconfirmedRootStart {
+                                cause: refusal,
+                                cleanup: "forest did not settle".into(),
+                            })
+                                as Box<dyn std::error::Error>);
+                        }
+                        Err(refusal)
+                    }
+                },
+            )
+            .await
+            .err()
+            .expect("installation must refuse");
+            assert!(error.to_string().contains("root installation refused"));
+            let failure = error.downcast_ref::<UnconfirmedRootStart>();
+            assert_eq!(failure.is_some(), retain || forest_failed, "{error}");
+            if let Some(failure) = failure {
+                assert_eq!(
+                    failure.cleanup.contains("physical host lease"),
+                    retain,
+                    "{error}"
+                );
+                assert_eq!(
+                    failure.cleanup.contains("forest did not settle"),
+                    forest_failed
+                );
+            }
+            drop(held);
+            let directory =
+                tidepool_atomic_write::DirectoryAnchor::open_existing(storage.path()).unwrap();
+            assert!(HostIncarnationLease::claim(&directory).is_ok());
+        }
     }
 }
