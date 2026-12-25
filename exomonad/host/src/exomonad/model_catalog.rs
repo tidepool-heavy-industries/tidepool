@@ -289,6 +289,23 @@ impl InferenceConfig {
     }
 }
 
+/// Recipes exercise native delegation without installing a cell model factory.
+#[derive(Clone, Copy)]
+pub(crate) enum RootGrantMode {
+    Live,
+    Recipe,
+}
+
+impl RootGrantMode {
+    fn operations(self) -> &'static [exomonad_tool::ModelOperation] {
+        use exomonad_tool::ModelOperation::{ForkAgent, ModelCall, SpawnAgent};
+        match self {
+            Self::Live => &[SpawnAgent, ForkAgent, ModelCall],
+            Self::Recipe => &[SpawnAgent, ForkAgent],
+        }
+    }
+}
+
 /// A defaults-only workspace can rehearse delegation in a recipe without
 /// configuring any inference transport. A child can only inherit this exact
 /// choice. The identity is local to the frozen selection, never a live catalog.
@@ -297,7 +314,6 @@ pub(crate) fn recipe_primary(
     defaults: AgentInferenceDefaults,
     ordinary: Vec<exomonad_tool::ActorEffectKey>,
 ) -> Result<exomonad_actor::ActorCapabilities, String> {
-    use exomonad_tool::ModelOperation;
     defaults.validate()?;
     let model = ResolvedModel {
         provider: "recipe".into(),
@@ -309,7 +325,7 @@ pub(crate) fn recipe_primary(
         &format!("recipe-{selection}"),
         "primary",
         [("primary", &model)],
-        &[ModelOperation::SpawnAgent, ModelOperation::ForkAgent],
+        RootGrantMode::Recipe,
         ordinary,
     )
 }
@@ -318,7 +334,7 @@ fn root_grants<'a>(
     catalog: &str,
     primary: &str,
     models: impl IntoIterator<Item = (&'a str, &'a ResolvedModel)>,
-    operations: &[exomonad_tool::ModelOperation],
+    mode: RootGrantMode,
     mut ordinary: Vec<exomonad_tool::ActorEffectKey>,
 ) -> Result<exomonad_actor::ActorCapabilities, String> {
     use exomonad_actor::{
@@ -342,7 +358,7 @@ fn root_grants<'a>(
                     .map_err(|error| error.to_string())?,
             );
         }
-        for &operation in operations {
+        for &operation in mode.operations() {
             grants.push(
                 ModelGrant::new(
                     ModelPermission {
@@ -366,18 +382,14 @@ fn root_grants<'a>(
 impl ResolvedCatalog {
     pub(crate) fn root_capabilities(
         &self,
+        mode: RootGrantMode,
         ordinary: Vec<exomonad_tool::ActorEffectKey>,
     ) -> Result<exomonad_actor::ActorCapabilities, String> {
-        use exomonad_tool::ModelOperation;
         root_grants(
             &self.identity,
             &self.primary,
             self.models.iter().map(|(key, model)| (key.as_str(), model)),
-            &[
-                ModelOperation::SpawnAgent,
-                ModelOperation::ForkAgent,
-                ModelOperation::ModelCall,
-            ],
+            mode,
             ordinary,
         )
     }
@@ -668,6 +680,7 @@ mod tests {
     #[test]
     fn root_grants_preserve_exact_catalog_provider_and_effort_for_delegation() {
         use exomonad_actor::AdmittedModelIdentity;
+        use exomonad_tool::ActorEffectKey::{Console, ModelCallDeepSeek};
         use exomonad_tool::ModelOperation;
         let mut config = fixture_config();
         config.models.get_mut("flash").unwrap().allowed_efforts = vec!["low".into(), "high".into()];
@@ -684,9 +697,6 @@ mod tests {
             .allowed
             .push("twin".into());
         let catalog = config.resolve().unwrap();
-        let caps = catalog
-            .root_capabilities(vec![exomonad_tool::ActorEffectKey::Console])
-            .unwrap();
         let primary = &catalog.models["flash"];
         let own = AdmittedModelIdentity::new(
             catalog.identity.clone(),
@@ -704,20 +714,34 @@ mod tests {
         .unwrap();
         let low = Reasoning::for_backend(Backend::DeepSeek, "low").unwrap();
         let max = Reasoning::for_backend(Backend::DeepSeek, "max").unwrap();
-        assert!(caps
-            .model_permissions()
-            .permits(ModelOperation::ForkAgent, &own, low));
-        assert!(caps
-            .model_permissions()
-            .permits(ModelOperation::ForkAgent, &twin, low));
-        for op in [ModelOperation::ModelCall, ModelOperation::SpawnAgent] {
-            assert!(caps.model_permissions().permits(op, &twin, low));
-            assert!(!caps.model_permissions().permits(op, &twin, max));
+        for (mode, has_model_calls) in [(RootGrantMode::Live, true), (RootGrantMode::Recipe, false)]
+        {
+            let caps = catalog
+                .root_capabilities(mode, vec![Console, ModelCallDeepSeek])
+                .unwrap();
+            assert!(caps.effect_keys().contains(&Console));
+            assert_eq!(
+                caps.effect_keys().contains(&ModelCallDeepSeek),
+                has_model_calls
+            );
+            let permissions = caps.model_permissions();
+            for selected in [&own, &twin] {
+                for operation in [ModelOperation::SpawnAgent, ModelOperation::ForkAgent] {
+                    assert!(permissions.permits(operation, selected, low));
+                    assert!(permissions.permits(operation, selected, primary.reasoning));
+                    assert!(!permissions.permits(operation, selected, max));
+                }
+                assert_eq!(
+                    permissions.permits(ModelOperation::ModelCall, selected, low),
+                    has_model_calls
+                );
+                assert!(!permissions.permits(ModelOperation::ModelCall, selected, max));
+            }
+            let conversation = caps.conversation_permission().unwrap();
+            assert!(conversation.permits(&own, low));
+            assert!(!conversation.permits(&twin, low));
+            assert!(!conversation.permits(&own, max));
         }
-        let conversation = caps.conversation_permission().unwrap();
-        assert!(conversation.permits(&own, low));
-        assert!(!conversation.permits(&twin, low));
-        assert!(!conversation.permits(&own, max));
     }
 
     #[test]
@@ -727,7 +751,29 @@ mod tests {
             .resolved_catalog()
             .unwrap()
             .unwrap();
-        let caps = catalog.root_capabilities(vec![]).unwrap();
+        let caps = catalog
+            .root_capabilities(RootGrantMode::Live, vec![])
+            .unwrap();
+        let recipe = catalog
+            .root_capabilities(RootGrantMode::Recipe, vec![])
+            .unwrap();
+        assert_eq!(
+            recipe.conversation_permission(),
+            caps.conversation_permission()
+        );
+        let delegation = caps
+            .model_permissions()
+            .grants()
+            .iter()
+            .filter(|grant| {
+                matches!(
+                    grant.permission().operation,
+                    ModelOperation::SpawnAgent | ModelOperation::ForkAgent
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(recipe.model_permissions().grants(), delegation.as_slice());
         let target = &catalog.models["flash"];
         let selection = tidepool_bridge_effects::ModelSelectionEnvelope {
             catalog_identity: catalog.identity.clone(),

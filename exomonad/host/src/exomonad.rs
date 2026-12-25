@@ -1421,7 +1421,7 @@ pub fn check_with_owned_compiler(
 }
 
 /// Check the authored next-swarm selection through its issued compiler service.
-/// The temporary capture never starts actors or provider work.
+/// Optional recipes run resident actors and tools without model inference.
 pub async fn check(
     workspace: Option<PathBuf>,
     recipes: bool,
@@ -1483,14 +1483,10 @@ async fn check_recipe_outcome(
     if !missing_effects.is_empty() {
         return Err(runtime_error(missing_effects.join("\n")));
     }
-    println!(
-        "Agent spec installability: every public child profile compiles the selected spec installation."
-    );
+    println!("Agent spec preflight passed for the selected root.");
     if run_recipes {
         crate::actor_host::recipe_checks::run(&workspace, &selected, recipe.as_deref()).await?;
-        println!(
-            "Recipe checks finished in isolated resident sessions; no native workers or providers launched."
-        );
+        println!("Recipe checks finished in isolated actor sessions with tools enabled. No inference providers launched.");
     } else {
         println!("No actors or providers launched; edits activate at the next swarm boundary.");
     }

@@ -631,6 +631,7 @@ pub(crate) fn admitted_capabilities(
         .and_then(|workspace| workspace.model_catalog.as_ref())
         .map(|catalog| {
             catalog.root_capabilities(
+                crate::exomonad::model_catalog::RootGrantMode::Live,
                 exomonad_actor::ActorCapabilities::default()
                     .effect_keys()
                     .to_vec(),
@@ -643,16 +644,14 @@ pub(crate) fn admitted_capabilities(
 pub(crate) fn recipe_capabilities(
     workspace: &crate::exomonad::workspace::FrozenWorkspace,
 ) -> Result<exomonad_actor::ActorCapabilities, Box<dyn std::error::Error>> {
-    if workspace.model_catalog.is_some() {
-        return Ok(admitted_capabilities(Some(workspace))?);
-    }
-    Ok(crate::exomonad::model_catalog::recipe_primary(
-        workspace.identity(),
-        workspace.config()?.defaults,
-        exomonad_actor::ActorCapabilities::default()
-            .effect_keys()
-            .to_vec(),
-    )?)
+    use crate::exomonad::model_catalog::{recipe_primary, RootGrantMode};
+    let ordinary = exomonad_actor::ActorCapabilities::default()
+        .effect_keys()
+        .to_vec();
+    Ok(match &workspace.model_catalog {
+        Some(catalog) => catalog.root_capabilities(RootGrantMode::Recipe, ordinary)?,
+        None => recipe_primary(workspace.identity(), workspace.config()?.defaults, ordinary)?,
+    })
 }
 
 fn next_actor_incarnation(actor: ActorRef) -> Result<ActorRef, Box<dyn std::error::Error>> {
