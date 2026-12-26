@@ -295,12 +295,14 @@ async fn cancelled_prefix_with_order(order: Option<CancellationOrder>) {
                 let installation =
                     EmbeddedPolicyInstallation::from_installation(&request_installation);
                 let dispatcher = Arc::new(EmbeddedDispatcher {
-                    attachment: super::super::provider_attachment::ProviderAttachment::admit(
-                        campaign.forest.clone(),
-                        campaign.actor.identity(),
-                    )
-                    .await
-                    .unwrap(),
+                    attachment: Arc::new(
+                        super::super::provider_attachment::ProviderAttachment::admit(
+                            campaign.forest.clone(),
+                            campaign.actor.identity(),
+                        )
+                        .await
+                        .unwrap(),
+                    ),
                     identity: identity.clone(),
                     issuer: campaign.actor.identity(),
                     recovery_notice: None,

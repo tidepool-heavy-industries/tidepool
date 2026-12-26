@@ -10,10 +10,12 @@ use parking_lot::Mutex as ParkingMutex;
 
 use exomonad_actor::{
     ActorAdmissionLease, ActorExitKind, ActorRef, ActorTerminal, HostedCheckpointAttachment,
-    HostedCheckpointCapture, HostedCheckpointCaptureError, KernelCallFailure, LocalActorRef,
-    LocalResidentInstallation, ResidentToolError, WorkbenchCancellationOutcome,
+    HostedCheckpointCapture, HostedCheckpointCaptureError, KernelCallFailure,
+    KernelInvocationFailure, LocalActorRef, LocalResidentInstallation, ResidentActorWorkbenchError,
+    ResidentToolError, WorkbenchCancellationOutcome,
 };
 use exomonad_tool::{ToolArguments, ToolInvocationContext};
+use futures_util::future::BoxFuture;
 use harness::{
     embedding::{
         AdmissionGuard, Conversation, EmbeddedError, EmbeddedRoundId, HostActor, HostControl,
@@ -1009,13 +1011,63 @@ impl EmbeddedActorBinding {
     }
 }
 
+// These handles cross every async Harness callback. Prove Send and Sync at
+// attachment so each future need not traverse the actor and compiler graphs.
+trait EmbeddedActorControl: Send + Sync {
+    fn identity(&self) -> ActorRef;
+    fn admit_transaction(&self) -> BoxFuture<'_, Result<ActorAdmissionLease, KernelCallFailure>>;
+    fn shutdown(
+        &self,
+        terminal: ActorTerminal,
+    ) -> BoxFuture<'_, Result<ActorTerminal, KernelInvocationFailure>>;
+}
+
+impl EmbeddedActorControl for LocalActorRef {
+    fn identity(&self) -> ActorRef {
+        LocalActorRef::identity(self)
+    }
+    fn admit_transaction(&self) -> BoxFuture<'_, Result<ActorAdmissionLease, KernelCallFailure>> {
+        Box::pin(LocalActorRef::admit_transaction(self))
+    }
+    fn shutdown(
+        &self,
+        terminal: ActorTerminal,
+    ) -> BoxFuture<'_, Result<ActorTerminal, KernelInvocationFailure>> {
+        Box::pin(LocalActorRef::shutdown(self, terminal))
+    }
+}
+
+trait ProviderAccess: Send + Sync {
+    fn validate(&self) -> BoxFuture<'_, Result<(), ResidentActorWorkbenchError>>;
+    fn initial_context_wire_observation(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<tidepool_bridge_effects::InitialContextObservation, ResidentActorWorkbenchError>,
+    >;
+}
+
+impl ProviderAccess for super::provider_attachment::ProviderAttachment {
+    fn validate(&self) -> BoxFuture<'_, Result<(), ResidentActorWorkbenchError>> {
+        Box::pin(self.validate())
+    }
+    fn initial_context_wire_observation(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<tidepool_bridge_effects::InitialContextObservation, ResidentActorWorkbenchError>,
+    > {
+        Box::pin(self.initial_context_wire_observation())
+    }
+}
+
 /// The exact actor and installation used by one bound harness conversation.
 /// The run runtime owns Store and its scheduler; this host supplies authority
 /// and an identity-only wake channel for their existing mailbox path.
 pub(super) struct EmbeddedHostActor {
-    attachment: super::provider_attachment::ProviderAttachment,
+    attachment: Arc<dyn ProviderAccess>,
     identity: HostIdentity,
-    actor: LocalActorRef,
+    actor: Box<dyn EmbeddedActorControl>,
     installation: Arc<EmbeddedPolicyInstallation>,
     store: Arc<Store>,
     wakes: mpsc::UnboundedSender<DurableMailboxWake>,
@@ -1056,9 +1108,9 @@ impl EmbeddedHostActor {
             .await
             .map_err(|error| EmbeddedError::Binding(error.to_string()))?;
         Ok(Self {
-            attachment,
+            attachment: Arc::new(attachment),
             identity,
-            actor,
+            actor: Box::new(actor),
             installation,
             store,
             wakes,
@@ -1220,7 +1272,7 @@ struct EmbeddedCancellationOwner {
 }
 
 struct EmbeddedDispatcher {
-    attachment: super::provider_attachment::ProviderAttachment,
+    attachment: Arc<dyn ProviderAccess>,
     initial_reasoning: Option<exomonad_actor::Reasoning>,
     identity: HostIdentity,
     issuer: ActorRef,
