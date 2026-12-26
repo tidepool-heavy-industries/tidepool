@@ -11,7 +11,7 @@ import Tidepool.Check
 collect :: Member RecipeCheck effects => CheckActor -> Eff effects ()
 collect lead = void $ turn lead $ T.unlines
   [ "observed <- awaitCandidates (candidateAdmissions batch)"
-  , "let proposals = submittedCandidates observed"
+  , "let report = reviewSubmissions observed"
   ]
 
 -- Use the same import and split across notebook items as an interactive lead.
@@ -21,6 +21,8 @@ mixed = do
   base <- git lead ["rev-parse", "HEAD"]
   void $ turn lead $ T.unlines
     [ "import Project.Forks"
+    , "import Data.List.NonEmpty (NonEmpty(..))"
+    , "import qualified Tidepool.Actors.Exomonad as A"
     , "let base = " <> gitOidLiteral base
     , "let job name = task name name [name] \"submit a clean commit\""
     , "let unavailable = " <> gitOidLiteral (T.replicate (T.length base) "0")
@@ -50,7 +52,15 @@ mixed = do
     , "respond (Produced result)"
     ]
   collect lead
-  assertCell lead "a partial batch cannot pass as a complete set" "proposals == Nothing"
+  assertCell lead "a partial batch keeps all problems alongside the successful reply" $ T.unlines
+    [ "case (observed, report) of"
+    , "  (CandidateObservationReady [CandidateResponseReceived a w receipt, CandidateSpawnNotAdmitted b err, CandidateResponseUnavailable c v why, CandidateResponseReceived d u blocked],"
+    , "   IncompleteBatch (SpawnFailed b' err' :| [ReplyFailed c' v' why', WorkerBlocked d' u' problem]) [Submitted a' w' accepted]) ->"
+    , "    [a,b,c,d] == [a',b',c',d'] && map A.agentIdentity [w,v,u] == map A.agentIdentity [w',v',u']"
+    , "      && fmap Produced accepted == receipt && fmap (uncurry Blocked) problem == blocked"
+    , "      && why == why' && case (err, err') of { (A.SpawnRefused x, A.SpawnRefused y) -> x == y; _ -> False }"
+    , "  _ -> False"
+    ]
   assertCell lead "the successful submission survives a refusal, cancellation and blocker" $ T.unlines
     [ "case observed of"
     , "  CandidateObservationReady [CandidateResponseReceived _ _ ok, CandidateSpawnNotAdmitted {}, CandidateResponseUnavailable {}, CandidateResponseReceived _ _ issue] -> case (responseValue ok, responseValue issue) of"
@@ -65,21 +75,38 @@ mixed = do
     , "let CandidateResponseReceived assigned actor reply = ok"
     , "let CandidateResponseReceived pending other issue = blocked"
     , "let Produced offered = responseValue reply"
-    , "let select rows = submittedCandidates (CandidateObservationReady rows)"
-    , "let veto row = select [row] == Nothing && select [ok, row] == Nothing"
+    , "let review rows = reviewSubmissions (CandidateObservationReady rows)"
+    , "let veto row = case (review [row], review [ok, row]) of { (IncompleteBatch _ [], IncompleteBatch _ [_]) -> True; _ -> False }"
     , "let claim outcome = CandidateResponseReceived assigned actor (reply { responseValue = outcome })"
     , "let draft = offered { candidateCommit = " <> gitOidLiteral draft <> " }"
+    , "let refused = CandidateRequestNotAdmitted assigned actor (RequestReservationRejected ReplyUnauthorized)"
+    , "let reused = assigned { taskSource = candidateCommit offered }"
     ]
-  assertCell lead "complete batches return exactly their proposals"
-    "select [] == Just [] && select [ok] == Just [(assigned, offered)]"
+  assertCell lead "complete batches return exactly their proposals" $ T.unlines
+    [ "case (review [], review [ok]) of"
+    , "  (ReadyForReview [], ReadyForReview [Submitted job worker receipt]) ->"
+    , "    job == assigned && A.agentIdentity worker == A.agentIdentity actor && fmap Produced receipt == reply"
+    , "  _ -> False"
+    ]
   assertCell lead "a refused spawn vetoes the batch" "veto missing"
   assertCell lead "a cancelled worker vetoes the batch" "veto stopped"
-  assertCell lead "a refused request vetoes the batch"
-    "veto (CandidateRequestNotAdmitted assigned actor (RequestReservationRejected ReplyUnauthorized))"
-  assertCell lead "a failed observation yields no proposals"
-    "submittedCandidates (CandidateObservationFailed (AwaitRejected ReplyInvalidReadiness)) == Nothing"
-  assertCell lead "submitting the starting commit vetoes the batch"
-    "veto (CandidateResponseReceived (assigned { taskSource = candidateCommit offered }) actor reply)"
+  assertCell lead "a refused request retains its worker and error" $ T.unlines
+    [ "case review [refused] of"
+    , "  IncompleteBatch (RequestFailed job worker (RequestReservationRejected ReplyUnauthorized) :| []) [] ->"
+    , "    veto refused && job == assigned && A.agentIdentity worker == A.agentIdentity actor"
+    , "  _ -> False"
+    ]
+  assertCell lead "a failed observation keeps the await error" $ T.unlines
+    [ "case reviewSubmissions (CandidateObservationFailed (AwaitRejected ReplyInvalidReadiness)) of"
+    , "  ObservationFailed (AwaitRejected ReplyInvalidReadiness) -> True"
+    , "  _ -> False"
+    ]
+  assertCell lead "a clean starting commit is still rejected" $ T.unlines
+    [ "let row = CandidateResponseReceived reused actor reply in case review [row] of"
+    , "  IncompleteBatch (CandidateRejected (Submitted job worker receipt) (StartingCommit :| []) :| []) [] ->"
+    , "    veto row && job == reused && A.agentIdentity worker == A.agentIdentity actor && fmap Produced receipt == reply"
+    , "  _ -> False"
+    ]
 
   -- The blocked worker also has uncommitted edits. Vary the claim on
   -- each real receipt to isolate blocking, HEAD mismatch and dirtiness.
@@ -94,6 +121,14 @@ mixed = do
     [ "candidateCommit draft /= taskSource pending"
     , "  && candidateAtSubmission draft (responseWorktree issue) == Right draft"
     , "  && veto (CandidateResponseReceived pending other (issue { responseValue = Produced draft }))"
+    ]
+  assertCell lead "one reply can reuse the starting commit and fail checkout review" $ T.unlines
+    [ "let noTree = reply { responseWorktree = A.NoBoundWorktree }"
+    , "    row = CandidateResponseReceived reused actor noTree"
+    , "in case (reviewCandidateAtSubmission offered A.NoBoundWorktree, review [row]) of"
+    , "  (Left reason, IncompleteBatch (CandidateRejected (Submitted job worker receipt) (StartingCommit :| [CheckoutRefused why]) :| []) []) ->"
+    , "    reason == why && job == reused && A.agentIdentity worker == A.agentIdentity actor && fmap Produced receipt == noTree"
+    , "  _ -> False"
     ]
   unchanged <- git lead ["rev-parse", "HEAD"]
   check "the candidate belongs to its own checkout" (unchanged == base && tip /= base)
@@ -147,9 +182,10 @@ joined = do
     ]
   let tips = reverse commits
   assertCell lead "every proposal belongs to the assigned task and exact commit" $ T.unlines
-    [ "case proposals of"
-    , "  Just ps -> map fst ps == jobs && map (candidateCommit . snd) ps == [" <> T.intercalate ", " (map gitOidLiteral tips) <> "]"
-    , "  Nothing -> False"
+    [ "case report of"
+    , "  ReadyForReview ps -> [job | Submitted job _ _ <- ps] == jobs"
+    , "    && [candidateCommit (responseValue reply) | Submitted _ _ reply <- ps] == [" <> T.intercalate ", " (map gitOidLiteral tips) <> "]"
+    , "  _ -> False"
     ]
   void $ git lead (["-c", "commit.gpgsign=false", "merge", "--no-ff", "--no-edit"] ++ tips)
   parents <- git lead ["show", "-s", "--format=%P", "HEAD"]

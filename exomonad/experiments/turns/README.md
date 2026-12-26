@@ -280,13 +280,19 @@ After `import Project.Forks`, collect the batch without dropping a refusal.
 
 ```haskell
 observed <- awaitCandidates (candidateAdmissions batch)
-let proposals = submittedCandidates observed
+let report = reviewSubmissions observed
 ```
 
-`Just` pairs each task with a candidate whose commit differs from the
-task's source and matches the clean checkout at submission. Check the
-task order against your assignments, then review the commits. On `Nothing`,
-inspect `observed` for individual replies, blockers and failed admissions.
+Only `ReadyForReview` clears the batch for diff review. Match each
+`Submitted job worker receipt` against the original assignments in order.
+The commit in `responseValue receipt` differs from the task's source and
+matches the clean checkout observed at submission. Check its parent, paths
+and diff before merging.
+
+`IncompleteBatch` keeps every problem alongside the usable replies, each
+in task order. Resolve the failures before treating the batch as complete.
+`ObservationFailed` carries the await error. Keep the original admissions
+so you can inspect the outstanding requests without spawning another batch.
 
 Exercise both outcomes without inference.
 
