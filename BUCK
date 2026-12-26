@@ -33,7 +33,6 @@ export_file(name = "actor_skill_exomonad_command", src = ".exomonad/workspace/sk
 export_file(name = "actor_skill_exomonad_define_actors", src = ".exomonad/workspace/skills/exomonad-define-actors/SKILL.md", visibility = ["PUBLIC"])
 export_file(name = "actor_skill_exomonad_agent_spec", src = ".exomonad/workspace/skills/exomonad-agent-spec/SKILL.md", visibility = ["PUBLIC"])
 
-export_file(name = "test_fixture_manifest", src = "build/test-fixtures.json", visibility = ["PUBLIC"])
 
 export_file(name = "workspace_clippy", src = ".clippy.toml", visibility = ["PUBLIC"])
 filegroup(
@@ -58,7 +57,7 @@ filegroup(
     name = "qualification_inputs",
     srcs = {source: source for source in glob([
         "BUCK", "Cargo.toml", "Cargo.lock", "flake.nix", "flake.lock", ".buckconfig", ".gitmodules", ".clippy.toml",
-        "build/test-fixtures.json", "build/native_profile.bzl", "build/native-workspace-gitlink.json",
+        "build/native_profile.bzl", "build/native-workspace-gitlink.json",
         ".exomonad/workspace/**/*.hs", ".exomonad/workspace/**/*.md", ".exomonad/workspace/**/*.toml", ".exomonad/workspace/**/*.nix",
     ])},
     visibility = ["PUBLIC"],

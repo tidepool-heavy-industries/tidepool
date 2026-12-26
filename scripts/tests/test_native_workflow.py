@@ -60,7 +60,12 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertEqual(self.execute("build", "example")[-2:], ["//pkg:lib[static_pic]", "//pkg:bin"])
         self.assertEqual(self.execute("build", "//pkg:lib")[-1], "//pkg:lib[static_pic]")
         self.assertEqual(self.execute("build", "//pkg:bin", "--out", "path")[-3:],
-                         ["//pkg:bin", "--out", "path"])
+                         ["--out", "path", "//pkg:bin"])
+        for arguments in (["--show-output", "//pkg:lib"], ["//pkg:lib", "--show-output"]):
+            self.assertEqual(self.execute("build", *arguments)[-2:], ["--show-output", "//pkg:lib[static_pic]"])
+        self.assertEqual(self.execute("build", "example", "--show-output")[-3:],
+                         ["--show-output", "//pkg:lib[static_pic]", "//pkg:bin"])
+        self.assertEqual(self.execute("build", "//pkg:lib[check]")[-1], "//pkg:lib[check]")
         for selector in ("example", "//pkg:unit", "//pkg:pure", "//pkg:alias"):
             args = self.execute("compile-tests", selector)
             self.assertEqual(args[-1], "//pkg:unit")
@@ -88,6 +93,14 @@ class NativeWorkflowTests(unittest.TestCase):
                          ["//pkg:pure", "//pkg:hosted", "--", "--timeout", "13"])
         self.assertEqual(self.execute("test", "//pkg:measure")[-1], "//pkg:measure")
 
+    def test_quick_links_the_derive_crate_and_executes_all_other_units(self):
+        suites = {label: suite("tidepool_ordinary") for label in workflow.QUICK}
+        with patch.object(workflow, "query", return_value=suites):
+            self.assertEqual(workflow.main(["quick"]), 0)
+        build, tests = (call.args[0] for call in self.calls.call_args_list)
+        self.assertEqual(build[-1], "//tidepool/bridge-derive:tidepool_bridge_derive[static_pic]")
+        self.assertEqual(tests[-len(suites):], list(suites))
+
     def test_named_selection_and_executor_deadline_are_forwarded_in_order(self):
         flags = ["--exact", "one", "--exact", "two", "--expected-count", "2", "--jobs", "1"]
         args = self.execute("--profile", "debug", "test", "root//pkg:hosted", *flags)
@@ -99,7 +112,7 @@ class NativeWorkflowTests(unittest.TestCase):
 
     def test_cannot_claim_a_pass_by_listing_or_overriding_target_policy(self):
         for flag in ("--list", "--list-tests", "--resource-env=X", "--declared-count=1",
-                     "--help", "-h", "--execution-contract", "--execution-family", "--declared-exact"):
+                     "--help", "-h", "-hh", "-hfoo", "-ll", "--execution-contract", "--execution-family", "--declared-exact"):
             with self.subTest(flag=flag), self.assertRaises(ValueError):
                 workflow.main(["test", "//pkg:alias", flag])
         self.calls.assert_not_called()

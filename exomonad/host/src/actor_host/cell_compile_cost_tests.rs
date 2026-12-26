@@ -12,19 +12,13 @@
 //! native code, heap residency, and installed-program ownership without
 //! scraping human prose.
 //!
-//! To run it: start one persistent daemon with phase timing on, then point
-//! this test at it.
+//! The measurement target owns the compiler service and its logs.
 //!
 //! ```text
-//! TIDEPOOL_TIMING=1 just daemon-start DESCRIPTOR
-//! TIDEPOOL_EXTRACT_DAEMON_SOCKET=SOCKET \
-//!   just test-lib tidepool --ignored \
+//! swarm-build just test //exomonad/host:exomonad_host_measurements_tests --ignored \
 //!   --exact actor_host::cell_compile_cost_tests::cell_compile_cost_measurement \
-//!   --expected-count 1 --output-dir PRIVATE_REPORT_DIRECTORY
+//!   --output-dir PRIVATE_REPORT_DIRECTORY --retain-artifacts --trace-profile full
 //! ```
-//!
-//! `compiler.log` then carries one `tidepool-timing phase=… ms=…` line per
-//! phase per request — the per-request split this test's counts do not have.
 
 use std::time::Instant;
 

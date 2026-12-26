@@ -95,11 +95,29 @@ def tags(attrs):
     return set(attrs.get("labels", []))
 
 
+def build_targets(selectors, profile):
+    # Keep Buck output selection and explicit subtargets intact while resolving
+    # package names and choosing actual artifacts for ordinary library labels.
+    options, raw, names = [], [], []
+    args = iter(selectors)
+    for arg in args:
+        if arg == "--out":
+            destination = next(args, None)
+            if not destination:
+                raise ValueError("--out needs a destination")
+            options.extend([arg, destination])
+        elif arg.startswith("-"):
+            options.append(arg)
+        elif arg.startswith(("//", "root//")) and ("[" in arg or arg.endswith((":", "..."))):
+            raw.append(arg)
+        else:
+            names.append(arg)
+    if not names and not raw:
+        raise ValueError("build requires packages or labels")
+    return options + raw + (compilation("build", names, profile) if names else [])
+
+
 def compilation(command, selectors, profile):
-    # Preserve explicit Buck output options, patterns and subtarget requests.
-    if command == "build" and any(arg.startswith("-") or "[" in arg or
-                                  arg.endswith((":", "...")) for arg in selectors):
-        return selectors
     labels = {}
     for pattern, package, targets in select(selectors, profile):
         selected = []
@@ -156,7 +174,7 @@ def test_command(command, selector, arguments, profile):
                 raise ValueError(f"{name} does not declare a discovery protocol")
             arguments = ["--list-tests" if "haskell_component_suite" in kinds else "--list"]
         elif any(arg.split("=")[0] in {"--list", "--list-tests", "-l", "--help", "-h", "--resource-env", "--"}
-                 or arg.startswith(("--execution-", "--declared-")) for arg in arguments):
+                 or arg.startswith(("--execution-", "--declared-", "-h", "-l")) for arg in arguments):
             raise ValueError("use 'just tests' for discovery. Test policy belongs to the target")
     return execute_tests(targets, profile, arguments=arguments, details=True)
 
@@ -187,27 +205,29 @@ def check_haskell_projection():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=PROFILES, default="fast-dev")
-    commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("check", "build", "compile-tests", "lint", "fixtures-check"):
-        commands.add_parser(command).add_argument("targets", nargs=argparse.REMAINDER)
-    commands.add_parser("tests").add_argument("selector")
-    test = commands.add_parser("test")
-    test.add_argument("selector")
-    test.add_argument("arguments", nargs=argparse.REMAINDER)
-    for command in ("quick", "verify", "g3-contracts"):
-        commands.add_parser(command)
+    parser.add_argument("command", choices=("build", "check", "compile-tests", "lint", "tests",
+                                            "test", "quick", "verify", "fixtures-check", "g3-contracts"))
+    parser.add_argument("targets", nargs=argparse.REMAINDER)
     options = parser.parse_args(argv)
-    command, profile = options.command, options.profile
+    command, profile, args = options.command, options.profile, options.targets
     execute = partial(buck, profile=profile)
+    if command in ("quick", "verify", "g3-contracts") and args:
+        parser.error(f"{command} takes no arguments")
+    if command == "build":
+        return execute("build", build_targets(args, profile))
     if command in ("test", "tests"):
-        return test_command(command, options.selector, getattr(options, "arguments", []), profile)
-    if command in ("check", "compile-tests", "build", "lint"):
-        return execute("build", compilation(command, options.targets, profile), preemptible=command == "check")
+        if not args or (command == "tests" and len(args) != 1):
+            parser.error(f"{command} requires one package or label")
+        return test_command(command, args[0], args[1:], profile)
+    if command in ("check", "compile-tests", "lint"):
+        return execute("build", compilation(command, args, profile), preemptible=command == "check")
     if command == "g3-contracts":
         return execute("build", ["//scripts:g3_contract_check"])
     if command == "quick":
-        return execute_tests(query(QUICK, profile), profile)
-    cohorts = (options.targets or COHORTS) if command == "fixtures-check" else COHORTS
+        # The derive crate has no unit harness.
+        return execute("build", ["//tidepool/bridge-derive:tidepool_bridge_derive[static_pic]"]) or execute_tests(
+            query(QUICK, profile), profile)
+    cohorts = (args or COHORTS) if command == "fixtures-check" else COHORTS
     if set(cohorts) - set(COHORTS) or len(set(cohorts)) != len(cohorts):
         raise ValueError(f"unknown or duplicate cohorts {cohorts!r}, available: {', '.join(COHORTS)}")
     corpus = ["//bridge/haskell:corpus_" + c.replace("-", "_") + "_test" for c in cohorts]

@@ -592,7 +592,7 @@ def parse_args(argv, *, require_binary=True):
         help='run this exact fully qualified test name; may be repeated',
     )
     parser.add_argument(
-        '--expected-count', type=int,
+        '--expected-count', type=int, action=SingleSelection,
         help='require this many selected tests (defaults to the number of --exact names)',
     )
     parser.add_argument(

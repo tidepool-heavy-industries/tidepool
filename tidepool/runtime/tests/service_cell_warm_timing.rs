@@ -7,7 +7,7 @@
 //! A minimal trace retains compile summaries and executed request identities.
 //!
 //! ```text
-//! just test-target tidepool-runtime session \
+//! just test //tidepool/runtime:session \
 //!   --exact service_cell_warm_timing::two_ordinary_cells_report_checked_world_reuse \
 //!   --expected-count 1 --output-dir "$(mktemp -d)" --retain-artifacts --trace-profile full
 //! ```

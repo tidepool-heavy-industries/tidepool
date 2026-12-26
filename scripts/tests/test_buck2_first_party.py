@@ -91,6 +91,10 @@ class FirstPartySources(unittest.TestCase):
                     self.assertEqual(wrapper["args"][0], f"$(location :{name}_binary)")
                     cases = [] if label == name else rule["aliases"][label]
                     self.assertEqual(options(wrapper["args"], "--declared-exact"), cases)
+                    if cases:
+                        self.assertEqual(options(wrapper["args"], "--declared-jobs"), ["1"])
+                        self.assertEqual(options(wrapper["args"], "--declared-timeout"), ["600"])
+                        self.assertEqual(wrapper["test_rule_timeout_ms"], 14400000)
                     self.assertEqual(len(cases), len(set(cases)), label)
                     self.assertEqual(wrapper["labels"], ["tidepool_ordinary" if label == name else "tidepool_alias", f"test_binary=:{name}_binary"])
         self.assertEqual(grouped, {

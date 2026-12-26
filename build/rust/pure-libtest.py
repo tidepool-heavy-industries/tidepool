@@ -26,11 +26,17 @@ def parse_args(argv, *, require_binary=True):
     parser.add_argument('--declared-exact', action='append', default=[])
     parser.add_argument('--exact', action='append', dest='exact_names', default=[])
     parser.add_argument('--list', action='store_true')
+    parser.add_argument('--declared-timeout', type=float, action=Once)
+    parser.add_argument('--declared-jobs', type=int, action=Once)
     parser.add_argument('--jobs', type=int, action=Once)
     parser.add_argument('--expected-count', type=int, action=Once)
     parser.add_argument('--timeout', type=float, action=Once)
     parser.add_argument('--output-dir', type=Path, action=Once)
     args = parser.parse_args(argv)
+    if args.jobs is None:
+        args.jobs = args.declared_jobs
+    if args.timeout is None:
+        args.timeout = args.declared_timeout
     if any(n is not None and n <= 0 for n in (args.jobs, args.expected_count, args.timeout)):
         parser.error('jobs, count and timeout must be positive')
     if args.timeout is not None and not math.isfinite(args.timeout):

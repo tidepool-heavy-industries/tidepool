@@ -124,6 +124,11 @@ class IsolatedLibtestTests(unittest.TestCase):
         self.assertEqual(options.exact_names, ['suite::first', 'suite::second'])
         self.assertEqual(options.expected_count, 2)
 
+    def test_cannot_replace_a_mismatched_count_with_a_second_count(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
+            self.parse_arguments(['--expected-count', '99', '--expected-count', '1'], require_binary=False)
+        self.assertEqual(refused.exception.code, 2)
+
     def test_execution_parser_still_requires_and_resolves_the_binary(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
             self.parse_arguments(['--exact', 'suite::works', '--expected-count', '1'])

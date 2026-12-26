@@ -65,6 +65,15 @@ class PureLibtest(unittest.TestCase):
         self.assertEqual(command.args[0][-5:], ['--test-threads', '2', '--exact', 'module::short', 'other'])
         self.assertEqual(command.kwargs['timeout'], 15)
 
+    def test_declared_alias_keeps_its_deadline_and_allows_an_explicit_shorter_timeout(self):
+        for extra, expected in (([], 600), (['--timeout', '20'], 20)):
+            self.invoke('--declared-exact', 'module::short', '--declared-timeout', '600',
+                        '--declared-jobs', '1', *extra)
+            self.assertEqual(self.status, 0, self.text)
+            command, = self.commands
+            self.assertEqual(command.kwargs['timeout'], expected)
+            self.assertEqual(command.args[0][-4:], ['--test-threads', '1', '--exact', 'module::short'])
+
     def test_full_selection_uses_one_group_and_no_filter(self):
         extra = 'test module::shorter - should panic ... ok\ntest other ... ok'
         result = ONE.replace('running 1 test', 'running 3 tests\n' + extra)

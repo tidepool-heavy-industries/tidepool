@@ -94,14 +94,27 @@ def tidepool_rust_test_cases(name, binary, aliases = {}, disposition = "ordinary
             kwargs.get("haskell_worker") or kwargs.get("ignored") or
             kwargs.get("run_env") or kwargs.get("exact_tests")):
             fail("grouped libtest requires a self-contained ordinary suite")
+        if kwargs.get("expected_count") != None:
+            fail("grouped libtest counts come from discovery or exact names")
         for label, names in [(name, [])] + list(aliases.items()):
             args = ["$(location " + binary + ")"]
+            jobs = kwargs.get("jobs")
+            timeout = kwargs.get("timeout", 300)
+            deadline = kwargs.get("test_rule_timeout_ms")
+            if names and jobs == None:
+                jobs, timeout, deadline = 1, 600, 14400000
+            if timeout <= 0 or (jobs != None and jobs <= 0) or (deadline != None and deadline <= 0):
+                fail("grouped libtest requires positive jobs and timeouts")
+            args.extend(["--declared-timeout", str(timeout)])
+            if jobs != None:
+                args.extend(["--declared-jobs", str(jobs)])
             for case in names:
                 args.extend(["--declared-exact", case])
             sh_test(
                 name = label,
                 labels = ["tidepool_alias" if names else "tidepool_ordinary", "test_binary=" + binary],
                 test = "//build/rust:pure_libtest",
+                test_rule_timeout_ms = deadline,
                 args = args,
                 env = kwargs.get("env", {}),
                 visibility = kwargs.get("visibility", []),

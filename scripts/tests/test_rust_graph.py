@@ -28,6 +28,9 @@ class RustGraph(unittest.TestCase):
         self.lints.write_text('NATIVE_LINT_ALLOW = []\nNATIVE_LINT_WARN = ["unused"]\n'
                               'NATIVE_LINT_DENY = ["clippy::dbg_macro"]\nNATIVE_LINT_FORBID = []\n')
         self.buck = self.root / "demo/BUCK"
+        fixtures = self.root / "bridge/testing/BUCK"
+        fixtures.parent.mkdir(parents=True)
+        fixtures.write_text('filegroup(name="haskell_test_fixtures", srcs={"sample.hs": ":fixture"})')
         self.outputs = self.root / "build/protocol/outputs.txt"
         self.outputs.parent.mkdir(parents=True)
         self.outputs.touch()
@@ -95,6 +98,14 @@ class RustGraph(unittest.TestCase):
             return graph.check(self.root, self.metadata, no_default)
         finally:
             self.assertEqual(self.buck.read_text(), contents)
+
+    def test_runtime_fixtures_must_appear_in_declared_resource_tree(self):
+        source = self.buck.parent / "tests/helper.rs"
+        source.write_text('fn read() { fixture_source("sample.hs"); }')
+        self.assertEqual(self.check(), 4)
+        source.write_text('fn read() { fixture_source("missing.hs"); }')
+        with self.assertRaisesRegex(ValueError, "undeclared Haskell fixture 'missing.hs'"):
+            self.check()
 
     def test_library_and_unit_can_share_a_source_group(self):
         self.assertEqual(self.check(), 4)

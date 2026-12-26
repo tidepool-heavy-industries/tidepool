@@ -3,6 +3,7 @@
 
 import ast
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -223,6 +224,18 @@ def check_sources(root, package, target, owner, attrs, rules, is_test, generated
         raise ValueError(f"{owner}: missing sources in {source_rule}: {sorted(missing)}")
 
 
+def check_fixtures(root, files):
+    # These runtime reads do not create rustc include dependencies.
+    _, fixtures = read_rules(root / "bridge/testing/BUCK")["haskell_test_fixtures"]
+    declared = fixtures["srcs"]
+    for file in sorted(files):
+        for relative in re.findall(r'\bfixture_source\s*\(\s*"([^"]+)"', (root / file).read_text()):
+            path = Path(relative)
+            if (path.is_absolute() or ".." in path.parts or path.as_posix() != relative
+                    or "\\" in relative or path.suffix != ".hs" or relative not in declared):
+                raise ValueError(f"{file}: invalid or undeclared Haskell fixture {relative!r}")
+
+
 def check_test_execution(owner, label, rules):
     macro, attrs = rules[label]
     binary = ":" + label + ("_binary" if macro == TEST else "")
@@ -245,6 +258,7 @@ def check(root, metadata, no_default=()):
     if errors:
         raise ValueError("\n".join(errors))
     count = 0
+    test_sources = set()
     for key in sorted(members):
         package = packages[key]
         name = package["name"]
@@ -288,7 +302,12 @@ def check(root, metadata, no_default=()):
                 edges = {edge for edge in edges if edge[1] in protocol_labels}
             expect(owner, "dependencies", declared, edges)
             check_sources(root, package, target, owner, attrs, rules, role == TEST, generated)
+            if role == TEST:
+                group = rules[attrs["srcs_filegroup"].removeprefix(":")][1]
+                test_sources.update(path for key, path in group["mapped_srcs"].items()
+                                    if key.endswith(".rs") and not key.startswith(("//", ":")))
             count += 1
+    check_fixtures(root, test_sources)
     return count
 
 

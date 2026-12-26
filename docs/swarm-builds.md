@@ -397,8 +397,8 @@ already includes the bootstrap checkout. The 50-turn and eight-actor
 minimal cases keep host timing collection disabled.
 
 The runtime `durable_measurements` family requires an explicit existing absolute
-parent through `--retained-workspace /absolute/evidence/parent`. The frontend
-validates it before Buck starts, and the runner binds only that declared path
+parent through `--retained-workspace /absolute/evidence/parent`. The runner
+validates the path before execution and binds only that declared path
 into the delegated child. An ambient workspace variable does not satisfy the
 requirement. Each case creates and retains its own `durable-workspace-*` child;
 the runner does not invent a retained evidence destination.
