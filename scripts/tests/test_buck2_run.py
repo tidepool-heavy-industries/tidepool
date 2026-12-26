@@ -329,13 +329,13 @@ from pathlib import Path
 root = Path.cwd()
 binary = root / 'buck-out/libtest'
 resource = root / 'buck-out/resource'
+gate = os.environ.get('COMMAND_GATE')
+if gate:
+    (root / gate).touch()
+    while not (root / (gate + '-release')).exists():
+        time.sleep(0.01)
+    sys.exit(0)
 if sys.argv[1] == 'build':
-    gate = os.environ.get('BUILD_GATE')
-    if gate:
-        (root / gate).touch()
-        while not (root / (gate + '-release')).exists():
-            time.sleep(0.01)
-        sys.exit(0)
     binary.unlink(missing_ok=True)
     resource.write_text('replaced')
     (root / 'mutated').touch()
@@ -403,9 +403,9 @@ os.execv(sys.executable, [sys.executable, str(root / 'isolated-libtest.py'),
     def test_compile_only_builds_overlap_while_consumers_wait(self):
         self.custody_fixture()
         build = ("build", "--local-only", "-c", "remote.enabled=false", "-c", "tidepool.profile=fast-dev")
-        first = self.start_custody_command(*build, "//pkg:a", "//pkg:b", BUILD_GATE="first")
+        first = self.start_custody_command(*build, "//pkg:a", "//pkg:b", COMMAND_GATE="first")
         self.wait_path(self.root / "first", first)
-        second = self.start_custody_command(*build, "//build/package:local_runtime", BUILD_GATE="second")
+        second = self.start_custody_command(*build, "//build/package:local_runtime", COMMAND_GATE="second")
         self.wait_path(self.root / "second", second)
         self.assertIsNone(first.poll())
         # A bare invocation omits the local execution and configuration overrides.
@@ -427,6 +427,33 @@ os.execv(sys.executable, [sys.executable, str(root / 'isolated-libtest.py'),
         for process in (run, output, bare):
             _, stderr = process.communicate(timeout=10)
             self.assertEqual(process.returncode, 0, stderr)
+
+    def test_buck_owned_commands_overlap_but_external_consumers_wait(self):
+        self.custody_fixture()
+        profile = ("-c", "remote.enabled=false", "-c", "tidepool.profile=fast-dev")
+        local = ("--local-only", *profile)
+        commands = {
+            "test": ("test", *local, "--print-passing-details", "//pkg:test", "--",
+                     "--test-arg", "--exact", "--test-arg", "my_test"),
+            "build": ("build", *local, "--preemptible", "ondifferentstate", "//pkg:lib[check]"),
+            "query": ("uquery", *profile, "--json", "--output-attribute", "^timeout$", "//pkg:test"),
+        }
+        active = {}
+        for name, args in commands.items():
+            process = self.start_custody_command(*args, COMMAND_GATE=name)
+            self.wait_path(self.root / name, process)
+            active[name] = process
+        consumer = self.start_custody_command("run", *local, "//pkg:test", "--", "--exact", "case")
+        self.assert_waiting(consumer)
+        for name, process in active.items():
+            self.assertIsNone(process.poll())
+            (self.root / (name + "-release")).touch()
+            _, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stderr)
+        self.wait_path(self.root / "entered", consumer)
+        (self.root / "release").touch()
+        _, stderr = consumer.communicate(timeout=10)
+        self.assertEqual(consumer.returncode, 0, stderr)
 
     def test_build_waits_through_counted_cases_and_successor_exec(self):
         self.custody_fixture()
