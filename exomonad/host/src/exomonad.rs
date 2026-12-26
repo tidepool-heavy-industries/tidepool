@@ -1596,17 +1596,6 @@ async fn init_outcome(
         agent: agent.clone(),
     };
     admit_run_launch(&run_root, &coordinates).await?;
-    // Both the runtime and workspace source capture now belong to the run.
-    // Losing this optional notice keeps the caller's lease until init exits.
-    if let Some(path) = options.admission_socket {
-        let result = std::os::unix::net::UnixDatagram::unbound().and_then(|socket| {
-            socket.set_nonblocking(true)?;
-            socket.send_to(b"admitted-v1", path)
-        });
-        if let Err(error) = result {
-            tracing::warn!(%error, "could not notify caller of run admission");
-        }
-    }
     if let Some(resources) = &coordinates.run_resources {
         let observation = resources
             .admit()
@@ -1696,6 +1685,18 @@ async fn init_outcome(
             HostCommandError::other(error),
         )
         .await);
+    }
+    // The run owns its inputs and the tmux name. Releasing before creation
+    // lets a competing init replace run-id while the session still looks free.
+    // Losing this optional notice keeps the caller's lease until init exits.
+    if let Some(path) = options.admission_socket {
+        let result = std::os::unix::net::UnixDatagram::unbound().and_then(|socket| {
+            socket.set_nonblocking(true)?;
+            socket.send_to(b"admitted-v1", path)
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not notify caller of run admission");
+        }
     }
     if let Err(error) = compiler_service.wait_ready(&compiler_deployment).await {
         return Err(settle_startup_failure(
