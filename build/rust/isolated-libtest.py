@@ -585,13 +585,15 @@ def parse_args(argv, *, require_binary=True):
                         help='target-declared alias count, checked before public selection')
     parser.add_argument('--resource-env', action='append', default=[], metavar='NAME',
                         help='resolve this declared single-path environment input before any test process')
+    parser.add_argument('--list', action='store_true',
+                        help='list selected cases without preparing or running them')
     parser.add_argument(
         '--exact', action='append', dest='exact_names', metavar='TEST_NAME',
         help='run this exact fully qualified test name; may be repeated',
     )
     parser.add_argument(
         '--expected-count', type=int,
-        help='require exactly this many selected tests before execution',
+        help='require this many selected tests (defaults to the number of --exact names)',
     )
     parser.add_argument(
         '--ignored', action='store_true', default=None,
@@ -677,7 +679,7 @@ def parse_args(argv, *, require_binary=True):
     if options.expected_count is not None and options.expected_count <= 0:
         parser.error('--expected-count must be positive')
     if options.exact_names and options.expected_count is None:
-        parser.error('--expected-count is required with --exact')
+        options.expected_count = len(options.exact_names)
     if options.exact_names and len(options.exact_names) != len(set(options.exact_names)):
         parser.error('--exact names must be unique')
     return options
@@ -2161,12 +2163,19 @@ def main(argv=None):
             options.trace_profile = family_trace_profile(requirement, options.trace_profile)
             if options.transaction_gc_diagnostic:
                 validate_transaction_gc(requirement, options.trace_profile, options.retain_artifacts)
-            os.environ.update(retained_workspace_binding(requirement, options.retained_workspace))
-            resolve_resource_environment(options.resource_env)
-            selected_environment = project_family_environment(requirement, options.resource_env,
-                execution_contract.declared_environment_names(contract))
-            os.environ.clear()
-            os.environ.update(selected_environment)
+            declared_environment = execution_contract.declared_environment_names(contract)
+            if options.list:
+                # Discovery needs only the binary and static family settings.
+                for name in declared_environment | execution_contract.COMPILER_ENV:
+                    os.environ.pop(name, None)
+                os.environ.update(requirement['env'])
+            else:
+                os.environ.update(retained_workspace_binding(requirement, options.retained_workspace))
+                resolve_resource_environment(options.resource_env)
+                selected_environment = project_family_environment(
+                    requirement, options.resource_env, declared_environment)
+                os.environ.clear()
+                os.environ.update(selected_environment)
             all_names = names(options.binary)
             ignored_names = set(names(options.binary, '--ignored'))
             assignment = execution_contract.validate_discovery(contract, all_names)
@@ -2191,6 +2200,11 @@ def main(argv=None):
         if INTERRUPT_SIGNAL is not None:
             print(f'libtest runner interrupted by signal {INTERRUPT_SIGNAL}', file=sys.stderr)
             return 128 + INTERRUPT_SIGNAL
+
+        if options.list:
+            for name in selected:
+                print(f'{name}: test')
+            return 0
 
         if options.output_dir is not None:
             try:
@@ -2236,7 +2250,7 @@ def main(argv=None):
                     options.compiler_diagnostics,
                     transaction_gc_diagnostic=options.transaction_gc_diagnostic,
                     compiler_lanes=options.compiler_lanes,
-                    declared_environment=execution_contract.declared_environment_names(contract),
+                    declared_environment=declared_environment,
                 )
             except RunnerInterrupted:
                 raise

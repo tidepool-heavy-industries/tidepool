@@ -119,8 +119,7 @@ class IsolatedLibtestTests(unittest.TestCase):
     def test_argument_preflight_uses_the_runner_contract_without_binary_resolution(self):
         with patch.object(runner.Path, 'resolve') as resolve:
             options = self.parse_arguments([
-                '--exact', 'suite::first', '--exact', 'suite::second',
-                '--expected-count', '2'], require_binary=False)
+                '--exact', 'suite::first', '--exact', 'suite::second'], require_binary=False)
         resolve.assert_not_called()
         self.assertEqual(options.exact_names, ['suite::first', 'suite::second'])
         self.assertEqual(options.expected_count, 2)
@@ -2213,30 +2212,18 @@ class IsolatedLibtestTests(unittest.TestCase):
                 self.assertIn(name, errors.getvalue())
 
     def test_native_compile_regression_path_uses_declared_package_and_target(self):
-        calls = []
-        namespace, _ = profile_rules("fast-dev")
-        namespace.update({
-            'rust_optimization_level': lambda *_: '1',
-            'rust_test': lambda **kwargs: calls.append(('test', kwargs)),
-            'rust_binary': lambda **kwargs: calls.append(('binary', kwargs)),
-            'sh_test': lambda **kwargs: calls.append(('runner', kwargs)),
-            'test_source_requirements': lambda **kwargs: None,
-        })
+        namespace, calls = profile_rules("fast-dev")
         declared_source = 'owned/component/src/lib.rs'
-        arguments = {
-            'name': 'property_case', 'package_name': 'component',
-            'package_dir': 'owned/component', 'version': '0.1.0',
-            'crate_root': declared_source,
-        }
-        namespace['tidepool_rust_test'](**arguments)
-        namespace['tidepool_rust_isolated_test'](execution_contract=':property_case_contract',
-                                                  execution_family='default', **arguments)
-        self.assertEqual([kind for kind, _ in calls], ['test', 'binary', 'runner'])
-        for _, rule in calls[:2]:
-            self.assertEqual(rule['env']['TIDEPOOL_PROPTEST_REGRESSIONS'],
-                             'owned/component/proptest-regressions/property_case.txt')
-            self.assertEqual(rule['crate_root'], declared_source)
-        self.assertNotIn('TIDEPOOL_PROPTEST_REGRESSIONS', calls[-1][1]['env'])
+        namespace['tidepool_rust_test'](
+            name='property_case', package_name='component', package_dir='owned/component',
+            version='0.1.0', crate_root=declared_source,
+            execution_contract=':property_case_contract', execution_family='default')
+        self.assertEqual([kind for kind, _ in calls], ['binary', 'runner'])
+        binary, runner_rule = (rule for _, rule in calls)
+        self.assertEqual(binary['env']['TIDEPOOL_PROPTEST_REGRESSIONS'],
+                         'owned/component/proptest-regressions/property_case.txt')
+        self.assertEqual(binary['crate_root'], declared_source)
+        self.assertNotIn('TIDEPOOL_PROPTEST_REGRESSIONS', runner_rule['env'])
 
     def test_shared_binary_regression_path_only_applies_to_libtest(self):
         calls = []
@@ -3326,7 +3313,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         self.assertFalse(record['streams']['stderr']['truncated'])
         self.assertEqual((retained / record['streams']['stderr']['path']).read_text(), 'phase evidence')
 
-    def test_exact_selection_requires_and_enforces_expected_count(self):
+    def test_exact_selection_infers_count_and_runs_one_process_per_case(self):
         calls = []
 
         def run(argv, timeout, environment=None):
@@ -3339,7 +3326,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             )
 
         result, output, errors = self.invoke(
-            ['--exact', 'suite::works', '--expected-count', '1'], run
+            ['--exact', 'suite::works'], run
         )
         self.assertEqual(result, 0)
         self.assertIn('PASS suite::works', output)
@@ -3578,11 +3565,12 @@ class IsolatedLibtestTests(unittest.TestCase):
             def execute(argv, *args, **kwargs):
                 calls.append(argv)
                 return self.discover(argv)
-            with self.subTest(disposition=disposition, selected_family=selected_family):
-                result, _, errors = self.invoke(arguments, execute)
-            self.assertEqual(result, 1)
-            self.assertIn(disposition, errors)
-            self.assertEqual(calls, [], 'public refusal must precede even discovery children')
+            for mode in ([], ['--list']):
+                with self.subTest(disposition=disposition, selected_family=selected_family, mode=mode):
+                    result, _, errors = self.invoke(arguments + mode, execute)
+                    self.assertEqual(result, 1)
+                    self.assertIn(disposition, errors)
+                    self.assertEqual(calls, [], 'public refusal must precede even discovery children')
 
     def test_stale_positive_modules_and_root_module_refuse_at_actual_discovery(self):
         for members in ({'modules': ['suite', 'stale']}, {'root_module': True}):
@@ -3757,6 +3745,42 @@ class IsolatedLibtestTests(unittest.TestCase):
             self.assertIn('outside selected family', errors)
             execute.assert_not_called()
 
+    def test_list_uses_discovered_family_alias_and_exact_selection_without_launch(self):
+        resources = [*runner.ROOTED_COMPILER_RESOURCES, 'TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT']
+        families = {
+            'owned': {**self.requirement('owned-rooted', resources=resources),
+                      'members': {'exact': ['suite::works', 'suite::ignored']}},
+            'other': {**self.requirement(), 'members': {'exact': ['suite::also_works']}}}
+        directory = Path(self.tmp.name) / 'unused'
+        arguments = [*self.contract_arguments(families=families, family='owned'),
+                     *[word for key in resources for word in ('--resource-env', key)],
+                     '--list', '--output-dir', str(directory)]
+        alias = ['--declared-exact', 'suite::ignored', '--declared-count', '1']
+        with patch.dict(os.environ, {key: '/missing' for key in resources}), \
+             patch.object(runner, 'run_one') as launch:
+            for selection, expected in (
+                    ([], 'suite::works: test\nsuite::ignored: test\n'),
+                    (alias, self.ignored_tests),
+                    (['--ignored'], self.ignored_tests),
+                    (['--exact', 'suite::works'], 'suite::works: test\n')):
+                with self.subTest(selection=selection):
+                    result, output, errors = self.invoke(
+                        arguments + selection, lambda argv, timeout: self.discover(argv))
+                    self.assertEqual(result, 0, errors)
+                    self.assertEqual(output, expected)
+            for selection, reason in (
+                    (alias + ['--exact', 'suite::works'], 'outside selected family or alias'),
+                    (['--expected-count', '3'], 'expected 3 selected tests'),
+                    (['--exact', 'suite::absent'], 'not discovered')):
+                with self.subTest(selection=selection):
+                    result, output, errors = self.invoke(
+                        arguments + selection, lambda argv, timeout: self.discover(argv))
+                    self.assertEqual(result, 1)
+                    self.assertIn(reason, errors)
+                    self.assertEqual(output, '')
+            launch.assert_not_called()
+            self.assertFalse(directory.exists())
+
     def test_family_rejects_unexpected_resource_bindings(self):
         with patch.object(runner, 'execute') as execute:
             result, _, errors = self.invoke([*self.contract_arguments(default=self.requirement()),
@@ -3784,13 +3808,20 @@ class IsolatedLibtestTests(unittest.TestCase):
                 'members': {'exact': ['suite::works', 'suite::ignored']}},
             'other': {**self.requirement(resources=['UNBOUND_OTHER_INPUT'], env={'OTHER_CONTROL': 'other'}),
                       'members': {'exact': ['suite::also_works']}}}
+        arguments = [str(self.binary), *self.contract_arguments(families=families, family='chosen'),
+                     '--resource-env', 'SELECTED_INPUT', '--declared-exact', 'suite::works', '--declared-count', '1']
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ), contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            result = self.run_main([*arguments, '--list'])
+        self.assertEqual(result, 0, errors.getvalue())
+        self.assertEqual(output.getvalue(), 'suite::works: test\n')
+        self.assertFalse(result_file.exists())
+
         output, errors = io.StringIO(), io.StringIO()
         with patch.dict(os.environ, {'SELECTED_INPUT': str(selected_input),
                                     'UNBOUND_OTHER_INPUT': '/ambient/missing', 'OTHER_CONTROL': 'ambient'}), \
              contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            result = self.run_main([str(self.binary), *self.contract_arguments(families=families, family='chosen'),
-                '--resource-env', 'SELECTED_INPUT', '--declared-exact', 'suite::works', '--declared-count', '1',
-                '--exact', 'suite::works', '--expected-count', '1'])
+            result = self.run_main([*arguments, '--exact', 'suite::works'])
         self.assertEqual(result, 0, errors.getvalue())
         self.assertEqual(json.loads(result_file.read_text()), {'FLAVOR': 'chosen', 'SELECTED_INPUT': str(selected_input),
                                                               'UNBOUND_OTHER_INPUT': None, 'OTHER_CONTROL': None})
