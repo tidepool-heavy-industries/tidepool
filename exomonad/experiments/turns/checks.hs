@@ -10,6 +10,7 @@ import qualified Jev.Operators as J
 import qualified Jev.Recording as Recording
 import qualified Tidepool.Aeson.Value as Json
 import Data.Text (Text)
+import qualified Data.Text as DT
 
 let turn key items = Core.ConversationTurn key (Core.TurnCompleted Nothing) [] Nothing Nothing items
 let selection = Browse.Input "tests" "checks.hs" 1 10
@@ -83,14 +84,17 @@ let (deepNames, deepQuery) = Events.reviewPlan topics sample
 Right deepReady <- pure (J.prepareQuery J.jevLatest deepQuery)
 let projected key = Json.encodeValue (Json.object ["resultRef" Json..= Json.object ["resultCall" Json..= Json.String key], "items" Json..= [Json.object ["output" Json..= Json.String "real lines"]]])
 let readResult body = Context.activity 1 500 [Core.TurnToolCall "p" "browse" "{}", Core.TurnToolResult "p" body]
-let singleCall key name args result = Json.object
+let singleCall callField name args result = Json.object
       [ "assistant" Json..= clip ""
-      , "calls" Json..= [Json.object ["call" Json..= Json.String key, "tool" Json..= Json.String name, "arguments" Json..= clip args, "result" Json..= result]]
+      , "calls" Json..= [Json.object ["call" Json..= callField, "tool" Json..= Json.String name, "arguments" Json..= clip args, "result" Json..= result]]
       , "more_calls" Json..= False
       ]
 let missingResult = Context.activity 1 100 [Core.TurnToolCall "a" "bash" "check"]
 let duplicateResult = Context.activity 1 100 [Core.TurnToolCall "a" "bash" "check", Core.TurnToolResult "a" "one", Core.TurnToolResult "a" "two"]
 let mismatchedReceipt = Context.activity 1 500 [Core.TurnToolCall "p" "browse" "{}", Core.TurnToolResult "p" (projected "q")]
+let callId160 = DT.replicate 160 "a"
+let callId161 = DT.replicate 161 "a"
+let boundaryCall key = Context.activity 1 100 [Core.TurnToolCall key "bash" "check", Core.TurnToolResult key "OK"]
 let stuck = [("repeat_same_obstacle", 0.95), ("repeat_first_recurrence", 0.9), ("repeat_new_fact", 0.1), ("repeat_target_changed", 0.15), ("repeat_guess", 0.93)] :: [(Text, Double)]
 let paging = [("survey_moving", 0.95), ("survey_first_pair", 0.9), ("survey_comparison", 0.2), ("survey_slots", 0.1)] :: [(Text, Double)]
 let guidance = Review.advise Agent.Continuing
@@ -122,9 +126,13 @@ let checks =
       , ("leave_progress_alone", all (\k -> guidance ((k, 0.9) : stuck) == Nothing) ["repeat_target_changed", "repeat_new_fact"])
       , ("no_wake", Review.advise Agent.Finishing (stuck ++ paging) == Nothing)
       , ("call_pairing", paired)
-      , ("missing_result", missingResult == singleCall "a" "bash" "check" Json.Null)
-      , ("duplicate_results", duplicateResult == singleCall "a" "bash" "check" Json.Null)
-      , ("mismatched_receipt_call_id", mismatchedReceipt == singleCall "p" "browse" "{}" (clip (projected "q")))
+      , ("missing_result", missingResult == singleCall (Json.String "a") "bash" "check" Json.Null)
+      , ("duplicate_results", duplicateResult == singleCall (Json.String "a") "bash" "check" Json.Null)
+      , ("mismatched_receipt_call_id", mismatchedReceipt == singleCall (Json.String "p") "browse" "{}" (clip (projected "q")))
+      , ("call_id_boundary",
+          DT.length callId160 == 160 && DT.length callId161 == 161
+          && boundaryCall callId160 == singleCall (Json.String callId160) "bash" "check" (clip "OK")
+          && boundaryCall callId161 == singleCall Json.Null "bash" "check" (clip "OK"))
       , ("history_anchor", reflected == ("recent", [earlier], [clip "Fix the parser"]))
       , ("older_task", window == replicate 6 earlier && retained == [clip "Fix the parser"])
       , ("gating", all (`elem` names) gated && all (`notElem` bare) gated && Events.validLabels bare)

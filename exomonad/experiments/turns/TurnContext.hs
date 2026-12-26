@@ -28,6 +28,12 @@ excerpt limit body = object ["text" .= portion, "truncated" .= clipped]
 newtype CallId = CallId { callIdText :: Text }
   deriving (Eq)
 
+-- Long call ids are omitted from presentation while matching keeps the full id.
+presentCallId :: CallId -> Maybe Text
+presentCallId (CallId text)
+  | T.length text <= 160 = Just text
+  | otherwise = Nothing
+
 -- Native receipts can spend most of the excerpt on operation metadata.
 -- Prefer the already presented output, falling back to ordinary tool text.
 presented :: CallId -> Text -> Text
@@ -58,7 +64,7 @@ activity count size items = object
   ]
   where
     calls = [object
-      [ "call" .= (if T.length (callIdText key) <= 160 then Just (callIdText key) else Nothing)
+      [ "call" .= presentCallId key
       , "tool" .= T.take 120 name
       , "arguments" .= excerpt size args
       , "result" .= case [out | TurnToolResult k out <- items, CallId k == key] of
