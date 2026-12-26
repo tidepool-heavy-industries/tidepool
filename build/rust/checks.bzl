@@ -1,4 +1,4 @@
-"""Declared formatting and strict Clippy checks on the native first-party graph."""
+"""Declared rustc metadata, formatting and strict Clippy checks."""
 load("@prelude//rust:outputs.bzl", "RustcExtraOutputsInfo")
 
 def _checks_impl(ctx):
@@ -25,3 +25,37 @@ native_rust_checks = rule(
         "rustfmt": attrs.exec_dep(default = "toolchains//:rustfmt", providers = [RunInfo]),
     },
 )
+
+def _checked_rust_metadata_impl(ctx):
+    proof = ctx.actions.declare_output("proof.json")
+    ctx.actions.run(
+        cmd_args(
+            ctx.attrs.python[RunInfo],
+            ctx.attrs.driver,
+            "--metadata", ctx.attrs.metadata,
+            "--diagnostic", str(ctx.label), ctx.attrs.diagnostic,
+            "--output", proof.as_output(),
+        ),
+        category = "rust_typecheck",
+    )
+    return [DefaultInfo(default_output = proof)]
+
+_checked_rust_metadata = rule(
+    impl = _checked_rust_metadata_impl,
+    attrs = {
+        "diagnostic": attrs.source(),
+        "metadata": attrs.source(),
+        "driver": attrs.source(default = "//build/rust:native_checks_driver"),
+        "python": attrs.exec_dep(default = "toolchains//:python", providers = [RunInfo]),
+    },
+)
+
+def checked_rust_metadata(name, target, visibility):
+    # The prelude can emit metadata alongside compiler errors. Inspect both
+    # outputs from the same configured rustc action before reporting success.
+    _checked_rust_metadata(
+        name = name,
+        diagnostic = target + "[diag.json]",
+        metadata = target + "[check]",
+        visibility = visibility,
+    )
