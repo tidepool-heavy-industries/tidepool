@@ -61,6 +61,8 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertEqual(self.execute("build", "//pkg:lib")[-1], "//pkg:lib[static_pic]")
         self.assertEqual(self.execute("build", "//pkg:bin", "--out", "path")[-3:],
                          ["--out", "path", "//pkg:bin"])
+        self.assertEqual(self.execute("build", "-j", "4", "//pkg:bin")[-3:],
+                         ["-j", "4", "//pkg:bin"])
         for arguments in (["--show-output", "//pkg:lib"], ["//pkg:lib", "--show-output"]):
             self.assertEqual(self.execute("build", *arguments)[-2:], ["--show-output", "//pkg:lib[static_pic]"])
         self.assertEqual(self.execute("build", "example", "--show-output")[-3:],

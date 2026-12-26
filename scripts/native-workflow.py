@@ -101,10 +101,10 @@ def build_targets(selectors, profile):
     options, raw, names = [], [], []
     args = iter(selectors)
     for arg in args:
-        if arg == "--out":
+        if arg in ("--out", "-j", "--num-threads"):
             destination = next(args, None)
             if not destination:
-                raise ValueError("--out needs a destination")
+                raise ValueError(f"{arg} needs a value")
             options.extend([arg, destination])
         elif arg.startswith("-"):
             options.append(arg)
