@@ -1,4 +1,6 @@
 """Declared rustc metadata, formatting and strict Clippy checks."""
+load("@prelude//rust:build_params.bzl", "MetadataKind")
+load("@prelude//rust:link_info.bzl", "DEFAULT_STATIC_LINK_STRATEGY", "RustLinkInfo")
 load("@prelude//rust:outputs.bzl", "RustcExtraOutputsInfo")
 
 def _checks_impl(ctx):
@@ -50,7 +52,18 @@ _checked_rust_metadata = rule(
     },
 )
 
-def rust_checks(name, sources, visibility):
+def _library_check_impl(ctx):
+    # Dependents already require the fallible metadata action. Requesting the
+    # separate diagnostics action here would compile the same crate twice.
+    info = ctx.attrs.library[RustLinkInfo].strategies[DEFAULT_STATIC_LINK_STRATEGY]
+    return [DefaultInfo(default_output = info.outputs[MetadataKind("fast")])]
+
+_library_check = rule(
+    impl = _library_check_impl,
+    attrs = {"library": attrs.dep(providers = [RustLinkInfo])},
+)
+
+def rust_checks(name, sources, visibility, library = False):
     target = ":" + name
     if sources:
         native_rust_checks(
@@ -59,7 +72,10 @@ def rust_checks(name, sources, visibility):
             targets = [target],
             visibility = visibility,
         )
-    # The prelude can emit metadata alongside compiler errors. Inspect both
+    if library:
+        _library_check(name = name + "_check", library = target, visibility = visibility)
+        return
+    # The prelude can emit binary metadata alongside errors. Inspect both
     # outputs from the same configured rustc action before reporting success.
     _checked_rust_metadata(
         name = name + "_check",

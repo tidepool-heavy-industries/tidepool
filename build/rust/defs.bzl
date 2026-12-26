@@ -16,7 +16,7 @@ def _common(name, package_name, package_dir, version, env, rustc_flags, is_libra
 
 def tidepool_rust_library(name, package_name, package_dir, version, env = {}, rustc_flags = [], **kwargs):
     compiler_env, flags = _common(name, package_name, package_dir, version, env, rustc_flags, is_library = True)
-    rust_checks(name, kwargs.get("srcs_filegroup"), kwargs.get("visibility", []))
+    rust_checks(name, kwargs.get("srcs_filegroup"), kwargs.get("visibility", []), library = True)
     rust_library(
         labels = ["tidepool_library"],
         name = name,

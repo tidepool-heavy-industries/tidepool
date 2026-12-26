@@ -32,7 +32,7 @@ def resolve(profile):
     for kind in ("library", "binary", "test"):
         namespace["rust_" + kind] = lambda kind=kind, **kwargs: calls.append((kind, kwargs))
     namespace["sh_test"] = lambda **kwargs: calls.append(("runner", kwargs))
-    namespace["rust_checks"] = lambda *args: None
+    namespace["rust_checks"] = lambda *args, **kwargs: None
     namespace["test_source_requirements"] = lambda **kwargs: None
     load_definitions(ROOT / "build/rust/defs.bzl", namespace)
     namespace["cargo"] = SimpleNamespace(
