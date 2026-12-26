@@ -1013,7 +1013,7 @@ impl EmbeddedActorBinding {
 
 // These handles cross every async Harness callback. Prove Send and Sync at
 // attachment so each future need not traverse the actor and compiler graphs.
-trait EmbeddedActorControl: Send + Sync {
+pub(super) trait EmbeddedActorControl: Send + Sync {
     fn identity(&self) -> ActorRef;
     fn admit_transaction(&self) -> BoxFuture<'_, Result<ActorAdmissionLease, KernelCallFailure>>;
     fn shutdown(

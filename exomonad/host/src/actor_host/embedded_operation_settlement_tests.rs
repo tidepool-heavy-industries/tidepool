@@ -1,5 +1,7 @@
 use super::*;
-use crate::actor_host::embedded_harness::{original_operation, EmbeddedRoundControl};
+use crate::actor_host::embedded_harness::{
+    original_operation, EmbeddedActorControl, EmbeddedRoundControl,
+};
 use exomonad_actor::{
     ActorRef, ActorTerminal, KernelBehavior, KernelBehaviorError, KernelContext,
     KernelInvocationFailure, KernelStep, MailboxValue,
@@ -102,12 +104,35 @@ impl KernelBehavior for AdmissionSentinel {
     }
 }
 
+// Keep the same actor boundary as production, with the extra observations
+// needed to check cleanup after a refusal.
+trait AdmissionActor: EmbeddedActorControl {
+    fn terminal(&self) -> &exomonad_actor::RetainedActorExit;
+    fn shutdown_with_cleanup(
+        &self,
+        terminal: ActorTerminal,
+    ) -> BoxFuture<'_, Result<exomonad_actor::ResidentShutdown, KernelInvocationFailure>>;
+}
+
+impl AdmissionActor for exomonad_actor::LocalActorRef {
+    fn terminal(&self) -> &exomonad_actor::RetainedActorExit {
+        Self::terminal(self)
+    }
+
+    fn shutdown_with_cleanup(
+        &self,
+        terminal: ActorTerminal,
+    ) -> BoxFuture<'_, Result<exomonad_actor::ResidentShutdown, KernelInvocationFailure>> {
+        Box::pin(Self::shutdown_with_cleanup(self, terminal))
+    }
+}
+
 // A component host for schema refusal and mailbox lifecycle tests. Its real
 // LocalActor lease and installed policy own admission and acknowledgement;
 // it has no resident machine, provider attachment, or native readiness proof.
 struct AdmissionHost {
     identity: HostIdentity,
-    actor: exomonad_actor::LocalActorRef,
+    actor: Arc<dyn AdmissionActor>,
     installation: Arc<EmbeddedPolicyInstallation>,
     wakes: tokio::sync::mpsc::UnboundedSender<harness::mailbox::DurableMailboxWake>,
     round_control: Arc<EmbeddedRoundControl>,
@@ -305,7 +330,7 @@ async fn sealed_and_retired_mailboxes_keep_no_admission_acknowledgement() {
     let (wakes, _receiver) = tokio::sync::mpsc::unbounded_channel();
     let host = AdmissionHost {
         identity,
-        actor: actor.clone(),
+        actor: Arc::new(actor.clone()),
         installation,
         wakes,
         round_control: Arc::new(EmbeddedRoundControl::default()),
@@ -424,7 +449,7 @@ impl ResidentToolEndpoint for ValidationOnlyEndpoint {
 
 #[derive(Clone)]
 struct SchemaRefusalTransport {
-    close_before_delivery: Option<exomonad_actor::LocalActorRef>,
+    close_before_delivery: Option<Arc<dyn AdmissionActor>>,
     close_timing: NativeCloseTiming,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     successor: tokio::sync::mpsc::UnboundedSender<RequestId>,
@@ -526,7 +551,6 @@ enum NativeCloseTiming {
 struct AcknowledgedSchemaRefusal {
     close_timing: NativeCloseTiming,
     inner: Arc<AdmissionHost>,
-    actor: exomonad_actor::LocalActorRef,
     policy: Arc<dyn ResidentToolEndpoint>,
     store: Arc<Store>,
     retained: std::sync::Mutex<
@@ -570,11 +594,12 @@ impl HostActor for AcknowledgedSchemaRefusal {
     async fn output_committed(&self, operation: &OperationId) -> Result<(), String> {
         self.inner.output_committed(operation).await?;
         assert!(
-            self.actor.terminal().get().is_none(),
+            self.inner.actor.terminal().get().is_none(),
             "argument refusal killed actor"
         );
         drop(
-            self.actor
+            self.inner
+                .actor
                 .admit_transaction()
                 .await
                 .map_err(|error| error.to_string())?,
@@ -632,6 +657,7 @@ impl HostActor for AcknowledgedSchemaRefusal {
 impl AcknowledgedSchemaRefusal {
     async fn close_native_actor(&self) {
         let stopped = self
+            .inner
             .actor
             .shutdown_with_cleanup(ActorTerminal {
                 kind: exomonad_actor::ActorExitKind::Cancelled,
@@ -642,7 +668,7 @@ impl AcknowledgedSchemaRefusal {
             .unwrap();
         // This real generic actor owns its hook and children, but no resident
         // realm. Preserve Unsupported rather than certifying native resources.
-        assert_eq!(stopped.cleanup.actor(), self.actor.identity());
+        assert_eq!(stopped.cleanup.actor(), self.inner.actor.identity());
         assert_eq!(
             stopped.cleanup.hook(),
             &exomonad_actor::CleanupComponentOutcome::Confirmed
@@ -661,11 +687,11 @@ impl AcknowledgedSchemaRefusal {
             exomonad_actor::ActorExitKind::Cancelled
         );
         assert_eq!(
-            self.actor.terminal().cleanup().as_ref(),
+            self.inner.actor.terminal().cleanup().as_ref(),
             Some(&stopped.cleanup)
         );
         assert_eq!(
-            self.actor.terminal().get().as_ref(),
+            self.inner.actor.terminal().get().as_ref(),
             Some(&stopped.terminal)
         );
     }
@@ -794,13 +820,12 @@ async fn refusal_then_native_close(close_timing: NativeCloseTiming, refusal: Ref
         close_timing,
         inner: Arc::new(AdmissionHost {
             identity,
-            actor: actor.clone(),
+            actor: Arc::new(actor.clone()),
             installation,
             wakes,
             round_control,
             fixed_surface: None,
         }),
-        actor: actor.clone(),
         policy,
         store: store.clone(),
         retained: Default::default(),
@@ -816,7 +841,7 @@ async fn refusal_then_native_close(close_timing: NativeCloseTiming, refusal: Ref
         .engine::<Offline, _>(
             SchemaRefusalTransport {
                 close_before_delivery: (close_timing == NativeCloseTiming::BeforeCallDelivery)
-                    .then(|| actor.clone()),
+                    .then(|| host.inner.actor.clone()),
                 close_timing,
                 calls: calls.clone(),
                 successor,
@@ -1056,7 +1081,7 @@ pub(in crate::actor_host) async fn admitted_round_fixture(
     let (wakes, incoming) = tokio::sync::mpsc::unbounded_channel();
     let host = Arc::new(AdmissionHost {
         identity,
-        actor: actor.clone(),
+        actor: Arc::new(actor.clone()),
         installation,
         wakes,
         round_control: Arc::new(EmbeddedRoundControl::default()),
@@ -1090,7 +1115,7 @@ mod installed_owner_tests {
                     let (wakes, _receiver) = tokio::sync::mpsc::unbounded_channel();
                     let host = AdmissionHost {
                         identity,
-                        actor: actor.clone(),
+                        actor: Arc::new(actor.clone()),
                         installation,
                         wakes,
                         round_control: Arc::new(EmbeddedRoundControl::default()),
