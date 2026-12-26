@@ -572,7 +572,7 @@ class SingleSelection(argparse.Action):
 
 
 def parse_args(argv, *, require_binary=True):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     if require_binary:
         parser.add_argument('binary', type=lambda value: str(Path(value).resolve(strict=True)))
     parser.add_argument('--execution-contract', type=Path, action=SingleSelection, required=require_binary,

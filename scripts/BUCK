@@ -1,3 +1,4 @@
+load("//build/rust:native_qualification_sources.bzl", "NATIVE_QUALIFICATION_TREES")
 load("//build/rust:source_snapshot.bzl", "native_source_snapshot")
 load("@prelude//:rules.bzl", "filegroup", "export_file", "genrule", "sh_test")
 
@@ -118,6 +119,10 @@ native_source_snapshot(
         ("//build/package:qualification_inputs", ""),
         ("//bridge/facade:native_qualification_inputs", ""),
         ("//exomonad/host:native_qualification_inputs", ""),
+    ] + [
+        (label.replace(":native_qualification_inputs", ":rust_manifest"), "")
+        for label, _ in NATIVE_QUALIFICATION_TREES
+        if label.endswith(":native_qualification_inputs")
     ],
 )
 
@@ -279,7 +284,7 @@ sh_test(
 sh_test(
     name = "native_workflow_tests",
     test = "run-unittests.sh",
-    args = ["scripts.tests.test_native_workflow", "scripts.tests.test_buck2_profiles", "scripts.tests.test_harness_browser_projection", "scripts.tests.test_buck2_first_party", "scripts.tests.test_test_discovery", "scripts.tests.test_test_source_participation", "scripts.tests.test_native_checks", "scripts.tests.test_buck2_run", "scripts.tests.test_g3_contracts"],
+    args = ["scripts.tests.test_native_workflow", "scripts.tests.test_rust_graph", "scripts.tests.test_pure_libtest", "scripts.tests.test_buck2_profiles", "scripts.tests.test_harness_browser_projection", "scripts.tests.test_buck2_first_party", "scripts.tests.test_test_discovery", "scripts.tests.test_test_source_participation", "scripts.tests.test_native_checks", "scripts.tests.test_buck2_run", "scripts.tests.test_g3_contracts"],
     env = {
         "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
         "TIDEPOOL_SCRIPT_TEST_ROOT": "$(location :script_test_resources)",

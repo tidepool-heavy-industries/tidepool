@@ -32,7 +32,7 @@ def _checked_rust_metadata_impl(ctx):
         cmd_args(
             ctx.attrs.python[RunInfo],
             ctx.attrs.driver,
-            "--metadata", ctx.attrs.metadata,
+            "--metadata", ctx.attrs.rust_metadata,
             "--diagnostic", str(ctx.label), ctx.attrs.diagnostic,
             "--output", proof.as_output(),
         ),
@@ -44,18 +44,26 @@ _checked_rust_metadata = rule(
     impl = _checked_rust_metadata_impl,
     attrs = {
         "diagnostic": attrs.source(),
-        "metadata": attrs.source(),
+        "rust_metadata": attrs.source(),
         "driver": attrs.source(default = "//build/rust:native_checks_driver"),
         "python": attrs.exec_dep(default = "toolchains//:python", providers = [RunInfo]),
     },
 )
 
-def checked_rust_metadata(name, target, visibility):
+def rust_checks(name, sources, visibility):
+    target = ":" + name
+    if sources:
+        native_rust_checks(
+            name = name + "_lint",
+            sources = [sources],
+            targets = [target],
+            visibility = visibility,
+        )
     # The prelude can emit metadata alongside compiler errors. Inspect both
     # outputs from the same configured rustc action before reporting success.
     _checked_rust_metadata(
-        name = name,
+        name = name + "_check",
         diagnostic = target + "[diag.json]",
-        metadata = target + "[check]",
+        rust_metadata = target + "[check]",
         visibility = visibility,
     )

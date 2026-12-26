@@ -50,7 +50,7 @@ filegroup(
 
 filegroup(
     name = "native_profile_test_sources",
-    srcs = {source: source for source in [".buckconfig", "build/native_profile.bzl"]},
+    srcs = {source: source for source in [".buckconfig", "build/native_profile.bzl", "Cargo.toml"]},
     visibility = ["PUBLIC"],
 )
 
@@ -58,7 +58,7 @@ filegroup(
     name = "qualification_inputs",
     srcs = {source: source for source in glob([
         "BUCK", "Cargo.toml", "Cargo.lock", "flake.nix", "flake.lock", ".buckconfig", ".gitmodules", ".clippy.toml",
-        "build/test-fixtures.json", "build/native_profile.bzl", "build/native-targets.json", "build/native-workspace-gitlink.json",
+        "build/test-fixtures.json", "build/native_profile.bzl", "build/native-workspace-gitlink.json",
         ".exomonad/workspace/**/*.hs", ".exomonad/workspace/**/*.md", ".exomonad/workspace/**/*.toml", ".exomonad/workspace/**/*.nix",
     ])},
     visibility = ["PUBLIC"],

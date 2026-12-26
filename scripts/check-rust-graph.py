@@ -207,7 +207,7 @@ def check(root, metadata, no_default=()):
         deps = dependencies(package, nodes[key], active, labels)
         expected = list(targets(package))
         actual = {label for label, (macro, _) in rules.items()
-                  if macro in (LIB, BIN, TEST, "tidepool_rust_isolated_test")}
+                  if macro in (LIB, BIN, TEST)}
         # The subprocess fixture is a native-only executable, outside Cargo.
         if name == "tidepool-extract-cmd":
             actual.discard("build_products_worker_fixture")
@@ -217,7 +217,7 @@ def check(root, metadata, no_default=()):
         for label, role, target in expected:
             owner = f"//{path}:{label}"
             macro, attrs = rules[label]
-            if macro == "tidepool_rust_isolated_test" or (macro == BIN and "--test" in attrs.get("rustc_flags", [])):
+            if macro == BIN and "--test" in attrs.get("rustc_flags", []):
                 macro = TEST
             expect(owner, "rule", macro, role)
             kind = target["kind"][0]

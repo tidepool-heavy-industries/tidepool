@@ -66,7 +66,7 @@ class RustGraph(unittest.TestCase):
         self.rules = {
             "demo": ("tidepool_rust_library", dict(common, named_deps={"codec": dep})),
             "demo_unit_tests": ("tidepool_rust_test", dict(tests, grouped=True)),
-            "driver": ("tidepool_rust_isolated_test", dict(
+            "driver": ("tidepool_rust_test", dict(
                 tests, deps=[":demo"], crate_root="demo/tests/driver.rs", srcs_filegroup=":driver_sources",
                 required_test_modules=["demo/tests/driver.rs", "demo/tests/helper.rs"])),
             "tidepool_build_script": ("tidepool_rust_binary", dict(

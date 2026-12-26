@@ -1,5 +1,6 @@
+load(":checks.bzl", "rust_checks")
 load("//build/rust:executable-companions.bzl", "executable_companions")
-load("@prelude//:rules.bzl", "rust_binary", "rust_library", "rust_test", "sh_test")
+load("@prelude//:rules.bzl", "rust_binary", "rust_library", "sh_test")
 load("//build:native_profile.bzl", "rust_optimization_flags", "rust_optimization_level", "generated_rust_optimization_level", "rust_incremental_enabled")
 load(":test_source_participation.bzl", "test_source_requirements")
 
@@ -15,7 +16,9 @@ def _common(name, package_name, package_dir, version, env, rustc_flags, is_libra
 
 def tidepool_rust_library(name, package_name, package_dir, version, env = {}, rustc_flags = [], **kwargs):
     compiler_env, flags = _common(name, package_name, package_dir, version, env, rustc_flags, is_library = True)
+    rust_checks(name, kwargs.get("srcs_filegroup"), kwargs.get("visibility", []))
     rust_library(
+        labels = ["tidepool_library"],
         name = name,
         env = compiler_env,
         rustc_flags = flags,
@@ -23,12 +26,14 @@ def tidepool_rust_library(name, package_name, package_dir, version, env = {}, ru
         **kwargs
     )
 
-def tidepool_rust_binary(name, package_name, package_dir, version, env = {}, rustc_flags = [], required_test_modules = [], test_fixtures = [], compiler_policy = None, **kwargs):
+def tidepool_rust_binary(name, package_name, package_dir, version, env = {}, rustc_flags = [], required_test_modules = [], test_fixtures = [], compiler_policy = None, helper = False, **kwargs):
     compiler_env, flags = _common(name, package_name, package_dir, version, env, rustc_flags, compiler_policy = compiler_policy)
     if "--test" in rustc_flags:
         compiler_env = _test_regression_environment(compiler_env, package_dir, name)
         compiler_env = _test_source_environment(compiler_env, name, package_name, package_dir, required_test_modules, test_fixtures)
+    rust_checks(name, kwargs.get("srcs_filegroup"), kwargs.get("visibility", []))
     rust_binary(
+        labels = ["tidepool_helper" if helper else ("tidepool_test_binary" if "--test" in rustc_flags else "tidepool_binary")],
         name = name,
         env = compiler_env,
         rustc_flags = flags,
@@ -73,14 +78,53 @@ def _test_source_environment(env, name, package_name, package_dir, modules, fixt
     env["TIDEPOOL_TEST_SOURCE_REQUIREMENTS"] = "$(location :" + manifest + ")"
     return env
 
-def tidepool_rust_test(name, package_name, package_dir, version, env = {}, rustc_flags = [], haskell_worker = False, required_test_modules = [], test_fixtures = [], **kwargs):
-    env = _test_environment(env, haskell_worker)
-    compiler_env, flags = _common(name, package_name, package_dir, version, env, rustc_flags)
-    compiler_env = _test_regression_environment(compiler_env, package_dir, name)
-    compiler_env = _test_source_environment(compiler_env, name, package_name, package_dir, required_test_modules, test_fixtures)
-    rust_test(name = name, env = compiler_env, rustc_flags = flags, **kwargs)
+def tidepool_rust_test_cases(name, binary, aliases = {}, disposition = "ordinary", grouped = False, **kwargs):
+    """Test selections share their owner's binary, inputs, and process policy."""
+    if disposition not in ("ordinary", "manual_measurement", "support_process"):
+        fail("unknown test disposition: " + disposition)
+    for label, names in aliases.items():
+        if not names:
+            fail("empty test alias: " + label)
+        if len(names) != len(set(names)):
+            fail("duplicate test name in alias: " + label)
+    if grouped:
+        if (disposition != "ordinary" or kwargs.get("execution_contract") or
+            kwargs.get("execution_family") or kwargs.get("resources") or
+            kwargs.get("resource_env") or kwargs.get("companion_executables") or
+            kwargs.get("haskell_worker") or kwargs.get("ignored") or
+            kwargs.get("run_env") or kwargs.get("exact_tests")):
+            fail("grouped libtest requires a self-contained ordinary suite")
+        for label, names in [(name, [])] + list(aliases.items()):
+            args = ["$(location " + binary + ")"]
+            for case in names:
+                args.extend(["--declared-exact", case])
+            sh_test(
+                name = label,
+                labels = ["tidepool_alias" if names else "tidepool_ordinary", "test_binary=" + binary],
+                test = "//build/rust:pure_libtest",
+                args = args,
+                env = kwargs.get("env", {}),
+                visibility = kwargs.get("visibility", []),
+            )
+        return
+    if not kwargs.get("execution_contract"):
+        fail("isolated suites require a declared family contract")
+    if kwargs.get("execution_family") == None:
+        # A heterogeneous binary may be built directly, but only its named
+        # families describe the resources required for execution.
+        if aliases:
+            fail("a mixed suite requires a family for each alias")
+        return
+    _isolated_cases(name = name, binary = binary, labels = ["tidepool_" + disposition], **kwargs)
+    for label, names in aliases.items():
+        options = dict(kwargs)
+        options.update({"exact_tests": names, "expected_count": len(names)})
+        if options.get("jobs") == None:
+            options.update({"jobs": 1, "timeout": 600, "test_rule_timeout_ms": 14400000})
+        _isolated_cases(name = label, binary = binary, labels = ["tidepool_alias"], **options)
 
-def tidepool_rust_test_cases(
+def _isolated_cases(
+        labels,
         name,
         binary,
         exact_tests = [],
@@ -111,6 +155,7 @@ def tidepool_rust_test_cases(
         fail("timeout must be positive")
     if jobs != None and jobs <= 0:
         fail("jobs must be positive")
+    labels = labels + ["test_binary=" + binary]
     if companion_executables:
         executable_companions(
             name = name + "_execution",
@@ -156,6 +201,7 @@ def tidepool_rust_test_cases(
         args.append("--ignored")
     sh_test_kwargs = {
         "name": name,
+        "labels": labels,
         "test": "//build/rust:isolated_libtest",
         "args": args,
         "env": _test_environment(runtime_env, haskell_worker),
@@ -170,13 +216,16 @@ def tidepool_rust_test_cases(
     )
 
 
-def tidepool_rust_isolated_test(
+def tidepool_rust_test(
         name,
         package_name,
         package_dir,
         version,
         env = {},
         resource_env = {},
+        grouped = False,
+        aliases = {},
+        disposition = "ordinary",
         compile_env = {},
         rustc_flags = [],
         required_test_modules = [],
@@ -200,7 +249,9 @@ def tidepool_rust_isolated_test(
     compiler_env = _test_regression_environment(compiler_env, package_dir, name)
     compiler_env = _test_source_environment(compiler_env, name, package_name, package_dir, required_test_modules, test_fixtures)
     runtime_env, _flags = _common(name, package_name, package_dir, version, env, rustc_flags)
+    rust_checks(name + "_binary", kwargs.get("srcs_filegroup"), kwargs.get("visibility", []))
     rust_binary(
+        labels = ["tidepool_test_binary"],
         name = name + "_binary",
         env = compiler_env,
         rustc_flags = flags + ["--test"],
@@ -210,6 +261,9 @@ def tidepool_rust_isolated_test(
     tidepool_rust_test_cases(
         name = name,
         binary = ":" + name + "_binary",
+        aliases = aliases,
+        disposition = disposition,
+        grouped = grouped,
         exact_tests = exact_tests,
         expected_count = expected_count,
         ignored = ignored,

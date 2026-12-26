@@ -92,7 +92,7 @@ class FirstPartySources(unittest.TestCase):
                     cases = [] if label == name else rule["aliases"][label]
                     self.assertEqual(options(wrapper["args"], "--declared-exact"), cases)
                     self.assertEqual(len(cases), len(set(cases)), label)
-                    self.assertEqual(wrapper["labels"], ["tidepool_ordinary" if label == name else "tidepool_alias"])
+                    self.assertEqual(wrapper["labels"], ["tidepool_ordinary" if label == name else "tidepool_alias", f"test_binary=:{name}_binary"])
         self.assertEqual(grouped, {
             ("exomonad/workspace", "exomonad_workspace_unit_tests"),
             ("exomonad/model", "exomonad_model_unit_tests"),
@@ -142,7 +142,7 @@ class FirstPartySources(unittest.TestCase):
                     for target, wrapper in wrappers.items():
                         args = wrapper["args"]
                         disposition = family["disposition"] if target == name else "alias"
-                        self.assertEqual(wrapper["labels"], ["tidepool_" + disposition])
+                        self.assertEqual(wrapper["labels"], ["tidepool_" + disposition, "test_binary=" + binary])
                         self.assertEqual(wrapper["env"], wrappers[name]["env"])
                         self.assertEqual(wrapper["resources"], wrappers[name]["resources"])
                         self.assertEqual(options(args, "--execution-contract"), [f"$(location {label})"])

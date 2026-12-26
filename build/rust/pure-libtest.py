@@ -23,6 +23,7 @@ def parse_args(argv, *, require_binary=True):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     if require_binary:
         parser.add_argument('binary', type=Path)
+    parser.add_argument('--declared-exact', action='append', default=[])
     parser.add_argument('--exact', action='append', dest='exact_names', default=[])
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--jobs', type=int, action=Once)
@@ -64,8 +65,11 @@ def run(args):
     ignored = discover(binary, '--ignored')
     if ignored:
         raise ValueError(f'ignored tests require isolated execution: {ignored[0]}')
-    selected = args.exact_names or names
-    missing = set(selected).difference(names)
+    allowed = args.declared_exact or names
+    if len(set(allowed)) != len(allowed) or set(allowed).difference(names):
+        raise ValueError('stale or duplicate test alias')
+    selected = args.exact_names or allowed
+    missing = set(selected).difference(allowed)
     if missing:
         raise ValueError(f'unknown test: {sorted(missing)[0]}')
     if not selected or args.expected_count not in (None, len(selected)):
@@ -75,9 +79,9 @@ def run(args):
             print(f'{name}: test')
         return
 
-    jobs = min(len(selected), args.jobs or (1 if args.exact_names else min(8, os.cpu_count() or 1)))
+    jobs = min(len(selected), args.jobs or (1 if args.exact_names or args.declared_exact else min(8, os.cpu_count() or 1)))
     command = [binary, '--format', 'pretty', '--color', 'never', '--test-threads', str(jobs)]
-    if args.exact_names:
+    if args.exact_names or args.declared_exact:
         command.extend(['--exact', *selected])
     timeout = args.timeout or 300
     record = dict(selected=selected, selected_count=len(selected), command=command, timeout_seconds=timeout,

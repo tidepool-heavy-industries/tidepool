@@ -32,6 +32,7 @@ def resolve(profile):
     for kind in ("library", "binary", "test"):
         namespace["rust_" + kind] = lambda kind=kind, **kwargs: calls.append((kind, kwargs))
     namespace["sh_test"] = lambda **kwargs: calls.append(("runner", kwargs))
+    namespace["rust_checks"] = lambda *args: None
     namespace["test_source_requirements"] = lambda **kwargs: None
     load_definitions(ROOT / "build/rust/defs.bzl", namespace)
     namespace["cargo"] = SimpleNamespace(
@@ -122,14 +123,14 @@ class BuckProfileConfiguration(unittest.TestCase):
             for package in ("tidepool", "tidepool-codegen", "tidepool-repr", "tidepool-heap",
                             "tidepool-toolchain"):
                 for wrapper in ("tidepool_rust_library", "tidepool_rust_binary",
-                                "tidepool_rust_test", "tidepool_rust_isolated_test"):
+                                "tidepool_rust_test"):
                     with self.subTest(profile=profile, package=package, wrapper=wrapper):
                         namespace, calls = resolve(profile)
                         namespace[wrapper](
                             name="renamed_case", package_name=package,
                             package_dir="owned/package", version="0.1.0",
                             crate_root="owned/package/src/lib.rs",
-                            **({"execution_contract": ":contract"} if wrapper == "tidepool_rust_isolated_test" else {}),
+                            **({"execution_contract": ":contract", "execution_family": "ordinary"} if wrapper == "tidepool_rust_test" else {}),
                         )
                         compiled = calls[0][1]
                         expected = "0"
@@ -141,7 +142,7 @@ class BuckProfileConfiguration(unittest.TestCase):
                         argv = [*toolchain_flags(), *compiled["rustc_flags"]]
                         levels = [arg for arg in argv if arg.startswith("-Copt-level=")]
                         self.assertEqual(levels, ["-Copt-level=" + expected])
-                        if wrapper == "tidepool_rust_isolated_test":
+                        if wrapper == "tidepool_rust_test":
                             self.assertIn("--test", argv)
                             self.assertNotIn("TIDEPOOL_PROPTEST_REGRESSIONS", calls[-1][1]["env"])
 
@@ -242,7 +243,7 @@ class BuckProfileConfiguration(unittest.TestCase):
                  if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
                  and isinstance(statement.value.func, ast.Name)
                  and statement.value.func.id in ("tidepool_rust_library", "tidepool_rust_binary",
-                                                 "tidepool_rust_isolated_test")]
+                                                 "tidepool_rust_test")]
         expected = {"exomonad_host", "exomonad_host_unit_tests"}
         for profile in ("fast-dev", "debug", "production"):
             with self.subTest(profile=profile):
@@ -262,10 +263,10 @@ class BuckProfileConfiguration(unittest.TestCase):
                 namespace, calls = resolve(profile)
                 args = dict(package_name="exomonad-cli", package_dir="exomonad/cli", version="0.1.0")
                 namespace["tidepool_rust_binary"](name="exomonad", **args)
-                namespace["tidepool_rust_isolated_test"](
+                namespace["tidepool_rust_test"](
                     name="exomonad_unit_tests", execution_contract=":contract", **args,
                 )
-                namespace["tidepool_rust_isolated_test"](
+                namespace["tidepool_rust_test"](
                     name="exomonad_workspace_check", execution_contract=":integration_contract", **args,
                 )
                 enabled = {args["name"] for kind, args in calls
@@ -285,7 +286,7 @@ class BuckProfileConfiguration(unittest.TestCase):
                     if package in ("exomonad-actor", "tidepool-runtime"):
                         namespace["tidepool_rust_binary"](name=name + "_unit_tests", rustc_flags=["--test"], **args)
                     else:
-                        namespace["tidepool_rust_isolated_test"](
+                        namespace["tidepool_rust_test"](
                             name=name + "_unit_tests", execution_contract=":contract", **args,
                         )
                     for _, compiled in calls[:2]:

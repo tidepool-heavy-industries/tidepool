@@ -1,4 +1,4 @@
-load("@root//build/rust:native_check_targets.bzl", "NATIVE_LINT_ALLOW", "NATIVE_LINT_WARN", "NATIVE_LINT_DENY", "NATIVE_LINT_FORBID")
+load("@root//build/rust:lints.bzl", "NATIVE_LINT_ALLOW", "NATIVE_LINT_WARN", "NATIVE_LINT_DENY", "NATIVE_LINT_FORBID")
 load("@prelude//:rules.bzl", "filegroup")
 load("@prelude//toolchains:cxx.bzl", "system_cxx_toolchain")
 load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")

@@ -1,5 +1,3 @@
-load(":checks.bzl", "native_rust_checks")
-load(":native_check_targets.bzl", "NATIVE_CHECK_SOURCES", "NATIVE_CHECK_TARGETS")
 load(":source_snapshot.bzl", "native_source_snapshot")
 load(":defs.bzl", "tidepool_rust_binary")
 load(":execution_contract.bzl", "test_execution_contract")
@@ -111,6 +109,12 @@ python_bootstrap_binary(
 )
 
 python_bootstrap_binary(
+    name = "pure_libtest",
+    main = "pure-libtest.py",
+    visibility = ["PUBLIC"],
+)
+
+python_bootstrap_binary(
     name = "isolated_libtest",
     main = "isolated-libtest.py",
     deps = ["//build/package:owned_service_report", ":execution_contract"],
@@ -156,10 +160,3 @@ filegroup(
 
 export_file(name = "native_checks_driver", src = "checks.py", visibility = ["PUBLIC"])
 export_file(name = "test_source_rustc", src = "test-source-rustc.py", visibility = ["PUBLIC"])
-
-native_rust_checks(
-    name = "native_checks",
-    sources = NATIVE_CHECK_SOURCES,
-    targets = NATIVE_CHECK_TARGETS,
-    visibility = ["PUBLIC"],
-)
