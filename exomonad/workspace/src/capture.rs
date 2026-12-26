@@ -169,16 +169,18 @@ impl CapturedSourceFileBodies<'_> {
     }
 }
 
+type CapturedSources = (
+    BTreeMap<PathBuf, String>,
+    BTreeMap<PathBuf, std::sync::Arc<[u8]>>,
+);
+
 /// Read the same captured namespace and bodies in one traversal. The caller
 /// retains the source root owner; these bytes do not select a compiler world.
 pub fn read_captured_source_files(
     source: &Path,
     budget: &mut CapturedSourceReadBudget,
     observer: &dyn SourceReadObserver,
-) -> CapturedSourceResult<(
-    BTreeMap<PathBuf, String>,
-    BTreeMap<PathBuf, std::sync::Arc<[u8]>>,
-)> {
+) -> CapturedSourceResult<CapturedSources> {
     let mut files = BTreeMap::new();
     let mut captured = CapturedSourceFileBodies {
         bodies: BTreeMap::new(),
