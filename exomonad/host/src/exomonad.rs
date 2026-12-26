@@ -70,6 +70,7 @@ impl Default for NewOptions {
 }
 
 pub struct InitOptions {
+    pub admission_socket: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
     pub session: Option<String>,
     pub recreate: bool,
@@ -1595,6 +1596,17 @@ async fn init_outcome(
         agent: agent.clone(),
     };
     admit_run_launch(&run_root, &coordinates).await?;
+    // Both the runtime and workspace source capture now belong to the run.
+    // Losing this optional notice keeps the caller's lease until init exits.
+    if let Some(path) = options.admission_socket {
+        let result = std::os::unix::net::UnixDatagram::unbound().and_then(|socket| {
+            socket.set_nonblocking(true)?;
+            socket.send_to(b"admitted-v1", path)
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not notify caller of run admission");
+        }
+    }
     if let Some(resources) = &coordinates.run_resources {
         let observation = resources
             .admit()
@@ -4846,6 +4858,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
 
         let error = init(InitOptions {
+            admission_socket: None,
             workspace: Some(workspace.path().to_path_buf()),
             session: None,
             recreate: false,
@@ -4933,6 +4946,7 @@ mod tests {
             let report = root.path().join(format!("{name}.json"));
             let error = lifecycle_outcome::init(
                 InitOptions {
+                    admission_socket: None,
                     workspace: Some(workspace.clone()),
                     session: Some(name.into()),
                     recreate: false,

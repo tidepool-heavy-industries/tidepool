@@ -859,6 +859,7 @@ sys.exit(1)
         let report_path = files.path().join("init.json");
         let error = init(
             InitOptions {
+                admission_socket: None,
                 workspace: Some(workspace.clone()),
                 session: Some(session.clone()),
                 recreate: false,
@@ -979,6 +980,7 @@ sys.exit(1)
         let directory = tempfile::tempdir().unwrap();
         let init_report = directory.path().join("init.json");
         let options = super::super::InitOptions {
+            admission_socket: None,
             workspace: Some(directory.path().join("missing-workspace")),
             session: None,
             recreate: false,

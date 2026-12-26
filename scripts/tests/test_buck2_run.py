@@ -329,6 +329,21 @@ from pathlib import Path
 root = Path.cwd()
 binary = root / 'buck-out/libtest'
 resource = root / 'buck-out/resource'
+if 'init' in sys.argv:
+    import socket
+    destination = sys.argv[sys.argv.index('--admission-socket') + 1]
+    (root / 'entered').touch()
+    while not (root / 'admit').exists():
+        time.sleep(0.01)
+    message = b'admitted-v1'
+    if os.environ.get('INVALID_ADMISSION'):
+        message += b'-invalid'
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+        sender.sendto(message, destination)
+    (root / 'sent').touch()
+    while not (root / 'release').exists():
+        time.sleep(0.01)
+    sys.exit(23)
 gate = os.environ.get('COMMAND_GATE')
 if gate:
     (root / gate).touch()
@@ -454,6 +469,38 @@ os.execv(sys.executable, [sys.executable, str(root / 'isolated-libtest.py'),
         (self.root / "release").touch()
         _, stderr = consumer.communicate(timeout=10)
         self.assertEqual(consumer.returncode, 0, stderr)
+
+    def start_init(self, **env):
+        self.custody_fixture()
+        return self.start_custody_command(
+            "run", "--local-only", "-c", "remote.enabled=false", "-c", "tidepool.profile=fast-dev",
+            "//build/package:local_runtime", "--", "init", "--no-attach", **env)
+
+    def test_init_handoff_releases_outputs_without_detaching_the_command(self):
+        init = self.start_init()
+        self.wait_path(self.root / "entered", init)
+        build = self.start_custody_command("build")
+        self.assert_waiting(build)
+        (self.root / "admit").touch()
+        self.wait_path(self.root / "mutated", build)
+        build.communicate(timeout=5)
+        self.assertEqual(build.returncode, 0)
+        self.assertIsNone(init.poll())
+        init.send_signal(signal.SIGTERM)
+        init.communicate(timeout=5)
+        self.assertEqual(init.returncode, -signal.SIGTERM)
+
+    def test_invalid_admission_retains_lease_and_preserves_failure(self):
+        init = self.start_init(INVALID_ADMISSION="1")
+        (self.root / "admit").touch()
+        self.wait_path(self.root / "sent", init)
+        build = self.start_custody_command("build")
+        self.assert_waiting(build)
+        (self.root / "release").touch()
+        init.communicate(timeout=5)
+        self.assertEqual(init.returncode, 23)
+        build.communicate(timeout=5)
+        self.assertEqual(build.returncode, 0)
 
     def test_build_waits_through_counted_cases_and_successor_exec(self):
         self.custody_fixture()

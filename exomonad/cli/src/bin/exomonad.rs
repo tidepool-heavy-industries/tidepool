@@ -156,6 +156,8 @@ enum Command {
     },
     /// Create a project-local actor run in its own tmux session.
     Init {
+        #[arg(long, hide = true)]
+        admission_socket: Option<PathBuf>,
         /// Write admission evidence without attaching to tmux.
         #[arg(long, requires = "no_attach")]
         report: Option<PathBuf>,
@@ -540,6 +542,7 @@ async fn run(command: Command) -> Result<(), HostCommandError> {
             }
         }
         Command::Init {
+            admission_socket,
             report,
             workspace,
             session,
@@ -552,6 +555,7 @@ async fn run(command: Command) -> Result<(), HostCommandError> {
         } => {
             use exomonad_host::exomonad::PreflightMode;
             let options = exomonad_host::exomonad::InitOptions {
+                admission_socket,
                 workspace,
                 session,
                 recreate,
@@ -787,6 +791,8 @@ mod tests {
             Cli::try_parse_from([
                 "exomonad",
                 "init",
+                "--admission-socket",
+                "/tmp/notice",
                 "--workspace",
                 "/tmp/project",
                 "--no-attach"
@@ -794,12 +800,14 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Init {
+                admission_socket: Some(socket),
                 workspace: Some(workspace),
                 no_attach: true,
                 no_preflight: false,
                 strict_preflight: false,
                 ..
             } if workspace == std::path::Path::new("/tmp/project")
+                && socket == std::path::Path::new("/tmp/notice")
 
         ));
         assert!(matches!(

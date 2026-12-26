@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Protect external consumers while Buck schedules its own transactions."""
 
+from contextlib import ExitStack
 import fcntl
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +53,34 @@ def buck_owns_consumption(command, args):
     else:
         return False
     return bool(args) and all(label.startswith("//") for label in args)
+
+
+def init_admission(stack, argv):
+    # A private endpoint belongs only to this launch. No daemon, compiler or
+    # subsequent invocation inherits a descriptor or environment capability.
+    try:
+        directory = stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp", ignore_cleanup_errors=True))
+        channel = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        channel.bind(str(Path(directory) / "admission"))
+        channel.settimeout(0.1)
+    except OSError:
+        return None
+    start = argv.index("--") + 2  # Immediately after the init subcommand.
+    argv[start:start] = ["--admission-socket", channel.getsockname()]
+    return channel
+
+
+def wait_for_admission(channel, child, lease):
+    expected = b"admitted-v1"
+    while child.poll() is None:
+        try:
+            if channel.recv(len(expected) + 1) == expected:
+                lease.close()
+            return
+        except socket.timeout:
+            continue
+        except OSError:
+            return  # Keep the exclusive lease for the entire command.
 
 
 def main(argv):
@@ -100,18 +131,24 @@ def main(argv):
             if interrupted is not None:
                 return 128 + interrupted
             script = ROOT / "scripts" / ENTRYPOINTS[argv[0]]
-            # Sourcing enters the implementation without another acquisition.
-            # No inherited environment marker can bypass a later invocation.
-            child = subprocess.Popen(
-                ["bash", "-c", 'entrypoint=$1; shift; source "$entrypoint" "$@"',
-                 "buck-output-lease-child", str(script), *argv[1:]],
-                cwd=ROOT, close_fds=True,
-            )
-            if interrupted is not None:
-                child.send_signal(interrupted)
+            with ExitStack() as stack:
+                admission = None
+                if command == "run" and args[:3] == ["//build/package:local_runtime", "--", "init"]:
+                    admission = init_admission(stack, argv)
+                # Sourcing enters the implementation without another acquisition.
+                # No inherited environment marker can bypass a later invocation.
+                child = subprocess.Popen(
+                    ["bash", "-c", 'entrypoint=$1; shift; source "$entrypoint" "$@"',
+                     "buck-output-lease-child", str(script), *argv[1:]],
+                    cwd=ROOT, close_fds=True,
+                )
+                if interrupted is not None:
+                    child.send_signal(interrupted)
+                if admission is not None:
+                    wait_for_admission(admission, child, lease)
+            # Admission releases only output custody. Success, cancellation and
+            # cleanup still belong to the original synchronous command.
             status = child.wait()
-            # INT/TERM does not release the lease until the command has settled.
-            # Buck and the native runner retain their existing cleanup owners.
     finally:
         for signum, handler in old_handlers.items():
             signal.signal(signum, handler)
