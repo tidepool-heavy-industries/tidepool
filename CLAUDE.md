@@ -59,27 +59,25 @@ materialized Nix tools. See `docs/swarm-builds.md` for server admission and
 `AGENTS.md` for ownership and evidence rules.
 
 ```bash
-just quick
-just check                          # compile-only, no test execution
-just test-target PACKAGE TARGET --exact FULL_NAME --expected-count 1
-just test-lib PACKAGE --exact FULL_NAME --expected-count 1
-just suite PACKAGE
+just check PACKAGE
+just build PACKAGE
+just compile-tests PACKAGE
+just tests PACKAGE
+just tests //pkg:target
+just test //pkg:target --exact FULL_NAME
+just test PACKAGE
 just fixtures-check containers-contract
 ```
 
 Native Rust runners discover actual libtest names, reject empty selections,
-check counts and isolate each case. The 26 Cabal-declared Haskell suites use
-one shared Tasty runner and a native component graph projected by the pinned
-Cabal metadata producer. Compile-only binaries and ignored command adapters
-do not establish passing test evidence. Generated immutable fixtures are runtime resources;
-rebuild their owning source actions instead of updating checked-in blobs.
+check counts and preserve each suite's declared isolation. The Cabal-declared
+Haskell suites share a Tasty runner and a native component graph projected
+by the pinned Cabal metadata producer. Linking and discovery do not
+execute cases. Rebuild generated fixtures through their owning actions.
 
-`just verify` is the broad native integration gate, reserved for integration
-boundaries. Target availability and successful source generation are not
-migration acceptance. Exact frozen bundle build/source/profile/compiler/asset
-identity and production acceptance belong to `build/package/qualification.py`;
-see `build/package/README.md`. Run/init frontends require explicit bundle,
-descriptor and report paths.
+`just verify` is the broad integration gate. For the local runtime, use
+`just exomonad-build` and `just exomonad-init --workspace PATH`. See
+`build/package/README.md` for the retained inputs and startup contract.
 
 ## Architectural invariants
 

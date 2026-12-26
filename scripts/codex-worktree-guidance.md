@@ -38,8 +38,8 @@ edits remain intact. Do not use reset, stash or path checkout as recovery.
 
 1. Map every changed file and direct consumer to its declared target. A shared
    type, serialization shape, generated schema or command can affect more than
-   the defining crate. Cargo metadata and the reviewed source/module walk own
-   Rust target registration; Cabal component declarations own Haskell rosters.
+   the defining crate. Author first-party Rust targets in `BUCK` and verify
+   locked Cargo parity with `just check-graph`. Cabal owns Haskell rosters.
 2. Compile every changed/directly affected target in the admitted checkout.
    Compile test targets and integration callers of changed APIs early, while
    independent source review proceeds; do not wait for a central build owner.
@@ -65,15 +65,19 @@ also starts a daemon, so it belongs inside the admitted build slice.
 ## Selection and evidence
 
 ```sh
-just test-lib PACKAGE --exact FULL_TEST_NAME --expected-count 1
-just test-target PACKAGE TARGET --exact FULL_TEST_NAME --expected-count 1
-just test-native //bridge/haskell:SUITE --pattern PATTERN
-just build //path:TARGET                 # compile-only
+just check PACKAGE
+just build PACKAGE
+just compile-tests PACKAGE
+just tests PACKAGE
+just tests //path:TARGET
+just test //path:TARGET --exact FULL_TEST_NAME
+just test //bridge/haskell:SUITE --pattern PATTERN
 ```
 
 `just` selects declared labels and forwards to the owning runner. Native
 Rust runners preserve runtime resources, discover real names, reject zero or
-wrong counts and run each case in a bounded process. Use `--output-dir` to
+wrong counts and preserve the declared isolation. Approved pure suites may
+share a process. Hosted and stateful cases run separately. Use `--output-dir` to
 retain runner evidence. Haskell suites use their shared Tasty runner. Ignored
 compiler packet command adapters expose producer-only RunInfo; invoking them
 is not independent test acceptance. Standard Python regression targets also
@@ -96,15 +100,13 @@ to manufacture a cold run. Distinguish environment/tool fetching, compilation,
 producer actions, actual execution and cleanup. Never summarize a neighboring
 target's success as proof for all changed files.
 
-## Release identity
+## Local runtime identity
 
-Build the native runtime bundle, then freeze it with the central owner in
-`build/package/qualification.py`; see its README. A frozen bundle owns the
-same-profile host/libtest, compiler pair, deployment, stdlib, assets and a
-build-side source/artifact contract verified against clean tracked Git and
-recorded submodules. Run/init/acceptance require the explicit descriptor.
-Do not provide an arbitrary libtest/compiler path or infer a bundle from raw
-Buck output. Preserve the same frozen files across acceptance and live runs.
+Use `just exomonad-build` and `just exomonad-init --workspace PATH` with the
+same profile. Run admission retains the selected runtime and workspace
+inputs before releasing the checkout output lease. Restart uses the original
+run-owned selection. See `build/package/README.md` for verification and
+retention requirements.
 
 Keep open qualification/migration obligations in the approved plan. Remove
 completed handoff prose after its current invariants live in owning docs;

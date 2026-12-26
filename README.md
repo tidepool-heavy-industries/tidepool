@@ -391,7 +391,10 @@ Use focused checks while developing:
 ```bash
 nix develop
 just --list
-just test-lib tidepool-runtime --exact FULL_NAME --expected-count 1
+just check exomonad-actor
+just tests exomonad-actor
+just test //exomonad/actor:exomonad_actor_pure_tests \
+  --exact after_tool::tests::malformed_annotation_fields_are_refused
 ```
 
 ## License

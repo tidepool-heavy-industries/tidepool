@@ -23,8 +23,7 @@ Nix GC root before publishing `.buckconfig.local`:
 
 ```sh
 swarm-build bash scripts/buck2-configure.sh --tests
-swarm-build bash scripts/buck2-run.sh build --local-only -c remote.enabled=false \
-  //tidepool/repr:tidepool_repr
+swarm-build just check tidepool-repr
 ```
 
 Then retain the unit journal, exact command, source OID, selected and executed
@@ -34,67 +33,65 @@ Do not claim remote qualification from local results.
 
 ### Checkout output custody
 
-`scripts/buck2-run.sh` holds a checkout lease from configuration validation
-through command exit. Ordinary `just build //pkg:target`, `just typecheck PACKAGE`,
-`just check` and `just exomonad-build` return only a status and share the lease.
-Buck schedules
-these builds and their dependencies. It can still queue conflicting commands.
-Use matching profiles, stable inputs and separate resource admission for each
-invocation. Additional flags such as `--out` or `--show-full-simple-output`,
-custom configuration files and other command forms take the exclusive lease.
+Compatible builds, tests and queries share the checkout output lease.
+Buck schedules the work and can still queue incompatible commands. Keep
+profiles and inputs stable and admit each command with `swarm-build`. A
+disposable diagnostic check may be preempted when the checkout changes.
+Rerun it on the settled inputs before claiming a result.
 
-`buck2 run` and `buck2 test` require exclusive access through the last case,
-successor executable launch and cleanup. Their runners can reopen paths a
-later build would replace. `scripts/buck2-configure.sh` also takes the exclusive
-lease after entering its pinned shell and before preparing or publishing a
-generation. Use independent provisioned checkouts to overlap such commands.
-Source cleanliness remains independent of output custody.
+Configuration, maintenance and external consumers of mutable output paths
+take exclusive access. `just exomonad-init` holds it until the run confirms
+admission with its own retained runtime and workspace. Without confirmation,
+the lease stays held through command exit. Use separate provisioned checkouts
+when independent edits or configuration changes need to overlap.
 
-The short-lived Python supervisor owns the `fcntl.flock` descriptor; its children
-and Buck daemon do not inherit it. INT/TERM forwards to the command and the lease
-remains held until that child exits; cancellation while waiting starts no
-command. The existing Buck and native runner owners remain responsible for their
-child cleanup. The persistent lock inode is `.buck2-toolchains/output.lock`;
-do not delete or replace it while a command may use the checkout.
-
-Use the supported script/Just entrypoints. Direct ambient Buck, sourcing the
-entrypoint shell, manual output deletion and raw executables launched from
-`buck-out` bypass the lease. Tests holding the lease cannot invoke another build
-in the same checkout; use a separate provisioned checkout for that work. The
-lease protects synchronous commands, not a service deliberately left running
-after its command returns. SIGKILL or a supervisor crash can release the lease
-before an orphaned child settles; verify and settle surviving work before
-starting another command. The supervisor does not claim arbitrary service cleanup.
+Use the repository entrypoints. Direct ambient Buck, raw executables from
+`buck-out` and manual output deletion bypass this protection. Keep
+`.buck2-toolchains/output.lock` in place. The supervisor holds the descriptor
+and forwards INT/TERM to its child. Cancellation while waiting starts no
+command. After a crash or SIGKILL, check for surviving work before reusing
+the outputs.
 
 ### Quick Rust feedback
 
-Use `just typecheck exomonad-workspace` to check a library. For a binary-only
-package, `just typecheck exomonad-cli` selects its binaries. Add
-`--with-unit-tests` to check the corresponding unit harnesses as well. To check one target, pass a build
-label from `just check-plan PACKAGE`, such as
-`just typecheck //exomonad/host:exomonad_host`. Multiple selectors share one
-Buck invocation. These commands request Rust `[check]` diagnostics. Use the
-counted test command for execution and `just check` for full compile coverage.
+Start with the owning package or an exact Buck label. Use `just check` for
+strict Rust diagnostics during an edit. Package checks omit test targets by
+default. `just build` produces compiled artifacts. `just compile-tests` builds
+the test executables of the named packages, including integration tests.
+
+```sh
+swarm-build just check exomonad-workspace exomonad-cli
+swarm-build just build //exomonad/cli:exomonad
+swarm-build just compile-tests exomonad-workspace exomonad-cli
+```
+
+Use the first listing to choose a test target and the second to find a full
+case name. One exact case is enough to start.
+
+```sh
+swarm-build just tests exomonad-actor
+swarm-build just tests //exomonad/actor:exomonad_actor_pure_tests
+swarm-build just test //exomonad/actor:exomonad_actor_pure_tests \
+  --exact after_tool::tests::malformed_annotation_fields_are_refused
+```
+
+`--exact` requires a single test target. Repeat `--exact FULL_NAME` for
+additional cases on that target. The runner infers the expected count
+from those names. You can supply `--expected-count N` explicitly.
+`just test PACKAGE` runs all ordinary families of one package. Reserve `just verify` for broad
+integration checks.
 
 ### Test profiles and link inputs
 
-Ordinary `just test-lib`, `test-target`, `test-bin`, `test-native`, `quick` and
-`suite` commands explicitly select and report `fast-dev`. Select production
-through the owning family, for example:
+The default native profile is `fast-dev`. The same `native_profile` variable
+selects the profile for builds, tests and runtime assembly. This example runs
+a single case using production settings.
 
 ```sh
-swarm-build just --set native_profile production test-native \
+swarm-build just --set native_profile production test \
   //exomonad/actor:exomonad_actor_pure_tests \
-  --exact after_tool::tests::malformed_annotation_fields_are_refused --expected-count 1
+  --exact after_tool::tests::malformed_annotation_fields_are_refused
 ```
-
-Or pass `--profile production` before the command to `scripts/native-workflow.py`.
-The same Just variable selects the profile for
-`build`, `probe-opacity-check`, the script test recipes and `exomonad-build`;
-`just --set native_profile production build LABEL` requests an optimized build.
-Raw `buck2` commands select their configuration directly. Frozen qualification
-still requires its explicit matching `--expect-profile`; a fast-dev result does
-not qualify production bytes.
 
 Fast-dev compiles test harnesses at O0, including engine unit tests that compile
 their owning code again. The production libraries of `tidepool-codegen`,
@@ -225,28 +222,21 @@ failure path; expand when dependencies or unresolved risk justify it.
 
 Trace source registration as well as dependency edges. A passing package command
 does not establish that a newly added module, fixture or integration target was
-compiled or selected. Verify the production consumer, generated target inputs,
+compiled or selected. Verify the production consumer, declared target inputs,
 actual test discovery and nonzero execution count. Resolve uncertainty through
 the owning metadata or runner rather than another broad build.
 
-The `justfile` is a thin frontend to the declared native Buck graph.
-Cargo metadata and `Cargo.lock` remain authoritative for Rust package versions
-and dependency edges. `scripts/buck2-first-party.py --package NAME` generates a
-bounded set of native Rust targets; `scripts/buck2-reindeer.sh` generates the
-locked third-party crate graph. Their `--check` modes fail when the committed
-graph is stale. Do not wrap Cargo or Cabal workspace builds in opaque Buck
-`genrule` targets.
-
-Regenerate or verify the initial slice in the pinned development shell:
+Author first-party Rust targets in each package's `BUCK` file. Declare the
+source inputs, dependencies, test families and resources there. Verify the
+graph against locked Cargo metadata after changing a manifest or target.
 
 ```sh
-bash scripts/dev-shell.sh scripts/buck2-first-party.py \
-  --package tidepool-atomic-write --package tidepool-repr
-bash scripts/dev-shell.sh scripts/buck2-reindeer.sh
+swarm-build just check-graph
 ```
 
-Add `--check` to either command to verify generated inputs without retaining
-regenerated output.
+Reindeer generates the locked third-party crate graph. To refresh that graph
+use `swarm-build bash scripts/dev-shell.sh scripts/buck2-reindeer.sh`.
+Append `--check` to check for drift without updating tracked outputs.
 
 For an unpublished Harness revision, export the exact commit into an absolute
 evidence directory. A local Git flake can omit empty gitlink directories that
@@ -264,18 +254,13 @@ Run its `--check` with the same options. Commit the portable graph generated by
 hash against `nix flake prefetch --json "github:tidepool-heavy-industries/exomonad-harness/$rev"`
 with a fresh `XDG_CACHE_HOME` to verify a separate public fetch.
 
-The native first-party graph covers the packages in
-`scripts/buck2_cargo_features.py`. Local development/backend/test-support
-features are retired: unsupported local features fail with package/root/edge
-diagnostics rather than entering a global feature union. Dev-only support
-remains on dev dependency edges. Source-only generation and target availability
-are distinct from accepted execution evidence.
+Keep development dependencies on test edges. Unsupported local features
+fail with package, root and edge diagnostics. Native Rust runners own libtest
+discovery, nonzero counts, bounded execution and reports.
 
-`build/native-targets.json` is generated from Cargo metadata and the reviewed
-module ownership walk. Registered native wrappers own libtest discovery,
-nonzero counts, bounded isolated execution and reports. Haskell target/module
-rosters come from Cabal through `scripts/buck2-haskell-components.py` and execute
-shared Tasty trees. Test GHC packages are separate from the production worker's
+Cabal owns Haskell targets and modules. `scripts/buck2-haskell-components.py`
+projects them into Buck, and Tasty runs the cases.
+Test GHC packages are separate from the production worker's
 package environment. Configure with `--tests` to prepare and retain
 `.#buck-test-ghc`, `.#buck-haskell-test-closure` and `.#buck-jev-sources`
 for host tests. The test runtime closure retains both host and production GHC;
@@ -288,39 +273,28 @@ negative compiler actions. `just fixtures-check [COHORT...]` selects the
 existing cohort targets and their independent native GHC oracle; no updater,
 ambient Cargo/Cabal runner or checked-in prepared inventory remains.
 
-Native formatter/Clippy and optimizer-probe actions preserve the corresponding
-source obligations. `just check` links native consumers without running tests;
-`just verify` is broad integration, reserved for integration boundaries.
-Empty Cargo harnesses remain compile-only and cannot count as passing tests.
-See `bridge/haskell/tests.md` for current suite/resource interfaces.
+For a Rust API change, identify test callers as well as production consumers.
+Include their packages explicitly in `just compile-tests`. Building a dependency
+as a library omits its own `cfg(test)` modules and integration callers. Empty
+harnesses provide compile coverage only. Check the first failing diagnostic,
+then run focused cases on the repaired inputs.
 
-Use `just check-plan PACKAGE...` to inspect a bounded package selection and
-`swarm-build just check PACKAGE...` to compile its production, unit, binary-test
-and integration consumers from `build/native-targets.json`. Dependencies compile
-as libraries; their own `cfg(test)` and integration targets enter the check only
-when their packages are selected. For an API change, inspect callers in test
-modules too and include their owning packages in `check-plan`. Omitting packages
-retains the complete compile check. A focused `test-lib` run does not compile
-integration callers of the same public API; include their owning packages in
-the compile selection when that API changes. The generated roster and runner
-discovery own target labels and test names; do not infer a `:unit_tests` label
-from a package name. Continue with the smallest counted behavioral selections
-after compilation.
+List a Haskell Tasty suite with `just tests //bridge/haskell:TARGET`. Select
+cases with `just test //bridge/haskell:TARGET --pattern PATTERN`. See
+[Haskell test components](../bridge/haskell/tests.md) for resource interfaces.
 
-Additional focused execution targets include:
-
-| Target | Execution boundary |
+| Focused target | Behavior |
 | --- | --- |
-| `//tidepool/codegen:codegen_publication_preparation_tests` | Six counted promotion, exact visibility, custody and mutation-witness tests; no compiler worker |
-| `//tidepool/runtime:runtime_admission_tests` | Six counted admission and native-root tests; no compiler worker |
-| `//exomonad/host:facade_source_revision_tests` | Five counted source publication/recovery tests; no compiler or browser resources |
-| `//exomonad/host:facade_owned_compiler_admission_tests` | Two counted rooted-service controls: actual issued check endpoint and native runtime-driver compilation |
-| `//exomonad/host:facade_process_tests` | Six counted framing and process cleanup tests |
-| `//exomonad/host:facade_host_tests` | Three real host tests; compiler and browser assets |
-| `//exomonad/host:facade_late_output_test` | One retained-output/compaction test |
-| `//exomonad/host:facade_browser_test` | One explicitly selected ignored Chromium journey |
-| `//bridge/haskell:planned_declaration` | Original declaration/interface authority suite |
-| `//bridge/haskell:source_boot_product_reuse` | SOURCE/boot product reuse and invalidation suite |
+| `//tidepool/codegen:codegen_publication_preparation_tests` | Promotion, visibility, custody and mutation witnesses |
+| `//tidepool/runtime:runtime_admission_tests` | Admission and native roots |
+| `//exomonad/host:facade_source_revision_tests` | Source publication and recovery |
+| `//exomonad/host:facade_owned_compiler_admission_tests` | Issued check endpoint and runtime-driver compilation |
+| `//exomonad/host:facade_process_tests` | Framing and process cleanup |
+| `//exomonad/host:facade_host_tests` | Real host behavior |
+| `//exomonad/host:facade_late_output_test` | Retained output and compaction |
+| `//exomonad/host:facade_browser_test` | Chromium journey |
+| `//bridge/haskell:planned_declaration_test` | Original declaration and interface authority |
+| `//bridge/haskell:source_boot_product_reuse_test` | SOURCE/boot product reuse and invalidation |
 
 The package owner supplies the local runtime and retained input contract; see
 `build/package/README.md` for its build, startup and verification commands.
@@ -328,25 +302,22 @@ Builds, input-record checks and CLI entrypoint controls do not establish a live
 Persona workflow. Retain executed workflow and cleanup evidence for the exact
 source/profile/runtime selection; portable distribution remains deferred.
 
-Rust execution requirements belong to canonical test families declared by
-`scripts/buck2-first-party.py`. The generator emits each family's fixed compiler,
-resource bindings, process isolation and disposition into its Buck target and
-`build/native-targets.json`. Selection aliases narrow a family; they cannot
-supply a different compiler or resource setup.
+Rust test families in the owning `BUCK` file specify compiler mode,
+runtime resources, isolation and disposition. A focused target or exact
+case selection preserves those requirements.
 
 For a measured history that exceeds its family's per-process watchdog, declare
 an exact `case_timeouts` entry in that family. Discovery checks the name against
 the real binary. Other members keep the family timeout. An explicit
 `--case-timeout NAME=SECONDS` overrides the declared budget for a selected case.
 
-Shared actor, host and runtime binaries may be built or listed directly. Mixed
-binaries require a named family for execution; generic execution refuses before
-Buck with the owning family commands. For example:
+The actor, host and runtime share a unit-test executable within each package.
+Choose the family that owns the case. For example, this host case needs its
+declared compiler service.
 
 ```sh
-swarm-build just test-native //exomonad/host:exomonad_host_hosted_tests \
-  --exact actor_host::recipe_checks::tests::recipe_preparation_uses_one_runtime_source_transaction \
-  --expected-count 1
+swarm-build just test //exomonad/host:exomonad_host_hosted_tests \
+  --exact actor_host::recipe_checks::tests::recipe_preparation_uses_one_runtime_source_transaction
 ```
 
 The scripted display workloads have separate full and minimal measurements. Both
@@ -354,7 +325,7 @@ use the same source catalog, production HTTP/Engine/Store path, and exact
 operation-to-compiler request checks. For a low-overhead warm run use:
 
 ```sh
-swarm-build --disk-growth-gib 3 -- just --set native_profile production test-native \
+swarm-build --disk-growth-gib 3 -- just --set native_profile production test \
   //exomonad/host:exomonad_host_latency_measurements_tests \
   --exact actor_host::m1_host_tests::warm_cell_performance::production_engine_store_warm_display_cells_50_minimal \
   --expected-count 1 --retain-artifacts --compiler-diagnostics off --output-dir /absolute/evidence/warm
@@ -432,29 +403,27 @@ into the delegated child. An ambient workspace variable does not satisfy the
 requirement. Each case creates and retains its own `durable-workspace-*` child;
 the runner does not invent a retained evidence destination.
 
-Actual libtest discovery requires every case to belong to exactly one family,
-rejects stale selectors and refuses empty selections. Ordinary families run all
-members, including resource-dependent ignored tests. Suite and verify enumerate
-ordinary canonical families once. They report omitted measurement and child
-support families separately. Measurements require deliberate named selection;
-child support entrypoints require their actual parent and refuse public runner
-execution. Compiler and delegation overrides are unavailable.
+Actual libtest discovery checks case membership and rejects stale or empty
+selections. Package tests and `just verify` select ordinary families once,
+including their resource-dependent ignored members. Select measurements
+explicitly. Child support entrypoints require their actual parent.
 
-Family runs retain `discovery/family-discovery.json` with actual discovered
-counts and dispositions. Linking, listing, omitted families and zero selections
-are not passing execution. Runtime and host families share their package's
-linked `*_unit_tests` binary; each selected case executes in a separate bounded
-process with timeout and cancellation cleanup. Toolchain unit tests separate
-ordinary `owned` and `active_only` histories, parent-issued packet/process helpers,
-and opt-in retained diagnostics. The `active_only` family fixes original-input
+Compare discovered, selected and executed counts. Approved pure Rust suites
+run selected cases together in a bounded libtest process. Hosted and stateful
+cases retain separate processes, timeouts and cancellation cleanup. Use
+`--output-dir` with a fresh directory for each selection. Keep the grouped
+runner's `pure-libtest.json` or the isolated runner's
+`discovery/family-discovery.json` and case reports.
+
+Toolchain unit tests separate ordinary `owned` and `active_only` histories,
+parent-issued packet and process helpers, and opt-in retained diagnostics. The `active_only` family fixes original-input
 retention at zero; its worker residency assertions remain part of the test.
 Compiler-free members still inside `owned` pay its per-case compiler startup
 cost until their source module boundary is split; this cost is unmeasured.
 
 Haskell test fixture trees are declared filegroups copied into private scratch
-before execution. Changing a fixture does not relink its test binary. Compiler,
-browser and process resources belong to the groups that use them, so a process
-framing test does not build Chromium or start GHC.
+before execution. Changing a runtime fixture does not relink its test binary.
+Compiler, browser and process resources belong to the families that use them.
 Native Rust wrappers declare single-path inputs in `resource_env`, separately
 from flags, commands and path lists in `env`. The counted runner makes those
 resource paths absolute against its Buck launch directory before discovery or
@@ -566,12 +535,9 @@ unadmitted agent shell. For initial validation use the admitted build slice and
 keep execution local while NativeLink gates remain pending:
 
 ```sh
-bash scripts/buck2-run.sh build --local-only -c remote.enabled=false //tidepool/repr:tidepool_repr
-bash scripts/buck2-run.sh test --print-passing-details --local-only -c remote.enabled=false \
-  //bridge/atomic-write:tidepool_atomic_write_unit_tests \
-  //bridge/atomic-write:strict_directory \
-  //tidepool/repr:tidepool_repr_unit_tests \
-  //tidepool/repr:repr
+swarm-build just build tidepool-repr
+swarm-build just test tidepool-atomic-write
+swarm-build just test tidepool-repr
 ```
 
 Report the source OID, exact command, selected/executed test count, exit status,

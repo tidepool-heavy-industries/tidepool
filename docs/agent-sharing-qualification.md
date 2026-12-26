@@ -19,7 +19,7 @@ Use the matrix to select a witness for the boundary being changed. Each row desc
 Run one named case through its owning family. The exact filter and expected count make a misspelled or moved selector visible. See the [build and test guide](swarm-builds.md) for toolchain and checkout setup.
 
 ```sh
-swarm-build just test-native "$family" --exact "$selector" --expected-count 1
+swarm-build just test "$family" --exact "$selector" --expected-count 1
 ```
 
 | Witness and source | `family` | `selector` |

@@ -3,7 +3,6 @@
 For this crate's ownership boundaries and invariants, see [CLAUDE.md](CLAUDE.md).
 
 For focused verification, use
-`just test-lib exomonad-worktree --exact FULL_TEST_NAME --expected-count 1`.
+`just test //exomonad/worktree:exomonad_worktree_unit_tests --exact FULL_TEST_NAME`.
 Exercise retained-checkout, dirty/conflicting-merge, and cleanup failures when
-those paths change. This crate is GHC-free and suitable for ordinary Cargo
-tests.
+those paths change. These targets require Git and run without GHC.

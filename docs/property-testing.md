@@ -206,7 +206,7 @@ Use the counted native runner and the package's declared resources. Standard
 from the checkout root after configuring the pinned tools:
 
 ```sh
-swarm-build env PROPTEST_CASES=4096 just test-lib exomonad-actor \
+swarm-build env PROPTEST_CASES=4096 just test //exomonad/actor:exomonad_actor_owned_tests \
   --exact request::sequence_tests::generated_request_lifecycle_matches_observable_model \
   --expected-count 1
 ```
@@ -236,7 +236,7 @@ constructing the runner so persisted failures retain the native test identity.
 Test environment settings in isolated subprocesses: proptest caches its default
 configuration, and process-wide environment changes can race other tests.
 
-`just test-native //build/rust:proptest_persistence_tests` qualifies the native
+`just test //build/rust:proptest_persistence_tests` qualifies the native
 runner with five semantic controls. Four deliberately fail macro/manual
 properties using source-parallel/direct persistence, check a saved shrunk
 history, and reproduce it with zero fresh cases and a different RNG seed.

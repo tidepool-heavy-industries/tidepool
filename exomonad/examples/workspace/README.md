@@ -11,9 +11,9 @@ The project files (agent spec, prompts and workbench guide) come from this
 template. Generic Haskell modules and skills come from the committed
 `.exomonad/workspace` Gitlink, retained in the release's original Git bundle.
 To ship a generic skill change, commit it in `exomonad-default-workspace`, then
-update this repository's Gitlink. Regenerate the native graph with
-`scripts/buck2-first-party.py` to record that Gitlink in
-`build/native-workspace-gitlink.json`. Publish the workspace commit before
+update this repository's Gitlink and the `revision` in
+`build/native-workspace-gitlink.json` together. Both must name the same
+workspace commit. Publish the workspace commit before
 publishing its parent pin. The native skill-discovery and scaffold controls read
 the actual declared bundle; edits to this example's skill tree alone do not
 change newly installed workspaces. The shared modules, configuration, recipes

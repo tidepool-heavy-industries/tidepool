@@ -5,13 +5,13 @@ See [lifecycle-tests.md](lifecycle-tests.md) for the distinction between
 publication component controls and hosted Reload qualification.
 
 Inspect focused tests beside the request, workbench, or lifecycle module, then
-select their canonical family from `build/native-targets.json`. Actor unit tests
-belong to `//exomonad/actor:exomonad_actor_pure_tests` or
-`//exomonad/actor:exomonad_actor_owned_tests`; generic `test-lib exomonad-actor`
-execution refuses this mixed binary. For example:
+run `just tests exomonad-actor` to find the owning test target. The actor's
+unit tests belong to `//exomonad/actor:exomonad_actor_pure_tests` or
+`//exomonad/actor:exomonad_actor_owned_tests`. To run a single case with
+its declared resources, use the corresponding label.
 
 ```sh
-swarm-build just test-native //exomonad/actor:exomonad_actor_pure_tests \
+swarm-build just test //exomonad/actor:exomonad_actor_pure_tests \
   --exact after_tool::tests::malformed_annotation_fields_are_refused --expected-count 1
 ```
 
@@ -48,21 +48,20 @@ also require their affected consumer checks.
 Then run the focused notebook selection:
 
 ```sh
-swarm-build just test-native //exomonad/actor:actor_notebook_contract_tests
+swarm-build just test //exomonad/actor:actor_notebook_contract_tests
 ```
 
-This alias selects notebook contract cases from the canonical ordinary family of
-`//exomonad/actor:actor`. That family owns the rooted compiler service, World
-inputs and process isolation for the actor integration executable; the alias
-adds no setup or authority. The cases install source-selected notebook policy and
+This target selects notebook contract cases from `//exomonad/actor:actor`.
+The family owns the rooted compiler service, World inputs and process isolation
+for the actor integration executable. The cases install source-selected notebook policy and
 check acknowledgement, cancellation, reload refusal, uncertainty and cleanup
 through the real actor. Unit-only checks do not exercise dynamic preparation or
 the installed tool surface.
 
-Exact selectors may narrow the alias while preserving all family inputs:
+To run one of those cases with the same inputs, use its exact name.
 
 ```sh
-swarm-build just test-native //exomonad/actor:actor_notebook_contract_tests \
+swarm-build just test //exomonad/actor:actor_notebook_contract_tests \
   --exact resident_local_actor::reload_progress::invalid_authored_reload_arguments_release_the_invocation \
   --expected-count 1
 ```

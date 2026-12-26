@@ -12,4 +12,4 @@ provider projection.
 
 A spec reload must be refused when the declared surface changes; compare the
 surface projections, then swap implementation owners when they match. Focused
-checks use the counted `just test-lib exomonad-tool` runner.
+checks use `just test //exomonad/tool:exomonad_tool_unit_tests --exact FULL_NAME`.

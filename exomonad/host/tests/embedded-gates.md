@@ -112,7 +112,7 @@ an ambient frontend or reuse a different executable's authority.
 For the maintained single-case browser gate:
 
 ```sh
-swarm-build just test-native //exomonad/host:facade_browser_test
+swarm-build just test //exomonad/host:facade_browser_test
 ```
 
 Named test families own compiler modes, runtime resources, ignored status,

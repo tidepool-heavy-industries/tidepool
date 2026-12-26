@@ -16,15 +16,12 @@ providers, scheduling, resources, persistence, and argument parsing.
    `bash scripts/buck2-configure.sh --tests`, which publishes Buck configuration
    only after realizing and rooting its selected outputs. Include `--browser`
    when the selected target declares browser inputs. Rust test families own their
-   compiler, runtime resources and isolation; narrowing a selection does not change
-   those inputs. See `docs/swarm-builds.md` and `build/native-targets.json` for
-   declared families, build inputs, bind mounts and resource admission.
-   Use `just test-native` with the owning Rust family or selection alias, then
-   `--exact FULL_NAME --expected-count 1` for one case. Generic `test-lib`,
-   `test-target` and `test-bin` execution is supported only for a homogeneous
-   family; mixed binaries may be compiled or listed, but require a named family
-   to execute. Compile-only builds do not establish execution evidence.
-   `just verify` is a broad integration gate; do not run it as a routine spot check.
+   compiler, runtime resources and isolation. See `docs/swarm-builds.md` for
+   checkout setup and resource admission. Start with `just check PACKAGE` for
+   Rust diagnostics. Use `just tests PACKAGE` to find test targets, then
+   `just tests //pkg:target` for case names. Run one Rust case with
+   `just test //pkg:target --exact FULL_NAME`. Reserve `just verify` for broad
+   integration checks.
 4. To run it, follow `exomonad/docs/getting-started.md`: `exomonad new` creates a
    project workspace with a pinned shared-source submodule, while `exomonad init`
    captures source and starts a run. In this repository
@@ -106,9 +103,8 @@ Most changes touch one of three layers, and it helps to know which:
   that merely narrate the code. Git is the history.
 - Keep imports and warnings clean. When a test needs a substantial Haskell
   program, put it in an adjacent fixture file and use `include_str!` instead
-  of maintaining an escaped Rust string. Regenerate and check its declared
-  Buck input mappings through the owning source generator; a file present in
-  the checkout is not automatically an input to its isolated build action.
+  of maintaining an escaped Rust string. Declare the fixture in the owning
+  Buck target so it reaches the isolated build action.
 
 ## Choose the investigation and evidence
 
@@ -467,33 +463,26 @@ reports evidence; it does not merge, prune, move branches or block pushes.
   exact pending command and unqualified status, preserving source and evidence.
   Use the smallest affected targets for feedback; reserve full bundle assembly
   and freezing for release qualification.
-- Run Rust cases through their canonical family or selection alias:
-  `just test-native LABEL --exact FULL_NAME --expected-count N`. Find the owner in
-  `build/native-targets.json`; for example, actor unit families are
-  `//exomonad/actor:exomonad_actor_pure_tests` and
-  `//exomonad/actor:exomonad_actor_owned_tests`. Generic `test-lib`, `test-target`
-  and `test-bin` execution refuses mixed binaries before Buck. `just test-list`
-  may list them, and `just build` may compile them; neither proves execution.
-- A selection alias only narrows its family. Exact selectors may narrow that
-  selection further, but cannot change its compiler, resources, isolation or
-  watchdog policy. The family includes its ignored members without caller
-  overrides. Measurements require deliberate selection; child support entrypoints
-  run only through their actual parent.
-- `just test-native LABEL --pattern PATTERN` selects a named Haskell Tasty target.
-  Native runners reject empty selection and preserve declared compiler, source
-  and runtime resources. Rust cases run in separate bounded processes; Tasty
-  selection runs selected leaves serially.
-- `scripts/buck2-first-party.py` generates `build/native-targets.json` from Cargo
-  targets and the reviewed family ownership map. Cargo owns package/target
-  discovery; actual libtest discovery verifies that every case belongs to exactly
-  one family and rejects stale or empty selections. Retain
-  `discovery/family-discovery.json` with executed reports. Empty harnesses remain
-  compile-only and cannot be accepted as executed suites.
-- `just suite PACKAGE` and `just verify` enumerate ordinary canonical families
-  once and report omitted measurement/support families separately. `just check`
-  compiles native consumers without executing tests. `just quick` selects the
-  explicit engine unit packages; fixed fixture build actions may need GHC on
-  a cold build. `just lint` uses declared formatting/Clippy inputs.
+- `just check PACKAGE_OR_LABEL...` runs strict Rust diagnostics. Package checks
+  omit tests by default. Use `just build PACKAGE_OR_LABEL...` for compiled
+  products and `just compile-tests PACKAGE...` for test executables, including
+  those of affected consumers. Linking and discovery do not execute cases.
+- Author first-party Rust targets in package `BUCK` files. Run `just check-graph`
+  to verify them against locked Cargo metadata. Reindeer generates the
+  third-party graph.
+- `just test PACKAGE` runs the package's ordinary test families. Use one
+  test label for `--exact FULL_NAME`. Repeat the flag to select multiple cases
+  on that target. The runner infers the expected count from exact names or
+  checks an explicit `--expected-count N`. It rejects empty selections.
+  Actual libtest discovery verifies that each case belongs to exactly one
+  family. Retain discovery and execution reports for the selected target.
+- Approved pure suites can share a bounded libtest process. Hosted and
+  stateful cases run separately with their declared compiler, resources and
+  cleanup. A filter preserves those requirements. Select measurements
+  explicitly and exercise support entrypoints through their parents.
+- `just test //bridge/haskell:TARGET --pattern PATTERN` selects Haskell Tasty
+  cases. The runner executes the selected leaves serially. `just lint` uses
+  declared formatting and Clippy inputs.
 - After compiler translation or serialization changes, run
   `just fixtures-check`. Optional cohort names select existing native corpus
   targets. Prepared fixture/corpus producers emit immutable runtime resources

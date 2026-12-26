@@ -96,7 +96,7 @@ standing in for a coding agent). Never a mock of git. A mock proves the mock
 agrees with your model of git, which is exactly the thing in doubt.
 
 ```bash
-just test-lib exomonad-worktree --exact FULL_TEST_NAME --expected-count 1
+just test //exomonad/worktree:exomonad_worktree_unit_tests --exact FULL_TEST_NAME
 ```
 
 This crate is GHC-free by construction. Native targets declare real Git

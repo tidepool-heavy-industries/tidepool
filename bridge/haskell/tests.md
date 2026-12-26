@@ -55,7 +55,7 @@ provided. Native Buck compilation consumes the artifact providers directly.
 
 The narrow helper contracts are independently selectable native suites. Their
 current named cases come from the Tasty tree; inspect a target with
-`just test-native //bridge/haskell:TARGET --list-tests`. Listing discovers cases
+`just tests //bridge/haskell:TARGET`. Listing discovers cases
 but does not execute them.
 
 | Target under `//bridge/haskell:` | Retained checks |

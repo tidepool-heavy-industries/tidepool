@@ -118,8 +118,10 @@ patterns and invalid candidate syntax are typed failures, not silent misses.
 Primary checks:
 
 ```bash
-just test-lib tidepool-mcp --exact FULL_TEST_NAME --expected-count 1
-just test-target tidepool-mcp mcp --exact protocol_goldens::tool_description_effects_index_golden_matches_committed_file --expected-count 1
+just tests tidepool-mcp
+just test //bridge/mcp:tidepool_mcp_unit_tests --exact FULL_TEST_NAME
+just test //bridge/mcp:mcp_ordinary_tests \
+  --exact protocol_goldens::tool_description_effects_index_golden_matches_committed_file
 ```
 
 Intentional golden replacement is a separate writer step. Native acceptance

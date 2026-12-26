@@ -139,7 +139,7 @@ From the repository root, after materializing and configuring pinned tools:
 
 ```bash
 just build //bridge/haskell:tidepool_extract_bin
-just test-native //bridge/haskell:source_boot_product_reuse_test --list-tests
+just tests //bridge/haskell:source_boot_product_reuse_test
 ```
 
 The internal compiler worker accepts the versioned request protocol from
