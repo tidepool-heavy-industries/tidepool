@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LIB = "tidepool_rust_library"
 BIN = "tidepool_rust_binary"
 TEST = "tidepool_rust_test"
+PROTOCOL_DRIVER_CRATES = {"axum", "futures-util", "reqwest", "serde_json", "tempfile", "tokio", "toml", "uuid"}
 
 
 def read_rules(path):
@@ -65,6 +66,30 @@ def library(package):
     return next((t["name"] for t in package["targets"] if t["kind"][0] in ("lib", "proc-macro")), None)
 
 
+def check_lints(root):
+    path = root / "build/rust/lints.bzl"
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    expected = {level: [] for level in ("allow", "warn", "deny", "forbid")}
+    for namespace, lints in workspace.get("lints", {}).items():
+        for name, setting in lints.items():
+            if isinstance(setting, dict):
+                if setting.get("priority", 0):
+                    raise ValueError(f"{path}: unsupported Cargo lint priority for {name}")
+                setting = setting["level"]
+            if setting not in expected:
+                raise ValueError(f"{path}: unsupported Cargo lint level {setting!r} for {name}")
+            expected[setting].append(name if namespace == "rust" else f"{namespace}::{name}")
+    actual = {}
+    for stmt in ast.parse(path.read_text(), filename=str(path)).body:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)):
+            raise ValueError(f"{path}:{stmt.lineno}: expected literal lint assignments")
+        key = stmt.targets[0].id
+        if key in actual:
+            raise ValueError(f"{path}: duplicate lint assignment {key}")
+        actual[key] = ast.literal_eval(stmt.value)
+    expect(path, "workspace lints", actual, {"NATIVE_LINT_" + k.upper(): sorted(v) for k, v in expected.items()})
+
+
 def dependency_labels(root, packages, members):
     labels = {key: f"//{directory(root, p)}:{library(p)}"
               for key, p in packages.items() if key in members and library(p)}
@@ -92,6 +117,8 @@ def dependencies(package, node, active, labels):
         alias = cargo.dependency_key(dep)
         if dep["optional"] and alias not in active:
             continue
+        if dep["target"] not in (None, "cfg(unix)"):
+            raise ValueError(f"{package['name']}: unsupported Linux dependency selector for {alias}: {dep['target']}")
         kind = dep["kind"]
         if kind == "build" and package["name"] == "tidepool-codegen":
             # The native MD5 action replaces build.rs and its cc dependency.
@@ -135,6 +162,12 @@ def targets(package):
             raise ValueError(f"{package['name']}: unsupported Cargo target kind {kind}")
         if target["test"]:
             yield name + "_unit_tests", TEST, target
+    if package["name"] == "tidepool-extract-cmd":
+        # Cargo embeds this worker as fixture data. Buck compiles it separately.
+        yield "build_products_worker_fixture", BIN, {
+            "kind": ["native-worker"], "edition": package["edition"],
+            "src_path": Path(package["manifest_path"]).parent / "src/fixtures/build_products_worker.rs",
+        }
 
 
 def check_sources(root, package, target, owner, attrs, rules, is_test, generated):
@@ -149,7 +182,9 @@ def check_sources(root, package, target, owner, attrs, rules, is_test, generated
         if directory / key != root / path or not (directory / key).is_file():
             raise ValueError(f"{owner}: stale source mapping {key} -> {path}")
     mapped = set(sources.values())
-    required = {attrs["crate_root"], attrs["package_dir"] + "/Cargo.toml"}
+    required = {attrs["crate_root"]}
+    if "native-worker" not in target["kind"]:
+        required.add(attrs["package_dir"] + "/Cargo.toml")
     package_name = package["name"]
     if target["kind"][0] in ("lib", "proc-macro"):
         # Library file groups own the package's Rust sources except binary roots,
@@ -188,11 +223,23 @@ def check_sources(root, package, target, owner, attrs, rules, is_test, generated
         raise ValueError(f"{owner}: missing sources in {source_rule}: {sorted(missing)}")
 
 
+def check_test_execution(owner, label, rules):
+    macro, attrs = rules[label]
+    binary = ":" + label + ("_binary" if macro == TEST else "")
+    direct = macro == TEST and bool(attrs.get("grouped") or attrs.get("execution_family"))
+    split = [runner.get("execution_family") for kind, runner in rules.values()
+             if kind == "tidepool_rust_test_cases" and runner["binary"] == binary]
+    if direct == bool(split) or not all(split) or len(split) != len(set(split)):
+        raise ValueError(f"{owner}: expected a unique execution owner for {binary} and each of its families")
+
+
 def check(root, metadata, no_default=()):
+    check_lints(root)
     members = set(metadata["workspace_members"])
     packages = {p["id"]: p for p in metadata["packages"]}
     nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
     labels = dependency_labels(root, packages, members)
+    protocol_labels = {label for key, label in labels.items() if packages[key]["name"] in PROTOCOL_DRIVER_CRATES}
     generated = (root / "build/protocol/outputs.txt").read_text().splitlines()
     errors = ownership.registration_errors(metadata, root)
     if errors:
@@ -208,9 +255,6 @@ def check(root, metadata, no_default=()):
         expected = list(targets(package))
         actual = {label for label, (macro, _) in rules.items()
                   if macro in (LIB, BIN, TEST)}
-        # The subprocess fixture is a native-only executable, outside Cargo.
-        if name == "tidepool-extract-cmd":
-            actual.discard("build_products_worker_fixture")
         if name == "tidepool-codegen" and "tidepool_codegen_md5" not in rules:
             raise ValueError("missing tidepool_codegen_md5 native build action")
         expect(name, "Rust targets", actual, {label for label, _, _ in expected})
@@ -221,6 +265,7 @@ def check(root, metadata, no_default=()):
                 macro = TEST
             expect(owner, "rule", macro, role)
             kind = target["kind"][0]
+            expect(owner, "helper", attrs.get("helper", False), kind in ("custom-build", "native-worker"))
             expect(owner, "package", (attrs["package_dir"], attrs["package_name"], attrs["version"]),
                    (path, name, package["version"]))
             expect(owner, "crate_root", attrs["crate_root"], str(Path(target["src_path"]).relative_to(root)))
@@ -229,15 +274,18 @@ def check(root, metadata, no_default=()):
             expect(owner, "features", set(attrs.get("features", [])), set(features))
             edges = set(deps["build" if kind == "custom-build" else None])
             if role == TEST:
+                check_test_execution(owner, label, rules)
                 edges.update(deps["dev"])
             if library(package) and kind in ("bin", "test"):
                 edges.add(("", ":" + library(package)))
+            if kind == "native-worker":
+                edges = {("", ":" + library(package))}
             declared = {("", dep) for dep in attrs.get("deps", [])}
             declared.update(attrs.get("named_deps", {}).items())
             if (name, label) == ("exomonad-host", "host_protocol_acceptance"):
                 # The protocol driver selects only the external crates it needs.
                 # The host itself is a runtime input and must never be linked.
-                edges = {edge for edge in edges & declared if edge[1].startswith("//third-party/rust:")}
+                edges = {edge for edge in edges if edge[1] in protocol_labels}
             expect(owner, "dependencies", declared, edges)
             check_sources(root, package, target, owner, attrs, rules, role == TEST, generated)
             count += 1

@@ -20,6 +20,13 @@ class RustGraph(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+        self.cargo = self.root / "Cargo.toml"
+        self.cargo.write_text('[workspace.lints.rust]\nunused = "warn"\n'
+                              '[workspace.lints.clippy]\ndbg_macro = {level = "deny"}\n')
+        self.lints = self.root / "build/rust/lints.bzl"
+        self.lints.parent.mkdir(parents=True)
+        self.lints.write_text('NATIVE_LINT_ALLOW = []\nNATIVE_LINT_WARN = ["unused"]\n'
+                              'NATIVE_LINT_DENY = ["clippy::dbg_macro"]\nNATIVE_LINT_FORBID = []\n')
         self.buck = self.root / "demo/BUCK"
         self.outputs = self.root / "build/protocol/outputs.txt"
         self.outputs.parent.mkdir(parents=True)
@@ -33,7 +40,7 @@ class RustGraph(unittest.TestCase):
             path.touch()
         (self.buck.parent / "tests/driver.rs").write_text("mod helper;\n")
         self.package = {
-            "name": "demo", "id": "demo", "source": None, "version": "1.0.0",
+            "name": "demo", "id": "demo", "source": None, "version": "1.0.0", "edition": "2021",
             "manifest_path": str(self.buck.parent / "Cargo.toml"),
             "features": {"default": ["dep:codec"]},
             "targets": [
@@ -67,10 +74,10 @@ class RustGraph(unittest.TestCase):
             "demo": ("tidepool_rust_library", dict(common, named_deps={"codec": dep})),
             "demo_unit_tests": ("tidepool_rust_test", dict(tests, grouped=True)),
             "driver": ("tidepool_rust_test", dict(
-                tests, deps=[":demo"], crate_root="demo/tests/driver.rs", srcs_filegroup=":driver_sources",
+                tests, deps=[":demo"], execution_family="ordinary", crate_root="demo/tests/driver.rs", srcs_filegroup=":driver_sources",
                 required_test_modules=["demo/tests/driver.rs", "demo/tests/helper.rs"])),
             "tidepool_build_script": ("tidepool_rust_binary", dict(
-                deps=[dep], crate_root="demo/build.rs", srcs_filegroup=":build", features=["default"])),
+                deps=[dep], helper=True, crate_root="demo/build.rs", srcs_filegroup=":build", features=["default"])),
         }
 
     def check(self, no_default=()):
@@ -80,7 +87,7 @@ class RustGraph(unittest.TestCase):
             declarations.append(f"rust_filegroup(name={name!r}, mapped_srcs={mapping!r})")
         for label, (macro, attrs) in self.rules.items():
             args = ", ".join(f"{name}={value!r}" for name, value in attrs.items())
-            declarations.append(f'{macro}(name={label!r}, package_name="demo", package_dir="demo", '
+            declarations.append(f'{macro}(name={label!r}, package_name={self.package["name"]!r}, package_dir="demo", '
                                 f'edition="2021", version="1.0.0", {args})')
         contents = "\n".join(declarations)
         self.buck.write_text(contents)
@@ -91,6 +98,72 @@ class RustGraph(unittest.TestCase):
 
     def test_library_and_unit_can_share_a_source_group(self):
         self.assertEqual(self.check(), 4)
+
+    def test_helpers_cannot_hide_targets_or_lose_the_worker(self):
+        for label, value in (("demo", True), ("tidepool_build_script", False)):
+            with patch.dict(self.rules[label][1], helper=value), self.assertRaisesRegex(ValueError, "helper"):
+                self.check()
+        self.package["name"] = "tidepool-extract-cmd"
+        with patch.dict(graph.ownership.TEST_ONLY_SOURCES, {"tidepool-extract-cmd": frozenset()}):
+            with self.assertRaisesRegex(ValueError, "Rust targets.*build_products_worker_fixture"):
+                self.check()
+
+    def test_shared_resolved_package_cannot_enable_windows_edge(self):
+        self.package["dependencies"][0]["target"] = "cfg(windows)"
+        self.metadata["resolve"]["nodes"][0]["deps"][0]["dep_kinds"] = [
+            {"kind": None, "target": target} for target in ("cfg(unix)", "cfg(windows)")]
+        with self.assertRaisesRegex(ValueError, "unsupported Linux dependency selector"):
+            self.check()
+
+    def test_raw_libtest_needs_its_own_unique_execution_family(self):
+        attrs = self.rules["driver"][1]
+        attrs.pop("execution_family")
+        attrs["rustc_flags"] = ["--test"]
+        self.rules["driver"] = ("tidepool_rust_binary", attrs)
+        with self.assertRaisesRegex(ValueError, "execution owner"):
+            self.check()
+        self.rules["run"] = ("tidepool_rust_test_cases", {"binary": ":driver", "execution_family": "ordinary"})
+        self.assertEqual(self.check(), 4)
+        self.rules["duplicate"] = self.rules["run"]
+        with self.assertRaisesRegex(ValueError, "execution owner"):
+            self.check()
+
+    def test_workspace_lint_level_or_namespace_drift(self):
+        self.assertEqual(self.check(), 4)
+        self.cargo.write_text(self.cargo.read_text().replace('"warn"', '"deny"'))
+        with self.assertRaisesRegex(ValueError, "lints.bzl.*unused"):
+            self.check()
+        self.cargo.write_text(self.cargo.read_text().replace('"deny"', '"warn"', 1))
+        self.lints.write_text(self.lints.read_text().replace("clippy::dbg_macro", "dbg_macro"))
+        with self.assertRaisesRegex(ValueError, "lints.bzl.*dbg_macro"):
+            self.check()
+
+    def test_protocol_driver_needs_its_own_cargo_edges(self):
+        target = self.package["targets"][1]
+        target["name"] = "host_protocol_acceptance"
+        self.package.update(name="exomonad-host", targets=[target])
+        macro, attrs = self.rules["driver"]
+        self.rules = {target["name"]: (macro, attrs)}
+        attrs.update(deps=[], named_deps={})
+        with self.manifest.open("a") as manifest:
+            for name in ("axum", "futures-util", "reqwest", "serde_json", "tempfile", "tokio", "toml", "uuid"):
+                alias = name + "-v1"
+                manifest.write(f'"{alias}" = {{package = "{name}", version = "=1.0.0"}}\n')
+                attrs["deps"].append("//third-party/rust:" + alias)
+                self.metadata["packages"].append({"id": name, "name": name, "version": "1.0.0",
+                                                    "source": graph.cargo.CRATES_IO_SOURCE})
+                self.package["dependencies"].append({"name": name, "rename": None, "optional": False,
+                                                     "kind": "dev", "target": None})
+                self.metadata["resolve"]["nodes"][0]["deps"].append({
+                    "name": name.replace("-", "_"), "pkg": name,
+                    "dep_kinds": [{"kind": "dev", "target": None}]})
+        with patch.dict(graph.ownership.TEST_ONLY_SOURCES, {"exomonad-host": frozenset()}):
+            self.assertEqual(self.check(), 1)
+            with patch.dict(attrs, deps=[]), self.assertRaisesRegex(ValueError, "dependencies.*axum"):
+                self.check()
+            attrs["deps"].pop()
+            with self.assertRaisesRegex(ValueError, "dependencies.*uuid"):
+                self.check()
 
     def test_shared_group_cannot_leak_test_only_modules(self):
         (self.buck.parent / "src/private_tests.rs").touch()
