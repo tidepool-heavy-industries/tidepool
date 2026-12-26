@@ -71,27 +71,33 @@ class DepInfoTests(unittest.TestCase):
                 self.assertIn(fixture, ownership.TEST_ONLY_SOURCES["exomonad-actor"])
                 self.assertEqual(ownership.test_source_owner(fixture), "exomonad-actor")
 
-    def test_native_macro_declares_module_and_fixture_manifest_as_compile_input(self):
-        manifests = []
-        binaries = []
-        namespace, _ = profile_rules("fast-dev")
-        namespace.update({
-            "rust_optimization_level": lambda *_: "0",
-            "test_source_requirements": lambda **kwargs: manifests.append(kwargs),
-            "rust_binary": lambda **kwargs: binaries.append(kwargs),
-        })
-        namespace["tidepool_rust_binary"](
-            name="unit_tests", package_name="component", package_dir="owned/component",
-            version="0.1.0", rustc_flags=["--test"],
-            required_test_modules=["owned/component/src/required.rs"],
-            test_fixtures=["owned/component/src/worker.rs"],
-        )
-        self.assertEqual(manifests[0]["modules"], ["owned/component/src/required.rs"])
-        self.assertEqual(manifests[0]["fixtures"], ["owned/component/src/worker.rs"])
-        self.assertEqual(binaries[0]["env"]["TIDEPOOL_TEST_SOURCE_REQUIREMENTS"],
-                         "$(location :unit_tests_source_requirements)")
-        self.assertNotIn("required_test_modules", binaries[0])
-        self.assertNotIn("test_fixtures", binaries[0])
+    def test_compile_obligations_reach_shared_isolated_and_grouped_libtests(self):
+        for macro, policy in (
+            ("tidepool_rust_binary", {"rustc_flags": ["--test"]}),
+            ("tidepool_rust_test", {"execution_contract": ":contract", "execution_family": "ordinary"}),
+            ("tidepool_rust_test", {"grouped": True}),
+        ):
+            with self.subTest(macro=macro, policy=policy):
+                manifests = []
+                namespace, calls = profile_rules("fast-dev")
+                namespace["test_source_requirements"] = lambda **kwargs: manifests.append(kwargs)
+                namespace[macro](
+                    name="unit_tests", package_name="component", package_dir="owned/component",
+                    version="0.1.0", required_test_modules=["owned/component/src/required.rs"],
+                    test_fixtures=["owned/component/src/worker.rs"], **policy,
+                )
+                (manifest,) = manifests
+                (binary,) = (args for kind, args in calls if kind == "binary")
+                self.assertEqual(manifest["modules"], ["owned/component/src/required.rs"])
+                self.assertEqual(manifest["fixtures"], ["owned/component/src/worker.rs"])
+                self.assertIn("--test", binary["rustc_flags"])
+                self.assertEqual(binary["env"]["TIDEPOOL_TEST_SOURCE_REQUIREMENTS"],
+                                 "$(location :" + manifest["name"] + ")")
+                self.assertNotIn("required_test_modules", binary)
+                self.assertNotIn("test_fixtures", binary)
+                for kind, args in calls:
+                    if kind == "runner":
+                        self.assertNotIn("TIDEPOOL_TEST_SOURCE_REQUIREMENTS", args["env"])
 
 
 class CompilerActionTests(unittest.TestCase):
